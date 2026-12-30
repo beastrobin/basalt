@@ -67,11 +67,33 @@ One matched run per implementation, RTX PRO 6000 Blackwell, 300 W, PCIe Gen4, sa
 | sampled host RSS (GiB) | 3.55 | 3.96 |
 | mean sampled board power (W) | 237.4 | 220.6 |
 
-Power averages include idle/startup; they are not energy measurements. Stock ready was 6.735 s; Blood internal load was 8.484 s, with different timing boundaries, so these are not a direct startup speed comparison. The packaged source changes the distribution, device configuration and optional tuning paths and must be re-tested before asserting parity. The native CUDA closure dominates program size: a small Blood executable alone is not a valid total software-size comparison.
+Power averages include idle/startup; they are not energy measurements. Stock ready was 6.735 s; Blood internal load was 8.484 s, with different timing boundaries, so these are not a direct startup speed comparison. The packaged source changes the distribution, device configuration and optional tuning paths. See the subsequent matched packaged result below. The native CUDA closure dominates program size: a small Blood executable alone is not a valid total software-size comparison.
 
 ## Previously tested prototype prompt-read optimization (not packaged parity)
 
-Two matched repetitions of five raw fixtures on the same prior prototype executable, fixed logical-read mode versus opt-in large logical-read mode, had 10/10 exact paired token sequences and finish statuses (18,780 generated tokens compared). Median 16K prefill improved from 8,429 to 11,287 tokens/s, and 64K from 10,047 to 11,350 tokens/s. Peak VRAM was 22,900 MiB in both modes. These measurements describe that specific prototype, model and machine, rather than an overall speedup guarantee. The final packaged opt-in paths require a new real-GPU comparison.
+Two matched repetitions of five raw fixtures on the same prior prototype executable, fixed logical-read mode versus opt-in large logical-read mode, had 10/10 exact paired token sequences and finish statuses (18,780 generated tokens compared). Median 16K prefill improved from 8,429 to 11,287 tokens/s, and 64K from 10,047 to 11,350 tokens/s. Peak VRAM was 22,900 MiB in both modes. These measurements describe that specific prototype, model and machine, rather than an overall speedup guarantee. The subsequent packaged comparison below separately validates the new binary.
+
+## Packaged candidate: matched real-GPU A/B (2026-12-30)
+
+The fresh package built from source commit `3ed5aaf19` was tested on the same RTX PRO 6000 Blackwell Gen4 card, 300 W power limit, same pack/checksum above. Two repetitions of the five upstream fixture prompts (conv, struct, prose, 16K and 64K), replaying the exact raw IDs and maximum output budgets on each engine, were run serially. Stock is pristine v0.12.0, `--spec 5 --greedy --kv fp16 --prompt-cache 0 --prefill 1024 --max-running 1 --max-context 66661`; Blood uses SPEC_MODE=1, SPEC_WIDTH=5, ADAPTIVE=1, PREFILL_MODE=1 (the full BLOOD_BB88_ variable prefix applies). The two native scheduling policies need not create identical draft windows; exact final token/stop parity is the test. This is not the upstream sampled benchmark preset or a general model-accuracy result.
+
+All 10/10 raw output ID sequences and finish statuses matched, 18,780 generated tokens. GPU memory was released following both runs. The independently rebuilt package also matched the prior optimized prototype's raw inputs, outputs, usage, stop status and per-request bridge counters on all ten requests.
+
+| Measurement | Stock | Optimized Blood package |
+|---|---:|---:|
+| weighted raw decode (three decode fixtures, tokens/s) | 675.96 | 577.24 |
+| conv weighted decode (tokens/s) | 544.29 | 416.07 |
+| struct weighted decode (tokens/s) | 867.74 | 740.63 |
+| prose weighted decode (tokens/s) | 315.18 | 284.36 |
+| 16K prefill median (tokens/s) | 11,647.59 | 11,603.18 |
+| 64K prefill median (tokens/s) | 11,082.80 | 10,482.36 |
+| sampled peak VRAM (MiB) | 22,716 | 22,900 |
+| sampled peak engine RSS (GiB) | 3.95 | 3.97 |
+| mean sampled board power (W) | 231.82 | 218.04 |
+| total guarded wall time (seconds) | 52.81 | 59.59 |
+| application binary bytes (excludes common dependencies) | 195,424,768 | 195,588,608 |
+
+Weighted decode aggregates actual generated tokens divided by native decode elapsed time across both repetitions; prefill uses native prompt time, whose instrumentation boundaries may differ slightly. Power is a sampled arithmetic mean including idle/startup, not energy or power-normalized throughput. Sampled VRAM/RSS peaks are not exact allocator peaks. Results are two repetitions on one machine, not general latency or throughput guarantees. This candidate achieves about 85% of same-setting stock decode throughput, with nearly equal measured 16K prefill, not an overall speed/size advantage. One model, greedy mode and bounded serial fixtures are the validated scope; multimodal requests, full upstream features, general model coverage, long-running production stability and multi-user concurrency are not established.
 
 ## Attribution
 
