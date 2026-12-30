@@ -146,7 +146,8 @@ fn m89_is_stop(tok: u64, tid: u64) -> bool needs { TextTok } fails { Invalid } {
 // finish). The bridge is serial; a FAILED bridge surfaces as m89_bridge_failed (the caller
 // recovers by releasing and reopening).
 fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
-                     created: u64, stream: bool, eos: u64, load_ms: u64) -> (u64, u64, str)
+                     created: u64, stream: bool, eos: u64, load_ms: u64, tools_present: bool,
+                     tool_names: Vec<str>) -> (u64, u64, str)
     needs { TextTok, ChatHttp, BB88Bridge } fails { Invalid } {
     if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "m89_prompt_context" }; }
     if ngen == 0u64 || ngen > M89_MAX_NEW { fail Invalid { reason: "m89_ngen" }; }
@@ -208,7 +209,10 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
             gen_count += 1u64;
             let piece = m85_token_bytes(tok, tid)?;
             if piece.len() == 0u64 { hidden_count += 1u64; } else { visible_count += 1u64; }
-            if stream {
+            // M125: a tools+stream request buffers the whole reply (no incremental content deltas)
+            // until it is parsed, then emits the tool_calls delta lane in the tail; a no-tools
+            // stream keeps the incremental M85 emission verbatim.
+            if stream && !tools_present {
                 let (eok, edn) = m85_emit_token_piece(client, tag, created, piece, mut pending);
                 delta_count += edn;
                 if !eok {
@@ -257,24 +261,247 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
     let prompt_len = prompt.len();
     let total = prompt_len + gen_count;
     if stream {
-        if !pending.is_empty() {
-            let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
-            let _flushed = m85_sse_chunk(client, tag, created, "{\"content\":$lossy}");
-            delta_count += 1u64;
-            pending.clear();
+        if tools_present {
+            // M125: tools+stream buffers the reply until parsed (no fake incremental tool chunks),
+            // then emits the OpenAI-compatible tool_calls delta lane: the pre-call text as a content
+            // delta (if any), one indexed tool_calls delta per validated call (id / type /
+            // function{name, arguments} - the full arguments, not continuations), then the finish
+            // chunk and [DONE]. A malformed / undeclared call fails closed with an SSE error event
+            // (no tool_calls, no deceptive finish); plain text on a tools request is buffered too
+            // (its latency is the full generation - documented). The call ids carry the request tag
+            // so they are unique across responses, matching the non-stream emission.
+            let content = decoded_text(tok, gen_ids.view_of(), 1i32)?;
+            let (pre_call, calls, malformed) = m85_parse_tool_calls(content, tool_names.clone());
+            if malformed {
+                let err_line = "data: {\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}\n\n";
+                let _e = ChatHttp.send(client, std.bytes.of_str(err_line));
+                let _d = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"));
+                return (prompt_len, gen_count, finish);
+            }
+            if pre_call.len() > 0u64 {
+                let cj = std.json.encode(pre_call);
+                let _c = m85_sse_chunk(client, tag, created, "{\"content\":$cj}");
+                delta_count += 1u64;
+            }
+            let ci = 0u64;
+            while ci < calls.len() {
+                let c = calls[ci];
+                let name_j = std.json.encode(c.name);
+                let args_j = std.json.encode(c.arguments);
+                let tc = "{\"tool_calls\":[{\"index\":$ci,\"id\":\"call_m89-$tag-$ci\",\"type\":\"function\",\"function\":{\"name\":$name_j,\"arguments\":$args_j}}]}";
+                let _t = m85_sse_chunk(client, tag, created, tc);
+                delta_count += 1u64;
+                ci += 1u64;
+            }
+            if calls.len() > 0u64 { finish = "\"tool_calls\""; }
+        } else {
+            // no-tools stream: the incremental content deltas went out during the drain; flush the
+            // held UTF-8 tail (the unchanged M85 path).
+            if !pending.is_empty() {
+                let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+                let _flushed = m85_sse_chunk(client, tag, created, "{\"content\":$lossy}");
+                delta_count += 1u64;
+                pending.clear();
+            }
         }
         let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}\n\n";
         let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line));
         let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"));
         return (prompt_len, gen_count, finish);
     }
-    let content = decoded_text(tok, gen_ids.view_of())?;
-    let cj = std.json.encode(content);
+    // M124: a tool request decodes with the tool-call boundary specials preserved (the model wrote
+    // <tool_call> as a special token); a plain request decodes exactly as before (they stay hidden).
+    let preserve_delims = if tools_present { 1i32 } else { 0i32 };
+    let content = decoded_text(tok, gen_ids.view_of(), preserve_delims)?;
     let prompt_ids_j = std.json.encode(prompt);
     let gen_ids_j = std.json.encode(gen_ids);
-    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms,\"stats\":{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}}";
+    let content_j = std.json.encode(content);
+    // M123: parse the native Qwen4 tool calls ONLY when the request supplied valid tools. A regular
+    // no-tools chat never reinterprets <tool_call> tags - they stay literal content. With tools, the
+    // generated markup is validated (declared function name, complete </function>...</tool_call>
+    // closing, no duplicate parameter); a malformed or undeclared call fails closed (502), not fake
+    // success. finish_reason is "tool_calls" only when a validated call was emitted; the call ids
+    // carry the request tag so they are unique across responses.
+    let tc_calls: Vec<M85ToolCall> = Vec.with_capacity(0u64);
+    let pre_call_j = content_j.clone();
+    if tools_present {
+        let (pre_call, calls, malformed) = m85_parse_tool_calls(content.clone(), tool_names.clone());
+        if malformed {
+            let err_body = "{\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}";
+            m85_json_response(client, "502 Bad Gateway", err_body);
+            return (prompt_len, gen_count, finish);
+        }
+        tc_calls = calls;
+        pre_call_j = std.json.encode(pre_call);
+    }
+    let has_calls = tools_present && tc_calls.len() > 0u64;
+    let final_finish = if has_calls { "\"tool_calls\"" } else { finish };
+    let message_j = if has_calls {
+        let tcs = m85_tool_calls_json(tc_calls, tag);
+        "{\"role\":\"assistant\",\"content\":$pre_call_j,\"tool_calls\":$tcs}"
+    } else {
+        "{\"role\":\"assistant\",\"content\":$content_j}"
+    };
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"message\":$message_j,\"finish_reason\":$final_finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$final_finish,\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms,\"stats\":{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}}";
     m85_json_response(client, "200 OK", body);
-    return (prompt_len, gen_count, finish);
+    return (prompt_len, gen_count, final_finish);
+}
+
+// M123 CPU parse fixture: read a JSON request {text, declared:[names], tag} from stdin, run the
+// exact server parse+serialize path (m85_parse_tool_calls + the OpenAI tool_calls emission), and
+// print the result as JSON. Exercises the tool-call parse and the emission contract without a GPU
+// or the synthetic mock text (which carries no <tool_call> markup).
+fn m89_parse_fixture() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new();
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {};
+    let raw = try { b.to_str()? } catch { std.Malformed { .. } => "" };
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    let text = m85_json_value_str(body.get_view("text") ?? std.json.Value.Null);
+    let tag = (body.get_view("tag") ?? std.json.Value.Null).as_u64() ?? 0u64;
+    let declared_v = body.get_view("declared") ?? std.json.Value.Null;
+    let declared: Vec<str> = Vec.with_capacity(8u64);
+    if declared_v.is_array() {
+        let di = 0u64;
+        while di < declared_v.len() {
+            declared.push(m85_json_value_str(declared_v.at_view(di) ?? std.json.Value.Null));
+            di += 1u64;
+        }
+    }
+    let (pre_call, calls, malformed) = m85_parse_tool_calls(text, declared.clone());
+    if malformed {
+        output("{\"malformed\":true,\"finish_reason\":null,\"tool_calls\":[]}")?;
+        output("\n")?;
+        return 0u8;
+    }
+    let has_calls = calls.len() > 0u64;
+    let finish = if has_calls { "\"tool_calls\"" } else { "\"stop\"" };
+    let pre_call_j = std.json.encode(pre_call);
+    if has_calls {
+        let tcs = m85_tool_calls_json(calls, tag);
+        output("{\"malformed\":false,\"finish_reason\":$finish,\"content\":$pre_call_j,\"tool_calls\":$tcs}")?;
+    } else {
+        output("{\"malformed\":false,\"finish_reason\":$finish,\"content\":$pre_call_j,\"tool_calls\":[]}")?;
+    }
+    output("\n")?;
+    return 0u8;
+}
+
+// M124 CPU real-tokenizer fixture: encode_chat the text with the pack's OWN Qwen4 tokenizer
+// (parse_special, so <tool_call> becomes its special id), decode the ids back with the tool-call
+// boundary specials preserved (preserve=1), and run the server parse. This is the real-tokenizer
+// round-trip the GPU hit proved: the model writes <tool_call> as a special token, and the decode
+// must hand the literal back to the reply parser. Output: {ids, decoded, malformed, finish_reason,
+// content, tool_calls}.
+fn m89_tok_fixture(path: str) -> u8 needs { PackIO, TextTok, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let id = PackIO.open(std.bytes.of_str(path));
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { let _file = PackIO.close(id); }
+    let pack = inspect(id)?;
+    let tok = tokenizer_for(id, pack)?;
+    defer { TextTok.close(tok); }
+    let b = std.bytes.Bytes.new();
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {};
+    let raw = try { b.to_str()? } catch { std.Malformed { .. } => "" };
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    let text = m85_json_value_str(body.get_view("text") ?? std.json.Value.Null);
+    let tag = (body.get_view("tag") ?? std.json.Value.Null).as_u64() ?? 0u64;
+    let declared_v = body.get_view("declared") ?? std.json.Value.Null;
+    let declared: Vec<str> = Vec.with_capacity(8u64);
+    if declared_v.is_array() {
+        let di = 0u64;
+        while di < declared_v.len() {
+            declared.push(m85_json_value_str(declared_v.at_view(di) ?? std.json.Value.Null));
+            di += 1u64;
+        }
+    }
+    let ids = encode_chat_special(tok, text)?;
+    let ids_j = std.json.encode(ids);
+    let preserve_u = (body.get_view("preserve") ?? std.json.Value.Null).as_u64() ?? 1u64;
+    let preserve = if preserve_u == 0u64 { 0i32 } else { 1i32 };
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for x in ids { codes.push(x.to_u32()); }
+    let capacity = 1048576u64;
+    let buffer = Vec.filled<u8>(capacity, 0u8);
+    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity), preserve);
+    if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "tokenizer_decode" }; }
+    let decoded = std.text.from_utf8_lossy(buffer.view_of()[0u64..size.to_u64()]);
+    let decoded_j = std.json.encode(decoded);
+    let (pre_call, calls, malformed) = m85_parse_tool_calls(decoded, declared.clone());
+    let mal_s = if malformed { "true" } else { "false" };
+    let has_calls = calls.len() > 0u64;
+    let finish = if has_calls { "\"tool_calls\"" } else { "\"stop\"" };
+    let pre_call_j = std.json.encode(pre_call);
+    if has_calls {
+        let tcs = m85_tool_calls_json(calls, tag);
+        output("{\"ids\":$ids_j,\"decoded\":$decoded_j,\"malformed\":$mal_s,\"finish_reason\":$finish,\"content\":$pre_call_j,\"tool_calls\":$tcs}")?;
+    } else {
+        output("{\"ids\":$ids_j,\"decoded\":$decoded_j,\"malformed\":$mal_s,\"finish_reason\":$finish,\"content\":$pre_call_j,\"tool_calls\":[]}")?;
+    }
+    output("\n")?;
+    return 0u8;
+}
+
+// M125 CPU stream fixture: the real pack tokenizer encodes the text (parse_special, so <tool_call>
+// becomes its special id), the ids decode back with the tool-call boundary specials preserved, the
+// reply is parsed, and the EXACT OpenAI-compatible SSE tool_calls delta lane the server emits is
+// printed raw (data: lines, no socket). The stream counterpart of m89tok - it proves the buffered
+// tool_calls lane on the real tokenizer without a GPU.
+fn m89_stream_fixture(path: str) -> u8 needs { PackIO, TextTok, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let id = PackIO.open(std.bytes.of_str(path));
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { let _file = PackIO.close(id); }
+    let pack = inspect(id)?;
+    let tok = tokenizer_for(id, pack)?;
+    defer { TextTok.close(tok); }
+    let b = std.bytes.Bytes.new();
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {};
+    let raw = try { b.to_str()? } catch { std.Malformed { .. } => "" };
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    let text = m85_json_value_str(body.get_view("text") ?? std.json.Value.Null);
+    let tag = (body.get_view("tag") ?? std.json.Value.Null).as_u64() ?? 0u64;
+    let declared_v = body.get_view("declared") ?? std.json.Value.Null;
+    let declared: Vec<str> = Vec.with_capacity(8u64);
+    if declared_v.is_array() {
+        let di = 0u64;
+        while di < declared_v.len() {
+            declared.push(m85_json_value_str(declared_v.at_view(di) ?? std.json.Value.Null));
+            di += 1u64;
+        }
+    }
+    let ids = encode_chat_special(tok, text)?;
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for x in ids { codes.push(x.to_u32()); }
+    let capacity = 1048576u64;
+    let buffer = Vec.filled<u8>(capacity, 0u8);
+    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity), 1i32);
+    if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "tokenizer_decode" }; }
+    let content = std.text.from_utf8_lossy(buffer.view_of()[0u64..size.to_u64()]);
+    let (pre_call, calls, malformed) = m85_parse_tool_calls(content, declared.clone());
+    let created = 1700000000u64;
+    // the role chunk the server sends first, then the buffered lane.
+    output(m85_sse_line(tag, created, "{\"role\":\"assistant\",\"content\":\"\"}"))?;
+    if malformed {
+        output("data: {\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}\n\n")?;
+        output("data: [DONE]\n\n")?;
+        return 0u8;
+    }
+    if pre_call.len() > 0u64 {
+        let cj = std.json.encode(pre_call);
+        output(m85_sse_line(tag, created, "{\"content\":$cj}"))?;
+    }
+    let ci = 0u64;
+    while ci < calls.len() {
+        let c = calls[ci];
+        let name_j = std.json.encode(c.name);
+        let args_j = std.json.encode(c.arguments);
+        let tc = "{\"tool_calls\":[{\"index\":$ci,\"id\":\"call_m89-$tag-$ci\",\"type\":\"function\",\"function\":{\"name\":$name_j,\"arguments\":$args_j}}]}";
+        output(m85_sse_line(tag, created, tc))?;
+        ci += 1u64;
+    }
+    let finish_s = if calls.len() > 0u64 { "\"tool_calls\"" } else { "\"stop\"" };
+    output("data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish_s}]}\n\n")?;
+    output("data: [DONE]\n\n")?;
+    return 0u8;
 }
 
 // One chat turn: parse -> encode -> enqueue -> drain. Returns (handle, alive). A failed request
@@ -289,13 +516,22 @@ fn m89_chat_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u64
     }
     let .Some(req) = parsed else { return (h, true); };
     // Native Qwen4 v0.12 encoder inserts an effort system turn even in off
-    // mode; preserve that prompt contract on the supported plain-text lane.
-    let effort_text = if req.enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
-    let effort_turn: Vec<(str, bool)> = Vec.with_capacity(3u64);
-    effort_turn.push(("<|im_start|>system\n", true));
-    effort_turn.push((effort_text, false));
-    effort_turn.push(("<|im_end|>\n", true));
-    let (prompt_ids, prefix_err) = m85_try_encode_segments(tok, effort_turn);
+    // mode; preserve that prompt contract on the supported plain-text lane. The tools lane instead
+    // carries the official chat_template.jinja reasoning_instructions inside its tool system block
+    // (m85_render_tools), so the separate effort turn is NOT prepended there - one reasoning block,
+    // matching the official template exactly.
+    let prompt_ids: Vec<u64> = Vec.with_capacity(256u64);
+    let prefix_err = "";
+    if !req.has_tools {
+        let effort_text = if req.enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
+        let effort_turn: Vec<(str, bool)> = Vec.with_capacity(3u64);
+        effort_turn.push(("<|im_start|>system\n", true));
+        effort_turn.push((effort_text, false));
+        effort_turn.push(("<|im_end|>\n", true));
+        let (pids, perr) = m85_try_encode_segments(tok, effort_turn);
+        for id in pids { prompt_ids.push(id); }
+        prefix_err = perr;
+    }
     let (content_ids, enc_err) = m85_try_encode_segments(tok, req.segments);
     for id in content_ids { prompt_ids.push(id); }
     if prefix_err != "" || enc_err != "" {
@@ -307,7 +543,7 @@ fn m89_chat_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u64
         return (h, true);
     }
     let created = ChatHttp.epoch();
-    let r = m89_bb88_generate(h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, eos, load_ms) catch {
+    let r = m89_bb88_generate(h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, eos, load_ms, req.has_tools, req.tool_names.clone()) catch {
         Invalid { reason } => {
             if reason == "client_gone" { return (h, true); }
             if !req.stream {
@@ -384,7 +620,7 @@ fn m89_serve_loop(listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos
 }
 
 fn m89_chat_serve_local(path: str, real: bool) -> u8
-    needs { PackIO, TextTok, ChatHttp, BB88Bridge, MuseTok, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    needs { PackIO, TextTok, ChatHttp, BB88Bridge, MuseTok, GemmaTok, MistralTok, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
     let id = PackIO.open(std.bytes.of_str(path));
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
     defer { let _file = PackIO.close(id); }
@@ -392,9 +628,11 @@ fn m89_chat_serve_local(path: str, real: bool) -> u8
     // M104 gate: the chat arm routes on the pack's own architecture. M105: qwen4exp keeps the Qwen
     // chat template + the Qwen BPE tokenizer (the pack's tokenizer/tokenizer.json must declare
     // pre=qwen4 / vocab_size=248320) verbatim below; museglimmer gets the native harmony chat (the
-    // o200k tokenizer, the stock template/forms/stop). Fail closed on any other architecture BEFORE
-    // the tokenizer, the bridge, or any GPU; the raw /bench/generate arm (m89benchreal) is the route
-    // for other architectures.
+    // o200k tokenizer, the stock template/forms/stop). M107: gemma4 gets the native Gemma4 chat (the
+    // SentencePiece one-piece tokenizer, the stock chat_template.jinja/forms/stop) - both installed
+    // gemma4 packs (dense 31B, MoE 26B-A4B) are one architecture. Fail closed on any other architecture
+    // BEFORE the tokenizer, the bridge, or any GPU; the raw /bench/generate arm (m89benchreal) is the
+    // route for other architectures.
     let chat_arch = "";
     if pack.meta.get_view("gguf_kv") is .Some(kv) {
         if kv.get_view("general.architecture") is .Some(a) { chat_arch = a.as_str() ?? ""; }
@@ -402,8 +640,17 @@ fn m89_chat_serve_local(path: str, real: bool) -> u8
     if chat_arch == "museglimmer" {
         return m89_muse_serve_local(path, real)?;
     }
+    if chat_arch == "gemma4" {
+        return m89_gemma_serve_local(path, real)?;
+    }
+    if chat_arch == "qwen35" {
+        return m89_qwen35_serve_local(path, real)?;
+    }
+    if chat_arch == "mistral5" {
+        return m89_mistral_serve_local(path, real)?;
+    }
     if chat_arch != "qwen4exp" {
-        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp or museglimmer (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
+        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp, museglimmer, gemma4, qwen35 or mistral5 (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
     }
     let tok = tokenizer_for(id, pack)?;
     defer { TextTok.close(tok); }

@@ -7,7 +7,7 @@ param(
     [string]$VsRoot, [string]$MsvcRoot, [string]$KitsRoot,
     [string]$SdkVersion='10.0.26100.0', [string]$CudaRoot,
     [string]$CMakeExe, [string]$NinjaExe, [string]$GitExe, [string]$PythonExe,
-    [int]$Jobs=6, [switch]$FrontendOnly, [string]$MusePack, [string]$Gemma31Pack, [string]$Gemma26Pack
+    [int]$Jobs=6, [switch]$FrontendOnly
 )
 $ErrorActionPreference='Stop'
 $repo=$PSScriptRoot
@@ -23,7 +23,7 @@ $version=& $BloodExe --version
 if($LASTEXITCODE -ne 0 -or $version -notmatch '^blood 0\.0\.21 \('){throw 'Expected Blood 0.0.21'}
 if(!(Test-Path -LiteralPath $BloodStdStore -PathType Container)){throw 'Blood std store missing'}
 if(!$FrontendOnly){
-    & (Join-Path $repo 'm86/build-v012.ps1') -BasaltRoot $BasaltRoot -Jobs $Jobs -StageRuntime -VsRoot $VsRoot -MsvcRoot $MsvcRoot -KitsRoot $KitsRoot -SdkVersion $SdkVersion -CudaRoot $CudaRoot -CMakeExe $CMakeExe -NinjaExe $NinjaExe -GitExe $GitExe -PythonExe $PythonExe -MusePack $MusePack -Gemma31Pack $Gemma31Pack -Gemma26Pack $Gemma26Pack
+    & (Join-Path $repo 'm86/build-v012.ps1') -BasaltRoot $BasaltRoot -Jobs $Jobs -StageRuntime -VsRoot $VsRoot -MsvcRoot $MsvcRoot -KitsRoot $KitsRoot -SdkVersion $SdkVersion -CudaRoot $CudaRoot -CMakeExe $CMakeExe -NinjaExe $NinjaExe -GitExe $GitExe -PythonExe $PythonExe
 }
 $env:Path=@("$env:SystemRoot/System32",$env:SystemRoot,$hostbin,"$kit/bin/$SdkVersion/x64","$cuda/bin","$cuda/bin/x64",$LLVMRoot) -join ';'
 $env:INCLUDE=@("$vc/include","$kit/Include/$SdkVersion/ucrt","$kit/Include/$SdkVersion/um","$kit/Include/$SdkVersion/shared") -join ';'

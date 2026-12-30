@@ -35,12 +35,14 @@
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include <algorithm>
+#include <numeric>                    // M118: std::accumulate (the verify total)
 #include "basalt/models/qwen4exp/decode/layout.hpp"  // ModelGeometry
 #include "basalt/models/qwen4exp/shape.hpp"          // kA3bShape, shape_of
 #include "basalt/program/gpu_select.hpp"             // GpuCard, GpuMode, visible_gpus, apply_gpus
 #include "basalt/model/multi_gpu.hpp"                // GpuCards
 #include "basalt/model/adapter.hpp"                  // M104: the generic ModelAdapter/ModelSession route
 #include "basalt/core/model_file.hpp"                // ModelFile, model_sources, hc_fp8_read
+#include "basalt/core/decode_host_timing.hpp"        // M118: DecodeHostTiming (the stock per-request host-timing counters)
 #include "basalt/artifact/gguf_reader.hpp"           // GgufFile (the pack's eos)
 #include "models/qwen4exp/meta.hpp"                  // geometry_from_meta
 #include "models/qwen4exp/cli/options.hpp"           // cli::profile_key
@@ -87,9 +89,12 @@ namespace bp = basalt::program;
 namespace qserve = qwen::serve;
 
 // The hook the patched dispatch.cpp calls (load/dispatch.cpp, the M88 patch). Null: upstream's
-// serve::run. bb88_open installs it before the worker starts.
+// serve::run. bb88_open installs it before the worker starts. M115: the pointer's DEFINITION now lives
+// in dispatch.cpp (= nullptr, model_qwen4exp.lib), so the stock `basalt` CLI - which links that lib but
+// not this DLL - resolves the symbol too (null -> the stock serve::run path). Here it is only an
+// extern declaration; bb88_open_real assigns &bb88_serve_hook over the dispatch.cpp definition.
 namespace basalt::models::qwen4exp::bb88_hook {
-int (*serve_dispatch)(qserve::Context&) = nullptr;
+extern int (*serve_dispatch)(qserve::Context&);
 }
 
 // ---------------------------------------------------------------- the bridge
@@ -145,6 +150,11 @@ struct bb88_bridge {
     // mechanism), trimming the offered drafts toward the stock's. The greedy default and the M99
     // fixed path are unchanged.
     int adaptive = 0;
+    // M114: the verifier's stream (cs_, a cudaStreamNonBlocking stream created at verify/lifecycle.cpp:507),
+    // captured at the qwen4exp open from session.batch_stream() (= e_.ver.stream()). The launch/sync
+    // diagnostic's CUDA events are recorded on THIS stream, not the legacy default: cs_/sh_cs_ are
+    // non-blocking, so legacy default-stream (0) events do not bracket the verifier's device work.
+    cudaStream_t m113_cs = nullptr;
 
     // the mailbox
     std::mutex m;
@@ -181,6 +191,45 @@ struct bb88_bridge {
     // for the large read, prefill_chunk otherwise). Read only through bb88_prefill_stats_of.
     int64_t prefill_calls = 0;
     int64_t prefill_chunk_last = 0;
+    // M120/M121: single-slot exact-prefix reuse (opt-in BLOOD_M120_PREFIX_REUSE=1, qwen4exp raw requests
+    // ONLY - M121 restricts it to the qwen4exp path; the generic route's ModelSession state differs).
+    // m120_H is the committed token history of the last cleanly-completed request = its prompt +
+    // generated[0:G-1] (NOT all G emitted): decode_kept -> solo_kept -> ver.commit_defer(keep) commits
+    // keep INPUT rows per window (the anchor + accepted drafts), so with G emitted tokens (p ends at
+    // n-1+G) the committed sequence is prompt[0..n-1] + generated[0:G-1] (n+G-1 == p tokens). The LAST
+    // emitted token generated[G-1] is the next window's anchor (solo_out[n_tokens-1], the sampled output)
+    // at position p - no window processed it as an input row, so it is NOT in the slot's KV/GDN/PLE.
+    // Rejected speculative rows are rolled back and never enter m120_H. The session's
+    // slot KV/GDN/PLE holds this history at positions [0, m120_P). A new request whose tokens begin with
+    // the ENTIRE history (common prefix == m120_P) and whose prefill span reaches past it ((n-1) >= m120_P)
+    // reuses it: prefill starts at pos=m120_P, so session.cpp:758's zero_slot (which fires only at pos==0)
+    // does NOT run - the slot state and the GDN recurrence are kept (gdn_current, session.cpp:759) - and
+    // only the suffix T[m120_P..n-2] is read. reset_hook (Session::reset) still runs first (fresh drafter
+    // adaptation cum_/acc_/n_dr_/clear_drawn; it does not touch the slot KV/GDN/PLE nor the dflash2 ring).
+    // Anything else - a divergent or shorter prompt (common prefix < m120_P), cancel/error/fail, the first
+    // request - takes the full reset (pos=0: zero_slot + full prompt read). Single slot, no global cache,
+    // no cross-request leak beyond the one committed history; default off = the current reset + full-read
+    // -every-request behaviour verbatim. A pack/session change arrives as a NEW bridge (m120_valid starts
+    // false), so there is no stale state across packs. The dflash2 ring (note_prompt context) persists
+    // across requests as before and note_prompt_fn(T, n) adds the new prompt's distinct tokens each request,
+    // exactly as the stock cross-turn draft context does.
+    std::vector<int32_t> m120_H;        // committed history = last prompt + emitted gen tokens
+    int64_t m120_P = 0;                 // committed length (= m120_H.size())
+    bool m120_valid = false;            // the committed state is synchronized (last request completed cleanly)
+    std::vector<int32_t> m120_gen;      // this request's emitted gen tokens (for the H reconstruction)
+    // M121: reuse is restricted to the qwen4exp path. The generic route (museglimmer/qwen35/mistral5/
+    // gemma4) shares this mailbox loop but its ModelSession state differs (prefill_chunk/zero_slot/
+    // solo_window semantics; reset_hook and note_prompt_fn are no-ops), so M121 does not prefix-reuse
+    // there until each arch is proven to share the committed-state/zero_slot contract. bb88_worker_real
+    // sets this from the pack's general.architecture.
+    bool m120_qwen4exp = false;
+    // M122: the narrow opt-in prefix-acceptance diagnostic (BLOOD_M122_ROW_HASH=1, BLOOD_M122_SHORT_READ=<N>).
+    // m122_logits holds the head logits (b->vocab floats) that copy_logits (session.cpp:292) writes after
+    // each decode window's last row (DecodeRequest.logits, adapter.hpp:151). The diagnostic FNV-hashes them
+    // with Engine::row_hash's hash (batch.cpp:14-21) and logs the top-4 per window, so Root can compare the
+    // cold (read_prompt/MMQ) vs warm (read_windows short suffix <= o.short_read) first-next logits on the
+    // same prompt + appended rows. Both default off = no diagnostic, no production behaviour change.
+    std::vector<float> m122_logits;
     // M100: the adaptive verify-width policy (the stock decode_loop's DraftPolicy). Built in the hook
     // for REAL (over the session's max_lookup_window / timed_windows / off_card share) and in the mock
     // worker for MOCK; persists across requests (it learns the machine, like the stock rt_.policy).
@@ -421,7 +470,8 @@ extern "C" int bb88_generic_probe(const char* pack_path, char* arch_out, int arc
 // are prompt tokens, forced). The mock arm has its own pure-host loop (bb88_worker_mock) and never
 // reaches here.
 static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& session,
-                             const std::function<void()>& reset_hook) {
+                             const std::function<void()>& reset_hook,
+                             const std::function<void(const int32_t*, int)>& note_prompt_fn) {
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     while (true) {
@@ -466,6 +516,101 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         bool cancelled = false;
         const int64_t n = (int64_t) req.tokens.size();
         int64_t pos = 0, remaining = n - 1;
+        // M112: the opt-in stock-equivalent greedy req sampling configuration. Stock serve hands the decode
+        // request &req_sp (request_prefill.cpp:17-18: greedy = req_temperature<=0, temperature = req_temperature,
+        // 0 for --greedy; top_k 20, top_p 0.95, draw_drafts on), so solo.cpp:163's per-window note_prompt does
+        // not fire and the drafter's context is the whole prompt noted on the read path. The bridge's default
+        // d.sampling=nullptr makes session.hpp:194 build {greedy, temperature 1.0} and fire :163 every window
+        // (the window's tokens, never the prompt). With BLOOD_M112_REQ_SAMPLING=1 the bridge builds the same
+        // greedy SamplerParams stock uses and notes the whole prompt once after the prefill read, so the verify
+        // path and the drafter's context are stock-equivalent. Greedy argmax is unchanged either way (the
+        // temperature only feeds the sampled path), so the generated ids are identical; the A/B is the
+        // drafter's context (prompt vs per-window decode tokens) and the per-window note_prompt host work.
+        const char* m112_env = std::getenv("BLOOD_M112_REQ_SAMPLING");
+        const bool m112_sampling = m112_env != nullptr && std::string(m112_env) == "1";
+        basalt::kernels::SamplerParams m112_sp{};
+        m112_sp.greedy = true;
+        m112_sp.temperature = 0.0f;
+        m112_sp.top_k = 20;
+        m112_sp.top_p = 0.95f;
+        m112_sp.draw_drafts = true;
+        // M113: the opt-in stock-equivalent draft policy (BLOOD_M113_STOCK_POLICY=1) and the launch/sync
+        // device-timing diagnostic (BLOOD_M113_DEV_TIMING=1), both default off (the bridge's current behaviour).
+        const char* m113_policy_env = std::getenv("BLOOD_M113_STOCK_POLICY");
+        const bool m113_stock = m113_policy_env != nullptr && std::string(m113_policy_env) == "1";
+        const char* m113_dev_env = std::getenv("BLOOD_M113_DEV_TIMING");
+        const bool m113_dev = m113_dev_env != nullptr && std::string(m113_dev_env) == "1";
+        // M116: the opt-in stock-equivalent draft return cap. The stock draft_end's max is
+        // max_window()-1 (session_runtime.hpp:370), and solo_draft ignores draft_begin's n (solo.cpp:287
+        // `(void) n`), so the binding cap on n_drafted is draft_end's max_n. The bridge capped it at
+        // n_ask = min(spec_width, max_window()-1), so with spec_width < max_window()-1 the bridge drafted
+        // fewer than stock (spec5/mw8: n_drafted min(solo_n_,5)=5 vs stock min(solo_n_,7)=7) and narrower
+        // windows (T6-dominant, T7=0 vs stock T7=237). With BLOOD_M116_STOCK_DRAFT_CAP=1 the bridge's
+        // draft_end cap is max_window()-1 exactly as stock's: n_drafted = min(solo_n_, max_window()-1),
+        // Tw reaches max_window. room still bounds Tw via the existing n_ver = min(n_ver, room-1). The
+        // stock suffix extension (session_runtime.hpp:377-386, extending n_draft_ to max_window()-1 from
+        // the suffix index when n_draft_>=4) has no bridge counterpart (the bridge drives Session
+        // directly, no SessionRequest::rt_.sfx); a residual gap, documented not faked.
+        const char* m116_cap_env = std::getenv("BLOOD_M116_STOCK_DRAFT_CAP");
+        const bool m116_cap = m116_cap_env != nullptr && std::string(m116_cap_env) == "1";
+        // M120: single-slot exact-prefix reuse (opt-in BLOOD_M120_PREFIX_REUSE=1). If the new prompt begins
+        // with the last cleanly-completed request's ENTIRE committed history (common prefix k == m120_P) and
+        // the prefill span reaches past it ((n-1) >= m120_P), the session's slot KV/GDN/PLE already holds
+        // that history at [0, m120_P): start the prefill at pos=m120_P (no zero_slot - session.cpp:758 fires
+        // only at pos==0; gdn_current keeps the GDN recurrence) and read only the suffix T[m120_P..n-2].
+        // reset_hook already ran (drafter adaptation fresh; slot state untouched). Otherwise the full reset
+        // (pos=0: zero_slot + full prompt read). The committed history is recorded after each cleanly
+        // -completed request (see the H reconstruction at the request's end).
+        const char* m120_env = std::getenv("BLOOD_M120_PREFIX_REUSE");
+        // M121: reuse is restricted to the qwen4exp path (the generic route's ModelSession state differs;
+        // see m120_qwen4exp). The env opt-in alone is not sufficient.
+        const bool m120 = m120_env != nullptr && std::string(m120_env) == "1" && b->m120_qwen4exp;
+        bool m120_reuse = false;
+        bool m120_decoded = false;   // M121: set once the decode block actually runs (a prefill fail/cancel/quit skips it)
+        if (m120) {
+            b->m120_gen.clear();
+            const int64_t nn = (int64_t) req.tokens.size();
+            int64_t m120_k = 0;
+            while (m120_k < b->m120_P && m120_k < nn && req.tokens[(size_t) m120_k] == b->m120_H[(size_t) m120_k]) ++m120_k;
+            m120_reuse = b->m120_valid && m120_k == b->m120_P && (n - 1) >= b->m120_P;
+            if (m120_reuse) {
+                pos = b->m120_P;                       // the prefill starts at the committed end (no zero_slot)
+                remaining = (n - 1) - b->m120_P;       // the suffix T[m120_P..n-2] to read
+                m93_log("m120 prefix reuse: committed P=" + std::to_string(b->m120_P) +
+                        " common k=" + std::to_string(m120_k) + " suffix=" + std::to_string(remaining));
+            }
+        }
+        // M122: the prefix-acceptance diagnostic (opt-in, default off = no diagnostic, no production change).
+        // BLOOD_M122_ROW_HASH=1 logs the first-next head logits (FNV row hash + top-4) after each decode
+        // window, so a cold (read_prompt/MMQ for the long full prefill) vs warm (read_windows for the short
+        // suffix <= o.short_read=64, slot_read.cpp:210-226) run on the same prompt + appended rows can be
+        // compared per window: matching row hashes = identical state (any divergence is pure generation
+        // near-tie argmax flips); differing hashes with close top-4 values = the expected MMQ-vs-read_windows
+        // numeric difference; a structural top-4 difference = missing/incorrect state. BLOOD_M122_SHORT_READ=<N>
+        // overrides o.short_read (the forced same-segmentation oracle, set in worker_real).
+        const char* m122_rh_env = std::getenv("BLOOD_M122_ROW_HASH");
+        const bool m122_row_hash = m122_rh_env != nullptr && std::string(m122_rh_env) == "1";
+        if (m122_row_hash) b->m122_logits.resize((size_t) std::max<int64_t>(b->vocab, 1));
+        auto m122_log_logits = [&](int w, int64_t pos, int tw, int32_t gen) {
+            const size_t nv = (size_t) std::max<int64_t>(b->vocab, 1);
+            const uint32_t* lw = reinterpret_cast<const uint32_t*>(b->m122_logits.data());
+            uint64_t h = 1469598103934665603ull;   // Engine::row_hash's FNV (batch.cpp:14-21)
+            for (size_t i = 0; i < nv; ++i) { h ^= lw[i]; h *= 1099511628211ull; }
+            float tv[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+            int ti[4] = { -1, -1, -1, -1 };
+            for (size_t i = 0; i < nv; ++i) {
+                const float v = b->m122_logits[i];
+                for (int k = 0; k < 4; ++k) if (v > tv[k]) {
+                    for (int j = 3; j > k; --j) { tv[j] = tv[j-1]; ti[j] = ti[j-1]; }
+                    tv[k] = v; ti[k] = (int) i; break;
+                }
+            }
+            std::fprintf(stderr,
+                "m122 logits: req=%lld win=%d pos=%lld Tw=%d rowhash=%016llx top4=[%d:%.4f,%d:%.4f,%d:%.4f,%d:%.4f] gen=%d\n",
+                (long long) req_no, w, (long long) pos, tw, (unsigned long long) h,
+                ti[0], tv[0], ti[1], tv[1], ti[2], tv[2], ti[3], tv[3], gen);
+            std::fflush(stderr);
+        };
         m93_log("prefill begin");
         // M101: the prompt-read plan. large_read (the opt-in BLOOD_BB88_PREFILL_MODE=*** one
         // prefill_chunk for the whole span [0, n-1) - the stock solo read's shape, which prefill_chunk
@@ -475,7 +620,9 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         // unchanged. Cancellation: pr.stop (the read's stop callback) ends a large read mid-span, and
         // the loop checks cancel/quit after each call as before.
         int64_t pf_calls = 0, pf_chunk = 0;
-        const int plrc = bb88_prefill_plan(n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk);
+        // M120: under reuse the read span is the suffix (n-1 - m120_P), so plan for n - m120_P (the plan's
+        // span is n'-1); otherwise the full prompt (span n-1).
+        const int plrc = bb88_prefill_plan(m120_reuse ? (n - b->m120_P) : n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk);
         if (plrc != BB88_RC_OK) {
             fail = "prefill_plan: n=" + std::to_string(n) + " chunk=" + std::to_string(b->prefill_chunk);
         } else {
@@ -503,9 +650,14 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             }
         }
         if (fail.empty() && !cancelled) session.end_prompt();
+        // M112: the stock read path notes the whole prompt into the drafter's context; the bridge's
+        // prefill_chunk read does not, and solo.cpp:163's per-window note is skipped once the request
+        // carries sampling params, so note it here once (stock-equivalent drafter context).
+        if (fail.empty() && !cancelled && m112_sampling) note_prompt_fn(req.tokens.data(), (int) n);
         m93_log("prefill end");
 
         if (fail.empty() && !cancelled) {
+            m120_decoded = true;   // M121: the decode block ran (a prefill fail/cancel/quit before it skips this)
             // the windows: row 0 is the next position; sampling null = greedy (session.hpp's sampling():
             // next_token is the argmax after the window's last row).
             int32_t prev = req.tokens[(size_t) (n - 1)];
@@ -515,6 +667,64 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             int64_t draft_offered = 0, draft_accepted = 0;
             int64_t width_sum = 0;   // M100: the sum of the real window rows (Tw)
             int spec_windows = 0;
+            // M108: optional aggregate native phase timers (BLOOD_M108_PHASE_TIMERS=1, default off). Per-request
+            // cumulative nanoseconds for each phase of the spec decode loop, reported as ONE stderr line per
+            // request after the m93 decode-end line. No per-token logging. The clock reads and int64
+            // accumulations never change the generated tokens, so off = identical output and no line; on = one
+            // line. Phases: draft_begin (the drafter launch), draft_end (the drafter collect), verify
+            // (decode_window), commit (decode_kept), observe (the policy), ring (the token ring push), window
+            // (the whole window wall), other = window - the six phases (policy->window, window build, reply).
+            const char* m108_env = std::getenv("BLOOD_M108_PHASE_TIMERS");
+            const bool m108p = m108_env != nullptr && std::string(m108_env) == "1";
+            using M108Clock = std::chrono::steady_clock;
+            int64_t ph_draft_begin = 0, ph_draft_end = 0, ph_verify = 0, ph_commit = 0, ph_observe = 0, ph_ring = 0;
+            int64_t ph_window_total = 0;
+            // M108b: the per-request verify-width (Tw) histogram and the per-window verify (decode_window)
+            // spread. The mean verify/window alone hides whether a fixture's verify is uniform or bimodal -
+            // a cold first request capturing per-width solo graphs vs a genuinely slow verify. tw_hist[w] is
+            // the count of windows of width w (Tw=w, 1..15); v_min/v_mean/v_max are the per-window
+            // decode_window ms. This is the width histogram to compare against stock, and the spread that
+            // separates a cold first request from a slow verify path.
+            int m108_tw_hist[16] = {};
+            // M112: the per-width verify nanoseconds (summed), so the line reports the MEAN verify of each
+            // width (Tw) - the evidence for whether a fixture's verify spike is one width (e.g. the adaptive
+            // policy's narrow Tw=1/2 windows on a low-acceptance case) or uniform across widths, and whether
+            // the spike is a cold first window or a warm one. v_wmean=w:ms pairs follow tw_hist.
+            int64_t m108_v_ns_hist[16] = {};
+            int64_t ph_verify_min = INT64_MAX, ph_verify_max = 0;
+            // M113/M114: the DEVICE verify time - CUDA events bracketing decode_window on the verifier's
+            // cs_ (a cudaStreamNonBlocking stream, so legacy default-stream events would not bracket it),
+            // vs ph_verify the HOST wall (submission + device + sync). The m108 line reports v_dev_mean
+            // alongside v_mean: v_dev << v_mean = a host submission/sync gap, v_dev ~ v_mean = the device
+            // verify itself - the origin of the 392ms-class warm spikes.
+            int64_t ph_verify_dev = 0;
+            auto m108_ns = [](M108Clock::time_point a, M108Clock::time_point b) {
+                return std::chrono::duration<int64_t, std::nano>(b - a).count();
+            };
+            // M118: opt-in native host-timing diagnostic (BLOOD_M118_HOST_TIMING=1, default off). Captures the
+            // SAME DecodeHostTiming counters stock's --decode-timing reports, per Blood request/thread. The
+            // verifier's execution.cpp marks peer/copy sync(0), profile read(1), host sample(2), run tail(3),
+            // run entry(11), stage+ple(12), graph launch(15) on decode_gaps() -> DecodeHostTiming::current
+            // during decode_window; solo.cpp marks draft launch(7)/wait(8) during draft_begin. A per-request
+            // DecodeHostTiming Scope makes those marks land here (stock marks them on its own host_timing_).
+            // The bridge marks the host-loop phases stock's decode_loop.hpp marks: window setup(19), commit(4),
+            // observe(17), emit(5). One JSON line per request after the m108 line: the phase ms sums + verify
+            // total/count/p50/p95/p99/max (the per-window decode_window walls) + W/from_sfx/K. No per-window
+            // log; mark() is one chrono read + accumulate, the verify vector one push per window - off =
+            // identical output and no line, on = one line. The Scope is set for the whole request decode.
+            const char* m118_env = std::getenv("BLOOD_M118_HOST_TIMING");
+            const bool m118 = m118_env != nullptr && std::string(m118_env) == "1";
+            basalt::core::DecodeHostTiming m118_ht{};
+            // M118 fix: the Scope is set only when the diagnostic is on - off passes nullptr, so
+            // DecodeHostTiming::current stays null and the verifier's/solo's mark() calls are no-ops (no hidden
+            // mark timing when off). On, current=&m118_ht and the marks land here exactly as in stock's
+            // host_timing_. (DecodeHostTiming::mark returns early on current==nullptr, decode_host_timing.hpp:40.)
+            basalt::core::DecodeHostTiming::Scope m118_scope(m118 ? &m118_ht : nullptr);
+            std::vector<double> m118_verify_ms;
+            if (m118) m118_verify_ms.reserve((size_t) req.max_new + 8);
+            using M118HT = basalt::core::DecodeHostTiming;
+            auto m118mark = [&](int ph) { if (m118) M118HT::mark(ph); };
+            auto m118verify = [&](M108Clock::time_point t0) { if (m118) m118_verify_ms.push_back(m108_ns(t0, M108Clock::now()) / 1e6); };
             if (b->spec_mode) {
                 // M99: the native speculative path over the real session. The first window is one row
                 // (the decode_loop's fold shape: fold_p0 = n - 1, the first window holds the prompt's
@@ -528,19 +738,37 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                                                           (int64_t) std::max(1, mw));
                 m93_log("decode begin (spec mode width=" + std::to_string(b->spec_width) +
                         " max_window=" + std::to_string(mw) + ")");
+                // M113/M114: the launch/sync diagnostic's events, created once per request on the idle
+                // device, recorded on the verifier's cs_ (b->m113_cs, the qwen4exp open's
+                // session.batch_stream()); the generic route leaves it null, so the events fall back to the
+                // legacy default stream there. cs_/sh_cs_ are cudaStreamNonBlocking, so legacy default-stream
+                // (0) events would NOT bracket the verifier's device work - cs_ does.
+                cudaStream_t m113_cs = b->m113_cs ? b->m113_cs : (cudaStream_t) 0;
+                cudaEvent_t m113_ev0 = nullptr, m113_ev1 = nullptr;
+                if (m113_dev) { cudaEventCreate(&m113_ev0); cudaEventCreate(&m113_ev1); }
                 {   // the first one-row window: anchor -> the first generated token, no drafts.
                     int32_t g0 = 0;
                     basalt::model::DecodeRequest d;
-                    d.tokens = &prev; d.n_tokens = 1; d.pos = p; d.next_token = &g0; d.sampling = nullptr;
+                    d.tokens = &prev; d.n_tokens = 1; d.pos = p; d.next_token = &g0; d.sampling = m112_sampling ? &m112_sp : nullptr;
+                    if (m122_row_hash) d.logits = b->m122_logits.data();   // M122: the first-next head logits
+                    m118mark(-1);
+                    const auto m118_fv0 = M108Clock::now();
                     const basalt::model::Result r = session.decode_window(d);
+                    m118verify(m118_fv0);
                     if (!r.ok()) fail = "decode_window: " + r.message;
                     else {
+                        if (m122_row_hash) m122_log_logits(0, p, 1, g0);   // M122: first window, first-next logits before the first generated token
                         basalt::model::ModelSession* kept_ss[1] = { &session };
                         const int kept[1] = { 1 };
+                        m118mark(-1);
                         const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
+                        m118mark(M118HT::kCommit);
                         if (!kr.ok()) fail = "decode_kept: " + kr.message;
                         else {
+                            m118mark(-1);
                             bb88_ring_push(b, g0);
+                            if (m120) b->m120_gen.push_back(g0);   // M120: the first generated token is committed
+                            m118mark(M118HT::kEmit);
                             steps_done = 1;
                             ++spec_windows;
                             width_sum += 1;   // the first window is one row (M100 real-width sum)
@@ -571,18 +799,36 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                         const int64_t room = limit > 0 ? std::min<int64_t>(b->max_context - p, limit)
                                                        : b->max_context - p;
                         if (room < 2) break;   // no room for a draft window
-                        const int n_ask = (int) std::min<int64_t>((int64_t) max_drafts, room - 1);
+                        const auto m108_win0 = M108Clock::now();
+                        m118mark(-1);
+                        // M116: the stock-equivalent draft return cap. Stock's draft_end max is
+                        // max_window()-1 (session_runtime.hpp:370); solo_draft ignores draft_begin's n
+                        // (solo.cpp:287), so this is the binding cap on n_drafted. Default (off) keeps the
+                        // bridge's n_ask = min(spec_width, max_window()-1), room-bound.
+                        const int mw1 = session.max_window() - 1;
+                        const int n_ask = m116_cap ? mw1
+                                                  : (int) std::min<int64_t>((int64_t) max_drafts, room - 1);
+                        const auto m108_t0 = M108Clock::now();
                         const basalt::model::Result dr = session.draft_begin(prev, p, n_ask);
+                        if (m108p) ph_draft_begin += m108_ns(m108_t0, M108Clock::now());
                         if (!dr.ok()) { fail = "draft_begin: " + dr.message; break; }
                         int32_t drafts[1 + basalt::kernels::kVerifyMaxT];
                         float conf[1 + basalt::kernels::kVerifyMaxT];
                         int n_drafted = 0;
                         basalt::model::ModelSession::DraftNeed need =
                             [pb = b->policy.get()](const float* c, int j, int nn) { return pb->may_verify(c, j, nn); };
+                        const auto m108_t1 = M108Clock::now();
                         const basalt::model::Result de = session.draft_end(drafts, conf, n_ask, n_drafted, need);
+                        if (m108p) ph_draft_end += m108_ns(m108_t1, M108Clock::now());
                         if (!de.ok()) { fail = "draft_end: " + de.message; break; }
                         // the policy's window from the drafted chances (the stock draft_window's greedy path)
-                        const int T_want = n_drafted > 0 ? b->policy->window(conf, n_drafted) : 1;
+                        // M113: the stock draft_window's high-confidence fast path (session_request.cpp:39-40):
+                        // when the first drafted chance exceeds 1.5 the stock takes the full width (the drafts
+                        // plus the anchor, capped by most_rows) instead of asking the policy. The bridge lacked
+                        // it, so on a confident draft it picked a narrower window than stock (offered略低).
+                        const int T_want = (m113_stock && n_drafted > 0 && conf[0] > 1.5f)
+                            ? (int) std::max<int64_t>(1, std::min<int64_t>((int64_t) n_drafted + 1, room))
+                            : (n_drafted > 0 ? b->policy->window(conf, n_drafted) : 1);
                         int n_ver = std::min(std::max(T_want - 1, 0), n_drafted);
                         n_ver = std::min(n_ver, (int) room - 1);
                         const int Tw = 1 + n_ver;
@@ -596,31 +842,81 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                         d.output_remaining = req.max_new - produced;
                         d.drawn_drafts = (n_ver > 0);
                         if (Tw > 1) d.row_tokens = outv; else d.next_token = &outv[0];
-                        d.sampling = nullptr;   // greedy
+                        d.sampling = m112_sampling ? &m112_sp : nullptr;   // greedy
                         d.tree_accepted = (n_ver > 0) ? &tree_acc : nullptr;
+                        if (m122_row_hash) d.logits = b->m122_logits.data();   // M122
+                        m118mark(M118HT::kWindowSetup);
                         const auto w0 = M100Clock::now();
+                        const auto m108_t2 = M108Clock::now();
+                        if (m113_dev) cudaEventRecord(m113_ev0, m113_cs);
                         const basalt::model::Result r = session.decode_window(d);
+                        m118verify(m108_t2);
+                        if (m113_dev) {
+                            cudaEventRecord(m113_ev1, m113_cs);
+                            cudaEventSynchronize(m113_ev1);
+                            float dev_ms = 0.0f;
+                            cudaEventElapsedTime(&dev_ms, m113_ev0, m113_ev1);
+                            ph_verify_dev += (int64_t) (dev_ms * 1e6);
+                        }
+                        if (m108p) {
+                            const int64_t vns = m108_ns(m108_t2, M108Clock::now());
+                            ph_verify += vns;
+                            if (vns < ph_verify_min) ph_verify_min = vns;
+                            if (vns > ph_verify_max) ph_verify_max = vns;
+                            if (Tw >= 1 && Tw <= 15) { ++m108_tw_hist[Tw]; m108_v_ns_hist[Tw] += vns; }
+                        }
                         if (!r.ok()) { fail = "decode_window: " + r.message; break; }
+                        if (m122_row_hash) m122_log_logits(spec_windows, p, Tw, outv[0]);   // M122: per-window first-next logits
                         const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, tree_acc,
                                                                           produced, req.max_new, b->eos_ids);
                         basalt::model::ModelSession* kept_ss[1] = { &session };
                         const int kept[1] = { rr.keep };
+                        m118mark(-1);
+                        const auto m108_t3 = M108Clock::now();
                         const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
+                        m118mark(M118HT::kCommit);
+                        if (m108p) ph_commit += m108_ns(m108_t3, M108Clock::now());
                         if (!kr.ok()) { fail = "decode_kept: " + kr.message; break; }
-                        const double round_ms =
-                            std::chrono::duration<double, std::milli>(M100Clock::now() - w0).count();
+                        // M113: the stock observe ms (session_request.cpp:227) - the whole window's wall from
+                        // its start (m108_win0, before the draft) minus this window's graph-capture time, and
+                        // 0 when the window is cold, so the policy learns the true per-window cost rather than
+                        // one inflated by a capture spike. The bridge's default round_ms was (now - w0): the
+                        // verify+commit wall only, capture included, which taught the policy a higher cost and
+                        // so a narrower width than stock (offered略低).
+                        const double round_ms = m113_stock
+                            ? (session.window_cold() ? 0.0
+                               : std::chrono::duration<double, std::milli>(M108Clock::now() - m108_win0).count()
+                                 - session.window_capture_ms())
+                            : std::chrono::duration<double, std::milli>(M100Clock::now() - w0).count();
                         // the policy learns this round (the stock observe_policy's neural path): the window's
                         // chances, its accepted drafts, and the round's time.
-                        b->policy->observe_window(conf, Tw, rr.accepted, round_ms);
-                        b->policy->observe_round(true, true, Tw, rr.accepted + 1, round_ms);
+                        m118mark(-1);
+                        const auto m108_t4 = M108Clock::now();
+                        // M113: the stock observe order (session_request.cpp:229 observe_round, then :232
+                        // observe_window). The bridge had window before round; the stock round-first order is
+                        // what the policy's regime timing expects.
+                        if (m113_stock) {
+                            b->policy->observe_round(true, true, Tw, rr.accepted + 1, round_ms);
+                            b->policy->observe_window(conf, Tw, rr.accepted, round_ms);
+                        } else {
+                            b->policy->observe_window(conf, Tw, rr.accepted, round_ms);
+                            b->policy->observe_round(true, true, Tw, rr.accepted + 1, round_ms);
+                        }
+                        if (m108p) ph_observe += m108_ns(m108_t4, M108Clock::now());
+                        m118mark(M118HT::kObserve);
                         draft_offered += (Tw - 1);
                         draft_accepted += rr.accepted;
                         width_sum += Tw;
                         ++spec_windows;
-                        for (int i = 0; i < rr.emit; ++i) bb88_ring_push(b, outv[i]);
+                        m118mark(-1);
+                        const auto m108_t5 = M108Clock::now();
+                        for (int i = 0; i < rr.emit; ++i) { bb88_ring_push(b, outv[i]); if (m120) b->m120_gen.push_back(outv[i]); }
+                        m118mark(M118HT::kEmit);
+                        if (m108p) ph_ring += m108_ns(m108_t5, M108Clock::now());
                         produced += rr.emit;
                         prev = outv[rr.keep - 1];
                         p += rr.keep;
+                        if (m108p) ph_window_total += m108_ns(m108_win0, M108Clock::now());
                         if (rr.eos) { eos_hit = true; break; }
                     }
                 } else {
@@ -630,13 +926,18 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                         if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
                         int T = (int) std::min<int64_t>((int64_t) T_cap, b->max_context - p);
                         if (T < 2) break;   // no room for a draft window
+                        const auto m108_win0 = M108Clock::now();
                         const int n_draft = T - 1;
+                        const auto m108_t0 = M108Clock::now();
                         const basalt::model::Result dr = session.draft_begin(prev, p, n_draft);
+                        if (m108p) ph_draft_begin += m108_ns(m108_t0, M108Clock::now());
                         if (!dr.ok()) { fail = "draft_begin: " + dr.message; break; }
                         int32_t drafts[basalt::kernels::kVerifyMaxT];
                         float conf[basalt::kernels::kVerifyMaxT];
                         int n_drafted = 0;
+                        const auto m108_t1 = M108Clock::now();
                         const basalt::model::Result de = session.draft_end(drafts, conf, n_draft, n_drafted, nullptr);
+                        if (m108p) ph_draft_end += m108_ns(m108_t1, M108Clock::now());
                         if (!de.ok()) { fail = "draft_end: " + de.message; break; }
                         int32_t window[1 + basalt::kernels::kVerifyMaxT];
                         window[0] = prev;
@@ -649,24 +950,53 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                         d.output_remaining = req.max_new - produced;
                         d.drawn_drafts = (n_drafted > 0);
                         d.row_tokens = outv;
-                        d.sampling = nullptr;   // greedy
+                        d.sampling = m112_sampling ? &m112_sp : nullptr;   // greedy
                         d.tree_accepted = &tree_acc;
+                        if (m122_row_hash) d.logits = b->m122_logits.data();   // M122
+                        m118mark(-1);
+                        const auto m108_t2 = M108Clock::now();
+                        if (m113_dev) cudaEventRecord(m113_ev0, m113_cs);
                         const basalt::model::Result r = session.decode_window(d);
+                        m118verify(m108_t2);
+                        if (m113_dev) {
+                            cudaEventRecord(m113_ev1, m113_cs);
+                            cudaEventSynchronize(m113_ev1);
+                            float dev_ms = 0.0f;
+                            cudaEventElapsedTime(&dev_ms, m113_ev0, m113_ev1);
+                            ph_verify_dev += (int64_t) (dev_ms * 1e6);
+                        }
+                        if (m108p) {
+                            const int64_t vns = m108_ns(m108_t2, M108Clock::now());
+                            ph_verify += vns;
+                            if (vns < ph_verify_min) ph_verify_min = vns;
+                            if (vns > ph_verify_max) ph_verify_max = vns;
+                            if (Tw >= 1 && Tw <= 15) { ++m108_tw_hist[Tw]; m108_v_ns_hist[Tw] += vns; }
+                        }
                         if (!r.ok()) { fail = "decode_window: " + r.message; break; }
+                        if (m122_row_hash) m122_log_logits(spec_windows, p, Tw, outv[0]);   // M122: per-window first-next logits
                         const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, tree_acc,
                                                                           produced, req.max_new, b->eos_ids);
                         basalt::model::ModelSession* kept_ss[1] = { &session };
                         const int kept[1] = { rr.keep };
+                        m118mark(-1);
+                        const auto m108_t3 = M108Clock::now();
                         const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
+                        m118mark(M118HT::kCommit);
+                        if (m108p) ph_commit += m108_ns(m108_t3, M108Clock::now());
                         if (!kr.ok()) { fail = "decode_kept: " + kr.message; break; }
                         draft_offered += (Tw - 1);
                         draft_accepted += rr.accepted;
                         width_sum += Tw;
                         ++spec_windows;
-                        for (int i = 0; i < rr.emit; ++i) bb88_ring_push(b, outv[i]);
+                        m118mark(-1);
+                        const auto m108_t5 = M108Clock::now();
+                        for (int i = 0; i < rr.emit; ++i) { bb88_ring_push(b, outv[i]); if (m120) b->m120_gen.push_back(outv[i]); }
+                        m118mark(M118HT::kEmit);
+                        if (m108p) ph_ring += m108_ns(m108_t5, M108Clock::now());
                         produced += rr.emit;
                         prev = outv[rr.keep - 1];
                         p += rr.keep;
+                        if (m108p) ph_window_total += m108_ns(m108_win0, M108Clock::now());
                         if (rr.eos) { eos_hit = true; break; }
                     }
                 }
@@ -675,6 +1005,95 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                         " width_sum=" + std::to_string(width_sum) + (b->adaptive ? " adaptive" : " fixed") +
                         (eos_hit ? " eos" : "") + (cancelled ? " cancelled" : "") +
                         (fail.empty() ? "" : " fail=" + fail));
+                if (m113_dev) { cudaEventDestroy(m113_ev0); cudaEventDestroy(m113_ev1); }
+                if (m108p) {
+                    // M108: one aggregate line per request (no per-token logging). t_other = the window wall
+                    // minus the six timed phases: policy->window, the window build, the reply arithmetic, loop.
+                    // M108b: v_min/v_mean/v_max = the per-window verify (decode_window) ms spread; tw_hist =
+                    // the verify-width (Tw) histogram, counts for Tw=1..15. Together they show whether a
+                    // fixture's verify is uniform or bimodal (a cold first request capturing per-width solo
+                    // graphs) and give the actual width distribution to compare against stock.
+                    const int64_t ph_other = ph_window_total - (ph_draft_begin + ph_draft_end + ph_verify +
+                                                                 ph_commit + ph_observe + ph_ring);
+                    char m108_hist[160];
+                    int m108_hp = 0;
+                    m108_hist[m108_hp++] = '[';
+                    for (int w = 1; w <= 15; ++w)
+                        m108_hp += std::snprintf(m108_hist + m108_hp, sizeof m108_hist - (size_t) m108_hp,
+                                                 "%d%s", m108_tw_hist[w], w < 15 ? "," : "]");
+                    // M112: the per-width MEAN verify (ms) - v_wmean=w:ms for each width that ran. The
+                    // per-width verify evidence: whether a fixture's spike concentrates in one width (e.g.
+                    // the adaptive policy's narrow Tw=1/2 windows on a low-acceptance case) or is uniform
+                    // across widths, alongside v_min/v_mean/v_max and tw_hist.
+                    char m108_vwmean[192];
+                    int m108_vhp = 0;
+                    m108_vwmean[m108_vhp++] = '[';
+                    bool m108_any_w = false;
+                    for (int w = 1; w <= 15; ++w) if (m108_tw_hist[w] > 0) {
+                        if (m108_any_w)
+                            m108_vhp += std::snprintf(m108_vwmean + m108_vhp, sizeof m108_vwmean - (size_t) m108_vhp, ",");
+                        m108_vhp += std::snprintf(m108_vwmean + m108_vhp, sizeof m108_vwmean - (size_t) m108_vhp,
+                                                  "%d:%.2f", w, (double) m108_v_ns_hist[w] / (double) m108_tw_hist[w] / 1e6);
+                        m108_any_w = true;
+                    }
+                    m108_vwmean[m108_vhp++] = ']';
+                    m108_vwmean[m108_vhp] = 0;
+                    const double v_mean = spec_windows > 0 ? (double) ph_verify / (double) spec_windows / 1e6 : 0.0;
+                    const double v_min = ph_verify_min == INT64_MAX ? 0.0 : (double) ph_verify_min / 1e6;
+                    const double v_max = (double) ph_verify_max / 1e6;
+                    // M113: the DEVICE verify mean (CUDA events around decode_window) vs v_mean the host
+                    // wall. v_dev << v_mean = a host sync/launch stall; v_dev ~ v_mean = the device verify.
+                    // -1 when BLOOD_M113_DEV_TIMING is off.
+                    const double v_dev_mean = (m113_dev && spec_windows > 0)
+                        ? (double) ph_verify_dev / (double) spec_windows / 1e6 : -1.0;
+                    std::fprintf(stderr,
+                        "m108 phase: req=%lld windows=%d grow=%lld t_draft_begin=%.3f t_draft_end=%.3f t_verify=%.3f "
+                        "t_commit=%.3f t_observe=%.3f t_ring=%.3f t_window=%.3f t_other=%.3f "
+                        "v_min=%.3f v_mean=%.3f v_max=%.3f v_dev_mean=%.3f tw_hist=%s v_wmean=%s (ms, %s)\n",
+                        (long long) req_no, spec_windows, (long long) width_sum,
+                        ph_draft_begin / 1e6, ph_draft_end / 1e6, ph_verify / 1e6,
+                        ph_commit / 1e6, ph_observe / 1e6, ph_ring / 1e6, ph_window_total / 1e6,
+                        ph_other / 1e6, v_min, v_mean, v_max, v_dev_mean, m108_hist, m108_vwmean, b->adaptive ? "adaptive" : "fixed");
+                    std::fflush(stderr);
+                }
+                if (m118) {
+                    // M118: one JSON line per request - the same native host-timing counters stock's
+                    // --decode-timing reports. ms[] are the DecodeHostTiming phase sums (peer/copy sync, draft
+                    // launch/wait, graph launch, commit, emit, observe, window setup, run entry, stage+ple,
+                    // profile read, host sample, run tail); verify_total_ms/count/p50/p95/p99/max are the
+                    // per-window decode_window walls. W = windows, from_sfx=0 (the bridge has no suffix
+                    // drafter), K = the skipped-launch count (stock's K is its skipped launches, NOT a session
+                    // count; the bridge's df_on block draft has no skip path - solo_draft_block never sets
+                    // solo_skipped_ - so K=0). Compare against stock's report.json verify percentiles
+                    // + peer/copy sync avg.
+                    const double v_total = std::accumulate(m118_verify_ms.begin(), m118_verify_ms.end(), 0.0);
+                    const int v_count = (int) m118_verify_ms.size();
+                    std::vector<double> v_sorted = m118_verify_ms;
+                    std::sort(v_sorted.begin(), v_sorted.end());
+                    auto vpct = [&](double q) -> double {
+                        if (v_sorted.empty()) return 0.0;
+                        size_t i = (size_t) (q * (double) (v_sorted.size() - 1) + 0.5);
+                        return v_sorted[i];
+                    };
+                    const double v_max = v_sorted.empty() ? 0.0 : v_sorted.back();
+                    std::fprintf(stderr,
+                        "{\"m118\":\"host_timing\",\"req\":%lld,\"W\":%d,\"from_sfx\":0,\"K\":0,"
+                        "\"verify_total_ms\":%.3f,\"verify_count\":%d,\"verify_p50_ms\":%.3f,\"verify_p95_ms\":%.3f,"
+                        "\"verify_p99_ms\":%.3f,\"verify_max_ms\":%.3f,"
+                        "\"peer_copy_sync_ms\":%.3f,\"profile_read_ms\":%.3f,\"host_sample_ms\":%.3f,\"run_tail_ms\":%.3f,"
+                        "\"commit_ms\":%.3f,\"emit_ms\":%.3f,\"draft_stage_ms\":%.3f,\"draft_launch_ms\":%.3f,"
+                        "\"draft_wait_ms\":%.3f,\"draft_sync_ms\":%.3f,\"run_entry_ms\":%.3f,\"stage_ple_ms\":%.3f,"
+                        "\"dm_sync_ms\":%.3f,\"peer_launch_ms\":%.3f,\"graph_launch_ms\":%.3f,\"adapt_join_ms\":%.3f,"
+                        "\"observe_ms\":%.3f,\"apply_pending_ms\":%.3f,\"window_setup_ms\":%.3f}\n",
+                        (long long) req_no, spec_windows, v_total, v_count,
+                        vpct(0.50), vpct(0.95), vpct(0.99), v_max,
+                        m118_ht.ms[0], m118_ht.ms[1], m118_ht.ms[2], m118_ht.ms[3],
+                        m118_ht.ms[M118HT::kCommit], m118_ht.ms[M118HT::kEmit], m118_ht.ms[6], m118_ht.ms[M118HT::kDraftLaunch],
+                        m118_ht.ms[M118HT::kDraftWait], m118_ht.ms[9], m118_ht.ms[11], m118_ht.ms[12],
+                        m118_ht.ms[13], m118_ht.ms[14], m118_ht.ms[15], m118_ht.ms[M118HT::kAdaptJoin],
+                        m118_ht.ms[M118HT::kObserve], m118_ht.ms[M118HT::kApplyPending], m118_ht.ms[M118HT::kWindowSetup]);
+                    std::fflush(stderr);
+                }
             } else {
                 m93_log("decode begin");
                 for (int step = 0; step < req.max_new; ++step) {
@@ -686,8 +1105,10 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                     d.n_tokens = 1;
                     d.pos = p;
                     d.next_token = &g;
+                    if (m122_row_hash) d.logits = b->m122_logits.data();   // M122: the first-next head logits
                     const basalt::model::Result r = session.decode_window(d);
                     if (!r.ok()) { fail = "decode_window: " + r.message; break; }
+                    if (m122_row_hash) m122_log_logits(step, p, 1, g);   // M122: greedy one-row window
                     // M93: commit the window's kept row to the main sequence, as the serve loop's decode_kept
                     // does (session.cpp:209 -> solo_kept -> ver.commit_defer). Without this the solo windows'
                     // rows never commit: the slot's KV/GDN/PLE state never advances past the prompt read and
@@ -697,6 +1118,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                     const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
                     if (!kr.ok()) { fail = "decode_kept: " + kr.message; break; }
                     bb88_ring_push(b, g);
+                    if (m120) b->m120_gen.push_back(g);   // M120: the greedy one-row window's token is committed
                     if (step == 0) m93_log("first token");
                     steps_done = step + 1;
                     prev = g;
@@ -715,6 +1137,54 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                 b->spec_width_sum += width_sum;
             }
             if (fail.empty() && !cancelled && !eos_hit && p > b->max_context) fail = "the window passed max_context";
+            // M121 (fixes M120's off-by-one): record the committed history for the next request's prefix
+            // reuse. decode_kept -> solo_kept -> ver.commit_defer(keep) commits keep INPUT rows per window
+            // (the anchor + accepted drafts), NOT the sampled outputs: the first window's d.next_token g0 is
+            // solo_out[n_tokens-1] (the sampled output), emitted but NOT committed - it is the NEXT window's
+            // anchor. So with G emitted tokens (p ends at n-1+G), the committed token sequence is
+            // prompt[0..n-1] + generated[0:G-1] (n + G - 1 tokens): the LAST emitted token generated[G-1]
+            // is the next anchor at position p (no window processed it as an input row), so it is NOT in the
+            // slot's KV/GDN/PLE. M120 wrongly took H = prompt + all G emitted (m120_P = n+G), one too many.
+            // Correct: H = prompt + m120_gen[0:G-1], m120_P = n+G-1 == p (enforced below). Valid only on a
+            // clean completion (decode ran, no fail, no cancel); otherwise invalidated. Single slot: only
+            // the last request's history is kept. Rejected speculative rows are rolled back and absent.
+            if (m120) {
+                const int64_t G = (int64_t) b->m120_gen.size();
+                if (fail.empty() && !cancelled && m120_decoded && G >= 1) {
+                    b->m120_H.clear();
+                    b->m120_H.insert(b->m120_H.end(), req.tokens.begin(), req.tokens.end());
+                    // the committed gen is generated[0:G-1]: the last emitted token is the next anchor, not committed.
+                    b->m120_H.insert(b->m120_H.end(), b->m120_gen.begin(), b->m120_gen.begin() + (G - 1));
+                    b->m120_P = (int64_t) b->m120_H.size();   // = n + G - 1
+                    // enforce p == |H|: p ends at n-1+G (each window advances p by its kept rows, sum(keep)==G
+                    // since keep==emit per window), and |H| = n + (G-1) = n+G-1 = p. A mismatch is an
+                    // off-by-one bug -> invalidate rather than reuse a wrong prefix.
+                    if (p != b->m120_P) {
+                        m93_log("m120: p=" + std::to_string(p) + " != m120_P=" + std::to_string(b->m120_P) +
+                                " (G=" + std::to_string(G) + ") - off-by-one, invalidate");
+                        b->m120_valid = false;
+                        b->m120_P = 0;
+                        b->m120_H.clear();
+                    } else {
+                        b->m120_valid = true;
+                    }
+                } else {
+                    b->m120_valid = false;
+                    b->m120_P = 0;
+                    b->m120_H.clear();
+                    b->m120_gen.clear();
+                }
+            }
+        }
+        // M121: invalidation must fire even when the decode block was SKIPPED (a prefill fail / cancel /
+        // quit before decode), or the slot state is uncertain (zero_slot may not have run, or the read was
+        // partial). bb88_ring_push waits for room rather than dropping (ring_drops stays 0), so m120_gen is
+        // complete; a quit mid-push is a cancel, covered by the m120_decoded/fail/cancel invalidation above.
+        if (m120 && !m120_decoded) {
+            b->m120_valid = false;
+            b->m120_P = 0;
+            b->m120_H.clear();
+            b->m120_gen.clear();
         }
 
         if (!fail.empty()) {
@@ -822,7 +1292,9 @@ static int bb88_serve_hook(qserve::Context& context) {
                                session.measured_rounds() && session.copy_drafts();
         b->policy = std::make_unique<basalt::spec::DraftPolicy>(lookup, 0.03, timed, off_card, wide_solo);
     }
-    const int result = bb88_mailbox_loop(b, session, [&] { session.reset(); });
+    b->m113_cs = session.verify_stream_cs();   // M114: the verifier's cs_ for the device-timing diagnostic
+    const int result = bb88_mailbox_loop(b, session, [&] { session.reset(); },
+                                         [&](const int32_t* ids, int np) { session.note_prompt_raw(ids, np); });
     engine.at_exit(); // v0.12 stock drains pending work and loan return before destroying the session
     return result;
 }
@@ -1341,7 +1813,8 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     o.max_new = (int) b->max_new_cap;
     o.spec = 0;
     o.spec_given = true;          // greedy first: no drafter, one-row decode windows
-    o.kv = "fp16";
+    // M109: Mistral5 only supports fp8/int8 KV (stock adapter); other validated paths retain fp16.
+    o.kv = arch == "mistral5" ? "fp8" : "fp16";
     o.serve = false;              // the mailbox loop drives the ModelSession directly
     o.batch = 1;
     o.greedy = true;
@@ -1404,7 +1877,7 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     // the mailbox loop drives the resident ModelSession; `started` (model + sessions) stays alive until it
     // returns. The per-request reset is a no-op for the greedy generic route (the pos=0 prefill resizes the
     // history to 0 and overwrites the KV from there).
-    bb88_mailbox_loop(b, *session, [] {});
+    bb88_mailbox_loop(b, *session, [] {}, [](const int32_t*, int) {});
 }
 
 static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
@@ -1647,6 +2120,9 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
             return;
         }
     }
+    // M121: prefix reuse (M120) is restricted to the qwen4exp path - the generic route's ModelSession
+    // state differs (see m120_qwen4exp). Set from the pack's own architecture.
+    b->m120_qwen4exp = (pack_arch == "qwen4exp");
     if (pack_arch != "qwen4exp") {
         bb88_run_generic(b, c, card, info, pack_arch);
         return;
@@ -1669,8 +2145,47 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
     o.max_new = (int) b->max_new_cap;
     o.max_context = b->max_context;
     o.spec = c.spec;
+    // M117: the frontend's spec is explicit (m89_chat.blood passes 5 to bb_m89_open_real), so it IS
+    // given - stock's --spec 5 carries spec_given=true. The bridge left o.spec_given=false, so
+    // run_engine's resolve_model_options (options.cpp:44, !spec_given + dflash2) overwrote o.spec with
+    // the built-in default 8, and normalize_speculation_options (options.cpp:220-238, suffix_draft
+    // default 3 > 0) then kept 8 (lookup_window = min(8+2, kGlueMaxT=8) = 8). Stock's --spec 5 is
+    // given: resolve keeps 5, normalize resizes it to lookup_window(5) = min(5+2, 8) = 7 (the suffix
+    // drafter's +2 lookup bonus, capped at kGlueMaxT). So stock runs S=7 (capture T1..7, max_window=7,
+    // draft_end cap 6, n_drafted 6, T7) while the bridge ran S=8 (T1..8, max_window 8, cap 7, T8) from
+    // the SAME frontend spec=5. With BLOOD_M117_SPEC_GIVEN=1 the bridge marks the spec given, and
+    // run_engine's resolve+normalize land on stock's o.spec=7 / S=7 / T7 exactly. Greedy output is
+    // unchanged (the verify confirms the argmax regardless of width); only the window width, offered
+    // and timing change. Together with M116's draft_end cap (max_window()-1 = 6 here) the bridge's
+    // n_drafted reaches 6 and its width profile matches stock's.
+    if (bb88_env_value("BLOOD_M117_SPEC_GIVEN") == "1") o.spec_given = true;
+    // M119: stock-equivalent prefill plan (opt-in BLOOD_M119_PREFILL_STOCK=1, default off = the bridge's
+    // current prefill_chunk=b->prefill_chunk (1024), prefill_given=true). Stock serves with no explicit
+    // --prefill, so resolve_model_options (options.cpp:45-48, !prefill_given) sets prefill_auto=true,
+    // prefill_auto_max=65536 and o.prefill_chunk=65536; warm_prompt_path (serve.cpp:245-247) then warms at
+    // chunk=min(65536, kWarmChunk=16384)=16384 (n1=16385, n2=8449 at stock's max_context), and the prompt
+    // path's complement/lend region is sized for 65536-token chunks (stock: 9.76 GiB complement, 5853 lendable
+    // slots, borrows 1864 cache slots/3.07 GiB). The bridge forced prefill_chunk=1024/given=true, so its
+    // prompt path warmed at 1025/769 tokens and chunked prefill reads at 1024 (a 4096-token prompt = 4
+    // prefill_chunk calls), with a 1.92 GiB complement / 1107 lendable / 327 borrowed (0.54 GiB) - about 5x
+    // smaller. With M119 on the bridge leaves prefill_given=false (run_engine's resolve lands o.prefill_chunk
+    // =65536, prefill_auto=true, exactly stock's !prefill_given path; the Qwen4 expert profile is non-empty so
+    // options.cpp:68 does not shrink it to 2048) and sets the mailbox's prefill chunk to max_context, so one
+    // prefill_chunk call covers the whole prompt (<= max_context) at the engine's 65536 auto chunk - stock's
+    // solo-read shape, no mailbox/engine chunk contract mismatch (mailbox chunk <= engine o.prefill_chunk).
+    // The long-context prefill gain (fewer, larger prefill_chunk calls; a prompt path warmed and lent at 65536
+    // shapes) is Root's GPU run to measure; decode windows are untouched (prefill is the prompt read). Default
+    // off keeps the bridge's 1024-chunk plan verbatim.
+    const bool m119_prefill_stock = bb88_env_value("BLOOD_M119_PREFILL_STOCK") == "1";
+    if (m119_prefill_stock) b->prefill_chunk = b->max_context;   // the mailbox's prefill plan: one call for the whole prompt
     o.prefill_chunk = b->prefill_chunk;
-    o.prefill_given = true;
+    o.prefill_given = !m119_prefill_stock;   // M119: let run_engine's resolve_model_options set the stock auto prefill (65536)
+    // M122: force the read segmentation (slot_read.cpp:213 window = n_tokens <= o.short_read; default 64,
+    // flag_defaults.hpp:46). BLOOD_M122_SHORT_READ=<N> overrides o.short_read for the forced
+    // same-segmentation oracle: a huge N sends every read (cold full prefill AND warm short suffix) through
+    // read_windows; 0 sends every read through the batched read_prompt/MMQ path. Unset = the default 64.
+    { const char* m122_sr = std::getenv("BLOOD_M122_SHORT_READ");
+      if (m122_sr != nullptr && m122_sr[0]) { const long long m122_sr_v = std::strtoll(m122_sr, nullptr, 10); if (m122_sr_v >= 0) o.short_read = m122_sr_v; } }
     o.greedy = true;
     o.kv = "fp16";       // explicit v0.12 default, match the stock comparator
     o.prompt_cache = 0;  // mailbox rereads each prompt; do not allocate unused stock checkpoints

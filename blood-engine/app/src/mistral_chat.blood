@@ -1,0 +1,839 @@
+namespace bbm5a
+
+// M111: the Mistral5 Nano native plain-text chat arm. The stock Mistral5 adapter (src/models/mistral5/)
+// declares tokenizer_spec {"tokenizer.ggml.tokens","mistral5"} + pretokenizer pretok_mistral5 (the Tekken
+// v15 cased-letter-runs-without-contractions + digit-groups-of-three split, pretok_cased {false, true}) +
+// token_names with </s> as the stop and [INST] as the user-turn opener; the reply form is [THINK]...[/THINK]
+// then the answer (the model writes the [THINK] itself), the tool form [TOOL_CALLS]NAME[ARGS]{json}. The
+// M109 native build registers the mistral5 adapter; this is the Blood frontend chat arm for it.
+//
+// The prompt is the stock Mistral5Template.render_spans plain path rendered segment by segment (the
+// template's control literals through parse_special, the message text plain - a control literal inside
+// the text stays text), exactly as serve/models/mistral5.py renders it: <s> opens, an optional
+// [SYSTEM_PROMPT]...[/SYSTEM_PROMPT] turn, then the first user turn carries [MODEL_SETTINGS]
+// {"reasoning_effort": <eff>}[/MODEL_SETTINGS] and [INST]...[/INST]; assistant history keeps a
+// [THINK]reasoning[/THINK] block when reasoning_content is present, consecutive same-role messages join
+// with a blank line, and </s> ends each reply. The reply is parsed like the stock Mistral5Parser: the
+// [THINK]...[/THINK] block is the reasoning channel, the rest the content (its leading newlines are
+// formatting), </s> is the probed stop token (suppressed from the visible reply, kept in generated_ids).
+// Plain text only - tools, response_format, image parts and a non-zero temperature fail closed.
+
+const MISTRAL_CHAT_MODEL: str = "mistral5-nano-blood-chat"
+const MISTRAL_MAX_MESSAGES: u64 = 16u64
+const MISTRAL_MAX_CONTENT: u64 = 4096u64
+const MISTRAL_MAX_NEW: u64 = 256u64
+
+const M_BOS: str = "<s>"
+const M_EOS: str = "</s>"
+const M_INST: str = "[INST]"
+const M_INST_END: str = "[/INST]"
+const M_SYSTEM: str = "[SYSTEM_PROMPT]"
+const M_SYSTEM_END: str = "[/SYSTEM_PROMPT]"
+const M_SETTINGS: str = "[MODEL_SETTINGS]"
+const M_SETTINGS_END: str = "[/MODEL_SETTINGS]"
+const M_THINK: str = "[THINK]"
+const M_THINK_END: str = "[/THINK]"
+const M_CALL: str = "[TOOL_CALLS]"
+const M_ARGS: str = "[ARGS]"
+const M_RESULTS: str = "[TOOL_RESULTS]"
+const M_RESULTS_END: str = "[/TOOL_RESULTS]"
+const M_TOOLS: str = "[AVAILABLE_TOOLS]"
+const M_TOOLS_END: str = "[/AVAILABLE_TOOLS]"
+const M_TURN_JOIN: str = "\n\n"
+
+struct MistralRequest {
+    segments: Vec<(str, bool)>,
+    max_new: u64,
+    stream: bool,
+    enable_thinking: bool,
+}
+
+// A message's content as its text pieces (the stock _text): a string is one piece (empty -> none); a
+// list of parts contributes each text part (an image part ends the plain-text lane, refused at parse).
+fn mistral_text_parts(content: std.json.Value) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.with_capacity(1u64);
+    if content.is_array() {
+        let i = 0u64;
+        while i < content.len() {
+            let pv = content.at_view(i) ?? std.json.Value.Null;
+            let .Some(pt) = pv.get_view("type") else { return .None; };
+            let ptype = pt.as_str() ?? "";
+            if ptype == "image" || ptype == "image_url" { return .None; }   // the plain-text lane refuses pictures
+            if pv.get_view("text") is .Some(tv) {
+                let txt = tv.as_str() ?? "";
+                if txt.len() > 0u64 { out.push(txt.clone()); }
+            }
+            i += 1u64;
+        }
+        return .Some(out);
+    }
+    let s = content.as_str() ?? "";
+    if s.len() > 0u64 { out.push(s.clone()); }
+    return .Some(out);
+}
+
+// Join consecutive text pieces with the separator (the stock _joined): a thinking tuple (true) ends a
+// run, so the text spans either side stay separate.
+fn mistral_joined(move pieces: Vec<(str, bool)>, sep: str) -> Vec<(str, bool)> {
+    if pieces.len() < 2u64 { return pieces; }
+    let out: Vec<(str, bool)> = Vec.with_capacity(pieces.len());
+    let i = 0u64;
+    while i < pieces.len() {
+        if !pieces[i].1 {
+            // a run of text pieces: join them with the separator into one span
+            let buf: Vec<u8> = Vec.with_capacity(64u64);
+            let j = i;
+            while j < pieces.len() && !pieces[j].1 {
+                if j > i { gemma_push(mut buf, sep); }
+                gemma_push(mut buf, pieces[j].0);
+                j += 1u64;
+            }
+            let joined = std.text.from_utf8_slice(buf.view_of()) ?? "";
+            out.push((joined, false));
+            i = j;
+        } else {
+            // a thinking block ends the run and passes through
+            let t = pieces[i].0.clone();
+            out.push((t, true));
+            i += 1u64;
+        }
+    }
+    out
+}
+
+// The settings json the template writes before the first user turn: {"reasoning_effort": "<eff>"}, the
+// stock json.dumps(settings, ensure_ascii=False) spelling (a space after the colon).
+fn mistral_settings_json(eff: str) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(48u64);
+    gemma_push(mut buf, "{\"reasoning_effort\": \"");
+    for x in std.bytes.of_str(eff) { buf.push(x); }
+    gemma_push(mut buf, "\"}");
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+// The rendered prompt as (text, special) segments - the stock Mistral5Template.render_spans plain path.
+// special=true is one of the template's control literals (encoded parse_special); special=false is
+// message text or the settings json (encoded plain). Consecutive same-role user/assistant messages join
+// with a blank line; an assistant reasoning_content becomes a [THINK]...[/THINK] block.
+fn mistral_render_prompt(messages: std.json.Value, enable_thinking: bool, effort: str) -> Option<Vec<(str, bool)>> {
+    if !messages.is_array() || messages.len() == 0u64 || messages.len() > MISTRAL_MAX_MESSAGES { return .None; }
+    let eff = if !enable_thinking { "low" } else { if effort.len() == 0u64 { "high" } else { effort } };
+    if eff != "low" && eff != "high" && eff != "max" { return .None; }
+    let settings = mistral_settings_json(eff);
+    let segs: Vec<(str, bool)> = Vec.with_capacity(32u64);
+    segs.push((M_BOS.clone(), true));
+    let head_done = false;
+    let i = 0u64;
+    let n = messages.len();
+    while i < n {
+        let mv = messages.at_view(i) ?? std.json.Value.Null;
+        if !mv.is_object() { return .None; }
+        let .Some(role_v) = mv.get_view("role") else { return .None; };
+        let role = role_v.as_str() ?? "";
+        let end = i + 1u64;
+        while (role == "user" || role == "assistant") && end < n {
+            let ev = messages.at_view(end) ?? std.json.Value.Null;
+            let .Some(er_v) = ev.get_view("role") else { break; };
+            if (er_v.as_str() ?? "") != role { break; }
+            end += 1u64;
+        }
+        if role == "system" {
+            segs.push((M_SYSTEM.clone(), true));
+            let .Some(cv) = mv.get_view("content") else { return .None; };
+            let parts = mistral_text_parts(cv);
+            let .Some(ps) = parts else { return .None; };
+            for p in ps {
+                if p.len() > MISTRAL_MAX_CONTENT { return .None; }
+                segs.push((p.clone(), false));
+            }
+            segs.push((M_SYSTEM_END.clone(), true));
+        } else if role == "user" {
+            if !head_done {
+                segs.push((M_SETTINGS.clone(), true));
+                segs.push((settings.clone(), false));
+                segs.push((M_SETTINGS_END.clone(), true));
+                head_done = true;
+            }
+            // collect the run's text pieces, joined with a blank line
+            let flat: Vec<(str, bool)> = Vec.with_capacity(4u64);
+            let k = i;
+            while k < end {
+                let uv = messages.at_view(k) ?? std.json.Value.Null;
+                let .Some(cu) = uv.get_view("content") else { return .None; };
+                let up = mistral_text_parts(cu);
+                let .Some(ups) = up else { return .None; };
+                for t in ups {
+                    if t.len() > MISTRAL_MAX_CONTENT { return .None; }
+                    flat.push((t.clone(), false));
+                }
+                k += 1u64;
+            }
+            let pieces = mistral_joined(flat, M_TURN_JOIN.clone());
+            segs.push((M_INST.clone(), true));
+            for p in pieces { segs.push((p.0.clone(), false)); }
+            segs.push((M_INST_END.clone(), true));
+        } else if role == "assistant" {
+            // reasoning_content (when present) becomes a [THINK]...[/THINK] block; the content text
+            // follows; consecutive assistant messages' text joins with a blank line.
+            let flat: Vec<(str, bool)> = Vec.with_capacity(4u64);
+            let k = i;
+            while k < end {
+                let av = messages.at_view(k) ?? std.json.Value.Null;
+                if av.get_view("reasoning_content") is .Some(rc_v) {
+                    let rc = rc_v.as_str() ?? "";
+                    if rc.len() > 0u64 {
+                        if rc.len() > MISTRAL_MAX_CONTENT { return .None; }
+                        flat.push((rc.clone(), true));
+                    }
+                }
+                let .Some(ca) = av.get_view("content") else { return .None; };
+                let ap = mistral_text_parts(ca);
+                let .Some(aps) = ap else { return .None; };
+                for t in aps {
+                    if t.len() > MISTRAL_MAX_CONTENT { return .None; }
+                    flat.push((t.clone(), false));
+                }
+                k += 1u64;
+            }
+            let pieces = mistral_joined(flat, M_TURN_JOIN.clone());
+            // rstrip trailing spaces of the last text piece (the stock render)
+            if pieces.len() > 0u64 {
+                let last_idx = pieces.len() - 1u64;
+                let last_txt = pieces[last_idx].0.clone();
+                let last_think = pieces[last_idx].1;
+                if !last_think && last_txt.len() > 0u64 {
+                    let trimmed = last_txt.trim_end();
+                    pieces[last_idx] = (trimmed, false);
+                }
+            }
+            for p in pieces {
+                if p.1 {
+                    segs.push((M_THINK.clone(), true));
+                    segs.push((p.0.clone(), false));
+                    segs.push((M_THINK_END.clone(), true));
+                } else {
+                    segs.push((p.0.clone(), false));
+                }
+            }
+            segs.push((M_EOS.clone(), true));
+        } else if role == "tool" {
+            segs.push((M_RESULTS.clone(), true));
+            let .Some(tc) = mv.get_view("content") else { return .None; };
+            let tp = mistral_text_parts(tc);
+            let .Some(tps) = tp else { return .None; };
+            for t in tps {
+                if t.len() > MISTRAL_MAX_CONTENT { return .None; }
+                segs.push((t.clone(), false));
+            }
+            segs.push((M_RESULTS_END.clone(), true));
+        } else {
+            return .None;
+        }
+        i = end;
+    }
+    .Some(segs)
+}
+
+// The Mistral5 chat request: the model id, plain system/user/assistant(/tool) text messages, greedy
+// sampling (temperature 0 if given), stream, max_tokens, enable_thinking and the optional
+// reasoning_effort (low/high/max, the template's settings; default high, forced low when thinking is
+// off). tools / response_format / image parts / a non-zero temperature are refused.
+fn mistral_parse_request(raw: str, max_new_cap: u64) -> Option<MistralRequest> {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return .None; }
+    let .Some(model) = body.get_view("model") else { return .None; };
+    if (model.as_str() ?? "") != MISTRAL_CHAT_MODEL { return .None; }
+    let .Some(messages) = body.get_view("messages") else { return .None; };
+    let expected = 2u64;
+    let stream = false;
+    let enable_thinking = true;
+    let effort: str = "";
+    let max_new = 16u64;
+    let has_max_tokens = false;
+    let has_max_completion = false;
+    if body.get_view("stream") is .Some(value) {
+        let .Some(enabled) = value.as_bool() else { return .None; };
+        stream = enabled;
+    }
+    if body.get_view("max_tokens") is .Some(value) {
+        max_new = value.as_u64() ?? 0u64;
+        has_max_tokens = true;
+    }
+    if body.get_view("max_completion_tokens") is .Some(value) {
+        max_new = value.as_u64() ?? 0u64;
+        has_max_completion = true;
+    }
+    if has_max_tokens && has_max_completion { return .None; }
+    if body.get_view("temperature") is .Some(value) {
+        if (value.as_f64() ?? -1.0f64) != 0.0f64 { return .None; }
+    }
+    if body.get_view("enable_thinking") is .Some(value) {
+        let .Some(th) = value.as_bool() else { return .None; };
+        enable_thinking = th;
+    }
+    if body.get_view("reasoning_effort") is .Some(value) {
+        let .Some(e) = value.as_str() else { return .None; };
+        if e != "low" && e != "high" && e != "max" { return .None; }
+        effort = e.clone();
+    }
+    // the plain-text lane refuses tools / response_format / image content parts
+    if body.get_view("tools") is .Some(_) { return .None; }
+    if body.get_view("response_format") is .Some(_) { return .None; }
+    if body.get_view("tool_choice") is .Some(_) { return .None; }
+    let optional = mistral_count_optional(body);
+    if body.len() != expected + optional { return .None; }
+    if max_new == 0u64 || max_new > max_new_cap { return .None; }
+    let segments = mistral_render_prompt(messages, enable_thinking, effort);
+    let .Some(segs) = segments else { return .None; };
+    .Some(MistralRequest { segments: segs, max_new, stream, enable_thinking })
+}
+
+fn mistral_count_optional(body: std.json.Value) -> u64 {
+    let n = 0u64;
+    if body.get_view("stream") is .Some(_) { n += 1u64; }
+    if body.get_view("max_tokens") is .Some(_) { n += 1u64; }
+    if body.get_view("max_completion_tokens") is .Some(_) { n += 1u64; }
+    if body.get_view("temperature") is .Some(_) { n += 1u64; }
+    if body.get_view("enable_thinking") is .Some(_) { n += 1u64; }
+    if body.get_view("reasoning_effort") is .Some(_) { n += 1u64; }
+    n
+}
+
+// ---- the Mistral5 reply parser (the stock Mistral5Parser): [THINK]...[/THINK] is the reasoning
+// channel, the rest the content (its leading newlines are formatting), the held remainder flushes to
+// its channel at the end. State 0 = between (the [THINK] may open), 1 = reasoning, 2 = content.
+fn mistral_thought_opening(buf: Vec<u8>) -> (i64, i64) {
+    let tb = std.bytes.of_str(M_THINK);
+    if gemma_bytes_at(buf, 0u64, tb) { return (tb.len().to_i64(), 1i64); }
+    if gemma_prefix_of(buf, tb) { return (-1i64, 0i64); }   // the [THINK] may still arrive
+    return (0i64, 2i64);
+}
+
+// one feed step: resolve one marker (or flush the held text). Returns (more, content_out,
+// reasoning_out, new_state, new_fresh, lead_stripped).
+fn mistral_feed_step(buf: Vec<u8>, state: u64, fresh: bool) -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, u64, bool) {
+    let think_end_b = std.bytes.of_str(M_THINK_END);
+    let think_b = std.bytes.of_str(M_THINK);
+    let none: Vec<u8> = Vec.with_capacity(0u64);
+    let work: Vec<u8> = buf.clone();
+    if state == 0u64 {   // between: the [THINK] may open the reasoning
+        let (consumed, next) = mistral_thought_opening(work);
+        if consumed < 0i64 { return (false, work, none.clone(), none.clone(), 0u64, fresh); }
+        let nbuf = gemma_drop_front(work, consumed.to_u64());
+        let nstate = if next == 1i64 { 1u64 } else { 2u64 };
+        return (true, nbuf, none.clone(), none.clone(), nstate, fresh);
+    }
+    if state == 1u64 {   // reasoning: look for [/THINK]
+        let end = gemma_find(work, think_end_b, 0u64);
+        if end >= 0 {
+            let ei = end.to_u64();
+            let rout: Vec<u8> = Vec.with_capacity(ei);
+            for k in 0u64..ei { rout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, ei + think_end_b.len());
+            return (true, nbuf, none.clone(), rout, 2u64, false);
+        }
+        let clits: Vec<str> = Vec.with_capacity(1u64);
+        clits.push(M_THINK_END.clone());
+        let keep = gemma_holdback(work, clits);
+        if work.len() > keep {
+            let cut = work.len() - keep;
+            let rout: Vec<u8> = Vec.with_capacity(cut);
+            for k in 0u64..cut { rout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, cut);
+            return (false, nbuf, none.clone(), rout, 1u64, false);
+        }
+        return (false, work, none.clone(), none.clone(), 1u64, false);
+    }
+    // state == 2: content - a [THINK] opens the reasoning, else the text is content
+    let at = gemma_find(work, think_b, 0u64);
+    if at < 0 {
+        let hlits: Vec<str> = Vec.with_capacity(4u64);
+        hlits.push(M_THINK.clone());
+        hlits.push(M_THINK_END.clone());
+        hlits.push(M_CALL.clone());
+        hlits.push(M_ARGS.clone());
+        let keep = gemma_holdback(work, hlits);
+        if work.len() > keep {
+            let cut = work.len() - keep;
+            let cout: Vec<u8> = Vec.with_capacity(cut);
+            for k in 0u64..cut { cout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, cut);
+            return (false, nbuf, cout, none.clone(), 2u64, fresh);
+        }
+        return (false, work, none.clone(), none.clone(), 2u64, fresh);
+    }
+    let ai = at.to_u64();
+    let cout: Vec<u8> = Vec.with_capacity(ai);
+    for k in 0u64..ai { cout.push(work[k]); }
+    let nbuf = gemma_drop_front(work, ai + think_b.len());
+    return (true, nbuf, cout, none.clone(), 1u64, false);
+}
+
+// The whole reply text (literal Mistral5 framing) -> (content, reasoning): the stock Mistral5Parser fed
+// the whole text then finished. The /mistral/parse hook and the CPU oracle compare it against the stock
+// parser on identical text. thinking = the serve's switch (on by default).
+fn mistral_parse_full(text: Vec<u8>, thinking: bool) -> (Vec<u8>, Vec<u8>) {
+    let buf: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    for x in text { buf.push(x); }
+    let state = if thinking { 0u64 } else { 2u64 };
+    let fresh = false;
+    let lead = true;
+    let content_acc: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    let reasoning_acc: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    let more = true;
+    while more {
+        let (m2, nbuf, co, ro, ns, nf) = mistral_feed_step(buf, state, fresh);
+        buf = nbuf; state = ns; fresh = nf;
+        if co.len() > 0u64 {
+            if lead {
+                let s2 = 0u64;
+                while s2 < co.len() && co[s2] == 10u8 { s2 += 1u64; }
+                if s2 < co.len() {
+                    for k in s2..co.len() { content_acc.push(co[k]); }
+                    lead = false;
+                }
+            } else {
+                for x in co { content_acc.push(x); }
+            }
+        }
+        for x in ro { reasoning_acc.push(x); }
+        more = m2;
+    }
+    // the stock finish(): the held remainder flushes to its channel (reasoning state -> reasoning)
+    if state == 1u64 {
+        for x in buf { reasoning_acc.push(x); }
+    } else if buf.len() > 0u64 {
+        if lead {
+            let t2 = 0u64;
+            while t2 < buf.len() && buf[t2] == 10u8 { t2 += 1u64; }
+            if t2 < buf.len() { for k in t2..buf.len() { content_acc.push(buf[k]); } }
+            else { for x in buf { content_acc.push(x); } }
+        } else {
+            for x in buf { content_acc.push(x); }
+        }
+    }
+    return (content_acc, reasoning_acc);
+}
+
+// One generated token through the visible-reply path. A probed stop marker (</s>) stays in generated_ids
+// but its text is NOT part of the reply (the stock serve appends the stop token and breaks before
+// detok.push/parser.feed). Any other token's bytes go to the parser. Returns (new pbuf, new state, new
+// fresh, content delta, reasoning delta).
+fn mistral_drain_token(mistral_tok: u64, tid: u64, is_stop: bool, pbuf: Vec<u8>, state: u64, fresh: bool, lead: bool) -> (Vec<u8>, u64, bool, Vec<u8>, Vec<u8>, bool) needs { MistralTok } {
+    let p: Vec<u8> = pbuf.clone();
+    let st = state;
+    let fr = fresh;
+    let ld = lead;
+    let cd2: Vec<u8> = Vec.with_capacity(0u64);
+    let rd2: Vec<u8> = Vec.with_capacity(0u64);
+    if !is_stop {
+        let piece = mistral_token_bytes(mistral_tok, tid) catch {
+            Invalid { reason } => { Vec.with_capacity(0u64) }
+        };
+        for x in piece { p.push(x); }
+        let more = true;
+        while more {
+            let (m2, nbuf, co, ro, ns, nf) = mistral_feed_step(p, st, fr);
+            p = nbuf; st = ns; fr = nf;
+            if co.len() > 0u64 {
+                if ld {
+                    let s2 = 0u64;
+                    while s2 < co.len() && co[s2] == 10u8 { s2 += 1u64; }
+                    if s2 < co.len() {
+                        for k in s2..co.len() { cd2.push(co[k]); }
+                        ld = false;
+                    }
+                } else {
+                    for x in co { cd2.push(x); }
+                }
+            }
+            for x in ro { rd2.push(x); }
+            more = m2;
+        }
+    }
+    return (p, st, fr, cd2, rd2, ld);
+}
+
+// M111: the Mistral SSE chunk - the same wire format as m85_sse_chunk, but the model is the parameter.
+fn mistral_sse_chunk(client: u64, tag: u64, created: u64, delta: str, model: str) -> bool needs { ChatHttp } {
+    let line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$model\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}\n\n";
+    ChatHttp.send(client, std.bytes.of_str(line)) == 1
+}
+
+// One parsed body chunk -> an SSE delta on the right channel (content / reasoning_content), with the
+// pending-buffer UTF-8 coalescing (a multi-byte char split across tokens is held).
+fn mistral_emit_chunk(client: u64, tag: u64, created: u64, chunk: Vec<u8>, reasoning: bool, mut pending: std.bytes.Bytes) -> bool
+    needs { ChatHttp } {
+    for b in chunk { pending.push_byte(b); }
+    let fname = if reasoning { "reasoning_content" } else { "content" };
+    if pending.len() > 24u64 {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+        let ok = mistral_sse_chunk(client, tag, created, "{\"$fname\":$lossy}", MISTRAL_CHAT_MODEL);
+        pending.clear();
+        return ok;
+    }
+    if !pending.is_empty() {
+        let complete = std.text.from_utf8_slice(pending.view_of()) ?? "";
+        if !complete.is_empty() {
+            let tj = std.json.encode(complete);
+            let ok = mistral_sse_chunk(client, tag, created, "{\"$fname\":$tj}", MISTRAL_CHAT_MODEL);
+            pending.clear();
+            return ok;
+        }
+    }
+    true
+}
+
+// One chat turn's Mistral generation: render -> encode -> enqueue -> drain, parsing the [THINK] framing
+// out of the decoded stream. Returns (prompt_len, gen_count, finish).
+fn m89_mistral_generate(h: u64, prompt: Vec<u64>, ngen: u64, mistral_tok: u64, client: u64, tag: u64,
+                        created: u64, stream: bool, load_ms: u64, thinking: bool, eos_ids: Vec<u64>) -> (u64, u64, str)
+    needs { MistralTok, ChatHttp, BB88Bridge } fails { Invalid } {
+    if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "mistral_prompt_context" }; }
+    if ngen == 0u64 || ngen > MISTRAL_MAX_NEW { fail Invalid { reason: "mistral_ngen" }; }
+    if stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client, std.bytes.of_str(hdr)) != 1 { fail Invalid { reason: "client_gone" }; }
+        if !mistral_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", MISTRAL_CHAT_MODEL) {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    let t_req = ChatHttp.monotonic_ms();
+    let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
+    for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
+    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
+    if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
+    let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
+    let pbuf: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let state = if thinking { 0u64 } else { 2u64 };
+    let fresh = false;
+    let content_acc: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let reasoning_acc: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let pending_c = std.bytes.Bytes.new();
+    let pending_r = std.bytes.Bytes.new();
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    let settled = false;
+    let eos_hit = false;
+    let lead = true;
+    while !settled {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
+        let packed_u = packed.to_u64();
+        let state_p = packed_u / 1000000u64;
+        let n = packed_u - state_p * 1000000u64;
+        let i = 0u64;
+        while i < n {
+            let tid = tokbuf[i].to_u64();
+            gen_ids.push(tid);
+            // the probed stop marker (</s>) stays in generated_ids but its text is NOT part of the
+            // visible reply: the stock serve appends the stop token and breaks before detok.push
+            let is_stop = false;
+            let en = eos_ids.len();
+            let k = 0u64;
+            while k < en {
+                if eos_ids[k] == tid { is_stop = true; eos_hit = true; break; }
+                k += 1u64;
+            }
+            let (np, ns, nf, cd, rd, nlead) = mistral_drain_token(mistral_tok, tid, is_stop, pbuf, state, fresh, lead);
+            pbuf = np; state = ns; fresh = nf; lead = nlead;
+            if cd.len() > 0u64 {
+                for x in cd { content_acc.push(x); }
+                if stream { let _e = mistral_emit_chunk(client, tag, created, cd, false, mut pending_c); }
+            }
+            if rd.len() > 0u64 {
+                for x in rd { reasoning_acc.push(x); }
+                if stream { let _e = mistral_emit_chunk(client, tag, created, rd, true, mut pending_r); }
+            }
+            i += 1u64;
+        }
+        if state_p == 3u64 { settled = true; }
+        else if state_p == 4u64 { settled = true; }
+        else if state_p == 5u64 {
+            let ebuf = Vec.filled<u8>(512, 0u8);
+            let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+            let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            fail Invalid { reason: "m89_bridge_failed: $reason" };
+        } else if stream && ChatHttp.connected(client) != 1 {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    // the stock finish(): the held remainder flushes to its channel
+    if state == 1u64 {
+        if pbuf.len() > 0u64 {
+            for x in pbuf { reasoning_acc.push(x); }
+            if stream { let _e = mistral_emit_chunk(client, tag, created, pbuf, true, mut pending_r); }
+        }
+    } else if pbuf.len() > 0u64 {
+        for x in pbuf { content_acc.push(x); }
+        if stream { let _e = mistral_emit_chunk(client, tag, created, pbuf, false, mut pending_c); }
+    }
+    if stream && !pending_c.is_empty() {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending_c.view_of()));
+        let _f = mistral_sse_chunk(client, tag, created, "{\"content\":$lossy}", MISTRAL_CHAT_MODEL);
+        pending_c.clear();
+    }
+    if stream && !pending_r.is_empty() {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending_r.view_of()));
+        let _f = mistral_sse_chunk(client, tag, created, "{\"reasoning_content\":$lossy}", MISTRAL_CHAT_MODEL);
+        pending_r.clear();
+    }
+    let gen_count = gen_ids.len();
+    let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
+    let request_ms = ChatHttp.monotonic_ms() - t_req;
+    let prompt_len = prompt.len();
+    let total = prompt_len + gen_count;
+    if stream {
+        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$MISTRAL_CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line));
+        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"));
+        return (prompt_len, gen_count, finish);
+    }
+    let content_s = std.text.from_utf8_lossy(content_acc.view_of());
+    let reasoning_s = std.text.from_utf8_lossy(reasoning_acc.view_of());
+    let cj = std.json.encode(content_s);
+    let rj = std.json.encode(reasoning_s);
+    let prompt_ids_j = std.json.encode(prompt);
+    let gen_ids_j = std.json.encode(gen_ids);
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":\"$MISTRAL_CHAT_MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj,\"reasoning_content\":$rj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"arch\":\"mistral5\",\"load_ms\":$load_ms,\"request_ms\":$request_ms}}";
+    m85_json_response(client, "200 OK", body);
+    return (prompt_len, gen_count, finish);
+}
+
+// One Mistral chat turn: parse -> render -> encode -> generate. Returns (handle, alive).
+fn m89_mistral_chat_turn(h: u64, client: u64, body: str, path: str, real: bool, mistral_tok: u64, tag: u64,
+                         load_ms: u64, eos_ids: Vec<u64>) -> (u64, bool) needs { MistralTok, ChatHttp, BB88Bridge } {
+    let parsed = mistral_parse_request(body, MISTRAL_MAX_NEW);
+    if parsed is .None {
+        m85_error(client, "400 Bad Request", "Mistral5 chat needs {model: mistral5-nano-blood-chat, messages:[{role: system|user|assistant|tool, content: string or text parts[, reasoning_content]}], max_tokens 1..256, stream, temperature 0, enable_thinking, reasoning_effort low|high|max}; tools/response_format/image parts unsupported (the plain-text lane)");
+        return (h, true);
+    }
+    let .Some(req) = parsed else { return (h, true); };
+    let (prompt, enc_err) = mistral_try_encode_segments(mistral_tok, req.segments);
+    if enc_err != "" || prompt.len() == 0u64 || prompt.len() + req.max_new > M89_MAX_CONTEXT {
+        m85_error(client, "400 Bad Request", "prompt encode failed ($enc_err) or prompt plus max_tokens exceeds the M89 context (4096)");
+        return (h, true);
+    }
+    let created = ChatHttp.epoch();
+    let r = m89_mistral_generate(h, prompt, req.max_new, mistral_tok, client, tag, created, req.stream, load_ms, req.enable_thinking, eos_ids) catch {
+        Invalid { reason } => {
+            if reason == "client_gone" { return (h, true); }
+            if !req.stream { m85_error(client, "500 Internal Server Error", "Mistral generation failed: $reason"); }
+            let _rel = BB88Bridge.release(h);
+            let (new_h, _l) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
+                Invalid { reason: _r2 } => { return (0u64, false); }
+            };
+            return (new_h, true);
+        }
+    };
+    let (_pt, _ct, _fin) = r;
+    return (h, true);
+}
+
+// The Mistral chat serve loop: /v1/models + /mistral/parse + /mistral/render + /mistral/gen +
+// /v1/chat/completions. Serial over the one bridge.
+fn mistral_serve_loop(listener: u64, h_in: u64, path: str, real: bool, mistral_tok: u64, load_ms: u64,
+                      eos_ids: Vec<u64>) -> u8
+    needs { MistralTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid } {
+    let h = h_in;
+    let tag = 0u64;
+    let bridge_dead = false;
+    let status = 0u8;
+    while true {
+        let client = ChatHttp.accept(listener);
+        if client == 18446744073709551615u64 { status = 0u8; break; }
+        if client == 0u64 { status = 4u8; break; }
+        tag += 1u64;
+        let buffer = Vec.filled<u8>(CHAT_HTTP_BUFFER, 0u8);
+        let n = ChatHttp.read(client, mut buffer.items.slice_mut(0u64, CHAT_HTTP_BUFFER));
+        if n <= 0 {
+            let status_code = match n {
+                -403 => "403 Forbidden", -408 => "408 Request Timeout", -413 => "413 Content Too Large",
+                -415 => "415 Unsupported Media Type", -417 => "417 Expectation Failed",
+                -431 => "431 Request Header Fields Too Large", _ => "400 Bad Request",
+            };
+            if n != 0 { m85_error(client, status_code, "request framing refused"); }
+            ChatHttp.close(client);
+        } else {
+            let raw = std.text.from_utf8_slice(buffer.view_of()[0u64..n.to_u64()]) ?? "";
+            let head = raw.find("\r\n\r\n") ?? 0u64;
+            let first = raw.find("\r\n") ?? 0u64;
+            if first == 0u64 || head < first {
+                m85_error(client, "400 Bad Request", "invalid request");
+                ChatHttp.close(client);
+            } else {
+                let line = raw[0u64..first];
+                let body = raw[head + 4u64..raw.len()];
+                if line == "GET /v1/models HTTP/1.1" && body.is_empty() {
+                    m85_json_response(client, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"$MISTRAL_CHAT_MODEL\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\"}]}");
+                    ChatHttp.close(client);
+                } else if line == "POST /mistral/parse HTTP/1.1" {
+                    // M111 test hook: the Mistral5 reply parser on a raw text (literal framing), so the
+                    // CPU oracle compares it against the stock Mistral5Parser on identical text.
+                    let bj = std.json.Value.parse(body) ?? std.json.Value.Null;
+                    let text = "";
+                    if bj.get_view("text") is .Some(tv) { text = tv.as_str() ?? ""; }
+                    let thinking = true;
+                    if bj.get_view("thinking") is .Some(thv) { thinking = thv.as_bool() ?? true; }
+                    let tb = std.bytes.of_str(text);
+                    let (ca, ra) = mistral_parse_full(tb, thinking);
+                    let cs = std.text.from_utf8_lossy(ca.view_of());
+                    let rs = std.text.from_utf8_lossy(ra.view_of());
+                    let cj = std.json.encode(cs);
+                    let rj = std.json.encode(rs);
+                    let resp = "{\"content\":$cj,\"reasoning_content\":$rj}";
+                    m85_json_response(client, "200 OK", resp);
+                    ChatHttp.close(client);
+                } else if line == "POST /mistral/render HTTP/1.1" {
+                    // M111 test hook: the rendered prompt segments + their stock-encoded ids, so the
+                    // CPU oracle compares the render and the ids against the stock Mistral5Template +
+                    // tokenizer on identical messages.
+                    let bj = std.json.Value.parse(body) ?? std.json.Value.Null;
+                    if bj.get_view("messages") is .Some(msgs) {
+                        let enable_thinking = true;
+                        if bj.get_view("enable_thinking") is .Some(thv) { enable_thinking = thv.as_bool() ?? true; }
+                        let effort = "";
+                        if bj.get_view("reasoning_effort") is .Some(ev) { effort = ev.as_str() ?? ""; }
+                        let segments = mistral_render_prompt(msgs.to_owned(), enable_thinking, effort);
+                        let .Some(segs) = segments else {
+                            m85_error(client, "400 Bad Request", "mistral render failed");
+                            ChatHttp.close(client);
+                            return status;
+                        };
+                        // the rendered text (the concatenated segment strings) for a byte comparison,
+                        // built before the segments move into the encode
+                        let rbuf: Vec<u8> = Vec.with_capacity(256u64);
+                        for s in segs { for x in std.bytes.of_str(s.0) { rbuf.push(x); } }
+                        let rendered_s = std.text.from_utf8_lossy(rbuf.view_of());
+                        let (ids, enc_err) = mistral_try_encode_segments(mistral_tok, segs);
+                        let rj = std.json.encode(rendered_s);
+                        let ij = std.json.encode(ids);
+                        let n_ids = ids.len();
+                        let resp = "{\"prompt\":$rj,\"ids\":$ij,\"n_ids\":$n_ids,\"enc_err\":\"$enc_err\"}";
+                        m85_json_response(client, "200 OK", resp);
+                    } else {
+                        m85_error(client, "400 Bad Request", "mistral render needs messages");
+                    }
+                    ChatHttp.close(client);
+                } else if line == "POST /mistral/gen HTTP/1.1" {
+                    // M111 test hook: run the visible-reply suppression on injected generated token ids
+                    // (no bridge), so the CPU test drives the actual </s> stop id through the same
+                    // decode/suppress/parse path the chat arm runs - streaming and non-streaming.
+                    let bj = std.json.Value.parse(body) ?? std.json.Value.Null;
+                    if bj.get_view("gen_ids") is .Some(gids) && gids.is_array() {
+                        let thinking = true;
+                        if bj.get_view("thinking") is .Some(thv) { thinking = thv.as_bool() ?? true; }
+                        let stream = false;
+                        if bj.get_view("stream") is .Some(sv) { stream = sv.as_bool() ?? false; }
+                        let ng = gids.len();
+                        let gen_out: Vec<u64> = Vec.with_capacity(ng);
+                        let pbuf: Vec<u8> = Vec.with_capacity(ng * 4u64);
+                        let state = if thinking { 0u64 } else { 2u64 };
+                        let fresh = false;
+                        let content_acc: Vec<u8> = Vec.with_capacity(ng * 4u64);
+                        let reasoning_acc: Vec<u8> = Vec.with_capacity(ng * 4u64);
+                        let eos_hit = false;
+                        let lead = true;
+                        let deltas: Vec<str> = Vec.with_capacity(ng);
+                        let gi = 0u64;
+                        while gi < ng {
+                            let tv = gids.at_view(gi) ?? std.json.Value.Null;
+                            let tid = tv.as_u64() ?? 0u64;
+                            gen_out.push(tid);
+                            let is_stop = false;
+                            let en = eos_ids.len();
+                            let k = 0u64;
+                            while k < en {
+                                if eos_ids[k] == tid { is_stop = true; eos_hit = true; break; }
+                                k += 1u64;
+                            }
+                            let (np, ns, nf, cd, rd, nlead) = mistral_drain_token(mistral_tok, tid, is_stop, pbuf, state, fresh, lead);
+                            pbuf = np; state = ns; fresh = nf; lead = nlead;
+                            if cd.len() > 0u64 {
+                                for x in cd { content_acc.push(x); }
+                                if stream { deltas.push(std.json.encode(std.text.from_utf8_lossy(cd.view_of()))); }
+                            }
+                            if rd.len() > 0u64 {
+                                for x in rd { reasoning_acc.push(x); }
+                                if stream { deltas.push(std.json.encode(std.text.from_utf8_lossy(rd.view_of()))); }
+                            }
+                            gi += 1u64;
+                        }
+                        if state == 1u64 {
+                            if pbuf.len() > 0u64 {
+                                for x in pbuf { reasoning_acc.push(x); }
+                                if stream { deltas.push(std.json.encode(std.text.from_utf8_lossy(pbuf.view_of()))); }
+                            }
+                        } else if pbuf.len() > 0u64 {
+                            for x in pbuf { content_acc.push(x); }
+                            if stream { deltas.push(std.json.encode(std.text.from_utf8_lossy(pbuf.view_of()))); }
+                        }
+                        let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
+                        let content_s = std.text.from_utf8_lossy(content_acc.view_of());
+                        let reasoning_s = std.text.from_utf8_lossy(reasoning_acc.view_of());
+                        let cj = std.json.encode(content_s);
+                        let rj = std.json.encode(reasoning_s);
+                        let gj = std.json.encode(gen_out);
+                        let dj = std.json.encode(deltas);
+                        let resp = "{\"content\":$cj,\"reasoning_content\":$rj,\"finish\":$finish,\"generated_ids\":$gj,\"gen_count\":$ng,\"deltas\":$dj}";
+                        m85_json_response(client, "200 OK", resp);
+                    } else {
+                        m85_error(client, "400 Bad Request", "mistral gen needs gen_ids (an array of token ids)");
+                    }
+                    ChatHttp.close(client);
+                } else if line == "POST /v1/chat/completions HTTP/1.1" {
+                    if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_mistral_chat_turn(h, client, body, path, real, mistral_tok, tag, load_ms, eos_ids);
+                        let (new_h, alive) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        ChatHttp.close(client);
+                    }
+                } else {
+                    m85_error(client, "404 Not Found", "route unavailable");
+                    ChatHttp.close(client);
+                }
+            }
+        }
+    }
+    return status;
+}
+
+// The Mistral5 chat role (m89chat/m89real over a mistral5 pack): open the pack's Tekken tokenizer,
+// open the bridge, probe the pack's own stop id (</s>), serve the Mistral5 chat.
+fn m89_mistral_serve_local(path: str, real: bool) -> u8
+    needs { PackIO, MistralTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let id = PackIO.open(std.bytes.of_str(path));
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { let _file = PackIO.close(id); }
+    let pack = inspect(id)?;
+    let mistral_tok = mistral_tokenizer_for(id, pack)?;
+    defer { MistralTok.close(mistral_tok); }
+    let (h, load_ms) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP)?;
+    // the adapter's stop id from the probe (mistral5: </s>), for the finish_reason
+    let (_prc, _nv, eos_ids, _arch) = m89_probe_pack(path);
+    let listener = ChatHttp.listen();
+    if listener == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    defer { ChatHttp.close(listener); }
+    let banner = if real {
+        "M111 Mistral5 Nano native chat (bb88_bridge.dll generic route, REAL configured GPU, Tekken mistral5) listening on http://127.0.0.1:18770\n"
+    } else {
+        "M111 Mistral5 Nano native chat (bb88_bridge.dll generic route, MOCK pure host - synthetic tokens, Tekken mistral5) listening on http://127.0.0.1:18770\n"
+    };
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed {
+        let _rel = BB88Bridge.release(h);
+        return 4u8;
+    }
+    let status = mistral_serve_loop(listener, h, path, real, mistral_tok, load_ms, eos_ids)?;
+    let _rel = BB88Bridge.release(h);
+    return status;
+}

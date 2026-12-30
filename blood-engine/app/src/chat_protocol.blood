@@ -26,6 +26,8 @@ struct ChatRequest {
     max_new: u64,
     stream: bool,
     enable_thinking: bool,
+    has_tools: bool,
+    tool_names: Vec<str>,
 }
 
 // The vendored Qwen4 chat encoder form for plain text messages, as ordered segments
@@ -76,29 +78,387 @@ fn m85_render_messages(messages: std.json.Value) -> Option<Vec<(str, bool)>> {
     .Some(segs)
 }
 
+// ---- M123: Qwen4 native function tool calls ----
+// Source provenance: the pinned official template upstream serve/chat_template.jinja (the tool
+// system block :72-87, assistant tool_calls :113-158, tool_response :159-170, generation prompt
+// :176-183, reasoning instructions :57-71) + include/basalt/program/qwen_forms.hpp qwen_tool_form
+// (the <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>
+// form, trigger <tool_call>\n<function=). The non-tool path (m85_render_messages, no tools) is
+// unchanged; the tool path renders the official template exactly. The tool literals are NOT special
+// tokens in the Qwen4 vocab (qwen_token_names lists only im_start/im_end/endoftext/image_pad/
+// video_pad), so they BPE-encode as ordinary text; the framing specials stay special_ok.
+
+const M85_CALL_OPEN: str = "<tool_call>\n"
+const M85_CALL_CLOSE: str = "\n</tool_call>"
+const M85_FN_OPEN: str = "<function="
+const M85_FN_MID: str = ">\n"
+const M85_FN_CLOSE: str = "</function>"
+const M85_PARAM_OPEN: str = "<parameter="
+const M85_PARAM_CLOSE: str = "\n</parameter>\n"
+const M85_TOOLS_HEAD: str = "# Tools\n\nYou have access to the following functions:\n\n<tools>"
+const M85_TOOLS_TAIL: str = "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>"
+
+fn m85_push(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s);
+    for x in b { out.push(x); }
+}
+
+fn m85_find(buf: Vec<u8>, lit: Vec<u8>, from: u64) -> i64 {
+    if lit.len() == 0u64 { return from.to_i64(); }
+    let i = from;
+    while i + lit.len() <= buf.len() {
+        let matched = true;
+        let k = 0u64;
+        while k < lit.len() {
+            if buf[i + k] != lit[k] {
+                matched = false;
+                break;
+            }
+            k += 1u64;
+        }
+        if matched { return i.to_i64(); }
+        i += 1u64;
+    }
+    -1i64
+}
+
+fn m85_slice(buf: Vec<u8>, a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(if b > a { b - a } else { 0u64 });
+    let i = a;
+    while i < b { out.push(buf[i]); i += 1u64; }
+    out
+}
+
+fn m85_bytes(buf: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+// one argument value as the template writes it (chat_template.jinja:144): a string raw, anything
+// else as its JSON
+fn m85_json_value_str(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { value } => { if value { "true" } else { "false" } },
+        std.json.Value.Str { value } => value.clone(),
+        _ => std.json.encode(v),
+    }
+}
+
+// the reasoning instructions the template writes when thinking is on (chat_template.jinja:57-71):
+// xhigh (the default, and high resolves to it) / low carry text; medium carries none
+fn m85_reasoning_instructions(enable_thinking: bool, reasoning_effort: str) -> str {
+    if !enable_thinking { return ""; }
+    if reasoning_effort == "low" {
+        return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+    }
+    if reasoning_effort == "medium" { return ""; }
+    "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+}
+
+// The whole tool-path prompt (chat_template.jinja with tools): the tool system block, then each
+// message (user / assistant with tool_calls / tool results), then the generation prompt. The caller
+// encodes the segments (m85_try_encode_segments).
+fn m85_render_tools(messages: std.json.Value, tools: std.json.Value, enable_thinking: bool, reasoning_effort: str) -> Option<Vec<(str, bool)>> {
+    let n = messages.len();
+    if n == 0u64 || n > CHAT_MAX_MESSAGES { return .None; }
+    // merged_system: the leading system/developer message's content (chat_template.jinja:45-56,90)
+    let merged_system: str = "";
+    let num_sys = 0u64;
+    let m0 = messages.at_view(0) ?? std.json.Value.Null;
+    if m0.is_object() {
+        let r0v = m0.get_view("role") ?? std.json.Value.Null;
+        let role0 = r0v.as_str() ?? "";
+        if role0 == "system" || role0 == "developer" {
+            let c0v = m0.get_view("content") ?? std.json.Value.Null;
+            let ct0 = c0v.as_str();
+            if ct0 is .Some(t) { merged_system = t.trim().clone(); }
+            num_sys = 1u64;
+        }
+    }
+    let ri = m85_reasoning_instructions(enable_thinking, reasoning_effort);
+    let segs: Vec<(str, bool)> = Vec.with_capacity(n * 6u64 + 16u64);
+    // the tool system block (chat_template.jinja:72-87)
+    segs.push(("<|im_start|>system\n", true));
+    if ri.len() > 0u64 { segs.push(("$ri\n\n", false)); }
+    segs.push((M85_TOOLS_HEAD, true));
+    let nt = tools.len();
+    let ti = 0u64;
+    while ti < nt {
+        let tool = tools.at_view(ti) ?? std.json.Value.Null;
+        segs.push(("\n", true));
+        segs.push((std.json.encode(tool), false));
+        ti += 1u64;
+    }
+    segs.push((M85_TOOLS_TAIL, true));
+    if merged_system.len() > 0u64 {
+        segs.push(("\n\n", true));
+        segs.push((merged_system.clone(), false));
+    }
+    segs.push(("<|im_end|>\n", true));
+    // the message turns (chat_template.jinja:106-175), skipping the merged leading system message
+    let i = num_sys;
+    while i < n {
+        let m = messages.at_view(i) ?? std.json.Value.Null;
+        if !m.is_object() { return .None; }
+        let rv = m.get_view("role") ?? std.json.Value.Null;
+        let role = rv.as_str() ?? "";
+        let cv = m.get_view("content") ?? std.json.Value.Null;
+        let ct = cv.as_str();
+        let body = ct.unwrap_or("").trim().clone();
+        if body.len() > CHAT_MAX_CONTENT || body.contains("\0") { return .None; }
+        let next_role = "";
+        if i + 1u64 < n {
+            let mn = messages.at_view(i + 1u64) ?? std.json.Value.Null;
+            if mn.is_object() {
+                let rnv = mn.get_view("role") ?? std.json.Value.Null;
+                next_role = rnv.as_str() ?? "";
+            }
+        }
+        let prev_role = "";
+        if i > 0u64 {
+            let mp = messages.at_view(i - 1u64) ?? std.json.Value.Null;
+            if mp.is_object() {
+                let rpv = mp.get_view("role") ?? std.json.Value.Null;
+                prev_role = rpv.as_str() ?? "";
+            }
+        }
+        if role == "user" {
+            segs.push(("<|im_start|>user\n", true));
+            segs.push((body.clone(), false));
+            segs.push(("<|im_end|>\n", true));
+        } else if role == "assistant" {
+            let reasoning = "";
+            let rcv = m.get_view("reasoning_content") ?? std.json.Value.Null;
+            let rcs = rcv.as_str();
+            if rcs is .Some(t) { reasoning = t.trim().clone(); }
+            segs.push(("<|im_start|>assistant\n<think>\n", true));
+            segs.push((reasoning.clone(), false));
+            segs.push(("\n</think>\n\n", true));
+            if body.len() > 0u64 { segs.push((body.clone(), false)); }
+            // tool_calls (chat_template.jinja:124-157)
+            let tcv = m.get_view("tool_calls") ?? std.json.Value.Null;
+            if tcv.is_array() && tcv.len() > 0u64 {
+                let ntc = tcv.len();
+                let tci = 0u64;
+                while tci < ntc {
+                    let tc = tcv.at_view(tci) ?? std.json.Value.Null;
+                    let fname: str = "";
+                    let fargs = std.json.Value.Null;
+                    let fvv = tc.get_view("function") ?? std.json.Value.Null;
+                    if fvv.is_object() {
+                        let nmv = fvv.get_view("name") ?? std.json.Value.Null;
+                        fname = nmv.as_str() ?? "";
+                        let av = fvv.get_view("arguments") ?? std.json.Value.Null;
+                        fargs = av.to_owned();
+                    }
+                    if fname.len() == 0u64 { return .None; }
+                    let lead = if tci == 0u64 { if body.len() > 0u64 { "\n\n" } else { "" } } else { "\n" };
+                    segs.push((lead, true));
+                    segs.push((M85_CALL_OPEN, true));
+                    segs.push((M85_FN_OPEN, true));
+                    segs.push((fname.clone(), false));
+                    segs.push((M85_FN_MID, true));
+                    match fargs {
+                        std.json.Value.Object { keys, values } => {
+                            let nk = keys.len();
+                            let ki = 0u64;
+                            while ki < nk {
+                                segs.push((M85_PARAM_OPEN, true));
+                                segs.push((keys[ki].clone(), false));
+                                segs.push((M85_FN_MID, true));
+                                segs.push((m85_json_value_str(values[ki].clone()), false));
+                                segs.push((M85_PARAM_CLOSE, true));
+                                ki += 1u64;
+                            }
+                        }
+                        _ => {}
+                    }
+                    segs.push((M85_FN_CLOSE, true));
+                    segs.push((M85_CALL_CLOSE, true));
+                    tci += 1u64;
+                }
+            }
+            segs.push(("<|im_end|>\n", true));
+        } else if role == "tool" {
+            // chat_template.jinja:159-170: consecutive tool messages share one <|im_start|>user
+            if prev_role != "tool" { segs.push(("<|im_start|>user", true)); }
+            segs.push(("\n<tool_response>\n", true));
+            segs.push((body.clone(), false));
+            segs.push(("\n</tool_response>", true));
+            if i + 1u64 >= n || next_role != "tool" { segs.push(("<|im_end|>\n", true)); }
+        } else {
+            return .None;
+        }
+        i += 1u64;
+    }
+    // the generation prompt (chat_template.jinja:176-183)
+    segs.push(("<|im_start|>assistant\n", true));
+    if !enable_thinking { segs.push(("<think>\n\n</think>\n\n", true)); }
+    else { segs.push(("<think>\n", true)); }
+    .Some(segs)
+}
+
+struct M85ToolCall { name: str, arguments: str }
+
+// Parse the native Qwen4 tool calls out of the generated text (qwen_forms.hpp qwen_tool_form):
+// [optional pre-call text]<tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n...
+// </function>\n</tool_call>[...more calls]. Returns (the pre-call text, the calls). arguments is the
+// OpenAI JSON-object string {"P":"VALUE",...} (the raw parameter text, JSON-encoded).
+fn m85_parse_tool_calls(text: str, declared: Vec<str>) -> (str, Vec<M85ToolCall>, bool) {
+    let buf: Vec<u8> = std.bytes.of_str(text);
+    let calls: Vec<M85ToolCall> = Vec.with_capacity(4u64);
+    let call_open = std.bytes.of_str(M85_CALL_OPEN);
+    let fn_open = std.bytes.of_str(M85_FN_OPEN);
+    let fn_mid = std.bytes.of_str(M85_FN_MID);
+    let fn_close = std.bytes.of_str(M85_FN_CLOSE);
+    let param_open = std.bytes.of_str(M85_PARAM_OPEN);
+    let param_close = std.bytes.of_str(M85_PARAM_CLOSE);
+    let call_close = std.bytes.of_str(M85_CALL_CLOSE);
+    let co = m85_find(buf, call_open, 0u64);
+    if co < 0 { return (text.clone(), calls, false); }   // no call markup: the whole text is content
+    let content = m85_bytes(m85_slice(buf, 0u64, co.to_u64()));
+    let pos = co.to_u64();
+    let done = false;
+    while !done {
+        let fno = m85_find(buf, fn_open, pos);
+        if fno < 0 { return (content, calls, true); }   // <tool_call> without <function= : malformed
+        let name_start = fno.to_u64() + fn_open.len();
+        let nmid = m85_find(buf, fn_mid, name_start);
+        if nmid < 0 { return (content, calls, true); }
+        let name = m85_bytes(m85_slice(buf, name_start, nmid.to_u64()));
+        // the declared-function check: the call must name a tool the request supplied
+        let known = false;
+        let di = 0u64;
+        while di < declared.len() {
+            if declared[di] == name { known = true; break; }
+            di += 1u64;
+        }
+        if !known { return (content, calls, true); }   // undeclared function: fail closed
+        let fnc = m85_find(buf, fn_close, nmid.to_u64() + fn_mid.len());
+        if fnc < 0 { return (content, calls, true); }   // no </function>: incomplete call
+        let params_end = fnc.to_u64();
+        let pstart = nmid.to_u64() + fn_mid.len();
+        let args_b: Vec<u8> = Vec.with_capacity(64u64);
+        m85_push(mut args_b, "{");
+        let first_p = true;
+        let prev_param = "";
+        let param_count = 0u64;
+        let pp = pstart;
+        while pp < params_end {
+            let po = m85_find(buf, param_open, pp);
+            if po < 0 || po.to_u64() >= params_end { break; }
+            let pname_start = po.to_u64() + param_open.len();
+            let pmid = m85_find(buf, fn_mid, pname_start);
+            if pmid < 0 || pmid.to_u64() >= params_end { return (content, calls, true); }
+            let pname = m85_bytes(m85_slice(buf, pname_start, pmid.to_u64()));
+            let vstart = pmid.to_u64() + fn_mid.len();
+            let pc = m85_find(buf, param_close, vstart);
+            if pc < 0 || pc.to_u64() > params_end { return (content, calls, true); }   // incomplete </parameter>
+            if param_count > 0u64 && pname == prev_param { return (content, calls, true); }   // duplicate parameter
+            let value = m85_bytes(m85_slice(buf, vstart, pc.to_u64()));
+            if !first_p { m85_push(mut args_b, ","); }
+            first_p = false;
+            m85_push(mut args_b, std.json.encode(pname));
+            m85_push(mut args_b, ":");
+            m85_push(mut args_b, std.json.encode(value));
+            prev_param = pname;
+            param_count += 1u64;
+            pp = pc.to_u64() + param_close.len();
+        }
+        m85_push(mut args_b, "}");
+        let args = m85_bytes(args_b);
+        calls.push(M85ToolCall { name: name, arguments: args });
+        // the complete call closing: </tool_call> must follow </function>
+        let ccl = m85_find(buf, call_close, fnc.to_u64() + fn_close.len());
+        if ccl < 0 { return (content, calls, true); }   // no </tool_call>: incomplete call
+        pos = ccl.to_u64() + call_close.len();
+        let nco = m85_find(buf, call_open, pos);
+        if nco < 0 { done = true; } else { pos = nco.to_u64(); }
+    }
+    return (content, calls, false);
+}
+
+// M123: the OpenAI tool_calls array JSON for the parsed calls. Each id carries the request tag so
+// it is unique across responses (call_m89-<tag>-<index>); the function name and the JSON arguments
+// string are encoded verbatim.
+fn m85_tool_calls_json(calls: Vec<M85ToolCall>, tag: u64) -> str {
+    let tcs_b: Vec<u8> = Vec.with_capacity(256u64);
+    m85_push(mut tcs_b, "[");
+    let ci = 0u64;
+    while ci < calls.len() {
+        if ci > 0u64 { m85_push(mut tcs_b, ","); }
+        let c = calls[ci];
+        let name_j = std.json.encode(c.name);
+        let args_j = std.json.encode(c.arguments);
+        m85_push(mut tcs_b, "{\"id\":\"call_m89-$tag-$ci\",\"type\":\"function\",\"function\":{\"name\":$name_j,\"arguments\":$args_j}}");
+        ci += 1u64;
+    }
+    m85_push(mut tcs_b, "]");
+    m85_bytes(tcs_b)
+}
+
 fn m85_parse_request(raw: str, max_new_cap: u64) -> Option<ChatRequest> {
     let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
     if !body.is_object() { return .None; }
     let .Some(model) = body.get_view("model") else { return .None; };
     if (model.as_str() ?? "") != CHAT_MODEL { return .None; }
     let .Some(messages) = body.get_view("messages") else { return .None; };
-    let rendered = m85_render_messages(messages);
-    if rendered is .None { return .None; }
-    let .Some(segs) = rendered else { return .None; };
-    let total_len = 0u64;
-    let si = 0u64;
-    while si < segs.len() {
-        let (t0, _b0) = segs[si];
-        total_len += t0.len();
-        si += 1u64;
-    }
-    if total_len > 8192u64 { return .None; }
     let expected = 2u64;
     let stream = false;
     let enable_thinking = true;
     let max_new = CHAT_DEFAULT_MAX_NEW;
     let has_max_tokens = false;
     let has_max_completion = false;
+    // M123: the optional tool fields, strict. tools is an array of OpenAI tool objects, each
+    // validated as {type:"function", function:{name: non-empty string}}; the declared names are
+    // collected for the generated-call check. tool_choice is accepted ONLY as "auto" (or omitted)
+    // when tools are supplied - required/none/named(object)/malformed are refused (no grammar
+    // enforcement in M123), and tool_choice without tools is refused. reasoning_effort feeds the
+    // template's reasoning instructions.
+    let tools = std.json.Value.Null;
+    let has_tools = false;
+    let tool_names: Vec<str> = Vec.with_capacity(8u64);
+    if body.get_view("tools") is .Some(tv) {
+        expected += 1u64;
+        if !tv.is_null() {
+            if !tv.is_array() || tv.len() == 0u64 { return .None; }
+            let nt = tv.len();
+            let ti = 0u64;
+            while ti < nt {
+                let tool = tv.at_view(ti) ?? std.json.Value.Null;
+                if !tool.is_object() { return .None; }
+                let tyv = tool.get_view("type") ?? std.json.Value.Null;
+                if (tyv.as_str() ?? "") != "function" { return .None; }
+                let fvv = tool.get_view("function") ?? std.json.Value.Null;
+                if !fvv.is_object() { return .None; }
+                let nmv = fvv.get_view("name") ?? std.json.Value.Null;
+                let nm = nmv.as_str() ?? "";
+                if nm.len() == 0u64 { return .None; }
+                tool_names.push(nm);
+                ti += 1u64;
+            }
+            tools = tv.to_owned();
+            has_tools = true;
+        }
+    }
+    let has_tool_choice = false;
+    if body.get_view("tool_choice") is .Some(tcv) {
+        expected += 1u64;
+        has_tool_choice = true;
+        // only the string "auto" is tolerated; required/none/named(object)/malformed are refused
+        let tc = tcv.as_str();
+        if tc is .None { return .None; }
+        if (tc.unwrap_or("")) != "auto" { return .None; }
+    }
+    if has_tool_choice && !has_tools { return .None; }   // tool_choice requires tools
+    let reasoning_effort: str = "xhigh";
+    if body.get_view("reasoning_effort") is .Some(ev) {
+        expected += 1u64;
+        let e = ev.as_str() ?? "";
+        if e == "low" || e == "medium" || e == "xhigh" { reasoning_effort = e; }
+        else if e == "high" { reasoning_effort = "xhigh"; }   // chat_template.jinja:60-62
+        else { return .None; }
+    }
     if body.get_view("stream") is .Some(value) {
         let .Some(enabled) = value.as_bool() else { return .None; };
         stream = enabled;
@@ -126,11 +486,30 @@ fn m85_parse_request(raw: str, max_new_cap: u64) -> Option<ChatRequest> {
     }
     if body.len() != expected { return .None; }
     if max_new == 0u64 || max_new > max_new_cap { return .None; }
-    // the generation prompt (the vendored encoder's add_generation_prompt form)
-    segs.push(("<|im_start|>assistant\n", true));
-    segs.push(("<think>", true));
-    if !enable_thinking { segs.push(("</think>", true)); }
-    .Some(ChatRequest { segments: segs, max_new, stream, enable_thinking })
+    // M125: tools+stream is now served - m89_bb88_generate buffers the reply until parsed and emits
+    // the genuine OpenAI-compatible SSE tool_calls delta lane (no longer refused).
+    let rendered = if has_tools {
+        m85_render_tools(messages, tools, enable_thinking, reasoning_effort)
+    } else {
+        m85_render_messages(messages)
+    };
+    if rendered is .None { return .None; }
+    let .Some(segs) = rendered else { return .None; };
+    let total_len = 0u64;
+    let si = 0u64;
+    while si < segs.len() {
+        let (t0, _b0) = segs[si];
+        total_len += t0.len();
+        si += 1u64;
+    }
+    if total_len > 8192u64 { return .None; }
+    if !has_tools {
+        // the non-tool generation prompt (the vendored encoder's add_generation_prompt form), unchanged
+        segs.push(("<|im_start|>assistant\n", true));
+        segs.push(("<think>", true));
+        if !enable_thinking { segs.push(("</think>", true)); }
+    }
+    .Some(ChatRequest { segments: segs, max_new, stream, enable_thinking, has_tools, tool_names: tool_names.clone() })
 }
 
 // The chat-protocol encode: the same native tokenizer, parse_special=true.
@@ -198,6 +577,11 @@ fn m85_sse_chunk(client: u64, tag: u64, created: u64, delta: str) -> bool needs 
     ChatHttp.send(client, std.bytes.of_str(line)) == 1
 }
 
+// M125: the same SSE chunk line as a string (for the stdout stream fixture, which has no socket).
+fn m85_sse_line(tag: u64, created: u64, delta: str) -> str {
+    "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}\n\n"
+}
+
 // One generated token -> its raw tokenizer bytes -> the pending UTF-8 buffer.  A
 // complete-character run is sent as one SSE delta and cleared; an incomplete trailing
 // multi-byte sequence is held for the next token (byte-level BPE can split a character
@@ -206,7 +590,7 @@ fn m85_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { TextTok } fails { Inva
     let codes: Vec<u32> = Vec.with_capacity(1u64);
     codes.push(tid.to_u32());
     let buffer = Vec.filled<u8>(256u64, 0u8);
-    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 256u64));
+    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 256u64), 0i32);
     if size < 0 || size.to_u64() > 256u64 { fail Invalid { reason: "tokenizer_decode" }; }
     let out: Vec<u8> = Vec.with_capacity(size.to_u64());
     for i in 0u64..size.to_u64() { out.push(buffer[i]); }

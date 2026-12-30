@@ -594,6 +594,27 @@ int main(int argc, char** argv) {
         }
     }
 
+    /* M109: Qwen3.5-family dense and Mistral5 registry + real pack metadata only. */
+    {
+        char names[1024];
+        int nrc = bb88_adapter_names(names, (int)sizeof names);
+        check("M109 registry includes qwen35 and mistral5", nrc == BB88_RC_OK && strstr(names, "qwen35") && strstr(names,"mistral5"), "rc=%d names=%s", nrc,names);
+        const char* vars[] = {"BLOOD_M109_Q35_PACK", "BLOOD_M109_M5_PACK"};
+        const char* arches[] = {"qwen35", "mistral5"};
+        const int64_t vocabs[] = {248320, 262144};
+        const int64_t eos0[] = {248044, 2};
+        for (int k=0; k<2; ++k) {
+            char arch[128] = {0}, err[600] = {0};
+            int64_t nv=-1, ctx=-1, eos[8];
+            for(int i=0;i<8;++i)eos[i]=-1;
+            const char* pack=getenv(vars[k]);
+            int present=pack && pack[0];
+            int rc=bb88_generic_probe(present?pack:vars[k],arch,(int)sizeof arch,&nv,&ctx,eos,8,err,(int)sizeof err);
+            int valid=present ? (rc==BB88_RC_OK && !strcmp(arch,arches[k]) && nv==vocabs[k] && ctx>0 && eos[0]==eos0[k] && (k!=0 || eos[1]==248046)) : rc==BB88_RC_ERR;
+            check(k==0?"M109 Qwen3.8 dense pack metadata":"M109 Mistral5 pack metadata",valid,"rc=%d arch=%s vocab=%lld context=%lld eos=%lld,%lld err=%s",rc,arch,(long long)nv,(long long)ctx,(long long)eos[0],(long long)eos[1],err);
+        }
+    }
+
     int pass = 0, fail = 0;
     for (int i = 0; i < n_checks; ++i) { if (checks[i].ok) pass++; else fail++; }
     printf("{\"pass\":%d,\"fail\":%d,\"checks\":[", pass, fail);

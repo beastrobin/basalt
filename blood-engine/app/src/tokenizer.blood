@@ -4,7 +4,7 @@ extern service TextTok {
     fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_qwen_tok_new";
     fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode";
     fn encode_chat(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode_chat";
-    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_qwen_tok_decode";
+    fn decode(handle: u64, ids: [u32], mut text: [u8], preserve: i32) -> i32 = "bb_qwen_tok_decode";
     fn close(handle: u64) = "bb_qwen_tok_free";
 }
 
@@ -59,12 +59,36 @@ fn encode_prompt(tok: u64, text: str) -> Vec<u64> needs { TextTok } fails { Inva
     ids
 }
 
-fn decoded_text(tok: u64, ids: [u64]) -> str needs { TextTok } fails { Invalid } {
+// M110: the Qwen3.8-27B (qwen35) tokenizer. The SAME bb_qwen_tok the qwen4exp arm uses (pretok_qwen35,
+// ignore_merges, vocab 248320): the stock qwen35 adapter declares tokenizer_spec {"tokenizer.ggml.tokens",
+// "qwen"} + pretokenizer pretok_qwen35 + token_names qwen_token_names(), identical to qwen4exp's, and the
+// pack's tokenizer.json names pre=qwen35 (model gpt2, vocab_size 248320, add_bos false). tokenizer_for
+// above accepts pre=="qwen4" only, so qwen35 gets its own profile check on the same native loader.
+fn qwen35_tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, TextTok } fails { Invalid } {
+    let raw = tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536u64)?;
+    let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    let .Some(pre) = meta.get_view("pre") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(model) = meta.get_view("model") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(size) = meta.get_view("vocab_size") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(bos) = meta.get_view("add_bos_token") else { fail Invalid { reason: "tokenizer_profile" }; };
+    if (pre.as_str() ?? "") != "qwen35" || (model.as_str() ?? "") != "gpt2" ||
+       (size.as_u64() ?? 0u64) != EMBED_VOCAB || (bos.as_bool() ?? true) {
+        fail Invalid { reason: "tokenizer_profile" };
+    }
+    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
+    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
+    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    let tok = TextTok.open(vocab.view_of(), merges.view_of(), types.view_of());
+    if tok == 0u64 { fail Invalid { reason: "tokenizer_load" }; }
+    tok
+}
+
+fn decoded_text(tok: u64, ids: [u64], preserve: i32) -> str needs { TextTok } fails { Invalid } {
     let codes: Vec<u32> = Vec.with_capacity(ids.len());
     for id in ids { codes.push(id.to_u32()); }
     let capacity = 1048576u64;
     let buffer = Vec.filled<u8>(capacity, 0u8);
-    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
+    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity), preserve);
     if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "tokenizer_decode" }; }
     let bytes = buffer.view_of();
     std.text.from_utf8_lossy(bytes[0u64..size.to_u64()])
@@ -75,7 +99,7 @@ fn tokenize_request(id: u64, pack: Pack, text: str) -> str
     let tok = tokenizer_for(id, pack)?;
     let result = try {
         let ids = encode_prompt(tok, text)?;
-        let decoded = decoded_text(tok, ids.view_of())?;
+        let decoded = decoded_text(tok, ids.view_of(), 0i32)?;
         let numbers = std.json.encode(ids);
         let plain = std.json.encode(decoded);
         "{\"mode\":\"tokenize\",\"ids\":$numbers,\"text\":$plain}\n"
@@ -132,6 +156,147 @@ fn muse_decode_all(tok: u64, ids: [u64]) -> Vec<u8> needs { MuseTok } fails { In
     let buffer = Vec.filled<u8>(capacity, 0u8);
     let size = MuseTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
     if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "muse_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// M107: the Gemma4 SentencePiece tokenizer from the pack's own tables (both installed packs - the dense
+// 31B and the MoE 26B-A4B - carry a byte-identical tokenizer). No Qwen tokenizer.json profile check -
+// the pack's pre is "gemma4" (vocab 262144); bb_gemma_tok_new loads whatever vocab.json names.
+extern service GemmaTok {
+    fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_gemma_tok_new";
+    fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_gemma_tok_encode";
+    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_gemma_tok_decode";
+    fn close(handle: u64) = "bb_gemma_tok_free";
+}
+
+fn gemma_tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, GemmaTok } fails { Invalid } {
+    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
+    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
+    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    let tok = GemmaTok.open(vocab.view_of(), merges.view_of(), types.view_of());
+    if tok == 0u64 { fail Invalid { reason: "gemma_tokenizer_load" }; }
+    tok
+}
+
+// One encode of the whole rendered prompt (parse_special=True inside): the framing specials become
+// their single ids. The prompt is built as bytes (gemma_render_prompt) and passed straight through.
+fn gemma_encode(tok: u64, text: [u8]) -> Vec<u64> needs { GemmaTok } fails { Invalid } {
+    let buffer = Vec.filled<u32>(65536u64, 0u32);
+    let len = GemmaTok.encode(tok, text, mut buffer.items.slice_mut(0u64, 65536u64));
+    if len <= 0 || len.to_u64() > 65536u64 { fail Invalid { reason: "gemma_tokenizer_encode" }; }
+    let ids: Vec<u64> = Vec.with_capacity(len.to_u64());
+    for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
+    ids
+}
+
+// One generated token -> its raw bytes (the framing specials come back as their literal text).
+fn gemma_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { GemmaTok } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(1u64);
+    codes.push(tid.to_u32());
+    let buffer = Vec.filled<u8>(4096u64, 0u8);
+    let size = GemmaTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 4096u64));
+    if size < 0 || size.to_u64() > 4096u64 { fail Invalid { reason: "gemma_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// The whole reply's generated ids -> their text (the framing specials included as literals; the
+// caller's Gemma4 parser reads them).
+fn gemma_decode_all(tok: u64, ids: [u64]) -> Vec<u8> needs { GemmaTok } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for id in ids { codes.push(id.to_u32()); }
+    let capacity = 1048576u64;
+    let buffer = Vec.filled<u8>(capacity, 0u8);
+    let size = GemmaTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
+    if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "gemma_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// M111: the Mistral5 (Tekken v15) tokenizer over the pack's own tables (vocab 262144). The stock serve
+// tokenizes each rendered segment on its own - the template's control literals through parse_special
+// (encode_chat), the message text plain (encode) - so MistralTok carries both. bb_mistral_tok_decode
+// spells every token, the framing specials (</s>, [THINK], [/THINK], [TOOL_CALLS], ...) coming back as
+// their literal text for the reply parser.
+extern service MistralTok {
+    fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_mistral_tok_new";
+    fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_mistral_tok_encode";
+    fn encode_chat(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_mistral_tok_encode_chat";
+    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_mistral_tok_decode";
+    fn close(handle: u64) = "bb_mistral_tok_free";
+}
+
+const MISTRAL_VOCAB: u64 = 262144u64
+
+// The Mistral5 tokenizer from the pack's own tables. The pack's tokenizer.json names pre="mistral5"
+// (model gpt2, vocab_size 262144, add_bos false); a pack naming anything else is refused.
+fn mistral_tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, MistralTok } fails { Invalid } {
+    let raw = tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536u64)?;
+    let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    let .Some(pre) = meta.get_view("pre") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(model) = meta.get_view("model") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(size) = meta.get_view("vocab_size") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(bos) = meta.get_view("add_bos_token") else { fail Invalid { reason: "tokenizer_profile" }; };
+    if (pre.as_str() ?? "") != "mistral5" || (model.as_str() ?? "") != "gpt2" ||
+       (size.as_u64() ?? 0u64) != MISTRAL_VOCAB || (bos.as_bool() ?? true) {
+        fail Invalid { reason: "tokenizer_profile" };
+    }
+    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
+    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
+    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    let tok = MistralTok.open(vocab.view_of(), merges.view_of(), types.view_of());
+    if tok == 0u64 { fail Invalid { reason: "mistral_tokenizer_load" }; }
+    tok
+}
+
+// One rendered segment -> its ids. A control segment (the template's framing literals) goes through
+// parse_special (encode_chat) so each literal is its single special id; a data segment (message text,
+// the model-settings json) goes through the plain encode, so a control literal inside the text stays
+// text exactly as the stock serve encodes each piece on its own.
+fn mistral_try_encode_segments(tok: u64, segments: Vec<(str, bool)>) -> (Vec<u64>, str) needs { MistralTok } {
+    let ids: Vec<u64> = Vec.with_capacity(256u64);
+    let buffer = Vec.filled<u32>(65536u64, 0u32);
+    for seg in segments {
+        let text = seg.0;
+        let special = seg.1;
+        if text.len() == 0u64 { continue; }
+        if text.len() > 65536u64 || text.contains("\0") { return (ids, "mistral_segment_size_or_character"); }
+        let len = if special {
+            MistralTok.encode_chat(tok, std.bytes.of_str(text), mut buffer.items.slice_mut(0u64, 65536u64))
+        } else {
+            MistralTok.encode(tok, std.bytes.of_str(text), mut buffer.items.slice_mut(0u64, 65536u64))
+        };
+        if len <= 0 || len.to_u64() > 65536u64 { return (ids, "mistral_tokenizer_encode"); }
+        for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
+    }
+    (ids, "")
+}
+
+// One generated token -> its raw bytes (the framing specials come back as their literal text).
+fn mistral_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { MistralTok } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(1u64);
+    codes.push(tid.to_u32());
+    let buffer = Vec.filled<u8>(4096u64, 0u8);
+    let size = MistralTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 4096u64));
+    if size < 0 || size.to_u64() > 4096u64 { fail Invalid { reason: "mistral_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// The whole reply's generated ids -> their text (the framing specials included as literals; the
+// caller's Mistral5 parser reads them).
+fn mistral_decode_all(tok: u64, ids: [u64]) -> Vec<u8> needs { MistralTok } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for id in ids { codes.push(id.to_u32()); }
+    let capacity = 1048576u64;
+    let buffer = Vec.filled<u8>(capacity, 0u8);
+    let size = MistralTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
+    if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "mistral_tokenizer_decode" }; }
     let out: Vec<u8> = Vec.with_capacity(size.to_u64());
     for i in 0u64..size.to_u64() { out.push(buffer[i]); }
     out

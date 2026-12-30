@@ -28,20 +28,16 @@ The two clients work independently with a compatible local API, including the or
                                    GPU / model
 ```
 
-## Real-machine validation
+## Real-machine validation (M125 source checkpoint)
 
-Bounded correctness checks on tested checkpoints, December 30, 2026. Matched comparisons used the same model pack, RTX PRO 6000 Blackwell PCIe Gen4, 300 W limit, with stock Basalt v0.12.0 as the reference. In the paired cases below, generated token IDs and stop statuses matched exactly.
+Five architectures and ten local pack variants have been exercised across bounded checkpoints: Qwen4, Qwen3.8 dense, Mistral5 Nano, Muse Glimmer and Gemma4. This is not exhaustive model support.
 
-| Basalt pack | Raw inference, exact generated IDs | Native text chat & SSE |
-|---|---:|---|
-| Qwen4-35B-A3B NVFP4 | 18,780 (10 paired fixture requests; earlier optimized checkpoint) | Supported, bounded plain-text API |
-| Muse Glimmer 1.5 30B NVFP4 | 256 (4 requests) | 91 exact IDs across 3 real prompts; English, Chinese and multi-turn; streaming/non-streaming matched |
-| Gemma 4 31B NVFP4-F8 (dense) | 256 (4 requests) | Not included in this checkpoint |
-| Gemma 4 26B-A4B NVFP4-F8 (MoE) | 136 (4 requests) | Not included in this checkpoint |
+- Matched Qwen4 greedy decode: 13,824 generated token IDs and finishes exactly matched in three paired repeated runs; aggregate speed about 88.9% of stock.
+- Long prompt processing: 16K prefill improved 2.42x over the previous Blood checkpoint, reaching about 99% of stock. Actual 66,617-token raw prompt completed in 3.54 s vs 3.36 s stock, with exact first token; two consecutive long requests also generated 64 exact IDs.
+- Actual Qwen4 function-call and tool-result round trips pass both non-stream and buffered SSE, with locally simulated tools (no tool execution by the engine).
+- Current engine core about 205 MiB; matched native deployment cores with common CUDA dependencies/profiles about 804 MiB Blood versus 820 MiB stock. Three offline extraction trials showed comparable times.
 
-Gemma checks include an ordinary token above the Qwen4 vocabulary range, out-of-vocabulary refusal and repeat/reset parity. These are specific correctness checks, **not** a general model-accuracy ranking, complete compatibility or production qualification.
-
-An earlier optimized Qwen4-only checkpoint achieved **577.24 tokens/s vs 675.96 tokens/s stock** (85.4%) on matched speculative greedy decode fixtures. Sampled peak VRAM: 22,900 vs 22,716 MiB; sampled peak engine RSS: 3.97 vs 3.95 GiB. The native CUDA closure dominates total binary size. These measurements are historical checkpoint results, not a speed or size advantage claim for the multi-model suite. See [engine validation methodology](blood-engine/README.md).
+These are bounded, source- and device-specific observations. No general speed, accuracy or resource advantage is claimed. See [engine methodology and roadmap](blood-engine/README.md).
 
 ## Get started
 
@@ -51,7 +47,7 @@ An earlier optimized Qwen4-only checkpoint achieved **577.24 tokens/s vs 675.96 
 
 ## Scope and safety
 
-This is an early experimental branch, not a drop-in production replacement or an official release. All services are loopback-only; do not expose them to an untrusted network. The engine has a bounded serial API, and native speculative decoding is opt-in for the validated Qwen4 path. General tool calls, vision, arbitrary sampling, multi-GPU, multi-user scheduling, Linux and long-running production stability are not established. The desktop is a native service with an embedded HTML/CSS/JS UI rendered by Edge app mode, not a fully native widget renderer. Monitoring is read-only, with no model control or public remote access.
+This is an early experimental branch, not a drop-in production replacement or an official release. All services are loopback-only; do not expose them to an untrusted network. The engine has a bounded serial API, and native speculative decoding is opt-in for the validated Qwen4 path. Qwen4 bounded function calls are tested; other tool protocols, vision, arbitrary sampling, multi-GPU, multi-user scheduling, Linux and long-running production stability are not established. The desktop is a native service with an embedded HTML/CSS/JS UI rendered by Edge app mode, not a fully native widget renderer. Monitoring is read-only, with no model control or public remote access.
 
 ## Upstream credit
 

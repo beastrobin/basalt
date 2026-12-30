@@ -6,7 +6,7 @@ fn output(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(text))?;
 }
 
-fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, PackIO, TextTok, MuseTok, ChatHttp, BB88Bridge } fails { Invalid, std.sys.IoError } {
+fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, PackIO, TextTok, MuseTok, GemmaTok, MistralTok, ChatHttp, BB88Bridge } fails { Invalid, std.sys.IoError } {
     let args = std.os.args();
     if args.len() == 3u64 && args[1] == "0" && (args[2] == "m89chat" || args[2] == "m89real") {
         return m89_chat_serve_local(args[0], args[2] == "m89real")?;
@@ -14,12 +14,21 @@ fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, PackIO, TextTok, MuseT
     if args.len() == 3u64 && args[1] == "0" && (args[2] == "m89bench" || args[2] == "m89benchreal") {
         return m89_bench_serve_local(args[0], args[2] == "m89benchreal")?;
     }
-    output("usage: blood-basalt.exe PACK 0 m89chat|m89real|m89bench|m89benchreal\n")?;
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m89parse" {
+        return m89_parse_fixture()?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m89tok" {
+        return m89_tok_fixture(args[0])?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m89stream" {
+        return m89_stream_fixture(args[0])?;
+    }
+    output("usage: blood-basalt.exe PACK 0 m89chat|m89real|m89bench|m89benchreal|m89parse|m89tok|m89stream\n")?;
     2u8
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    provide { PackIO, TextTok, MuseTok, ChatHttp, BB88Bridge } {
+    provide { PackIO, TextTok, MuseTok, GemmaTok, MistralTok, ChatHttp, BB88Bridge } {
         run_native() catch {
             Invalid { reason } => { output("blood-basalt refused: $reason\n")?; 3u8 },
             _ => ?
