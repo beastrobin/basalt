@@ -1,0 +1,215 @@
+namespace blood_basalt_cli
+
+@derive(std.Json)
+struct Msg { role: str, content: str }
+
+@derive(std.Json)
+struct Delta { role: Option<str>, content: Option<str> }
+
+@derive(std.Json)
+struct SseChoice { delta: Delta, finish_reason: Option<str> }
+
+@derive(std.Json)
+struct Usage { prompt_tokens: u64, completion_tokens: u64, total_tokens: u64 }
+
+@derive(std.Json)
+struct SseChunk { choices: Vec<SseChoice>, usage: Option<Usage> }
+
+@derive(std.Json)
+struct ModelInfo { id: str }
+
+@derive(std.Json)
+struct ModelList { data: Vec<ModelInfo> }
+
+@derive(std.Json)
+struct ReqBody {
+    model: str,
+    messages: Vec<Msg>,
+    max_tokens: u64,
+    stream: bool,
+    reasoning_effort: str,
+}
+
+pub fn wout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s))?
+}
+
+pub fn starts_with(s: str, prefix: str) -> bool {
+    try { s.find(prefix)? == 0 } catch { std.NotFound { .. } => false }
+}
+
+pub fn chat_stream(base: str, history: Vec<Msg>, model: str, effort: str) -> (bool, str)
+    needs { std.sys.Stdio, http.Client }
+    fails { http.ClientError, std.json.Bad, std.sys.IoError } {
+    let rb = ReqBody { model: model.clone(), messages: history.clone(), max_tokens: 512, stream: true, reasoning_effort: effort.clone() }
+    let body = std.json.encode(rb)
+    let req = http.ClientRequest.post("${base}/v1/chat/completions")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 120_000 })
+        .with_max_response_bytes(8 * 1024 * 1024)
+    let opened = try { http.Client.open(req)? } catch {
+        http.ClientError.Response { status, body, .. } => {
+            let es = std.text.from_utf8_slice(body.view_of()) ?? ""
+            let snippet = if es.len() > 200 { es[0..200].clone() } else { es.clone() }
+            return (false, "⚠ HTTP ${status}: ${snippet}\n")
+        }
+        _ => ?
+    }
+    let status = opened.status
+    let (_, _, bh) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body(move bh)?
+    if status < 200 || status >= 300 {
+        let eacc = std.bytes.Bytes.new()
+        let edone = false
+        while !edone {
+            let ec = http.Client.read_body(mut bh, 64 * 1024)?
+            eacc.push_bytes(ec.data)
+            if ec.done { edone = true }
+        }
+        let es = std.text.from_utf8_slice(eacc.view_of()) ?? ""
+        let snippet = if es.len() > 200 { es[0..200].clone() } else { es.clone() }
+        return (false, "⚠ HTTP ${status}: ${snippet}\n")
+    }
+    let acc = std.bytes.Bytes.new()
+    let data_acc = std.bytes.Bytes.new()
+    let full = std.bytes.Bytes.new()
+    let done = false
+    let eof = false
+    while !done && !eof {
+        let chunk = http.Client.read_body(mut bh, 4096)?
+        acc.push_bytes(chunk.data)
+        if chunk.done { eof = true }
+        let s = try { std.text.from_utf8_slice(acc.view_of())? } catch { std.Malformed { .. } => "" }
+        if s.len() == 0 && !eof { continue }
+        // normalize CRLF -> LF so SSE event/line splitting works for both \n\n and \r\n\r\n
+        let s_norm = s.replace("\r\n", "\n")
+        let events = std.text.split(s_norm, "\n\n")
+        let n = events.len()
+        let i = 0u64
+        while i < n {
+            let ev = events[i]
+            if i == n - 1 && !eof {
+                acc.clear()
+                acc.push_str(ev)
+                break
+            }
+            let lines = std.text.split(ev, "\n")
+            for ln in lines {
+                let l = std.text.trim(ln)
+                if starts_with(l, "data: ") {
+                    let payload = l[6..]
+                    if payload == "[DONE]" { done = true; break }
+                    if data_acc.len() > 0 { data_acc.push_str("\n") }
+                    data_acc.push_str(payload)
+                }
+            }
+            if data_acc.len() > 0 && !done {
+                let payload_s = std.text.from_utf8_slice(data_acc.view_of()) ?? ""
+                let c = std.json.decode<SseChunk>(payload_s)?
+                for choice in c.choices {
+                    let d = choice.delta.content ?? ""
+                    if d.len() > 0 {
+                        full.push_str(d)
+                        wout(d)?
+                    }
+                }
+                data_acc.clear()
+            }
+            i = i + 1
+        }
+    }
+    wout("\n")?
+    if !done { return (false, "Warning: incomplete SSE stream (missing [DONE]); turn rolled back.\n") }
+    return (true, full.to_str() ?? "")
+}
+
+pub fn list_models(base: str) -> Vec<str>
+    needs { http.Client }
+    fails { http.ClientError, std.json.Bad } {
+    let req = http.ClientRequest.get("${base}/v1/models")
+        .with_timeout(http.ClientTimeout { total_ms: 10_000 })
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    let ml = resp.json<ModelList>()?
+    let ids = Vec<str>.new()
+    for m in ml.data { ids.push(m.id.clone()) }
+    ids
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 1_048_576 }) } {
+        // Generic OpenAI-compatible loopback endpoint. Override with /base <url>.
+        let base = "http://127.0.0.1:8080"
+        let history = Vec<Msg>.new()
+        history.push(Msg { role: "system", content: "You are a helpful assistant. Answer concisely." })
+        // Generic default model; select with /model <name>.
+        let model = "gpt-4o-mini"
+        let effort = "high"
+        wout("Blood basalt CLI — /model [名] 切/列 /effort 调档 /base URL 换后端 /clear 清史 /exit 退\n")?
+        wout("base=${base} model=${model} effort=${effort}\n> ")?
+        let buf = std.bytes.Bytes.new()
+        loop {
+            buf.clear()
+            let n = std.sys.Stdio.read_in(mut buf)?
+            if n == 0 { break }
+            let raw = buf.to_str() ?? ""
+            let done = false
+            for rawline in std.text.split(raw, "\n") {
+                let line = std.text.trim(rawline)
+                if line.len() == 0 { continue }
+                if line == "/exit" { done = true; break }
+                if line == "/clear" {
+                    history = Vec<Msg>.new()
+                    history.push(Msg { role: "system", content: "You are a helpful assistant. Answer concisely." })
+                    wout("(cleared)\n")?
+                    wout("> ")?
+                    continue
+                }
+                if line == "/model" {
+                    let r = try { list_models(base)? } catch { _ => Vec<str>.new() }
+                    if r.len() == 0 {
+                        wout("(model list fetch failed)\n")?
+                    } else {
+                        wout("models:\n")?
+                        for id in r { wout("  ${id}\n")? }
+                    }
+                    wout("> ")?
+                    continue
+                }
+                if starts_with(line, "/model ") {
+                    model = std.text.trim(line[6..])
+                    wout("model=${model}\n")?
+                    wout("> ")?
+                    continue
+                }
+                if starts_with(line, "/effort ") {
+                    effort = std.text.trim(line[7..])
+                    wout("effort=${effort}\n")?
+                    wout("> ")?
+                    continue
+                }
+                if starts_with(line, "/base ") {
+                    base = std.text.trim(line[5..])
+                    wout("base=${base}\n")?
+                    wout("> ")?
+                    continue
+                }
+                // Push user turn, remember history length so we can roll back on failure.
+                let hlen = history.len()
+                history.push(Msg { role: "user", content: line })
+                wout("\n")?
+                // chat_stream may fail (broken JSON / unexpected EOF / disconnect / HTTP error).
+                // Do NOT rethrow — catch, report, roll back the failed turn, keep REPL alive.
+                let (ok, reply) = try { chat_stream(base, history, model, effort)? } catch { _ => (false, "⚠ request failed (broken JSON / unexpected EOF / disconnect / HTTP) — turn rolled back, REPL continues\n") }
+                if !ok {
+                    wout(reply)?
+                    // roll back the failed user turn (no assistant reply was added)
+                    history = history.slice(0, hlen)
+                } else {
+                    history.push(Msg { role: "assistant", content: reply })
+                }
+                wout("> ")?
+            }
+            if done { break }
+        }
+    }
+}

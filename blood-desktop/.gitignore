@@ -1,0 +1,8 @@
+/build/
+/.blood/
+/src/ui_asset.h
+*.exe
+*.dll
+*.obj
+*.lib
+__pycache__/

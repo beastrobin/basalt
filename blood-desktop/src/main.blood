@@ -1,0 +1,382 @@
+namespace desktop
+
+extern service Local {
+    fn listen() -> u64 = "bb_desktop_listen";
+    fn accept(server: u64) -> u64 = "bb_desktop_accept";
+    fn read(client: u64, mut data: [u8]) -> i32 = "bb_desktop_read";
+    fn send(client: u64, data: [u8]) -> i32 = "bb_desktop_send";
+    fn connected(client: u64) -> i32 = "bb_desktop_connected";
+    fn close(client: u64) = "bb_desktop_close";
+    fn now() -> u64 = "bb_desktop_monotonic_ms";
+    fn port() -> u64 = "bb_desktop_port";
+    fn ui(client: u64) -> i32 = "bb_desktop_send_ui";
+    fn launch() -> i32 = "bb_desktop_launch";
+}
+
+@derive(std.Json)
+struct Msg { role: str, content: str }
+@derive(std.Json)
+struct ModelInfo { id: str }
+@derive(std.Json)
+struct ModelList { data: Vec<ModelInfo> }
+@derive(std.Json)
+struct ConnectInput { base: str }
+@derive(std.Json)
+struct ChatInput { prompt: str, model: str, effort: str, max_tokens: u64 }
+@derive(std.Json)
+struct RequestBody { model: str, messages: Vec<Msg>, stream: bool, max_tokens: u64, reasoning_effort: str }
+@derive(std.Json)
+struct Metrics {
+    discovery_ms: u64,
+    discovery_attempted: bool,
+    discovery_status: u64,
+    request_ms: u64,
+    request_observed: bool,
+    first_delta_ms: u64,
+    first_delta_seen: bool,
+    completion_tokens: u64,
+    usage_reported: bool,
+    committed_turns: u64,
+}
+@derive(std.Json)
+struct State {
+    base: str,
+    models: Vec<str>,
+    history: Vec<Msg>,
+    status: str,
+    metrics: Metrics,
+}
+struct StreamResult {
+    complete: bool,
+    reply: str,
+    reason: str,
+    first_ms: u64,
+    first_seen: bool,
+    completion_tokens: u64,
+    usage_reported: bool,
+}
+
+fn print(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s))?;
+}
+fn starts(s: str, prefix: str) -> bool {
+    try { s.find(prefix)? == 0 } catch { std.NotFound { .. } => false }
+}
+fn valid_base(base: str) -> bool {
+    // Only explicit IPv4 loopback, no DNS, paths, credentials, queries, or external address.
+    if !starts(base, "http://127.0.0.1:") || base.len() <= 17u64 || base.len() > 22u64 { return false; }
+    let suffix = base[17u64..];
+    if starts(suffix,"0") { return false; }
+    for ch in std.bytes.of_str(suffix) { if ch < 48u8 || ch > 57u8 { return false; } }
+    let p = std.num.parse_u64(suffix) ?? 0u64;
+    p > 0u64 && p <= 65535u64
+}
+fn send_json(client: u64, status: str, body: str) needs { Local } {
+    let n = body.len();
+    let head = "HTTP/1.1 $status\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: $n\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    if Local.send(client, std.bytes.of_str(head)) == 1 { let _r = Local.send(client, std.bytes.of_str(body)); }
+}
+fn send_error(client: u64, status: str, text: str) needs { Local } {
+    let msg = std.json.encode(text);
+    send_json(client,status,"{\"error\":$msg}");
+}
+fn event(client: u64, kind: str, text: str) -> bool needs { Local } {
+    let v = std.json.encode(text);
+    let wire = "data: {\"type\":\"$kind\",\"text\":$v}\n\n";
+    Local.send(client,std.bytes.of_str(wire)) == 1
+}
+
+fn discover(mut s: State) needs { Local, http.Client } {
+    let t = Local.now();
+    s.metrics.discovery_attempted=true;
+    let req = http.ClientRequest.get("${s.base}/v1/models")
+        .with_timeout(http.ClientTimeout { total_ms: 5000 })
+        .with_max_response_bytes(1048576);
+    let result = try { http.Client.execute(req)? } catch {
+        _ => { s.models = Vec<str>.new(); s.status="API unavailable"; s.metrics.discovery_status=0u64; s.metrics.discovery_ms=Local.now()-t; return; }
+    };
+    s.metrics.discovery_status = result.status.to_u64();
+    s.metrics.discovery_ms = Local.now()-t;
+    if result.status < 200 || result.status >= 300 {
+        s.models=Vec<str>.new(); s.status="API returned a non-success status"; return;
+    }
+    let ml = try { result.json<ModelList>()? } catch {
+        _ => { s.models=Vec<str>.new(); s.status="Invalid model-list response"; return; }
+    };
+    let ids=Vec<str>.new();
+    for m in ml.data { if m.id.len()>0u64 && ids.len()<128u64 { ids.push(m.id.clone()); } }
+    s.models=ids;
+    s.status=if s.models.len()>0u64 { "Connected" } else { "API reachable; no models returned" };
+}
+fn empty_result(reason: str) -> StreamResult {
+    StreamResult { complete:false, reply:"", reason:reason.clone(), first_ms:0u64, first_seen:false, completion_tokens:0u64, usage_reported:false }
+}
+fn stream_chat(client: u64, base: str, history: Vec<Msg>, input: ChatInput) -> StreamResult
+    needs { Local, http.Client }
+    fails { http.ClientError, std.json.Bad } {
+    let start=Local.now();
+    let rb=RequestBody { model:input.model.clone(), messages:history.clone(), stream:true, max_tokens:input.max_tokens, reasoning_effort:input.effort.clone() };
+    let body=std.json.encode(rb);
+    let req=http.ClientRequest.post("$base/v1/chat/completions").with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms:5000, headers_ms:30000, total_ms:120000, idle_ms:15000 })
+        .with_max_response_bytes(8388608);
+    let opened=http.Client.open(req)?;
+    let status=opened.status;
+    let (_,_,bh)=http.OpenedResponse.into_parts(move opened);
+    defer http.Client.close_body(move bh)?;
+    if status<200 || status>=300 { return empty_result("Backend returned HTTP $status"); }
+    let bytes=std.bytes.Bytes.new();
+    let payload=std.bytes.Bytes.new();
+    let full=std.bytes.Bytes.new();
+    let done=false;
+    let eof=false;
+    let first=0u64;
+    let first_seen=false;
+    let usage=0u64;
+    let has_usage=false;
+    while !done && !eof {
+        if Local.connected(client)!=1 { return empty_result("Stopped by desktop client"); }
+        let chunk=http.Client.read_body(mut bh,4096)?;
+        bytes.push_bytes(chunk.data);
+        if chunk.done { eof=true; }
+        let txt=try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "" };
+        if txt.len()==0u64 && !eof { continue; }
+        if txt.len()==0u64 && bytes.len()>0u64 && eof { return empty_result("Invalid UTF-8 in backend response"); }
+        let lines=std.text.split(txt,"\n");
+        let i=0u64;
+        while i<lines.len() {
+            let raw=lines[i];
+            if i==lines.len()-1u64 && !eof {
+                bytes.clear(); bytes.push_str(raw); break;
+            }
+            let line=std.text.trim(raw);
+            if starts(line,"data:") {
+                let data=std.text.trim(line[5u64..]);
+                if payload.len()>0u64 { payload.push_str("\n"); }
+                payload.push_str(data);
+            } else if line.len()==0u64 && payload.len()>0u64 {
+                let data=payload.to_str() ?? "";
+                if data=="[DONE]" { done=true; payload.clear(); break; }
+                let j=std.json.Value.parse(data) ?? std.json.Value.Null;
+                if !j.is_object() { return empty_result("Invalid SSE JSON event"); }
+                if j.get_view("usage") is .Some(u) {
+                    if u.get_view("completion_tokens") is .Some(val) {
+                        if val.as_u64() is .Some(n) { usage=n; has_usage=true; }
+                    }
+                }
+                if j.get_view("choices") is .Some(choices) {
+                    if choices.at_view(0u64) is .Some(choice) {
+                        if choice.get_view("delta") is .Some(delta) {
+                            if delta.get_view("reasoning_content") is .Some(reasoning) {
+                                let r=reasoning.as_str() ?? "";
+                                if r.len()>0u64 {
+                                    if !first_seen { first=Local.now()-start; first_seen=true; }
+                                    if !event(client,"reasoning",r) { return empty_result("Stopped by desktop client"); }
+                                }
+                            }
+                            if delta.get_view("content") is .Some(content) {
+                                let d=content.as_str() ?? "";
+                                if d.len()>0u64 {
+                                    if !first_seen { first=Local.now()-start; first_seen=true; }
+                                    if full.len()+d.len()>262144u64 { return empty_result("Response exceeded desktop limit"); }
+                                    full.push_str(d);
+                                    if !event(client,"delta",d) { return empty_result("Stopped by desktop client"); }
+                                }
+                            }
+                        }
+                    }
+                }
+                payload.clear();
+            }
+            i=i+1u64;
+        }
+        if eof && !done && payload.len()>0u64 && (payload.to_str() ?? "")=="[DONE]" { done=true; }
+    }
+    if !done { return empty_result("Stream ended before [DONE]"); }
+    StreamResult { complete:true, reply:full.to_str() ?? "", reason:"", first_ms:first, first_seen, completion_tokens:usage, usage_reported:has_usage }
+}
+fn run_chat(client: u64, mut s: State, input: ChatInput) needs { Local, http.Client } {
+    if input.prompt.len()==0u64 || input.prompt.len()>16384u64 || input.max_tokens<1u64 || input.max_tokens>8192u64 {
+        send_error(client,"400 Bad Request","Invalid prompt or token limit"); return;
+    }
+    let known=false;
+    for name in s.models { if name==input.model { known=true; } }
+    if !known { send_error(client,"400 Bad Request","Select a discovered model first"); return; }
+    if input.effort!="low" && input.effort!="medium" && input.effort!="high" && input.effort!="none" {
+        send_error(client,"400 Bad Request","Invalid reasoning effort"); return;
+    }
+    if s.history.len()>100u64 { send_error(client,"409 Conflict","Clear this conversation before adding more turns"); return; }
+    let exchange=s.history.clone();
+    exchange.push(Msg{role:"user",content:input.prompt.clone()});
+    let hdr="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    if Local.send(client,std.bytes.of_str(hdr))!=1 { return; }
+    let t=Local.now();
+    let _start=event(client,"start","");
+    let r=try { stream_chat(client,s.base.clone(),exchange,input)? } catch { _ => empty_result("Backend request failed or timed out") };
+    s.metrics.request_ms=Local.now()-t;
+    s.metrics.request_observed=true;
+    s.metrics.first_delta_ms=r.first_ms;
+    s.metrics.first_delta_seen=r.first_seen;
+    s.metrics.completion_tokens=r.completion_tokens;
+    s.metrics.usage_reported=r.usage_reported;
+    if r.complete && Local.connected(client)==1 {
+        s.history.push(Msg{role:"user",content:input.prompt.clone()});
+        s.history.push(Msg{role:"assistant",content:r.reply});
+        s.metrics.committed_turns+=1u64;
+        let v=std.json.encode(s.metrics);
+        let wire="data: {\"type\":\"done\",\"metrics\":$v}\n\n";
+        let _end=Local.send(client,std.bytes.of_str(wire));
+    } else { let _err=event(client,"error",r.reason); }
+}
+fn field(mut w: std.json.Writer, obj: std.json.Value, key: str) {
+    w.key(key);
+    if obj.get_view(key) is .Some(v) {
+        if v.is_number() || v.is_bool() { w.value(v); return; }
+        if v.is_str() {
+            let t=v.as_str() ?? "";
+            if t.len()<=256u64 { w.str(t); return; }
+        }
+    }
+    w.null();
+}
+fn selected(mut w: std.json.Writer, obj: std.json.Value, keys: [str]) {
+    w.begin_object();
+    for k in keys { field(mut w,obj,k); }
+    w.end_object();
+}
+fn monitor(client: u64, base: str) needs { Local, http.Client } {
+    let t=Local.now();
+    let url="$base/metrics";
+    let req=http.ClientRequest.get(url).with_timeout(http.ClientTimeout {connect_ms:1000,headers_ms:1500,total_ms:2500}).with_max_response_bytes(1048576);
+    let result=try { http.Client.execute(req)? } catch {
+        _ => { send_json(client,"200 OK","{\"available\":false,\"status\":0,\"source\":\"$url\",\"reason\":\"Metrics request unavailable\"}"); return; }
+    };
+    let status=result.status.to_u64();
+    if status!=200u64 {
+        send_json(client,"200 OK","{\"available\":false,\"status\":$status,\"source\":\"$url\",\"reason\":\"Metrics endpoint unsupported or refused\"}");return;
+    }
+    let j=try { result.json<std.json.Value>()? } catch { _ => { send_json(client,"200 OK","{\"available\":false,\"status\":200,\"source\":\"$url\",\"reason\":\"Expected Basalt JSON metrics, other formats unsupported\"}");return; } };
+    let engine=j.get_view("engine") ?? std.json.Value.Null;
+    let live=j.get_view("live") ?? std.json.Value.Null;
+    if !engine.is_object() || !live.is_object() { send_json(client,"200 OK","{\"available\":false,\"status\":200,\"source\":\"$url\",\"reason\":\"Not a supported Basalt metrics schema\"}");return; }
+    // Deliberately whitelist scalar counters. Never forward request payloads,
+    // transcript text, arbitrary objects, host paths or configuration.
+    let w=std.json.Writer.new();
+    w.begin_object();
+    w.field_bool("available",true); w.field_u64("status",status); w.field_str("source",url); w.field_u64("latency_ms",Local.now()-t);
+    w.key("engine");selected(mut w,engine,["model","engine","commit","quant","kv","context","max_context","batch_slots","spec"]);
+    w.key("live");selected(mut w,live,["state","phase","queued","tok_s","prefill_tok_s_mean","prompt_tokens","generated"]);
+    w.key("slots");selected(mut w,live.get_view("slots") ?? std.json.Value.Null,["total","active","queue_depth"]);
+    w.key("kv");selected(mut w,live.get_view("kv") ?? std.json.Value.Null,["used_tokens","capacity_tokens"]);
+    w.key("totals");selected(mut w,j.get_view("totals") ?? std.json.Value.Null,["since","requests","prompt","reused","written","prompt_ms","decode_ms"]);
+    let hw=j.get_view("hardware") ?? std.json.Value.Null;
+    w.key("host");selected(mut w,hw,["cpu","ram_used","ram_total"]);
+    let gpus=hw.get_view("gpus") ?? std.json.Value.Null;
+    let hw_static=j.get_view("hardware_static") ?? std.json.Value.Null;
+    let static_gpus=hw_static.get_view("gpus") ?? std.json.Value.Null;
+    w.key("gpus"); w.begin_array();
+    let i=0u64;
+    while i<gpus.len() && i<16u64 {
+        if gpus.at_view(i) is .Some(g) {
+            if g.is_object() {
+                w.begin_object();
+                for k in ["index","util","mem_used","mem_total","temp","power","power_limit","pcie_gen","pcie_width","sm_clock","mem_clock"] { field(mut w,g,k); }
+                let idx=0u64;
+                let name="";
+                while idx<static_gpus.len() && idx<16u64 {
+                    if static_gpus.at_view(idx) is .Some(sg) {
+                        if (sg.get_view("index") ?? std.json.Value.Null).as_u64()==(g.get_view("index") ?? std.json.Value.Null).as_u64() {
+                            name=(sg.get_view("name") ?? std.json.Value.Null).as_str() ?? "";
+                        }
+                    }
+                    idx+=1u64;
+                }
+                w.field_str("name",if name.len()<=256u64 { name } else { "" });
+                w.end_object();
+            }
+        }
+        i+=1u64;
+    }
+    w.end_array();
+    let rs=j.get_view("requests") ?? std.json.Value.Null;
+    w.key("requests"); w.begin_array();
+    i=0u64;
+    while i<rs.len() && i<50u64 {
+        if rs.at_view(i) is .Some(r) {
+            if r.is_object() { selected(mut w,r,["id","time","duration_s","finish","prompt_tokens","reused","output_tokens","decode_tok_s","ttft_s","prompt_ms","slot"]); }
+        }
+        i+=1u64;
+    }
+    w.end_array();w.end_object();
+    send_json(client,"200 OK",std.json.Writer.finish(move w));
+}
+
+fn handle(client: u64, mut s: State) -> bool needs { Local, http.Client } {
+    let buf=Vec.filled<u8>(540673u64,0u8);
+    let got=Local.read(client,mut buf.items.slice_mut(0u64,540673u64));
+    if got==0 { return true; }
+    if got<0 { send_error(client,"400 Bad Request","Invalid local HTTP framing or origin"); return true; }
+    let raw=std.text.from_utf8_slice(buf.view_of()[0u64..got.to_u64()]) ?? "";
+    let parts=std.text.split(raw,"\r\n\r\n");
+    let head=parts[0];
+    let lines=std.text.split(head,"\r\n");
+    let route=lines[0];
+    let body=if parts.len()>1u64 { parts[1] } else { "" };
+    if route=="GET / HTTP/1.1" { let _r=Local.ui(client); return true; }
+    if route=="GET /api/monitor HTTP/1.1" { monitor(client,s.base.clone()); return true; }
+    if route=="GET /api/state HTTP/1.1" { send_json(client,"200 OK",std.json.encode(s)); return true; }
+    if route=="GET /api/discover HTTP/1.1" { discover(mut s); send_json(client,"200 OK",std.json.encode(s)); return true; }
+    if route=="POST /api/connect HTTP/1.1" {
+        let parsed=try { std.json.decode<ConnectInput>(body)? } catch { _ => { send_error(client,"400 Bad Request","Expected base URL"); return true; } };
+        if !valid_base(parsed.base) || parsed.base=="http://127.0.0.1:${Local.port()}" { send_error(client,"400 Bad Request","Use http://127.0.0.1:PORT only"); return true; }
+        if parsed.base!=s.base {
+            s.history=Vec<Msg>.new(); s.metrics.committed_turns=0u64;
+            s.metrics.request_observed=false; s.metrics.first_delta_seen=false; s.metrics.usage_reported=false;
+        }
+        s.base=parsed.base;
+        discover(mut s); send_json(client,"200 OK",std.json.encode(s)); return true;
+    }
+    if route=="POST /api/chat HTTP/1.1" {
+        let parsed=try { std.json.decode<ChatInput>(body)? } catch { _ => { send_error(client,"400 Bad Request","Invalid chat request"); return true; } };
+        run_chat(client,mut s,parsed); return true;
+    }
+    if route=="POST /api/clear HTTP/1.1" { s.history=Vec<Msg>.new(); s.metrics.committed_turns=0u64; send_json(client,"200 OK",std.json.encode(s)); return true; }
+    if route=="POST /api/quit HTTP/1.1" { send_json(client,"200 OK","{\"closed\":true}"); return false; }
+    send_error(client,"404 Not Found","Unknown local route"); true
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, Local, http.Client } fails { std.sys.IoError } {
+    let args=std.os.args();
+    let base="http://127.0.0.1:8085";
+    let headless=false;
+    let i=0u64;
+    while i<args.len() {
+        if args[i]=="--headless" { headless=true; }
+        else if args[i]=="--base" && i+1u64<args.len() { i+=1u64; base=args[i].clone(); }
+        else { print("Usage: blood-basalt-desktop.exe [--headless] [--base http://127.0.0.1:PORT]\n")?; return 2u8; }
+        i+=1u64;
+    }
+    if !valid_base(base) { print("Invalid base URL; loopback HTTP only.\n")?; return 2u8; }
+    let server=Local.listen();
+    if server==0u64 { print("Cannot bind exclusive loopback desktop port.\n")?; return 3u8; }
+    defer { Local.close(server); }
+    let port=Local.port();
+    if base=="http://127.0.0.1:$port" { print("Backend cannot be the desktop service itself.\n")?; return 2u8; }
+    print("Blood Basalt Desktop: http://127.0.0.1:$port\n")?;
+    if !headless && Local.launch()!=1 { print("Could not launch Edge app window; open the local address manually.\n")?; }
+    let s=State { base,models:Vec<str>.new(),history:Vec<Msg>.new(),status:"Not checked",metrics:Metrics{discovery_ms:0u64,discovery_attempted:false,discovery_status:0u64,request_ms:0u64,request_observed:false,first_delta_ms:0u64,first_delta_seen:false,completion_tokens:0u64,usage_reported:false,committed_turns:0u64} };
+    let running=true;
+    while running {
+        let client=Local.accept(server);
+        if client==0u64 { continue; }
+        running=handle(client,mut s);
+        Local.close(client);
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Local, std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http:true, allow_private_ips:true, read_chunk_bytes:4096 }) } {
+        run()?
+    }
+}
