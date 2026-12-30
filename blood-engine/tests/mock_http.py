@@ -44,6 +44,15 @@ def main():
         r=subprocess.run([str(exe),str(pack),"0","m89real"],env=blocked_env,
                          capture_output=True,timeout=30)
         assert r.returncode==3 and b"m89_dll_load_rc=-5" in r.stdout, ("real gate failed closed",r.returncode)
+    # Configured-looking but nonexistent identity with no authorization also refuses
+    # before native DLL loading; mock without the explicitly hidden-device mask refuses too.
+    fake=env.copy()
+    fake_uuid="GPU-"+"00000000-0000-0000-0000-000000000000"
+    fake.update({"BLOOD_GPU_UUID":fake_uuid,"BLOOD_GPU_PCI":"0"*8+":00:00.0",
+                 "BLOOD_GPU_INDEX":"0","CUDA_VISIBLE_DEVICES":fake_uuid})
+    for role, refused_env in (("m89real",fake),("m89chat",dict(env,CUDA_VISIBLE_DEVICES=""))):
+        r=subprocess.run([str(exe),str(pack),"0",role],env=refused_env,capture_output=True,timeout=30)
+        assert r.returncode==3 and b"m89_dll_load_rc=-5" in r.stdout
     with socket.socket() as s:
         s.bind(("127.0.0.1",0))
         port=s.getsockname()[1]
