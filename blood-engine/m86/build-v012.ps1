@@ -26,7 +26,7 @@ $env:WindowsSdkDir="$kit/"
 $env:WindowsSDKVersion="$sdk/"
 $env:INCLUDE=@("$vc/include","$kit/Include/$sdk/ucrt","$kit/Include/$sdk/um","$kit/Include/$sdk/shared") -join ';'
 $env:LIB=@("$vc/lib/x64","$kit/Lib/$sdk/ucrt/x64","$kit/Lib/$sdk/um/x64","$cuda/lib/x64") -join ';'
-foreach($name in 'LIBPATH','CL','_CL_','LINK','_LINK_','NVCC_PREPEND_FLAGS','NVCC_APPEND_FLAGS','NVCC_CCBIN','BLOOD_BB88_REAL_AUTH','BLOOD_BB88_STOCK_AUTH') {[Environment]::SetEnvironmentVariable($name,$null,'Process')}
+foreach($name in 'LIBPATH','CL','_CL_','LINK','_LINK_','NVCC_PREPEND_FLAGS','NVCC_APPEND_FLAGS','NVCC_CCBIN','BLOOD_BB88_REAL_AUTH','BLOOD_BB88_STOCK_AUTH','BLOOD_BB88_SPEC_MODE','BLOOD_BB88_SPEC_WIDTH','BLOOD_BB88_ADAPTIVE','BLOOD_BB88_PREFILL_MODE') {[Environment]::SetEnvironmentVariable($name,$null,'Process')}
 $env:CUDA_VISIBLE_DEVICES='-1'
 function Invoke-Checked($exe,[string[]]$arguments){ & $exe @arguments; if($LASTEXITCODE -ne 0){throw "$exe failed: $LASTEXITCODE"} }
 if($StockOnly){
@@ -63,7 +63,7 @@ if($StageRuntime -and !$ConfigureOnly){
     $report=Join-Path $work 'mock-stage.json'
     Invoke-Checked (Join-Path $build 'bb88_contract.exe') @('--report',$report)
     $mock=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-    if($mock.fail -ne 0 -or $mock.pass -ne 17){throw 'CPU mock contract failed; refusing runtime stage'}
+    if($mock.fail -ne 0 -or $mock.pass -ne 52){throw 'CPU mock contract failed; refusing runtime stage'}
     $dll=Join-Path $build 'bb88_bridge.dll'
     $destination=Join-Path $repo 'm89/native'
     New-Item -ItemType Directory -Force -Path $destination | Out-Null

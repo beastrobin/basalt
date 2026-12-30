@@ -7,6 +7,10 @@ EXPORTS
     bb88_poll
     bb88_cancel
     bb88_stats_of
+    bb88_spec_stats_of
     bb88_release
     bb88_guard_proof_collect
     bb88_guard_proof_validate
+    bb88_spec_reply
+    bb88_prefill_plan
+    bb88_prefill_stats_of

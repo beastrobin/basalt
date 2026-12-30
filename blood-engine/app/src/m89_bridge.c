@@ -44,6 +44,8 @@ typedef int (*fn_enqueue)(bb88_bridge*, const int32_t*, int, int);
 typedef int (*fn_poll)(bb88_bridge*, int32_t*, int, int*, int*, char*, int);
 typedef int (*fn_cancel)(bb88_bridge*);
 typedef int (*fn_stats_of)(bb88_bridge*, uint64_t*);
+typedef int (*fn_spec_stats_of)(bb88_bridge*, int64_t*, int);   /* M99: the length-checked draft-counter getter */
+typedef int (*fn_prefill_stats_of)(bb88_bridge*, int64_t*, int); /* M101: the length-checked prompt-read-plan getter */
 typedef int (*fn_release)(bb88_bridge*);
 
 static HMODULE g_m89_mod = NULL;
@@ -54,6 +56,8 @@ static fn_enqueue g_enqueue = NULL;
 static fn_poll g_poll = NULL;
 static fn_cancel g_cancel = NULL;
 static fn_stats_of g_stats_of = NULL;
+static fn_spec_stats_of g_spec_stats_of = NULL;   /* M99: the length-checked draft-counter getter */
+static fn_prefill_stats_of g_prefill_stats_of = NULL;   /* M101: the length-checked prompt-read-plan getter */
 static fn_release g_release = NULL;
 static bb88_bridge* g_last = NULL;   /* the serial single-bridge handle (the DLL itself enforces one) */
 
@@ -248,9 +252,11 @@ int bb_m89_load(uint64_t real) {
     g_poll = (fn_poll)GetProcAddress(mod, "bb88_poll");
     g_cancel = (fn_cancel)GetProcAddress(mod, "bb88_cancel");
     g_stats_of = (fn_stats_of)GetProcAddress(mod, "bb88_stats_of");
+    g_spec_stats_of = (fn_spec_stats_of)GetProcAddress(mod, "bb88_spec_stats_of");
+    g_prefill_stats_of = (fn_prefill_stats_of)GetProcAddress(mod, "bb88_prefill_stats_of");
     g_release = (fn_release)GetProcAddress(mod, "bb88_release");
     if (!g_abi_info || !g_open_mock || !g_open_real || !g_enqueue || !g_poll || !g_cancel ||
-        !g_stats_of || !g_release) {
+        !g_stats_of || !g_spec_stats_of || !g_prefill_stats_of || !g_release) {
         FreeLibrary(mod);
         return -4;
     }
@@ -392,10 +398,31 @@ int bb_m89_cancel(uint64_t h) {
     return g_cancel(g_last);
 }
 
-/* The six counters (requests, resets, prompt_tokens, emitted, cancelled, ring_drops). */
+/* The six counters (requests, resets, prompt_tokens, emitted, cancelled, ring_drops). The DLL writes
+ * EXACTLY 48 bytes (the old 6-int64 ABI); Blood's 6-u64 buffer is never overrun. */
 int bb_m89_stats(uint64_t h, uint64_t* out) {
     if (!g_stats_of || !g_last || !out) return -1;
     return g_stats_of(g_last, out);
+}
+
+/* M99: the speculative draft counters (draft_offered, draft_accepted, spec_windows, draft_width_sum), length-checked.
+ * cap = the caller's out buffer's int64 slots (Blood's [u64] len). The DLL refuses (BB88_RC_LIMIT=5,
+ * writing nothing) when cap < 4, so a short/old buffer is never overrun. Cumulative over the bridge's
+ * lifetime; 0 when the speculative mode is off. */
+int bb_m89_spec_stats(uint64_t h, int64_t* out, uint64_t cap) {
+    if (!g_spec_stats_of || !g_last || !out) return -1;
+    if (cap > 1000000u) cap = 1000000u;   /* bound the cast; the DLL only needs >= 4 */
+    return g_spec_stats_of(g_last, out, (int)cap);
+}
+
+/* M101: the prompt-read plan's counters (prefill_calls cumulative, prefill_chunk the last request's
+ * plan chunk size), length-checked. cap = the caller's out buffer's int64 slots (Blood's [u64] len).
+ * The DLL refuses (BB88_RC_LIMIT=5, writing nothing) when cap < 2, so a short/old buffer is never
+ * overrun. prefill_calls = 1 per request for the large read, ceil((n-1)/prefill_chunk) for the fixed. */
+int bb_m89_prefill_stats(uint64_t h, int64_t* out, uint64_t cap) {
+    if (!g_prefill_stats_of || !g_last || !out) return -1;
+    if (cap > 1000000u) cap = 1000000u;   /* bound the cast; the DLL only needs >= 2 */
+    return g_prefill_stats_of(g_last, out, (int)cap);
 }
 
 int bb_m89_release(uint64_t h) {

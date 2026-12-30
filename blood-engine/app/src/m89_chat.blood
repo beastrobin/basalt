@@ -47,6 +47,8 @@ extern service BB88Bridge {
     fn err(h: u64, mut buf: [u8]) -> i32 = "bb_m89_err";
     fn cancel(h: u64) -> i32 = "bb_m89_cancel";
     fn stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_stats";
+    fn spec_stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_spec_stats";   // M99: the length-checked draft counters
+    fn prefill_stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_prefill_stats";   // M101: the length-checked prompt-read-plan counters
     fn release(h: u64) -> i32 = "bb_m89_release";
 }
 
@@ -118,6 +120,19 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
     // M90: the per-request wall time (enqueue -> settled), Blood-side. The bridge exposes no
     // native decode timer, so this is the request's wall, not an invented native figure.
     let t_req = ChatHttp.monotonic_ms();
+    // M99: the per-request speculative draft delta. The DLL's draft counters are cumulative over the
+    // bridge's lifetime; snapshot before the request, snapshot after it settles, delta = this request's
+    // contribution (0 when the speculative mode is off - the default greedy path offers no drafts).
+    let spre = Vec.filled<u64>(4, 0u64);
+    let sprc_pre = BB88Bridge.spec_stats(h, mut spre.items.slice_mut(0u64, 4u64));
+    let pre_offered = if sprc_pre == 0 { spre[0] } else { 0u64 };
+    let pre_accepted = if sprc_pre == 0 { spre[1] } else { 0u64 };
+    let pre_windows = if sprc_pre == 0 { spre[2] } else { 0u64 };
+    let pre_width_sum = if sprc_pre == 0 { spre[3] } else { 0u64 };
+    // M101: the per-request prompt-read plan (prefill_calls cumulative; prefill_chunk the last request's).
+    let pfe = Vec.filled<u64>(2, 0u64);
+    let pfrc_pre = BB88Bridge.prefill_stats(h, mut pfe.items.slice_mut(0u64, 2u64));
+    let pre_pf_calls = if pfrc_pre == 0 { pfe[0] } else { 0u64 };
     // the pre-tokenized prompt into the bridge's mailbox
     let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
     for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
@@ -185,6 +200,18 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
     let st_pt = if src == 0 { sbuf[2] } else { 0u64 };
     let st_em = if src == 0 { sbuf[3] } else { 0u64 };
     let st_can = if src == 0 { sbuf[4] } else { 0u64 };
+    // M99: the per-request draft delta (the cumulative-after minus the cumulative-before).
+    let spost = Vec.filled<u64>(4, 0u64);
+    let sprc_post = BB88Bridge.spec_stats(h, mut spost.items.slice_mut(0u64, 4u64));
+    let d_offered = if sprc_pre == 0 && sprc_post == 0 && spost[0] >= pre_offered { spost[0] - pre_offered } else { 0u64 };
+    let d_accepted = if sprc_pre == 0 && sprc_post == 0 && spost[1] >= pre_accepted { spost[1] - pre_accepted } else { 0u64 };
+    let d_windows = if sprc_pre == 0 && sprc_post == 0 && spost[2] >= pre_windows { spost[2] - pre_windows } else { 0u64 };
+    let d_width_sum = if sprc_pre == 0 && sprc_post == 0 && spost[3] >= pre_width_sum { spost[3] - pre_width_sum } else { 0u64 };
+    // M101: the per-request prompt-read plan delta (calls delta; chunk = this request's plan chunk).
+    let pfo = Vec.filled<u64>(2, 0u64);
+    let pfrc_post = BB88Bridge.prefill_stats(h, mut pfo.items.slice_mut(0u64, 2u64));
+    let d_pf_calls = if pfrc_pre == 0 && pfrc_post == 0 && pfo[0] >= pre_pf_calls { pfo[0] - pre_pf_calls } else { 0u64 };
+    let pf_chunk = if pfrc_post == 0 { pfo[1] } else { 0u64 };
     // ---- the tail: the stream final flush + the final chunk + [DONE], or the one non-stream
     // JSON reply with usage (the M85 shape verbatim) ----
     let prompt_len = prompt.len();
@@ -196,7 +223,7 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
             delta_count += 1u64;
             pending.clear();
         }
-        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count}}\n\n";
+        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}\n\n";
         let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line));
         let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"));
         return (prompt_len, gen_count, finish);
@@ -205,7 +232,7 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
     let cj = std.json.encode(content);
     let prompt_ids_j = std.json.encode(prompt);
     let gen_ids_j = std.json.encode(gen_ids);
-    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms,\"stats\":{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can}}}";
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms,\"stats\":{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}}";
     m85_json_response(client, "200 OK", body);
     return (prompt_len, gen_count, finish);
 }
@@ -376,6 +403,18 @@ fn m89_bench_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64
     // token drained = the bridge's first generated token), t_settled (DONE). ttft = enq->first
     // (prefill + the first decode step + ring latency); decode = first->settled; request = enq->settled.
     let t_enq = ChatHttp.monotonic_ms();
+    // M99: the per-request speculative draft delta (the DLL's counters are cumulative; snapshot
+    // before the request, read after it settles). 0 when the speculative mode is off.
+    let spre = Vec.filled<u64>(4, 0u64);
+    let sprc_pre = BB88Bridge.spec_stats(h, mut spre.items.slice_mut(0u64, 4u64));
+    let pre_offered = if sprc_pre == 0 { spre[0] } else { 0u64 };
+    let pre_accepted = if sprc_pre == 0 { spre[1] } else { 0u64 };
+    let pre_windows = if sprc_pre == 0 { spre[2] } else { 0u64 };
+    let pre_width_sum = if sprc_pre == 0 { spre[3] } else { 0u64 };
+    // M101: the per-request prompt-read plan (prefill_calls cumulative; prefill_chunk the last request's).
+    let pfe = Vec.filled<u64>(2, 0u64);
+    let pfrc_pre = BB88Bridge.prefill_stats(h, mut pfe.items.slice_mut(0u64, 2u64));
+    let pre_pf_calls = if pfrc_pre == 0 { pfe[0] } else { 0u64 };
     let idbuf = Vec.filled<u32>(prompt_len, 0u32);
     for i in 0u64..prompt_len { idbuf[i] = prompt[i].to_u32(); }
     let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt_len], ngen);
@@ -417,13 +456,26 @@ fn m89_bench_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64
     // the RAW token rate: the generated count over the native decode wall (first token -> settled),
     // measured separately from any visible-stream metric.
     let raw_tok_per_s = if decode_ms > 0u64 { gen_count * 1000u64 / decode_ms } else { 0u64 };
+    // M99: the per-request draft delta (the cumulative-after minus the cumulative-before). The real
+    // offered/accepted/windows for THIS request; 0 when the speculative mode is off (greedy default).
+    let spost = Vec.filled<u64>(4, 0u64);
+    let sprc_post = BB88Bridge.spec_stats(h, mut spost.items.slice_mut(0u64, 4u64));
+    let d_offered = if sprc_pre == 0 && sprc_post == 0 && spost[0] >= pre_offered { spost[0] - pre_offered } else { 0u64 };
+    let d_accepted = if sprc_pre == 0 && sprc_post == 0 && spost[1] >= pre_accepted { spost[1] - pre_accepted } else { 0u64 };
+    let d_windows = if sprc_pre == 0 && sprc_post == 0 && spost[2] >= pre_windows { spost[2] - pre_windows } else { 0u64 };
+    let d_width_sum = if sprc_pre == 0 && sprc_post == 0 && spost[3] >= pre_width_sum { spost[3] - pre_width_sum } else { 0u64 };
+    // M101: the per-request prompt-read plan delta (calls delta; chunk = this request's plan chunk).
+    let pfo = Vec.filled<u64>(2, 0u64);
+    let pfrc_post = BB88Bridge.prefill_stats(h, mut pfo.items.slice_mut(0u64, 2u64));
+    let d_pf_calls = if pfrc_pre == 0 && pfrc_post == 0 && pfo[0] >= pre_pf_calls { pfo[0] - pre_pf_calls } else { 0u64 };
+    let pf_chunk = if pfrc_post == 0 { pfo[1] } else { 0u64 };
     let eos_hit = gen_count > 0u64 && m89_is_stop(tok, gen_ids[gen_count - 1u64])?;
     let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
     let eos_s = if eos_hit { "true" } else { "false" };
     let total = prompt_len + gen_count;
     let prompt_ids_j = std.json.encode(prompt);
     let gen_ids_j = std.json.encode(gen_ids);
-    let body = "{\"object\":\"bench.completion\",\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"gen_count\":$gen_count,\"prompt_len\":$prompt_len,\"eos\":$eos_s,\"finish\":$finish,\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"ttft_ms\":$ttft_ms,\"decode_ms\":$decode_ms,\"request_ms\":$request_ms,\"raw_tok_per_s\":$raw_tok_per_s,\"load_ms\":$load_ms,\"x_blood\":{\"generated_count\":$gen_count,\"prompt_len\":$prompt_len}}";
+    let body = "{\"object\":\"bench.completion\",\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"gen_count\":$gen_count,\"prompt_len\":$prompt_len,\"eos\":$eos_s,\"finish\":$finish,\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"ttft_ms\":$ttft_ms,\"decode_ms\":$decode_ms,\"request_ms\":$request_ms,\"raw_tok_per_s\":$raw_tok_per_s,\"load_ms\":$load_ms,\"x_blood\":{\"generated_count\":$gen_count,\"prompt_len\":$prompt_len,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}";
     m85_json_response(client, "200 OK", body);
     return (prompt_len, gen_count, finish);
 }

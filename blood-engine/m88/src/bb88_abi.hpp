@@ -97,7 +97,14 @@ typedef struct bb88_limits {
                                     * floor refuses). See bb88_guard_proof. */
 } bb88_limits;
 /* The bridge's counters (bb88_stats_of): requests served, session resets (one per request, the real
- * Session::reset), prompt tokens read, tokens emitted, cancels. */
+ * Session::reset), prompt tokens read, tokens emitted, cancels.
+ *
+ * M99 ABI VERSIONING: this is the OLD 6-int64 (48-byte) layout, verbatim - every frontend
+ * (Blood's m89_bridge.c bb_m89_stats, the contract runner) allocates exactly these 6 u64 and
+ * bb88_stats_of writes exactly 48 bytes, no more. The M99 draft counters are NOT here: they live
+ * in the separate bb88_spec_stats / bb88_spec_stats_of (a length-checked getter), so an old
+ * frontend's 48-byte buffer is never overrun even when the bridge runs in speculative mode. */
+#define BB88_STATS_VERSION 1
 typedef struct bb88_stats {
     int64_t requests;
     int64_t resets;
@@ -105,7 +112,39 @@ typedef struct bb88_stats {
     int64_t emitted;
     int64_t cancelled;
     int64_t ring_drops;         /* always 0: the ring is bounded, the worker waits, never drops */
-} bb88_stats;
+} bb88_stats;   /* 6 x int64 = 48 bytes: the stable old ABI */
+
+/* M99: the native speculative mode's real draft counters (the decode_loop's own arithmetic,
+ * accumulated per request across the bridge's lifetime). Read with bb88_spec_stats_of, which takes
+ * the caller's buffer capacity in int64 slots and refuses (BB88_RC_LIMIT, writing nothing) when the
+ * buffer holds fewer than the 4 fields - so a short/old buffer is never written past. Zero when the
+ * mode is off (the default one-row greedy path). draft_offered = the sum of (window rows - 1) over
+ * the spec windows (the drafts dflash2 actually proposed); draft_accepted = the sum of the accepted
+ * drafts (tree_accepted, or the match count when the session did not verify a tree); spec_windows =
+ * the total decode windows run (the first one-row window included, which offers/accepts 0);
+ * spec_width_sum = the sum of the actual window rows (Tw) over every window, so the mean real width
+ * is spec_width_sum / spec_windows and draft_offered == spec_width_sum - spec_windows exactly. */
+#define BB88_SPEC_STATS_VERSION 2
+#define BB88_SPEC_STATS_FIELDS 4
+typedef struct bb88_spec_stats {
+    int64_t draft_offered;
+    int64_t draft_accepted;
+    int64_t spec_windows;
+    int64_t spec_width_sum;   // M100: the sum of the real window rows (Tw); mean width = / spec_windows
+} bb88_spec_stats;   /* 4 x int64 = 32 bytes */
+
+/* M101: the prompt-read plan's real counters. prefill_calls = the cumulative number of
+ * Session::prefill_chunk calls over the bridge's lifetime (the plan's call count per request:
+ * 1 for the opt-in large read, ceil((n-1)/prefill_chunk) for the default fixed split).
+ * prefill_chunk = the chunk size (tokens per prefill_chunk call) of the LAST request's plan:
+ * the whole span (n-1) for the large read, the fixed prefill_chunk otherwise. Read with
+ * bb88_prefill_stats_of (length-checked, cap < 2 refuses writing nothing). */
+#define BB88_PREFILL_STATS_VERSION 1
+#define BB88_PREFILL_STATS_FIELDS 2
+typedef struct bb88_prefill_stats {
+    int64_t prefill_calls;     /* cumulative prefill_chunk calls */
+    int64_t prefill_chunk;     /* the last request's plan chunk size (tokens per call) */
+} bb88_prefill_stats;   /* 2 x int64 = 16 bytes */
 
 typedef struct bb88_bridge bb88_bridge;
 
@@ -141,8 +180,15 @@ int bb88_poll(bb88_bridge* b, int32_t* out, int cap, int* out_n, int* state, cha
 /* Cooperative cancel: the loop ends the request between tokens / between prefill chunks. */
 int bb88_cancel(bb88_bridge* b);
 
-/* The counters. */
+/* The counters. Writes EXACTLY the 6 int64 (48 bytes) of bb88_stats - the stable old ABI; the
+ * M99 draft counters are NOT here (see bb88_spec_stats_of). */
 int bb88_stats_of(bb88_bridge* b, bb88_stats* out);
+
+/* M99/M100: the speculative draft counters, length-checked. cap = the number of int64 slots the caller's
+ * out buffer holds. cap < BB88_SPEC_STATS_FIELDS (4): BB88_RC_LIMIT, writes NOTHING (an old/short
+ * buffer is never overrun). cap >= 4: writes the 4 fields (32 bytes), BB88_RC_OK. Cumulative over
+ * the bridge's lifetime (0 when the mode is off). */
+int bb88_spec_stats_of(bb88_bridge* b, bb88_spec_stats* out, int cap);
 
 /* Quit + join the worker (the load chain unwinds, the Engine/Session die), free the handle. */
 int bb88_release(bb88_bridge* b);
@@ -158,6 +204,39 @@ int bb88_guard_proof_collect(bb88_guard_proof* out);
  * exemption proof (version, own pid, auth, mask, all rc's, pre-load idle, post-load self-only
  * under the 2 GiB cap), 0 otherwise. No NVML, no CUDA, no side effects. */
 int bb88_guard_proof_validate(const bb88_guard_proof* p, uint32_t own_pid);
+
+/* M99: the native speculative window's reply arithmetic over the C ABI - the decode_loop's
+ * accept_drafts + reply_rows + draft counters, pure (no engine state). window[0] is the anchor,
+ * window[1..Tw-1] the drafts; outv[i] the pick after row i; tree_acc the session-verified accepted
+ * -draft count (-1 to fall back to the leading-match count). Writes emit/eos/ends/keep/accepted.
+ *
+ * Input validation (BB88_RC_ERR on a bad input, writing the zero defaults, never reading past a
+ * buffer): window/outv non-NULL; Tw in [1, 1+kVerifyMaxT] (257); tree_acc in [-1, Tw-1];
+ * max_new >= 0; produced >= 0; eos_n >= 0; eos_ids non-NULL when eos_n > 0. The output pointers
+ * are optional (NULL ones are skipped). Returns BB88_RC_OK on a computed window.
+ * The CPU-side contract exercises one window's decision (including the eos and max_new boundaries)
+ * and the refusals without a GPU or a Session. */
+int bb88_spec_reply(const int32_t* window, const int32_t* outv, int Tw, int tree_acc,
+                    int64_t produced, int64_t max_new, const int64_t* eos_ids, int eos_n,
+                    int* emit_out, int* eos_out, int* ends_out, int* keep_out, int* accepted_out);
+
+/* M101: the prompt-read plan, pure. A prompt of n tokens reads the span [0, n-1) (the last token
+ * feeds the first decode window). large_read (the opt-in BLOOD_BB88_PREFILL_MODE=*** one
+ * Session::prefill_chunk call for the whole span - the stock solo read's shape, read_to with
+ * gridded=false -> grid=0 -> end=text_end; prefill_chunk internally splits it into the prompt
+ * path's own GPU sub-chunks with one setup/loan): *calls_out = 1, *chunk_out = n-1. Otherwise the
+ * default fixed split: *calls_out = ceil((n-1)/chunk), *chunk_out = chunk. n <= 1 (no span):
+ * *calls_out = 0. BB88_RC_ERR on n < 0 or (fixed mode and chunk <= 0). The mailbox loop drives its
+ * prefill from this plan; the CPU contract checks the old-vs-new split, the long inputs and the
+ * error cases without a GPU. */
+int bb88_prefill_plan(int64_t n, int64_t chunk, int large_read,
+                      int64_t* calls_out, int64_t* chunk_out);
+
+/* M101: the prompt-read counters, length-checked. cap = the caller's out buffer's int64 slots.
+ * cap < BB88_PREFILL_STATS_FIELDS (2): BB88_RC_LIMIT, writes NOTHING. cap >= 2: writes the 2 fields
+ * (16 bytes), BB88_RC_OK. prefill_calls is cumulative over the bridge's lifetime; prefill_chunk is
+ * the last request's plan chunk size. */
+int bb88_prefill_stats_of(bb88_bridge* b, bb88_prefill_stats* out, int cap);
 
 #ifdef __cplusplus
 }

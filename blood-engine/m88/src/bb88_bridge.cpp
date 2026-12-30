@@ -52,6 +52,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/spec/draft_policy.hpp"             // M100: DraftPolicy (the adaptive verify-width policy)
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -118,8 +119,27 @@ struct bb88_bridge {
     int64_t max_new_cap = 64;
     int mode = BB88_MODE_CPU_MOCK;
     int64_t prefill_chunk = 1024;
+    // M101: the opt-in large logical prompt read (BLOOD_BB88_PREFILL_MODE=*** 0 = the default
+    // fixed split (ceil((n-1)/prefill_chunk) prefill_chunk calls of prefill_chunk tokens); 1 = the
+    // stock solo read's shape - ONE prefill_chunk call for the whole span [0, n-1) (read_to with
+    // gridded=false -> grid=0 -> end=text_end), which prefill_chunk internally splits into the
+    // prompt path's own GPU sub-chunks (want <= o.prefill_chunk when loaned) with one setup/loan/
+    // allocation instead of one per 1024. The greedy/spec defaults are unchanged.
+    int prefill_large = 0;
     std::vector<int64_t> eos_ids;   // exact Qwen adapter stop IDs, resolved from the native pack vocabulary
     std::string pack;
+    // M99: the opt-in native speculative mode. spec_mode 0 (default) = the one-row greedy decode
+    // windows; 1 = the native dflash2 speculative path (REAL: draft_begin/draft_end/decode_window +
+    // decode_kept over the real session; MOCK: synthetic drafts + controlled acceptance over the
+    // same reply arithmetic). spec_width = the verify window's draft count (the Options.spec).
+    int spec_mode = 0;
+    int spec_width = 5;
+    // M100: the opt-in adaptive verify width (BLOOD_BB88_ADAPTIVE=1, on top of spec_mode=1). 0 = the
+    // M99 fixed width (every spec window verifies spec_width-1 drafts); 1 = the upstream DraftPolicy
+    // picks each window's width from the drafts' stated chances (the stock decode_loop's adaptive
+    // mechanism), trimming the offered drafts toward the stock's. The greedy default and the M99
+    // fixed path are unchanged.
+    int adaptive = 0;
 
     // the mailbox
     std::mutex m;
@@ -143,7 +163,24 @@ struct bb88_bridge {
     // the empty-list exemption above the 32 MiB floor fails closed.
     bb88_guard_proof proof{};
     bool has_proof = false;
-    bb88_stats stats{};
+    bb88_stats stats{};   // the old 6-int64 counters (bb88_stats_of writes exactly these, 48 bytes)
+    // M99: the speculative draft counters, kept OUT of bb88_stats so the old 48-byte frontend buffer
+    // is never overrun. Read only through bb88_spec_stats_of (length-checked). Cumulative; 0 when
+    // the mode is off.
+    int64_t draft_offered = 0;
+    int64_t draft_accepted = 0;
+    int64_t spec_windows = 0;
+    int64_t spec_width_sum = 0;   // M100: the sum of the real window rows (Tw); mean width = / spec_windows
+    // M101: the prompt-read plan's counters. prefill_calls = the cumulative prefill_chunk calls over
+    // the bridge's lifetime; prefill_chunk_last = the LAST request's plan chunk size (the whole span
+    // for the large read, prefill_chunk otherwise). Read only through bb88_prefill_stats_of.
+    int64_t prefill_calls = 0;
+    int64_t prefill_chunk_last = 0;
+    // M100: the adaptive verify-width policy (the stock decode_loop's DraftPolicy). Built in the hook
+    // for REAL (over the session's max_lookup_window / timed_windows / off_card share) and in the mock
+    // worker for MOCK; persists across requests (it learns the machine, like the stock rt_.policy).
+    // Null when the mode is off or adaptive is off.
+    std::unique_ptr<basalt::spec::DraftPolicy> policy;
     std::thread worker;
     bool worker_started = false;
 };
@@ -182,6 +219,95 @@ static void bb88_ring_push(bb88_bridge* b, int32_t tok) {
 // contract checks the formula; no performance or accuracy is claimed for it.
 static int32_t bb88_mock_token(const bb88_request& r, int step) {
     return (int32_t) ((1000u + (uint32_t) r.tokens[0] * 131u + (uint32_t) step * 17u) % 240000u);
+}
+
+// M99: the pure reply arithmetic of one speculative window - the decode_loop's accept_drafts +
+// reply_rows + the draft counters, no engine state (session.cpp / decode_loop.hpp / reply_rows.hpp).
+// window[0] is the anchor (the carried-over token), window[1..Tw-1] the drafts; outv[i] the pick
+// after row i; tree_acc the accepted-draft count the session verified (-1 when it did not verify a
+// tree, then the leading-match count decides, exactly accept_drafts' fallback). Returns the
+// emit/keep/eos decision and the accepted count; the caller commits `keep` rows, emits
+// outv[0..emit-1] and advances the anchor to outv[keep-1] at p+keep.
+struct bb88_spec_win {
+    int emit;      // picks the window sends (outv[0..emit-1])
+    bool eos;      // the last emitted token is an end token
+    bool ends;     // the reply ends in this window (max_new reached or an end token sent)
+    int keep;      // rows the session keeps
+    int accepted;  // accepted drafts (tree_acc, or the match count)
+};
+static bb88_spec_win bb88_spec_window_reply(const int32_t* window, const int32_t* outv, int Tw,
+                                            int tree_acc, int64_t produced, int64_t max_new,
+                                            const std::vector<int64_t>& eos_ids) {
+    int a = tree_acc;
+    if (a < 0) {                       // the session did not verify a tree: count the leading matches
+        a = 0;
+        while (a < Tw - 1 && window[a + 1] == outv[a]) ++a;
+    }
+    int emit = 0;
+    bool eos = false;
+    for (int i = 0; i <= a && produced + emit < max_new; ++i) {
+        ++emit;
+        if (std::find(eos_ids.begin(), eos_ids.end(), (int64_t) outv[i]) != eos_ids.end()) { eos = true; break; }
+    }
+    const bool ends = emit > 0 && (eos || produced + emit >= max_new);
+    const int keep = ends ? emit : a + 1;
+    return { emit, eos, ends, keep, a };
+}
+
+// M99: the same arithmetic over the C ABI, so the contract runner and any CPU-side test can exercise
+// one window's decision (including the eos and max_new boundaries) without a GPU or a Session.
+// Input-validated: a bad input refuses (BB88_RC_ERR) with the zero defaults written, never reading
+// past window/outv/eos_ids. The output pointers are optional.
+extern "C" int bb88_spec_reply(const int32_t* window, const int32_t* outv, int Tw, int tree_acc,
+                               int64_t produced, int64_t max_new, const int64_t* eos_ids, int eos_n,
+                               int* emit_out, int* eos_out, int* ends_out, int* keep_out, int* accepted_out) {
+    if (emit_out) *emit_out = 0;
+    if (eos_out) *eos_out = 0;
+    if (ends_out) *ends_out = 0;
+    if (keep_out) *keep_out = 0;
+    if (accepted_out) *accepted_out = 0;
+    if (window == nullptr || outv == nullptr) return BB88_RC_ERR;
+    if (Tw < 1 || Tw > 1 + basalt::kernels::kVerifyMaxT) return BB88_RC_ERR;   // the window buffer's range
+    if (tree_acc < -1 || tree_acc > Tw - 1) return BB88_RC_ERR;                 // -1 fallback or 0..Tw-1
+    if (max_new < 0 || produced < 0) return BB88_RC_ERR;
+    if (eos_n < 0) return BB88_RC_ERR;
+    if (eos_n > 0 && eos_ids == nullptr) return BB88_RC_ERR;
+    const std::vector<int64_t> eos = eos_n > 0 ? std::vector<int64_t>(eos_ids, eos_ids + eos_n)
+                                               : std::vector<int64_t>();
+    const bb88_spec_win r = bb88_spec_window_reply(window, outv, Tw, tree_acc, produced, max_new, eos);
+    if (emit_out) *emit_out = r.emit;
+    if (eos_out) *eos_out = r.eos ? 1 : 0;
+    if (ends_out) *ends_out = r.ends ? 1 : 0;
+    if (keep_out) *keep_out = r.keep;
+    if (accepted_out) *accepted_out = r.accepted;
+    return BB88_RC_OK;
+}
+
+// M101: the prompt-read plan, pure (no engine state). A prompt of n tokens reads the span [0, n-1):
+// the last token feeds the first decode window, so the read covers n-1 tokens. large_read (the
+// opt-in BLOOD_BB88_PREFILL_MODE=*** one Session::prefill_chunk call for the whole span - the
+// stock solo read's shape, read_to with gridded=false -> grid=0 -> end=text_end; prefill_chunk
+// internally splits it into the prompt path's own GPU sub-chunks with one setup/loan): one call of
+// n-1 tokens. Otherwise the default fixed split: ceil((n-1)/chunk) calls of chunk tokens (the last
+// short). n <= 1 (no span to read): zero calls. The mailbox loop (REAL) and the mock worker drive
+// their prefill from this plan; the CPU contract checks the old-vs-new split, the long inputs
+// (16K/64K) and the error cases without a GPU.
+extern "C" int bb88_prefill_plan(int64_t n, int64_t chunk, int large_read,
+                                 int64_t* calls_out, int64_t* chunk_out) {
+    if (calls_out) *calls_out = 0;
+    if (chunk_out) *chunk_out = 0;
+    if (n < 0) return BB88_RC_ERR;
+    const int64_t span = n > 0 ? n - 1 : 0;   // the read covers [0, n-1)
+    if (span <= 0) return BB88_RC_OK;          // no span: no calls
+    if (large_read) {
+        if (calls_out) *calls_out = 1;
+        if (chunk_out) *chunk_out = span;      // the whole span in one prefill_chunk
+    } else {
+        if (chunk <= 0) return BB88_RC_ERR;
+        if (calls_out) *calls_out = (span + chunk - 1) / chunk;
+        if (chunk_out) *chunk_out = chunk;
+    }
+    return BB88_RC_OK;
 }
 
 // The REAL arm's mailbox loop (the hook's body): the prompt read in prefill_chunk parts
@@ -236,20 +362,40 @@ static int bb88_mailbox_loop(bb88_bridge* b, qserve::Session& session) {
         const int64_t n = (int64_t) req.tokens.size();
         int64_t pos = 0, remaining = n - 1;
         m93_log("prefill begin");
-        while (remaining > 0 && !cancelled) {
-            const int64_t chunk = std::min<int64_t>(b->prefill_chunk, remaining);
-            basalt::model::PrefillRequest pr;
-            pr.tokens = req.tokens.data() + pos;
-            pr.n_tokens = (int) chunk;
-            pr.pos = pos;
-            pr.total_tokens = (int) remaining;
-            pr.more = remaining > chunk;
-            pr.stop = [b] { return b->cancel.load(std::memory_order_acquire) != 0; };
-            const basalt::model::Result r = session.prefill_chunk(pr);
-            if (!r.ok()) { fail = "prefill_chunk: " + r.message; break; }
-            if (b->cancel.load(std::memory_order_acquire) || b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
-            pos += chunk;
-            remaining -= chunk;
+        // M101: the prompt-read plan. large_read (the opt-in BLOOD_BB88_PREFILL_MODE=*** one
+        // prefill_chunk for the whole span [0, n-1) - the stock solo read's shape, which prefill_chunk
+        // internally splits into the prompt path's own GPU sub-chunks with one setup/loan); default =
+        // the fixed ceil((n-1)/prefill_chunk) split. The plan drives the loop; for the default the
+        // per-call pr shape is identical to the old fixed loop, so the greedy/spec default path is
+        // unchanged. Cancellation: pr.stop (the read's stop callback) ends a large read mid-span, and
+        // the loop checks cancel/quit after each call as before.
+        int64_t pf_calls = 0, pf_chunk = 0;
+        const int plrc = bb88_prefill_plan(n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk);
+        if (plrc != BB88_RC_OK) {
+            fail = "prefill_plan: n=" + std::to_string(n) + " chunk=" + std::to_string(b->prefill_chunk);
+        } else {
+            {
+                std::lock_guard<std::mutex> g(b->m);
+                b->prefill_calls += pf_calls;
+                b->prefill_chunk_last = pf_chunk;
+            }
+            m93_log("prefill plan calls=" + std::to_string(pf_calls) + " chunk=" + std::to_string(pf_chunk) +
+                    (b->prefill_large ? " large" : " fixed"));
+            for (int64_t i = 0; i < pf_calls && !cancelled; ++i) {
+                const int64_t chunk = std::min(pf_chunk, remaining);
+                basalt::model::PrefillRequest pr;
+                pr.tokens = req.tokens.data() + pos;
+                pr.n_tokens = (int) chunk;
+                pr.pos = pos;
+                pr.total_tokens = (int) remaining;
+                pr.more = remaining > chunk;
+                pr.stop = [b] { return b->cancel.load(std::memory_order_acquire) != 0; };
+                const basalt::model::Result r = session.prefill_chunk(pr);
+                if (!r.ok()) { fail = "prefill_chunk: " + r.message; break; }
+                if (b->cancel.load(std::memory_order_acquire) || b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+                pos += chunk;
+                remaining -= chunk;
+            }
         }
         if (fail.empty() && !cancelled) session.end_prompt();
         m93_log("prefill end");
@@ -261,36 +407,208 @@ static int bb88_mailbox_loop(bb88_bridge* b, qserve::Session& session) {
             int64_t p = n - 1;
             bool eos_hit = false;
             int steps_done = 0;
-            m93_log("decode begin");
-            for (int step = 0; step < req.max_new; ++step) {
-                if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
-                if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
-                int32_t g = 0;
-                basalt::model::DecodeRequest d;
-                d.tokens = &prev;
-                d.n_tokens = 1;
-                d.pos = p;
-                d.next_token = &g;
-                const basalt::model::Result r = session.decode_window(d);
-                if (!r.ok()) { fail = "decode_window: " + r.message; break; }
-                // M93: commit the window's kept row to the main sequence, as the serve loop's decode_kept
-                // does (session.cpp:209 -> solo_kept -> ver.commit_defer). Without this the solo windows'
-                // rows never commit: the slot's KV/GDN/PLE state never advances past the prompt read and
-                // every later window reads stale state. One-row window, greedy (no drafts): kept = 1.
-                basalt::model::ModelSession* kept_ss[1] = { &session };
-                const int kept[1] = { 1 };
-                const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
-                if (!kr.ok()) { fail = "decode_kept: " + kr.message; break; }
-                bb88_ring_push(b, g);
-                if (step == 0) m93_log("first token");
-                steps_done = step + 1;
-                prev = g;
-                p += 1;
-                if (std::find(b->eos_ids.begin(), b->eos_ids.end(), (int64_t)g) != b->eos_ids.end()) { eos_hit = true; break; }
+            int64_t draft_offered = 0, draft_accepted = 0;
+            int64_t width_sum = 0;   // M100: the sum of the real window rows (Tw)
+            int spec_windows = 0;
+            if (b->spec_mode) {
+                // M99: the native speculative path over the real session. The first window is one row
+                // (the decode_loop's fold shape: fold_p0 = n - 1, the first window holds the prompt's
+                // last token alone) - it emits the first generated token and sets the solo state the
+                // drafts read from. Every later window: dflash2 drafts (draft_begin/draft_end), the
+                // verifier confirms (decode_window + tree_accepted), the kept rows commit
+                // (decode_kept), and the decode_loop's own reply arithmetic (bb88_spec_window_reply)
+                // decides emit/keep/eos. Greedy (sampling null), the default behaviour unchanged.
+                const int mw = session.max_window();
+                const int T_cap = (int) std::min<int64_t>((int64_t) (1 + b->spec_width),
+                                                          (int64_t) std::max(1, mw));
+                m93_log("decode begin (spec mode width=" + std::to_string(b->spec_width) +
+                        " max_window=" + std::to_string(mw) + ")");
+                {   // the first one-row window: anchor -> the first generated token, no drafts.
+                    int32_t g0 = 0;
+                    basalt::model::DecodeRequest d;
+                    d.tokens = &prev; d.n_tokens = 1; d.pos = p; d.next_token = &g0; d.sampling = nullptr;
+                    const basalt::model::Result r = session.decode_window(d);
+                    if (!r.ok()) fail = "decode_window: " + r.message;
+                    else {
+                        basalt::model::ModelSession* kept_ss[1] = { &session };
+                        const int kept[1] = { 1 };
+                        const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
+                        if (!kr.ok()) fail = "decode_kept: " + kr.message;
+                        else {
+                            bb88_ring_push(b, g0);
+                            steps_done = 1;
+                            ++spec_windows;
+                            width_sum += 1;   // the first window is one row (M100 real-width sum)
+                            m93_log("first token");
+                            prev = g0; p += 1;
+                            if (std::find(b->eos_ids.begin(), b->eos_ids.end(), (int64_t) g0) != b->eos_ids.end())
+                                eos_hit = true;
+                        }
+                    }
+                }
+                int64_t produced = steps_done;   // the first window emitted one token
+                if (b->adaptive && b->policy) {
+                    // M100: the adaptive verify width - the stock decode_loop's mechanism (decode_loop.hpp's
+                    // draft_window / SessionRequest::draft_window's greedy path). Each window: dflash2 drafts
+                    // (draft_begin/draft_end; the may_verify need trims production to what the policy could
+                    // verify), then DraftPolicy::window picks how many of the drafted chances to verify from
+                    // their stated confidences, the verifier confirms (decode_window + tree_accepted), the kept
+                    // rows commit (decode_kept), and the policy observes the round (observe_window +
+                    // observe_round) so it learns this machine across requests. Greedy output is unchanged:
+                    // the verify confirms the greedy argmax regardless of the width, so the token sequence
+                    // equals the fixed-width and 1-row paths (the M98 baseline) - only offered/width change.
+                    const int max_drafts = std::max(1, std::min(b->spec_width, session.max_window() - 1));
+                    using M100Clock = std::chrono::steady_clock;
+                    while (fail.empty() && !eos_hit && produced < req.max_new && !cancelled) {
+                        if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+                        if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
+                        const int limit = session.window_limit(p);
+                        const int64_t room = limit > 0 ? std::min<int64_t>(b->max_context - p, limit)
+                                                       : b->max_context - p;
+                        if (room < 2) break;   // no room for a draft window
+                        const int n_ask = (int) std::min<int64_t>((int64_t) max_drafts, room - 1);
+                        const basalt::model::Result dr = session.draft_begin(prev, p, n_ask);
+                        if (!dr.ok()) { fail = "draft_begin: " + dr.message; break; }
+                        int32_t drafts[1 + basalt::kernels::kVerifyMaxT];
+                        float conf[1 + basalt::kernels::kVerifyMaxT];
+                        int n_drafted = 0;
+                        basalt::model::ModelSession::DraftNeed need =
+                            [pb = b->policy.get()](const float* c, int j, int nn) { return pb->may_verify(c, j, nn); };
+                        const basalt::model::Result de = session.draft_end(drafts, conf, n_ask, n_drafted, need);
+                        if (!de.ok()) { fail = "draft_end: " + de.message; break; }
+                        // the policy's window from the drafted chances (the stock draft_window's greedy path)
+                        const int T_want = n_drafted > 0 ? b->policy->window(conf, n_drafted) : 1;
+                        int n_ver = std::min(std::max(T_want - 1, 0), n_drafted);
+                        n_ver = std::min(n_ver, (int) room - 1);
+                        const int Tw = 1 + n_ver;
+                        int32_t window[1 + basalt::kernels::kVerifyMaxT];
+                        window[0] = prev;
+                        for (int i = 0; i < n_ver; ++i) window[1 + i] = drafts[i];
+                        int32_t outv[1 + basalt::kernels::kVerifyMaxT];
+                        int tree_acc = -1;
+                        basalt::model::DecodeRequest d;
+                        d.tokens = window; d.n_tokens = Tw; d.pos = p;
+                        d.output_remaining = req.max_new - produced;
+                        d.drawn_drafts = (n_ver > 0);
+                        if (Tw > 1) d.row_tokens = outv; else d.next_token = &outv[0];
+                        d.sampling = nullptr;   // greedy
+                        d.tree_accepted = (n_ver > 0) ? &tree_acc : nullptr;
+                        const auto w0 = M100Clock::now();
+                        const basalt::model::Result r = session.decode_window(d);
+                        if (!r.ok()) { fail = "decode_window: " + r.message; break; }
+                        const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, tree_acc,
+                                                                          produced, req.max_new, b->eos_ids);
+                        basalt::model::ModelSession* kept_ss[1] = { &session };
+                        const int kept[1] = { rr.keep };
+                        const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
+                        if (!kr.ok()) { fail = "decode_kept: " + kr.message; break; }
+                        const double round_ms =
+                            std::chrono::duration<double, std::milli>(M100Clock::now() - w0).count();
+                        // the policy learns this round (the stock observe_policy's neural path): the window's
+                        // chances, its accepted drafts, and the round's time.
+                        b->policy->observe_window(conf, Tw, rr.accepted, round_ms);
+                        b->policy->observe_round(true, true, Tw, rr.accepted + 1, round_ms);
+                        draft_offered += (Tw - 1);
+                        draft_accepted += rr.accepted;
+                        width_sum += Tw;
+                        ++spec_windows;
+                        for (int i = 0; i < rr.emit; ++i) bb88_ring_push(b, outv[i]);
+                        produced += rr.emit;
+                        prev = outv[rr.keep - 1];
+                        p += rr.keep;
+                        if (rr.eos) { eos_hit = true; break; }
+                    }
+                } else {
+                    // M99: the fixed verify width (spec_width-1 drafts every window).
+                    while (fail.empty() && !eos_hit && produced < req.max_new && !cancelled) {
+                        if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+                        if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
+                        int T = (int) std::min<int64_t>((int64_t) T_cap, b->max_context - p);
+                        if (T < 2) break;   // no room for a draft window
+                        const int n_draft = T - 1;
+                        const basalt::model::Result dr = session.draft_begin(prev, p, n_draft);
+                        if (!dr.ok()) { fail = "draft_begin: " + dr.message; break; }
+                        int32_t drafts[basalt::kernels::kVerifyMaxT];
+                        float conf[basalt::kernels::kVerifyMaxT];
+                        int n_drafted = 0;
+                        const basalt::model::Result de = session.draft_end(drafts, conf, n_draft, n_drafted, nullptr);
+                        if (!de.ok()) { fail = "draft_end: " + de.message; break; }
+                        int32_t window[1 + basalt::kernels::kVerifyMaxT];
+                        window[0] = prev;
+                        for (int i = 0; i < n_drafted; ++i) window[1 + i] = drafts[i];
+                        const int Tw = 1 + n_drafted;
+                        int32_t outv[1 + basalt::kernels::kVerifyMaxT];
+                        int tree_acc = -1;
+                        basalt::model::DecodeRequest d;
+                        d.tokens = window; d.n_tokens = Tw; d.pos = p;
+                        d.output_remaining = req.max_new - produced;
+                        d.drawn_drafts = (n_drafted > 0);
+                        d.row_tokens = outv;
+                        d.sampling = nullptr;   // greedy
+                        d.tree_accepted = &tree_acc;
+                        const basalt::model::Result r = session.decode_window(d);
+                        if (!r.ok()) { fail = "decode_window: " + r.message; break; }
+                        const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, tree_acc,
+                                                                          produced, req.max_new, b->eos_ids);
+                        basalt::model::ModelSession* kept_ss[1] = { &session };
+                        const int kept[1] = { rr.keep };
+                        const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
+                        if (!kr.ok()) { fail = "decode_kept: " + kr.message; break; }
+                        draft_offered += (Tw - 1);
+                        draft_accepted += rr.accepted;
+                        width_sum += Tw;
+                        ++spec_windows;
+                        for (int i = 0; i < rr.emit; ++i) bb88_ring_push(b, outv[i]);
+                        produced += rr.emit;
+                        prev = outv[rr.keep - 1];
+                        p += rr.keep;
+                        if (rr.eos) { eos_hit = true; break; }
+                    }
+                }
+                m93_log("decode end spec windows=" + std::to_string(spec_windows) +
+                        " offered=" + std::to_string(draft_offered) + " accepted=" + std::to_string(draft_accepted) +
+                        " width_sum=" + std::to_string(width_sum) + (b->adaptive ? " adaptive" : " fixed") +
+                        (eos_hit ? " eos" : "") + (cancelled ? " cancelled" : "") +
+                        (fail.empty() ? "" : " fail=" + fail));
+            } else {
+                m93_log("decode begin");
+                for (int step = 0; step < req.max_new; ++step) {
+                    if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+                    if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
+                    int32_t g = 0;
+                    basalt::model::DecodeRequest d;
+                    d.tokens = &prev;
+                    d.n_tokens = 1;
+                    d.pos = p;
+                    d.next_token = &g;
+                    const basalt::model::Result r = session.decode_window(d);
+                    if (!r.ok()) { fail = "decode_window: " + r.message; break; }
+                    // M93: commit the window's kept row to the main sequence, as the serve loop's decode_kept
+                    // does (session.cpp:209 -> solo_kept -> ver.commit_defer). Without this the solo windows'
+                    // rows never commit: the slot's KV/GDN/PLE state never advances past the prompt read and
+                    // every later window reads stale state. One-row window, greedy (no drafts): kept = 1.
+                    basalt::model::ModelSession* kept_ss[1] = { &session };
+                    const int kept[1] = { 1 };
+                    const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
+                    if (!kr.ok()) { fail = "decode_kept: " + kr.message; break; }
+                    bb88_ring_push(b, g);
+                    if (step == 0) m93_log("first token");
+                    steps_done = step + 1;
+                    prev = g;
+                    p += 1;
+                    if (std::find(b->eos_ids.begin(), b->eos_ids.end(), (int64_t)g) != b->eos_ids.end()) { eos_hit = true; break; }
+                }
+                m93_log("decode end steps=" + std::to_string(steps_done) +
+                        (eos_hit ? " eos" : "") + (cancelled ? " cancelled" : "") +
+                        (fail.empty() ? "" : " fail=" + fail));
             }
-            m93_log("decode end steps=" + std::to_string(steps_done) +
-                    (eos_hit ? " eos" : "") + (cancelled ? " cancelled" : "") +
-                    (fail.empty() ? "" : " fail=" + fail));
+            {
+                std::lock_guard<std::mutex> g(b->m);
+                b->draft_offered += draft_offered;
+                b->draft_accepted += draft_accepted;
+                b->spec_windows += spec_windows;
+                b->spec_width_sum += width_sum;
+            }
             if (fail.empty() && !cancelled && !eos_hit && p > b->max_context) fail = "the window passed max_context";
         }
 
@@ -386,6 +704,19 @@ static int bb88_serve_hook(qserve::Context& context) {
         bb88_set_state(b, BB88_STATE_FAILED);
         return 1;
     }
+    // M100: the adaptive verify-width policy, built over the session exactly as the stock SessionRuntime
+    // builds rt_.policy (session_engine.cpp:34): max_t = the session's max_lookup_window, margin 0.03,
+    // timed = the session's timed_windows (qwen4exp: false - the picks follow the drafts' outcomes alone),
+    // the session's off-card expert share, and the stock's wide_solo condition. It persists across the
+    // bridge's requests (it learns the machine, like the stock policy).
+    if (b->adaptive) {
+        const double off_card = session.off_card_expert_share();
+        const int lookup = session.max_lookup_window();
+        const bool timed = session.timed_windows();
+        const bool wide_solo = session.max_window() == 4 && lookup >= basalt::spec::DraftPolicy::kMaxT &&
+                               session.measured_rounds() && session.copy_drafts();
+        b->policy = std::make_unique<basalt::spec::DraftPolicy>(lookup, 0.03, timed, off_card, wide_solo);
+    }
     const int result = bb88_mailbox_loop(b, session);
     engine.at_exit(); // v0.12 stock drains pending work and loan return before destroying the session
     return result;
@@ -402,6 +733,14 @@ static std::string bb88_env_value(const char* name) {
     char buf[160] = {};
     const DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)sizeof buf);
     return n > 0 && n < sizeof buf ? std::string(buf, n) : std::string();
+}
+// Optional width is a strictly parsed decimal 1..255; invalid values keep the default.
+static int bb88_config_width() {
+    const std::string v = bb88_env_value("BLOOD_BB88_SPEC_WIDTH");
+    if (v.empty() || v.size() > 3) return 0;
+    int n = 0;
+    for (char c : v) { if(c<'0'||c>'9') return 0; n=n*10+c-'0'; }
+    return n>=1 && n<=255 ? n : 0;
 }
 static const std::string kPinUuidStorage = bb88_env_value("BLOOD_GPU_UUID");
 static const std::string kPinPciStorage = bb88_env_value("BLOOD_GPU_PCI");
@@ -1099,13 +1438,147 @@ static void bb88_worker_mock(bb88_bridge* b) {
         }
         bb88_set_state(b, BB88_STATE_RUNNING);
         bool cancelled = false;
-        for (int step = 0; step < req.max_new; ++step) {
-            if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
-            if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
-            bb88_ring_push(b, bb88_mock_token(req, step));
-            // the mock paces itself (5 ms a token): the contract's cancel test needs tokens still in
-            // flight when it cancels; the real loop's pace is the device's.
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        int64_t draft_offered = 0, draft_accepted = 0;
+        int64_t width_sum = 0;   // M100: the sum of the real window rows (Tw)
+        int spec_windows = 0;
+        // M101: the prompt-read plan. The mock has no real prefill_chunk (no device read), so the
+        // calls counted are the plan's call count - the SAME plan the REAL arm's loop runs (one call
+        // for the large read, ceil((n-1)/prefill_chunk) for the fixed split). SYNTHETIC.
+        {
+            const int64_t mock_n = (int64_t) req.tokens.size();
+            int64_t pf_calls = 0, pf_chunk = 0;
+            if (bb88_prefill_plan(mock_n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk) == BB88_RC_OK) {
+                std::lock_guard<std::mutex> g(b->m);
+                b->prefill_calls += pf_calls;
+                b->prefill_chunk_last = pf_chunk;
+            }
+        }
+        if (b->spec_mode) {
+            // M99 mock spec: synthetic drafts + controlled acceptance over the SAME reply arithmetic
+            // the REAL arm runs (bb88_spec_window_reply). The mock has no dflash2 and no verifier, so
+            // the drafts are the deterministic mock tokens and the acceptance is a controlled pattern
+            // (alternate full / half) - this verifies the window/commit/stats contract and the
+            // boundaries on CPU, NOT a real draft rate. The first window is one row (the fold shape),
+            // then spec windows of T_cap rows.
+            const int64_t n = (int64_t) req.tokens.size();
+            int32_t prev = req.tokens[(size_t) (n - 1)];
+            int64_t p = n - 1;
+            int64_t produced = 0;
+            bool eos_hit = false;
+            int step = 0;
+            const int T_cap = (int) std::min<int64_t>((int64_t) (1 + b->spec_width),
+                                                      b->max_context - p > 0 ? b->max_context - p : 1);
+            // M100: the mock's adaptive policy (built once, persists across the worker's requests). The
+            // mock has no session, so max_t = kMaxT; untimed (the picks follow the synthetic chances).
+            if (b->adaptive && !b->policy)
+                b->policy = std::make_unique<basalt::spec::DraftPolicy>(basalt::spec::DraftPolicy::kMaxT,
+                                                                       0.03, false, 0.0, false);
+            {   // the first one-row window.
+                int32_t g0 = bb88_mock_token(req, step++);
+                bb88_ring_push(b, g0);
+                produced = 1;
+                ++spec_windows;
+                width_sum += 1;
+                prev = g0; p += 1;
+                if (std::find(b->eos_ids.begin(), b->eos_ids.end(), (int64_t) g0) != b->eos_ids.end())
+                    eos_hit = true;
+            }
+            if (b->adaptive && b->policy) {
+                // M100 mock adaptive: synthetic per-draft chances (even windows high, odd low) drive
+                // DraftPolicy::window's width pick; the acceptance stays the controlled parity pattern.
+                // The stats are real arithmetic over synthetic drafts (no dflash2): offered = width_sum -
+                // windows exactly, the identity the contract checks. SYNTHETIC, not a real draft rate.
+                while (!eos_hit && produced < req.max_new && !cancelled) {
+                    if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+                    if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    const int64_t room = b->max_context - p;
+                    if (room < 2) break;
+                    const int n_draft = (int) std::min<int64_t>((int64_t) std::max(1, b->spec_width), room - 1);
+                    int32_t drafts[1 + basalt::kernels::kVerifyMaxT];
+                    float conf[1 + basalt::kernels::kVerifyMaxT];
+                    const float hi = (spec_windows % 2 == 0) ? 0.85f : 0.40f;   // synthetic chances
+                    for (int i = 0; i < n_draft; ++i) {
+                        drafts[i] = bb88_mock_token(req, step + 1 + i);
+                        conf[i] = hi - 0.05f * (float) i;
+                    }
+                    const int T_want = b->policy->window(conf, n_draft);
+                    int n_ver = std::min(std::max(T_want - 1, 0), n_draft);
+                    n_ver = std::min(n_ver, (int) room - 1);
+                    const int Tw = 1 + n_ver;
+                    int32_t window[1 + basalt::kernels::kVerifyMaxT];
+                    window[0] = prev;
+                    for (int i = 0; i < n_ver; ++i) window[1 + i] = drafts[i];
+                    const int a = (spec_windows % 2 == 0) ? n_ver : (n_ver / 2);   // controlled acceptance
+                    int32_t outv[1 + basalt::kernels::kVerifyMaxT];
+                    for (int i = 0; i < a; ++i) outv[i] = window[1 + i];              // the accepted drafts
+                    outv[a] = bb88_mock_token(req, step + 1000 + spec_windows);       // the bonus token
+                    for (int i = a + 1; i < Tw; ++i) outv[i] = bb88_mock_token(req, step + 2000 + i);  // corrections
+                    const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, a, produced,
+                                                                      req.max_new, b->eos_ids);
+                    const double round_ms = (double) Tw;   // synthetic (the mock has no device timing)
+                    b->policy->observe_window(conf, Tw, rr.accepted, round_ms);
+                    draft_offered += (Tw - 1);
+                    draft_accepted += rr.accepted;
+                    width_sum += Tw;
+                    ++spec_windows;
+                    for (int i = 0; i < rr.emit; ++i) bb88_ring_push(b, outv[i]);
+                    produced += rr.emit;
+                    prev = outv[rr.keep - 1];
+                    p += rr.keep;
+                    if (rr.eos) { eos_hit = true; break; }
+                    step += n_ver + 1;
+                }
+            } else {
+                while (!eos_hit && produced < req.max_new && !cancelled) {
+                    if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+                    if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    int T = (int) std::min<int64_t>((int64_t) T_cap, b->max_context - p);
+                    if (T < 2) break;
+                    const int n_draft = T - 1;
+                    int32_t drafts[basalt::kernels::kVerifyMaxT];
+                    for (int i = 0; i < n_draft; ++i) drafts[i] = bb88_mock_token(req, step + 1 + i);
+                    int32_t window[1 + basalt::kernels::kVerifyMaxT];
+                    window[0] = prev;
+                    for (int i = 0; i < n_draft; ++i) window[1 + i] = drafts[i];
+                    const int Tw = 1 + n_draft;
+                    // controlled acceptance: even windows accept every draft, odd windows half.
+                    const int a = (spec_windows % 2 == 0) ? n_draft : (n_draft / 2);
+                    int32_t outv[1 + basalt::kernels::kVerifyMaxT];
+                    for (int i = 0; i < a; ++i) outv[i] = window[1 + i];              // the accepted drafts
+                    outv[a] = bb88_mock_token(req, step + 1000 + spec_windows);       // the bonus token
+                    for (int i = a + 1; i < Tw; ++i) outv[i] = bb88_mock_token(req, step + 2000 + i);  // corrections
+                    const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, a, produced,
+                                                                      req.max_new, b->eos_ids);
+                    draft_offered += (Tw - 1);
+                    draft_accepted += rr.accepted;
+                    width_sum += Tw;
+                    ++spec_windows;
+                    for (int i = 0; i < rr.emit; ++i) bb88_ring_push(b, outv[i]);
+                    produced += rr.emit;
+                    prev = outv[rr.keep - 1];
+                    p += rr.keep;
+                    if (rr.eos) { eos_hit = true; break; }
+                    step += n_draft + 1;
+                }
+            }
+        } else {
+            for (int step = 0; step < req.max_new; ++step) {
+                if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+                if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
+                bb88_ring_push(b, bb88_mock_token(req, step));
+                // the mock paces itself (5 ms a token): the contract's cancel test needs tokens still in
+                // flight when it cancels; the real loop's pace is the device's.
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> g(b->m);
+            b->draft_offered += draft_offered;
+            b->draft_accepted += draft_accepted;
+            b->spec_windows += spec_windows;
+            b->spec_width_sum += width_sum;
         }
         if (cancelled) {
             b->stats.cancelled++;
@@ -1147,6 +1620,18 @@ extern "C" int bb88_open_mock(int64_t max_context, int64_t max_new_cap, bb88_bri
     if (b->max_new_cap > kMaxNewCapCap) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
     b->mode = BB88_MODE_CPU_MOCK;
     b->prefill_chunk = 1024;
+    // M99: the opt-in native speculative mode (the explicit external flag). Default off = the
+    // one-row synthetic path; exactly "1" = the mock spec path (synthetic drafts + controlled
+    // acceptance over the shared reply arithmetic). BLOOD_BB88_SPEC_WIDTH optionally narrows the
+    // verify window's draft count (default 5, the Options.spec default).
+    b->spec_mode = bb88_env_value("BLOOD_BB88_SPEC_MODE") == "1";
+    { const int w = bb88_config_width(); if (w > 0) b->spec_width = w; }
+    // M100: the opt-in adaptive verify width (on top of spec_mode). Exactly "1" = the DraftPolicy picks
+    // each window's width; unset = the M99 fixed width.
+    b->adaptive = bb88_env_value("BLOOD_BB88_ADAPTIVE") == "1";
+    // M101: the opt-in large logical prompt read. Exactly "1" = one prefill_chunk for the whole span;
+    // unset = the default fixed split.
+    b->prefill_large = bb88_env_value("BLOOD_BB88_PREFILL_MODE") == "1";
     g_bridge = b;
     b->worker_started = true;
     b->worker = std::thread([b] { bb88_worker_mock(b); });
@@ -1200,6 +1685,20 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     bb88_cfg c;
     c.spec = (lim && lim->spec > 0) ? lim->spec : 5;
     if (c.spec < 2) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
+    // M99: the opt-in native speculative mode (the explicit external flag, exactly "1"). Default
+    // off = the one-row greedy decode windows; on = the native dflash2 speculative path. The verify
+    // window's draft count is the Options.spec (c.spec); BLOOD_BB88_SPEC_WIDTH can narrow it.
+    b->spec_width = c.spec;
+    {
+        b->spec_mode = bb88_env_value("BLOOD_BB88_SPEC_MODE") == "1";
+        { const int w = bb88_config_width(); if (w > 0) b->spec_width = w; }
+        // M100: the opt-in adaptive verify width (on top of spec_mode). Exactly "1" = the DraftPolicy
+        // picks each window's width from the drafts' chances; unset = the M99 fixed width.
+        b->adaptive = bb88_env_value("BLOOD_BB88_ADAPTIVE") == "1";
+        // M101: the opt-in large logical prompt read. Exactly "1" = one prefill_chunk for the whole
+        // span (the stock solo read's shape); unset = the default fixed split.
+        b->prefill_large = bb88_env_value("BLOOD_BB88_PREFILL_MODE") == "1";
+    }
     c.expert_cache = (lim && lim->expert_cache > 0) ? lim->expert_cache : 0;
     c.gpu_index = lim->gpu_index;
     c.idle_min_free_mib = (lim && lim->idle_min_free_mib > 0) ? lim->idle_min_free_mib : 22000;
@@ -1271,10 +1770,43 @@ extern "C" int bb88_cancel(bb88_bridge* b) {
     return BB88_RC_OK;
 }
 
+// The old 6-counter ABI: writes EXACTLY the 48 bytes of bb88_stats (6 int64). The M99 draft counters
+// are separate members (b->draft_offered/accepted/spec_windows), reached only through the
+// length-checked bb88_spec_stats_of below - so an old frontend's 48-byte buffer is never overrun.
+static_assert(sizeof(bb88_stats) == 48, "stable six-counter ABI");
+static_assert(sizeof(bb88_spec_stats) == 32, "four-counter spec ABI");
+static_assert(sizeof(bb88_prefill_stats) == 16, "two-counter prefill ABI");
 extern "C" int bb88_stats_of(bb88_bridge* b, bb88_stats* out) {
     if (b == nullptr || out == nullptr) return BB88_RC_ERR;
     std::lock_guard<std::mutex> g(b->m);
-    *out = b->stats;
+    *out = b->stats;   // 6 x int64 = 48 bytes, verbatim
+    return BB88_RC_OK;
+}
+
+// M99/M100: the speculative draft counters, length-checked. cap = the caller's out buffer's int64 slots.
+// cap < BB88_SPEC_STATS_FIELDS (4): BB88_RC_LIMIT, writes NOTHING (a short/old buffer is never overrun).
+// cap >= 4: writes the 4 fields (32 bytes). Cumulative over the bridge's lifetime; 0 when the mode is off.
+extern "C" int bb88_spec_stats_of(bb88_bridge* b, bb88_spec_stats* out, int cap) {
+    if (b == nullptr || out == nullptr) return BB88_RC_ERR;
+    if (cap < BB88_SPEC_STATS_FIELDS) return BB88_RC_LIMIT;
+    std::lock_guard<std::mutex> g(b->m);
+    out->draft_offered = b->draft_offered;
+    out->draft_accepted = b->draft_accepted;
+    out->spec_windows = b->spec_windows;
+    out->spec_width_sum = b->spec_width_sum;
+    return BB88_RC_OK;
+}
+
+// M101: the prompt-read plan's counters, length-checked. cap = the caller's out buffer's int64 slots.
+// cap < BB88_PREFILL_STATS_FIELDS (2): BB88_RC_LIMIT, writes NOTHING. cap >= 2: writes the 2 fields
+// (16 bytes). prefill_calls is cumulative over the bridge's lifetime; prefill_chunk is the last
+// request's plan chunk size (the whole span for the large read, prefill_chunk otherwise).
+extern "C" int bb88_prefill_stats_of(bb88_bridge* b, bb88_prefill_stats* out, int cap) {
+    if (b == nullptr || out == nullptr) return BB88_RC_ERR;
+    if (cap < BB88_PREFILL_STATS_FIELDS) return BB88_RC_LIMIT;
+    std::lock_guard<std::mutex> g(b->m);
+    out->prefill_calls = b->prefill_calls;
+    out->prefill_chunk = b->prefill_chunk_last;
     return BB88_RC_OK;
 }
 
