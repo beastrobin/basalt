@@ -27,3 +27,17 @@ p=root/"CMakeLists.txt"
 t=p.read_text(encoding="utf-8")
 line='include("${BB_REPO}/m86/v012-bridge.cmake")'
 if line not in t: p.write_text(t+"\n"+line+"\n",encoding="utf-8",newline="\n")
+
+# The patched archive is not an upstream checkout; pin its upstream stamp,
+# and mark it dirty because the native dispatch hook is an intentional patch.
+stamp = root / "cmake/git_stamp.cmake"
+stamp.write_text(r"""
+set(_text "#define BASALT_BENCH_GIT \"09a63c2896\"\n#define BASALT_BENCH_DIRTY 1\n")
+set(_old "")
+if(EXISTS ${OUT})
+  file(READ ${OUT} _old)
+endif()
+if(NOT _old STREQUAL _text)
+  file(WRITE ${OUT} "${_text}")
+endif()
+""", encoding="utf-8", newline="\n")

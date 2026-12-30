@@ -34,6 +34,12 @@ Use python tests/mock_http.py --exe <built-exe> --pack <local-pack> for the CPU-
 
 The C ABI, native C/C++/CUDA libraries, custom HTTP transport, host operating system and driver are trust boundaries; the Blood type system does not sandbox them. No claim is made that this implementation is safer or more stable than stock Basalt. Do not expose it publicly or replace a working production backend without fresh local validation.
 
+## Packaged CPU smoke
+
+The native-only frontend and the upstream-pinned native bridge built successfully from source. The native host contract passed 17/17 checks: serial requests, exact synthetic tokens, bounds and invalid IDs, cancellation, busy rejection, and joined release. The loopback mock HTTP smoke passed native and frontend missing-authorization/configuration refusals, health, exact synthetic raw IDs, invalid inputs, plain chat, rejection of sampling and SSE termination. The negative frontend cases refuse before loading the GPU-containing DLL. All these checks ran with CUDA hidden; none is real inference evidence.
+
+For this Windows host build, the frontend executable was 397,312 bytes and the native DLL was 195,162,112 bytes (combined 195,559,424 bytes). This is the application binary footprint only; it excludes required external profile data, the model pack, NVIDIA driver, cuBLAS/runtime libraries and the operating system. It is not a full installed deployment-size or performance claim.
+
 ## Previously validated prototype baseline (not a packaged release result)
 
 One matched run per implementation, RTX PRO 6000 Blackwell, 300 W, PCIe Gen4, same Qwen4 NVFP4 Basalt pack (SHA256 09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0). Stock v0.12.0 solo spec=0 versus single-token Blood mailbox (spec=5 capacity only). All five raw fixture token ID sequences and finish statuses matched, 9,390 generated tokens; these are bounded greedy fixture results, not the upstream sampled community benchmark preset.
