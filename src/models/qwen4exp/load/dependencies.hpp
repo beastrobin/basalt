@@ -1,18 +1,20 @@
 #pragma once
 
 #include "engine_local.hpp"
-#include "../serve/qfn_runtime.hpp"
+#include "peers.hpp"
+#include "split.hpp"
+#include "../serve/runtime_figures.hpp"
 #include "../../../program/cli/startup.hpp"
 #include "../cli/options.hpp"
 #include "../../../program/cli/tokens.hpp"
 #include "../../../program/cli/gpu.hpp"
 #include "../cli/report.hpp"
-#include "../cli/control_vectors.hpp"
 #include "../measure/dump_set.hpp"
 #include "../measure/gpu_modes.hpp"
 #include "../serve/loans.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/draft_cum.hpp"
@@ -46,7 +48,9 @@
 #include "basalt/program/auto_plan.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/gpu_select.hpp"
-#include "basalt/program/multi_gpu_plan.hpp"
+#include "basalt/core/card_link.hpp"
+#include "basalt/model/multi_gpu.hpp"
+#include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -73,10 +77,8 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/ppl_gate.hpp"
-#include "basalt/program/probe_rates.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/device.hpp"
@@ -91,10 +93,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
-#include <chrono>
 #include <algorithm>
-#include <iostream>
-#include <future>
 #include <thread>
 #include <atomic>
 #include <condition_variable>
@@ -110,12 +109,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <random>
-#include <filesystem>
 #include <functional>
-#include <fstream>
 #include <iterator>
-#include <sstream>
 #include <string>
 #include <set>
 #include <tuple>

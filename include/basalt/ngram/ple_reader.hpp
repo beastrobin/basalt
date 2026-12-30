@@ -13,8 +13,8 @@
 // in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
 // computes.
 //
-// THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (90 bytes each, bounded,
-// clock eviction). Within one long prompt a fraction of rows recur. Capacity 0 disables it.
+// The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
+// Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -60,17 +60,28 @@ public:
     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, int backing_fd = -1);
+    /// Rows of a table held whole in memory (`--ple-io ram`) instead of per-lookup SSD reads: `rows` is the table,
+    /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
+    /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
+    bool open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
+    /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
+    uint64_t ram_bytes() const;
+    /// Eager row-cache index and block-directory bytes, excluding lazily allocated row data.
+    static uint64_t cache_index_bytes(uint32_t cache_rows);
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
     Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
-    bool collect(Ticket t, std::string& err);
+    bool collect(Ticket t, std::string& err, bool spin = true);
+    /// Whether every row of the ticket has landed, without waiting: `collect` would return at once. True for a ticket
+    /// the reader does not know and while a read has failed, so the `collect` that follows reports either.
+    bool ready(Ticket t) const;
 
     /// Keep the SSD awake while the table is in use (call after `open`): when no read has
     /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`
@@ -84,7 +95,7 @@ public:
     /// the window from `set_keepalive` still finds the SSD awake at the first request.
     void rearm_keepalive();
 
-    /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than
+    /// Fault injection for tests: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.
     void set_injected_delay_us(double delay_us);
 
@@ -93,6 +104,10 @@ public:
     const ReaderStats& stats() const;
     ReaderStats snapshot() const;
     void reset_stats();
+    /// The stall report's line on the reads under way: how many are queued and out, how many finished, and how long ago
+    /// the last one did, so that two looks tell slow reads from stopped ones. Never waits for the reader's lock; empty
+    /// when no table is read from the SSD.
+    std::string stall_line() const;
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
 
@@ -100,5 +115,9 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+/// Asks the OS to start bringing `rows[0..count)` of a mapped table `[base, base + n_rows * row_bytes)` into memory in
+/// bounded batches, so scattered row reads do not fault one page at a time. Out-of-range rows are skipped.
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count);
 
 }  // namespace basalt::ngram

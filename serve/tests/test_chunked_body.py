@@ -2,15 +2,18 @@
 a malformed or oversized body (chunked or by Content-Length) is a 400 / 413, not an empty body."""
 from __future__ import annotations
 
+import io
 import json
 import socket
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from serve import handler
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.handler_body import body_reading
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -24,6 +27,33 @@ def chunked(data: bytes, size: int = 7, trailers: bytes = b"") -> bytes:
         piece = data[i:i + size]
         out += b"%x;ext=1" % len(piece) + CRLF + piece + CRLF
     return out + b"0" + CRLF + trailers + CRLF
+
+
+class StreamingBodyLines(unittest.TestCase):
+    def test_fragmented_lines_keep_their_byte_boundaries(self):
+        class Fragmented(io.BytesIO):
+            def read1(self, size):
+                return self.read(min(size, self.fragment_size))
+
+        large = '{"prompt":"' + 'é' * 513 + '"}'
+        row = large.encode()
+        prefix = b"\r\n\n" + row + b"\r\n{}\r\r\n \t\n"
+        lines = [b"", b"", row, b"{}\r", b" \t"]
+        for tail in (b"", b"{}", b"{}\r"):
+            data = prefix + tail
+            expected = lines + ([tail] if tail else [])
+            wire = (
+                ({"Content-Length": str(len(data))}, data),
+                ({"Transfer-Encoding": "chunked"}, chunked(data, size=13, trailers=b"X-Trailer: 1\r\n")),
+            )
+            for headers, body in wire:
+                for fragment_size in (1, 7, len(body)):
+                    with self.subTest(headers=headers, fragment_size=fragment_size, tail=tail):
+                        reader = body_reading(SimpleNamespace(max_payload=len(data)))()
+                        reader.headers = headers
+                        reader.rfile = Fragmented(body)
+                        reader.rfile.fragment_size = fragment_size
+                        self.assertEqual(list(reader._body_lines()), expected)
 
 
 class ChunkedBody(unittest.TestCase):
@@ -74,6 +104,20 @@ class ChunkedBody(unittest.TestCase):
         status, body = self.chat(b"Content-Length: %d" % len(self.REQ) + CRLF, self.REQ)
         self.assertEqual(status, 200, body)
 
+    def test_a_short_content_length_body_is_rejected_even_when_it_is_valid_json(self):
+        status, body = self.chat(b"Content-Length: %d" % (len(self.REQ) + 10) + CRLF, self.REQ)
+        self.assertEqual(status, 400, body)
+        self.assertIn("Content-Length", body["error"]["message"])
+
+    def test_chunked_trailers_require_a_blank_line_within_the_limit(self):
+        for trailers, status in ((b"X-Trailer: 1" + CRLF, 400), (b"", 400),
+                                 ((b"X-Trailer: 1" + CRLF) * 65 + CRLF, 400),
+                                 ((b"X-Trailer: 1" + CRLF) * 64 + CRLF, 200)):
+            with self.subTest(status=status, length=len(trailers)):
+                body = chunked(self.REQ)[:-len(CRLF)] + trailers
+                code, got = self.chat(b"Transfer-Encoding: chunked" + CRLF, body)
+                self.assertEqual(code, status, got)
+
     def test_every_body_route_reads_chunked(self):
         for path in (b"/v1/messages", b"/v1/messages/count_tokens", b"/v1/responses"):
             body = json.dumps({"model": "basalt", "max_tokens": 8, "input": "hi",
@@ -90,6 +134,16 @@ class ChunkedBody(unittest.TestCase):
     def test_a_truncated_chunked_body_is_a_400(self):
         status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, b"10" + CRLF + b"{}")
         self.assertEqual(status, 400, body)
+
+    def test_a_deeply_nested_body_is_a_400(self):
+        """A body nested past the decoders' and the walkers' reach is refused, not a connection with no answer."""
+        for depth in (10_000, 1_500):
+            with self.subTest(depth=depth):
+                body = ('{"a":' * depth + "1" + "}" * depth).encode()
+                status, got = self.chat(b"Content-Length: %d" % len(body) + CRLF, body)
+                self.assertEqual(status, 400, got)
+                self.assertEqual(got["error"]["type"], "invalid_request_error", got)
+                self.assertIn("nests", got["error"]["message"])
 
     def test_an_oversized_chunked_body_is_a_413_and_is_never_allocated(self):
         old = self.svc.max_payload

@@ -15,6 +15,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
+#include "basalt/platform/clock.hpp"
 
 #ifdef BASALT_IQ1S_GPU
 #include "basalt/kernels/iq_kernels.hpp"
@@ -22,7 +23,6 @@
 #endif
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -283,7 +283,7 @@ void cpu_pair(int gu, int d, std::mt19937& rng) {
     if (!ok) ++g_fail;
 }
 
-// IQ1_S dot against the CPU dequantizer on many rows: the ggml AVX2 dot vs double (isolates the new dot)
+// IQ1_S dot against the CPU dequantizer on many rows: the ggml AVX2 dot vs double (isolates the dot)
 void cpu_dot() {
     std::mt19937 rng(11);
     const int rows = 64;

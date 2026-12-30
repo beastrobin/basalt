@@ -1,6 +1,8 @@
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
+#include "basalt/core/device.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include <cuda.h>
 
@@ -55,7 +57,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
             };
             auto & d = in.devices[id];
             d.smpbo = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlockOptin);
-            d.nsm = attr(cudaDevAttrMultiProcessorCount);
+            d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
             d.warp_size = attr(cudaDevAttrWarpSize);
         }
         return in;
@@ -66,6 +68,8 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 namespace {
 // Buffers are kept and reused: MMQ asks for the same few sizes every launch (its stream-k fixup tiles).
 struct CachingPool : ggml_cuda_pool {
+    int device;
+    explicit CachingPool(int dev) : device(dev) {}
     struct Buf { void * p; size_t size; bool used; };
     std::vector<Buf> bufs;
     std::mutex mu;
@@ -73,8 +77,23 @@ struct CachingPool : ggml_cuda_pool {
         std::lock_guard<std::mutex> lk(mu);
         for (auto & b : bufs)
             if (!b.used && b.size >= size) { b.used = true; *actual_size = b.size; return b.p; }
+        const basalt::core::OnDevice od(device);
         void * p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, size));
+        const cudaError_t e = cudaMalloc(&p, size);
+        if (e != cudaSuccess) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                free_b = total_b = 0;
+            }
+            basalt::log::error("basalt",
+                               "mmq: %s: cudaMalloc(%zu B / %.1f MiB) on CUDA%d (free %.1f / %.1f MiB, pool %zu bufs)\n"
+                               "  in %s at %s:%d",
+                               cudaGetErrorString(e), size, (double) size / 1048576.0, device,
+                               (double) free_b / 1048576.0, (double) total_b / 1048576.0, bufs.size(),
+                               __func__, __FILE__, __LINE__);
+            std::abort();
+        }
         bufs.push_back({p, size, true});
         *actual_size = size;
         return p;
@@ -85,13 +104,14 @@ struct CachingPool : ggml_cuda_pool {
             if (b.p == ptr) { b.used = false; return; }
     }
     ~CachingPool() override {
+        const basalt::core::OnDevice od(device);
         for (auto & b : bufs) cudaFree(b.p);
     }
 };
 }  // namespace
 
-std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(int) {
-    return std::unique_ptr<ggml_cuda_pool>(new CachingPool());
-}
+ggml_cuda_pool * ggml_backend_cuda_context::new_pool_for_device(int device) { return new CachingPool(device); }
 
-ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
+ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    for (ggml_cuda_pool * pool : pools) delete pool;
+}

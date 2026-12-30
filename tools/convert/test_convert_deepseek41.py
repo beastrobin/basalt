@@ -10,20 +10,48 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
+import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
 TOKENS = ["a", "b", "c", "d"]
-BLOCK = {"IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18}
+CHAT_TEMPLATE = "{{ messages }}"
+BLOCK = {"IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18, "Q5_K": 176, "MXFP4": 17, "F8_E4M3_RAW": 33,
+         "Q2_0": 18, "Q4_K": 144}
+# the Engram types the engine reads: the values in a block, the bytes of a row of 256 values the pack records for each,
+# and the ggml type. F8_E4M3_RAW is type 43 as the standalone MXFP8 table stores it (a scale, then 32 codes).
+ENGRAM_BLOCK_VALUES = {"IQ4_NL": 32, "Q5_K": 256, "Q6_K": 256, "MXFP4": 32, "F8_E4M3_RAW": 32,
+                       "Q2_0": 64, "Q4_K": 256}
+ENGRAM_ROW_BYTES = {"IQ4_NL": 144, "Q5_K": 176, "Q6_K": 210, "MXFP4": 136, "F8_E4M3_RAW": 264,
+                    "Q2_0": 72, "Q4_K": 144}
+GGML_TYPE = {"IQ4_NL": 20, "Q5_K": 13, "Q6_K": 14, "MXFP4": 39, "F8_E4M3_RAW": 43, "Q2_0": 42, "Q4_K": 12}
 GU = ["IQ1_S", "IQ2_XXS"]          # gate/up type per layer
 DOWN = ["IQ2_XXS", "IQ1_S"]        # down type per layer
 
 
 class DeepSeek41Test(unittest.TestCase):
+    engram_type = "IQ4_NL"     # the Engram table type setUp writes
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.t = Path(self.tmp.name)
+        self.gguf = self.write_model(self.t / "ds-00001-of-00001.gguf", self.engram_type)
+        self._orig = convert.export_tokenizer
+
+        def tokenizer_files(first, out_dir):
+            d = Path(out_dir) / "tokenizer"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "tokenizer.json").write_bytes(b"{}")
+            return sorted(d.iterdir())
+        convert.export_tokenizer = tokenizer_files
+
+    def tearDown(self):
+        convert.export_tokenizer = self._orig
+        self.tmp.cleanup()
+
+    def write_model(self, path, table_type="IQ4_NL"):
+        """A tiny deepseek41 GGUF whose Engram table is `table_type`; every raw tensor lands in self.raw."""
         rng = np.random.default_rng(3)
         g = GGUFWriter()
         P = "deepseek41."
@@ -42,6 +70,7 @@ class DeepSeek41Test(unittest.TestCase):
         g.add(P + "engram.vocab_size", 16, "u32")
         g.add(P + "engram.token_map", [0, 1, 2, 3], "array:u32")
         g.add("tokenizer.ggml.tokens", TOKENS)
+        g.add("tokenizer.chat_template", CHAT_TEMPLATE)
         self.raw = {}
 
         def raw(name, shape, ty, n_blocks):
@@ -50,26 +79,14 @@ class DeepSeek41Test(unittest.TestCase):
             g.add_raw(name, shape, ty, data)
 
         raw("token_embd.weight", [256, 3], "Q6_K", 3)
-        raw("per_layer_token_embd.weight", [256, ROWS], "IQ4_NL", 8 * ROWS)
+        raw("per_layer_token_embd.weight", [256, ROWS], table_type, ROWS * 256 // ENGRAM_BLOCK_VALUES[table_type])
         for l in range(N_LAYERS):
             g.add_f32(f"blk.{l}.ffn_gate_inp.weight", rng.standard_normal((8, N_EXPERT)))
             g.add_f32(f"blk.{l}.attn_norm.weight", rng.standard_normal(8))
             raw(f"blk.{l}.attn_q_a.weight", [256, 2], "Q6_K", 2)
             for role, ty in (("gate", GU[l]), ("up", GU[l]), ("down", DOWN[l])):
                 raw(f"blk.{l}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], ty, 2 * N_EXPERT)
-        self.gguf = g.write(self.t / "ds-00001-of-00001.gguf")
-        self._orig = convert.export_tokenizer
-
-        def tokenizer_files(first, out_dir):
-            d = Path(out_dir) / "tokenizer"
-            d.mkdir(parents=True, exist_ok=True)
-            (d / "tokenizer.json").write_bytes(b"{}")
-            return sorted(d.iterdir())
-        convert.export_tokenizer = tokenizer_files
-
-    def tearDown(self):
-        convert.export_tokenizer = self._orig
-        self.tmp.cleanup()
+        return g.write(path)
 
     def args(self, **kw):
         d = dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None, mtp_dense=None,
@@ -77,6 +94,33 @@ class DeepSeek41Test(unittest.TestCase):
                  no_vision=False, force=False, sections_from=None)
         d.update(kw)
         return type("A", (), d)()
+
+    def test_separate_engram_companion_converts_without_changing_weights(self):
+        from gguf_reader import GGUFFile
+        source = GGUFFile(self.gguf)
+        data = self.gguf.read_bytes()
+        table = "per_layer_token_embd.weight"
+        groups = [[t for t in source.tensors if t.name != table],
+                  [t for t in source.tensors if t.name == table]]
+        paths = []
+        for i, tensors in enumerate(groups):
+            writer = GGUFWriter()
+            if i == 0:
+                for key, value in source.metadata.items():
+                    writer.add(key, value)
+            writer.add("split.count", i + 1, "u32")
+            writer.add("split.no", i, "u32")
+            writer.add("split.tensors.count", len(groups[0]) if i == 0 else len(source.tensors), "u32")
+            for t in tensors:
+                start = source.data_start + t.offset
+                writer.add_raw(t.name, t.shape, t.type_name, data[start:start + t.expected_bytes()])
+            paths.append(writer.write(self.t / f"part-{i}.gguf"))
+        convert.convert(self.args(out=str(self.t / "whole.basalt")))
+        convert.convert(self.args(gguf=[str(p) for p in paths]))
+        whole = ModelFile(str(self.t / "whole.basalt"))
+        split = ModelFile(str(self.t / "out.basalt"))
+        for name in ("engram", "dense", "experts", "experts.layout"):
+            self.assertEqual(whole.read(name), split.read(name), name)
 
     def test_sections_and_meta(self):
         convert.convert(self.args())
@@ -93,7 +137,9 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertIsNone(meta["vision"])
         self.assertIsNone(meta["mtp"])
         e = meta["engram"]
-        self.assertEqual((e["rows"], e["row_values"], e["row_bytes"], e["bytes"]), (ROWS, 256, 144, ROWS * 144))
+        rb = ENGRAM_ROW_BYTES[self.engram_type]
+        self.assertEqual((e["rows"], e["row_values"], e["row_bytes"], e["bytes"]), (ROWS, 256, rb, ROWS * rb))
+        self.assertEqual((e["type"], e["type_id"]), (self.engram_type, GGML_TYPE[self.engram_type]))
         self.assertEqual(e["ple.layer_multipliers"], [7, 11])
         self.assertEqual(e["ple.head_vocab_sizes"], [2, 3])
 
@@ -103,7 +149,89 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(m.read("engram"), self.raw["per_layer_token_embd.weight"])
         meta = json.loads(m.read("meta"))
         t = meta["tensors"]["per_layer_token_embd.weight"]
-        self.assertEqual((t["section"], t["offset"], t["type"], t["shape"]), ("engram", 0, "IQ4_NL", [256, ROWS]))
+        self.assertEqual((t["section"], t["offset"], t["type"], t["shape"]),
+                         ("engram", 0, self.engram_type, [256, ROWS]))
+        self.assertEqual(t["bytes"], ROWS * ENGRAM_ROW_BYTES[self.engram_type])
+
+    def test_every_engram_row_type_converts_as_published(self):
+        for ty, rb in ENGRAM_ROW_BYTES.items():
+            with self.subTest(type=ty):
+                gguf = self.write_model(self.t / f"tbl-{ty}-00001-of-00001.gguf", ty)
+                out = self.t / f"out-{ty}.basalt"
+                convert.convert(self.args(gguf=[str(gguf)], out=str(out)))
+                m = ModelFile(str(out))
+                table = self.raw["per_layer_token_embd.weight"]
+                self.assertEqual(len(table), ROWS * rb)          # block geometry of the row type, byte for byte
+                self.assertEqual(m.read("engram"), table)        # byte for byte, requantized by no one
+                e = json.loads(m.read("meta"))["engram"]
+                self.assertEqual((e["type"], e["type_id"], e["row_values"], e["row_bytes"], e["bytes"]),
+                                 (ty, GGML_TYPE[ty], 256, rb, ROWS * rb))
+
+    def test_verify_compares_the_engram_table_of_every_row_type(self):
+        """--verify hashes each tensor against its source: the table at its own byte count, not its GGUF geometry's."""
+
+        def tokenizer_files(first, out_dir):     # what --verify reads next to tokenizer.json
+            d = Path(out_dir) / "tokenizer"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "tokenizer.json").write_bytes(b"{}")
+            (d / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(TOKENS)}))
+            (d / "merges.txt").write_text("")
+            (d / "token_type.json").write_text("{}")
+            (d / "chat_template.jinja").write_text(CHAT_TEMPLATE)
+            return sorted(d.iterdir())
+
+        orig, convert.export_tokenizer = convert.export_tokenizer, tokenizer_files
+        try:
+            for ty in ENGRAM_ROW_BYTES:
+                with self.subTest(type=ty):
+                    gguf = self.write_model(self.t / f"v-{ty}-00001-of-00001.gguf", ty)
+                    out = self.t / f"v-{ty}.basalt"
+                    convert.convert(self.args(gguf=[str(gguf)], out=str(out)))
+                    self.assertTrue(verify_pack.verify(str(out), str(gguf)), ty)
+        finally:
+            convert.export_tokenizer = orig
+
+    def test_engram_block_geometry_matches_the_formats(self):
+        """Literal block geometry and row bounds, independent of ENGRAM_BLOCKS itself."""
+        from arch import deepseek41 as ds41_arch
+        expected = {12: (256, 144), 13: (256, 176), 14: (256, 210), 20: (32, 18), 39: (32, 17),
+                    42: (64, 18), 43: (32, 33)}
+        self.assertEqual(ds41_arch.ENGRAM_BLOCKS, expected)
+        self.assertEqual(ds41_arch.engram_row_bytes(42, 256), 72)     # Q2_0: four 18-byte blocks of 64 values
+        self.assertEqual(ds41_arch.engram_row_bytes(12, 256), 144)    # Q4_K: one 144-byte super-block of 256 values
+        self.assertEqual(ds41_arch.engram_row_bytes(42, 512), 144)
+        self.assertEqual(ds41_arch.engram_row_bytes(12, 512), 288)
+        for tid, rv in ((42, 63), (42, 65), (42, 0), (12, 128), (12, 33), (12, 0), (8, 256)):
+            self.assertEqual(ds41_arch.engram_row_bytes(tid, rv), 0, (tid, rv))
+
+    def test_an_engram_type_the_engine_cannot_read_is_refused(self):
+        # Q8_0 is 34 bytes a 32-value block (272 bytes a 256-value row): whole blocks, so the type is what refuses it
+        g = GGUFWriter()
+        g.add("general.architecture", "deepseek41")
+        g.add_raw("per_layer_token_embd.weight", [256, ROWS], "Q8_0", bytes(ROWS * 272))
+        p = g.write(self.t / "q8_0-00001-of-00001.gguf")
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf=[str(p)]))
+        self.assertIn("IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 or Q4_K", str(cm.exception))
+
+    def test_bad_dense_tensor_type_is_refused_by_convert(self):
+        for name, ty, want in (
+            ("blk.0.hc_attn_fn.weight", "Q8_0", "F32"),
+            ("blk.0.attn_compressor_kv.weight", "Q8_0", "BF16"),
+        ):
+            for dry in (False, True):
+                with self.subTest(name=name, dry_run=dry):
+                    g = GGUFWriter()
+                    g.add("general.architecture", "deepseek41")
+                    g.add_raw("per_layer_token_embd.weight", [256, ROWS], "IQ4_NL", bytes(ROWS * 144))
+                    g.add_raw(name, [32, 2], ty, bytes(68))
+                    p = g.write(self.t / f"bad-{name.replace('.', '_')}-{int(dry)}-00001-of-00001.gguf")
+                    out = self.t / f"bad-{name.replace('.', '_')}-{int(dry)}.basalt"
+                    with self.assertRaises(SystemExit) as cm:
+                        convert.convert(self.args(gguf=[str(p)], out=str(out), dry_run=dry))
+                    self.assertIn(name, str(cm.exception))
+                    self.assertIn(want, str(cm.exception))
+                    self.assertFalse(out.exists())
 
     def test_gguf_section_holds_the_quantized_tensors_but_not_the_table(self):
         convert.convert(self.args())
@@ -331,3 +459,43 @@ class DefaultNameTest(unittest.TestCase):
     def test_base_only_counts_at_a_boundary(self):
         kv = {"general.name": "DeepSeek-V4.1-Flash"}
         self.assertEqual(self.arch.default_name("DeepSeek-V4.1-Flashy-Q8_0.gguf", kv), "DeepSeek-V4.1-Flash")
+
+
+class DenseTypeValidationTest(unittest.TestCase):
+    """Native-width F32 and BF16 tensors must keep their required ggml types at convert time (#1898)."""
+
+    def setUp(self):
+        self.arch = convert.A.for_architecture("deepseek41")
+
+    def _t(self, type_id, type_name):
+        return type("T", (), {"type_id": type_id, "type_name": type_name})()
+
+    def test_valid_native_and_quantized_tensors_pass(self):
+        tensors = {
+            "output_norm.weight": self._t(0, "F32"),
+            "blk.0.hc_attn_fn.weight": self._t(0, "F32"),
+            "blk.0.hc_ffn_scale.weight": self._t(0, "F32"),
+            "blk.0.attn_compressor_kv.weight": self._t(30, "BF16"),
+            "blk.0.indexer.attn_k.weight": self._t(30, "BF16"),
+            "blk.0.ffn_gate_inp.weight": self._t(30, "BF16"),
+            "blk.1.ffn_gate_inp.weight": self._t(0, "F32"),
+            "blk.0.attn_kv.weight": self._t(8, "Q8_0"),
+        }
+        self.arch.check_tensors(tensors)
+
+    def test_mismatched_native_tensors_raise(self):
+        from model_sections import ConvertError
+        for name, tid, tname, want in (
+            ("blk.0.hc_attn_fn.weight", 8, "Q8_0", "F32 (type 0)"),
+            ("blk.1.hc_ffn_base.weight", 30, "BF16", "F32 (type 0)"),
+            ("output_norm.weight", 8, "Q8_0", "F32 (type 0)"),
+            ("blk.0.exp_probs_b_vl.bias", 8, "Q8_0", "F32 (type 0)"),
+            ("blk.0.ffn_gate_inp.weight", 8, "Q8_0", "F32 (type 0) or BF16 (type 30)"),
+            ("blk.0.attn_compressor_kv.weight", 8, "Q8_0", "BF16 (type 30)"),
+            ("blk.0.indexer.attn_k.weight", 0, "F32", "BF16 (type 30)"),
+            ("blk.0.indexer.proj.weight", 8, "Q8_0", "BF16 (type 30)"),
+        ):
+            with self.assertRaises(ConvertError) as cm:
+                self.arch.check_tensors({name: self._t(tid, tname)})
+            self.assertIn(name, str(cm.exception))
+            self.assertIn(want, str(cm.exception))

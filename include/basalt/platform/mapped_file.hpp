@@ -16,7 +16,7 @@
 namespace basalt::platform {
 
 struct MapOptions {
-    uint64_t offset = 0;   ///< first byte of the file to expose; on Linux it has to be a multiple of the page size
+    uint64_t offset = 0;   ///< first byte of the file to expose; aligned down to the OS page size when mapping
     uint64_t bytes = 0;    ///< bytes to expose; 0 is everything from `offset` to the end of the file
     bool shared = false;   ///< Linux: MAP_SHARED instead of MAP_PRIVATE (read-only either way); no effect on Windows
 };
@@ -35,6 +35,10 @@ public:
 
     /// Maps the file at the UTF-8 `path`. nullopt on failure, with the reason in `*err` when it is given.
     static std::optional<MappedFile> open_ro(const std::string& path, std::string* err, const MapOptions& opt = {});
+
+    /// Maps the already-open file. The caller keeps its descriptor and the view survives closing it.
+    static std::optional<MappedFile> open_ro_fd(int fd, const std::string& diagnostic_path, std::string* err,
+                                                const MapOptions& opt = {});
 
     const uint8_t* data() const { return data_; }
     uint64_t size() const { return size_; }

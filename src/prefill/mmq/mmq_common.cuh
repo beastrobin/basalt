@@ -19,14 +19,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-#error "the MMQ kernels are built for compute capability 8.9 (an Ada peer) and 12.0 only"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#error "the MMQ kernels are built for compute capability 8.0 / 8.6 / 8.9 (an older peer) and 12.0 only"
 #endif
 
 #define WARP_SIZE 32
@@ -210,6 +209,7 @@ MMQ_TYPE_TRAITS(GGML_TYPE_IQ2_S, QK_K, QR2_S, QI2_S, block_iq2_s);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ3_XXS, QK_K, QR3_XXS, QI3_XXS, block_iq3_xxs);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ3_S, QK_K, QR3_S, QI3_S, block_iq3_s);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_NL, QK4_NL, QR4_NL, QI4_NL, block_iq4_nl);
+MMQ_TYPE_TRAITS(GGML_TYPE_MXFP4, QK_MXFP4, QR_MXFP4, QI_MXFP4, block_mxfp4);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_XS, QK_K, QR4_XS, QI4_XS, block_iq4_xs);
 MMQ_TYPE_TRAITS(GGML_TYPE_NVFP4, QK_NVFP4, QR_NVFP4, QI_NVFP4, block_nvfp4);
 
@@ -284,12 +284,14 @@ struct ggml_cuda_pool_alloc {
 // Scratch memory for the launches of one device.
 struct ggml_backend_cuda_context {
     int device;
-    std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_pool * pools[GGML_CUDA_MAX_DEVICES] = {};   // owned
 
     explicit ggml_backend_cuda_context(int device) : device(device) {}
     ~ggml_backend_cuda_context();
+    ggml_backend_cuda_context(const ggml_backend_cuda_context &) = delete;
+    ggml_backend_cuda_context & operator=(const ggml_backend_cuda_context &) = delete;
 
-    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device);
+    static ggml_cuda_pool * new_pool_for_device(int device);
 
     ggml_cuda_pool & pool(int device) {
         if (pools[device] == nullptr) {
