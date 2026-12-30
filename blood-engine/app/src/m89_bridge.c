@@ -218,7 +218,12 @@ static void m91_capture(const char* tag, m91_shot* s) {
 
 static m91_shot g_m91_pre, g_m91_post;   /* the bracket around the bb88_bridge.dll load */
 
-int bb_m89_load(void) {
+int bb_m89_load(uint64_t real) {
+    // Refuse before loading any CUDA-containing DLL, not merely before opening a session.
+    // Host-only mode must have devices hidden before process startup.
+    const char* mask = getenv("CUDA_VISIBLE_DEVICES");
+    if ((real != 0 && !read_pin()) ||
+        (real == 0 && (!mask || strcmp(mask,"-1") != 0))) return -5;
     if (g_m89_mod) return 0;
     wchar_t file[MAX_PATH];
     DWORD len = GetModuleFileNameW(NULL, file, MAX_PATH);
@@ -228,14 +233,14 @@ int bb_m89_load(void) {
     const size_t name_bytes = sizeof(name);
     if (!base || (size_t)(base + 1 - file) + name_bytes > MAX_PATH) return -2;
     memcpy(base + 1, name, name_bytes);
-    m91_capture("pre-dll-load", &g_m91_pre);
+    if (real) m91_capture("pre-dll-load", &g_m91_pre);
     HMODULE mod = LoadLibraryExW(file, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                                         LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) {
         fprintf(stderr, "m89 bridge load error: %lu\n", (unsigned long)GetLastError());
         return -3;
     }
-    m91_capture("post-dll-load", &g_m91_post);
+    if (real) m91_capture("post-dll-load", &g_m91_post);
     g_abi_info = (fn_abi_info)GetProcAddress(mod, "bb88_abi_info");
     g_open_mock = (fn_open_mock)GetProcAddress(mod, "bb88_open_mock");
     g_open_real = (fn_open_real)GetProcAddress(mod, "bb88_open_real");

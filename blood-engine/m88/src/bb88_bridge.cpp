@@ -1165,10 +1165,8 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     // explicit environment authorization: the REAL entry never touches a GPU without it. M89: the
     // value must be EXACTLY "1" (strcmp - not a first-character check), and it must come from the
     // EXTERNAL environment: no component of this bridge sets it for itself.
-    char auth[16] = {0};
-    GetEnvironmentVariableA("BLOOD_BB88_REAL_AUTH", auth, (DWORD) sizeof auth);
     if (!bb88_pin_valid() || bb88_env_value("CUDA_VISIBLE_DEVICES") != kPinUuidStorage) return BB88_RC_LIMIT;
-    if (std::strcmp(auth, "1") != 0) {
+    if (bb88_env_value("BLOOD_BB88_REAL_AUTH") != "1") {
         return BB88_RC_LIMIT;   // BLOOD_BB88_REAL_AUTH must be exactly "1" in the external environment
     }
     // The pinned card: BOTH gpu_uuid and gpu_pci must be given AND must match the M89 pin exactly

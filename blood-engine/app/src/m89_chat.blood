@@ -36,7 +36,7 @@ const M89_BENCH_MAX_NEW: u64 = 8192u64
 const M89_BENCH_VOCAB: u64 = 248320u64   // the pack's vocabulary (token_embd.weight rows)
 
 extern service BB88Bridge {
-    fn load() -> i32 = "bb_m89_load";
+    fn load(real: u64) -> i32 = "bb_m89_load";
     fn abi_info(mut info: [u8]) -> i32 = "bb_m89_abi_info";
     fn open_mock(max_context: u64, max_new_cap: u64) -> i32 = "bb_m89_open_mock";
     fn open_real(pack: [u8], max_context: u64, max_new_cap: u64,
@@ -56,7 +56,7 @@ fn m89_open_bridge(path: str, real: bool, max_context: u64, max_new_cap: u64) ->
     // M90: load_ms = wall time from the open call to the IDLE state (the REAL arm's 32 GiB load
     // dominates it). Blood-side measurement, reported in x_blood - not an invented native figure.
     let t_open = ChatHttp.monotonic_ms();
-    let dll_rc = BB88Bridge.load();
+    let dll_rc = BB88Bridge.load(if real { 1u64 } else { 0u64 });
     if dll_rc != 0 { fail Invalid { reason: "m89_dll_load_rc=$dll_rc" }; }
     let orc = if real {
         BB88Bridge.open_real(std.bytes.of_str(path), max_context, max_new_cap,

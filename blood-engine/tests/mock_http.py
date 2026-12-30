@@ -43,7 +43,7 @@ def main():
         if auth is not None: blocked_env["BLOOD_BB88_REAL_AUTH"]=auth
         r=subprocess.run([str(exe),str(pack),"0","m89real"],env=blocked_env,
                          capture_output=True,timeout=30)
-        assert r.returncode==3 and b"m89_open_rc=-1" in r.stdout, ("real gate failed closed",r.returncode)
+        assert r.returncode==3 and b"m89_dll_load_rc=-5" in r.stdout, ("real gate failed closed",r.returncode)
     with socket.socket() as s:
         s.bind(("127.0.0.1",0))
         port=s.getsockname()[1]
