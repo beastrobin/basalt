@@ -1,0 +1,144 @@
+namespace bbm5a
+
+extern service PackIO {
+    fn open(path: [u8]) -> u64 = "bb_pack_open";
+    fn size(id: u64) -> u64 = "bb_pack_size";
+    fn read(id: u64, offset: u64, mut bytes: [u8]) -> i32 = "bb_pack_read";
+    fn close(id: u64) -> i32 = "bb_pack_close";
+}
+
+const HEADER: u64 = 65536
+const ALIGN: u64 = 2097152
+const LAYERS: u64 = 40
+const EXPERTS: u64 = 256
+const EMBED: u64 = 2048
+const FF: u64 = 512
+const GU_ROW: u64 = EMBED / 64u64 * 36u64
+const D_ROW: u64 = FF / 64u64 * 36u64
+const GU_BYTES: u64 = FF * GU_ROW
+const BLOB_BYTES: u64 = 2u64 * GU_BYTES + EMBED * D_ROW + 16u64
+const TOTAL_EXPERT_BYTES: u64 = BLOB_BYTES * EXPERTS * LAYERS
+
+struct Invalid { reason: str }
+struct Section { name: str, offset: u64, bytes: u64 }
+struct Pack { version: u32, experts: Section, sections: Vec<Section>, meta: std.json.Value }
+struct Sample { offset: u64, cols: u64, scale: f32, raw: Vec<u8> }
+
+fn range(id: u64, offset: u64, length: u64) -> Vec<u8> needs { PackIO } fails { Invalid } {
+    let data = Vec.filled<u8>(length, 0u8);
+    if PackIO.read(id, offset, mut data.items.slice_mut(0u64, length)) != 0 {
+        fail Invalid { reason: "short_range_read" };
+    }
+    data
+}
+
+fn utf8(raw: [u8]) -> str fails { Invalid } {
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail Invalid { reason: "invalid_utf8" }
+    }
+}
+
+fn u64_at(raw: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(raw, at).to_u64() | (std.bytes.load_u32_le(raw, at + 4u64).to_u64() << 32u64)
+}
+
+fn section(sections: [Section], name: str) -> Section fails { Invalid } {
+    for entry in sections { if entry.name == name { return entry.clone(); } }
+    fail Invalid { reason: "section_missing" }
+}
+
+fn check_meta(meta: std.json.Value) -> bool {
+    let .Some(kv) = meta.get_view("gguf_kv") else { return false; };
+    let .Some(architecture) = kv.get_view("general.architecture") else { return false; };
+    if (architecture.as_str() ?? "") != "qwen4exp" { return false; }
+    let keys = ["qwen4exp.block_count", "qwen4exp.expert_count", "qwen4exp.embedding_length",
+                "qwen4exp.expert_feed_forward_length"];
+    let expected = [LAYERS, EXPERTS, EMBED, FF];
+    for i in 0u64..4u64 {
+        let .Some(value) = kv.get_view(keys[i]) else { return false; };
+        if (value.as_u64() ?? 0u64) != expected[i] { return false; }
+    }
+    true
+}
+
+fn inspect(id: u64) -> Pack needs { PackIO } fails { Invalid } {
+    let file_size = PackIO.size(id);
+    let buffer = range(id, 0u64, HEADER)?;
+    let h = buffer.view_of();
+    let version = std.bytes.load_u32_le(h, 8u64);
+    let count = std.bytes.load_u32_le(h, 12u64).to_u64();
+    if utf8(h[0u64..8u64])? != "BASALTMF" || (version != 2u32 && version != 3u32) ||
+        u64_at(h, 16u64) != file_size || count == 0u64 || count > 511u64 {
+        fail Invalid { reason: "header_shape" };
+    }
+    for i in 24u64..64u64 {
+        if h[i] != 0u8 { fail Invalid { reason: "multipart_or_reserved_header" }; }
+    }
+    let sections: Vec<Section> = Vec.with_capacity(count);
+    for i in 0u64..count {
+        let start = 64u64 + 128u64 * i;
+        let end = start + 64u64;
+        let name_end = start;
+        while name_end < end && h[name_end] != 0u8 { name_end += 1u64; }
+        if name_end == start || name_end == end { fail Invalid { reason: "section_name" }; }
+        for j in name_end..end { if h[j] != 0u8 { fail Invalid { reason: "section_name_padding" }; } }
+        let name = utf8(h[start..name_end])?;
+        let offset = u64_at(h, end);
+        let bytes = u64_at(h, end + 8u64);
+        if offset < ALIGN || offset % ALIGN != 0u64 || offset > file_size ||
+            bytes == 0u64 || bytes > file_size - offset {
+            fail Invalid { reason: "section_range" };
+        }
+        for j in start + 112u64..start + 128u64 {
+            if h[j] != 0u8 { fail Invalid { reason: "multipart_or_reserved_section" }; }
+        }
+        for other in sections {
+            if other.name == name || (offset < other.offset + other.bytes && other.offset < offset + bytes) {
+                fail Invalid { reason: "duplicate_or_overlapping_section" };
+            }
+        }
+        sections.push(Section { name, offset, bytes });
+    }
+    let experts = section(sections.view_of(), "experts")?;
+    let layout = section(sections.view_of(), "experts.layout")?;
+    let meta = section(sections.view_of(), "meta")?;
+    if experts.bytes != TOTAL_EXPERT_BYTES || layout.bytes > 4096u64 || meta.bytes > 16777216u64 {
+        fail Invalid { reason: "unsupported_profile_size" };
+    }
+    let metadata = range(id, meta.offset, meta.bytes)?;
+    let meta_value = std.json.Value.parse(utf8(metadata.view_of())?) ?? std.json.Value.Null;
+    if !check_meta(meta_value) { fail Invalid { reason: "unsupported_model_geometry" }; }
+
+    // Expect the canonical v6 directory of this profile, including every layer offset and stride.
+    let expected = "# experts v6: layer gu_type d_type offset blob_bytes (n_expert $EXPERTS, total $TOTAL_EXPERT_BYTES); an NVFP4 blob ends in FP32 {s_gate, s_up, s_down, 0}\n";
+    for layer in 0u64..LAYERS {
+        let offset = layer * EXPERTS * BLOB_BYTES;
+        expected = "${expected}$layer 40 40 $offset $BLOB_BYTES\n";
+    }
+    let text = range(id, layout.offset, layout.bytes)?;
+    if utf8(text.view_of())? != expected { fail Invalid { reason: "unsupported_experts_layout" }; }
+    Pack { version, experts, sections, meta: meta_value }
+}
+
+fn projection_scale(tail: [u8], role: u64) -> f32 fails { Invalid } {
+    if std.bytes.load_u32_le(tail, 12u64) != 0u32 { fail Invalid { reason: "scale_padding" }; }
+    let scale = std.f32.from_bits(std.bytes.load_u32_le(tail, role * 4u64));
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 { fail Invalid { reason: "projection_scale" }; }
+    scale
+}
+
+fn sample(id: u64, pack: Pack, layer: u64, expert: u64, role: u64, row: u64) -> Sample
+    needs { PackIO } fails { Invalid } {
+    if layer >= LAYERS || expert >= EXPERTS || role > 2u64 { fail Invalid { reason: "expert_coordinate" }; }
+    let down = role == 2u64;
+    let rows = if down { EMBED } else { FF };
+    if row >= rows { fail Invalid { reason: "projection_row" }; }
+    let cols = if down { FF } else { EMBED };
+    let stride = if down { D_ROW } else { GU_ROW };
+    let blob = pack.experts.offset + (layer * EXPERTS + expert) * BLOB_BYTES;
+    let offset = blob + role * GU_BYTES + row * stride;
+    let tail = range(id, blob + BLOB_BYTES - 16u64, 16u64)?;
+    let scale = projection_scale(tail.view_of(), role)?;
+    let raw = range(id, offset, stride)?;
+    Sample { offset, cols, scale, raw }
+}

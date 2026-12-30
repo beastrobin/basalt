@@ -1,0 +1,28 @@
+namespace bbm5a
+const EMBED_VOCAB: u64 = 248320u64
+const MAX_SESSION_TOKENS: u64 = 2048u64
+
+fn output(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text))?;
+}
+
+fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, PackIO, TextTok, ChatHttp, BB88Bridge } fails { Invalid, std.sys.IoError } {
+    let args = std.os.args();
+    if args.len() == 3u64 && args[1] == "0" && (args[2] == "m89chat" || args[2] == "m89real") {
+        return m89_chat_serve_local(args[0], args[2] == "m89real")?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && (args[2] == "m89bench" || args[2] == "m89benchreal") {
+        return m89_bench_serve_local(args[0], args[2] == "m89benchreal")?;
+    }
+    output("usage: blood-basalt.exe PACK 0 m89chat|m89real|m89bench|m89benchreal\n")?;
+    2u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { PackIO, TextTok, ChatHttp, BB88Bridge } {
+        run_native() catch {
+            Invalid { reason } => { output("blood-basalt refused: $reason\n")?; 3u8 },
+            _ => ?
+        }
+    }
+}

@@ -1,0 +1,7 @@
+/build/
+/app/native/
+/m89/native/
+*.exe
+*.dll
+*.obj
+*.lib

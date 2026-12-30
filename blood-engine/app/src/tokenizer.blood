@@ -1,0 +1,78 @@
+namespace bbm5a
+
+extern service TextTok {
+    fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_qwen_tok_new";
+    fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode";
+    fn encode_chat(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode_chat";
+    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_qwen_tok_decode";
+    fn close(handle: u64) = "bb_qwen_tok_free";
+}
+
+fn tokenizer_table(id: u64, pack: Pack, name: str, cap: u64) -> Vec<u8>
+    needs { PackIO } fails { Invalid } {
+    let entry = section(pack.sections.view_of(), name)?;
+    if entry.bytes > cap { fail Invalid { reason: "tokenizer_table_limit" }; }
+    range(id, entry.offset, entry.bytes)?
+}
+
+fn tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, TextTok } fails { Invalid } {
+    let raw = tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536u64)?;
+    let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    let .Some(pre) = meta.get_view("pre") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(model) = meta.get_view("model") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(size) = meta.get_view("vocab_size") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(bos) = meta.get_view("add_bos_token") else { fail Invalid { reason: "tokenizer_profile" }; };
+    if (pre.as_str() ?? "") != "qwen4" || (model.as_str() ?? "") != "gpt2" ||
+       (size.as_u64() ?? 0u64) != EMBED_VOCAB || (bos.as_bool() ?? true) {
+        fail Invalid { reason: "tokenizer_profile" };
+    }
+    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
+    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
+    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    let tok = TextTok.open(vocab.view_of(), merges.view_of(), types.view_of());
+    if tok == 0u64 { fail Invalid { reason: "tokenizer_load" }; }
+    tok
+}
+
+fn encode_prompt(tok: u64, text: str) -> Vec<u64> needs { TextTok } fails { Invalid } {
+    if text.len() == 0u64 || text.len() > 8192u64 || text.contains("\0") {
+        fail Invalid { reason: "text_prompt_size_or_character" };
+    }
+    let buffer = Vec.filled<u32>(MAX_SESSION_TOKENS, 0u32);
+    let len = TextTok.encode(tok, std.bytes.of_str(text),
+                            mut buffer.items.slice_mut(0u64, MAX_SESSION_TOKENS));
+    if len <= 0 || len.to_u64() > MAX_SESSION_TOKENS { fail Invalid { reason: "tokenizer_encode" }; }
+    let ids: Vec<u64> = Vec.with_capacity(len.to_u64());
+    for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
+    ids
+}
+
+fn decoded_text(tok: u64, ids: [u64]) -> str needs { TextTok } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for id in ids { codes.push(id.to_u32()); }
+    let capacity = 1048576u64;
+    let buffer = Vec.filled<u8>(capacity, 0u8);
+    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
+    if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "tokenizer_decode" }; }
+    let bytes = buffer.view_of();
+    std.text.from_utf8_lossy(bytes[0u64..size.to_u64()])
+}
+
+fn tokenize_request(id: u64, pack: Pack, text: str) -> str
+    needs { PackIO, TextTok } fails { Invalid } {
+    let tok = tokenizer_for(id, pack)?;
+    let result = try {
+        let ids = encode_prompt(tok, text)?;
+        let decoded = decoded_text(tok, ids.view_of())?;
+        let numbers = std.json.encode(ids);
+        let plain = std.json.encode(decoded);
+        "{\"mode\":\"tokenize\",\"ids\":$numbers,\"text\":$plain}\n"
+    } catch {
+        Invalid { reason } => {
+            TextTok.close(tok);
+            fail Invalid { reason };
+        }
+    };
+    TextTok.close(tok);
+    result
+}

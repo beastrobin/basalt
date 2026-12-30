@@ -1,0 +1,595 @@
+// M89: the native-chat mode - the M88 persistent bridge (bb88_bridge.dll) behind the M85 HTTP /
+// chat-template / SSE layer.  The token events come from the bridge's mailbox (bb_m89_poll), one
+// request at a time through the resident session; each token goes through the SAME m85_emit_token
+// pending-UTF-8 path as M85, so the stream is real per-token SSE (not a post-hoc split, not an
+// external CLI, not a fake buffer).  The M85 paths (m85serve/m85stub on the in-process TMA chain)
+// stay verbatim and remain the default; this mode is opt-in per invocation.
+//
+//   PACK 0 m89chat  - the MOCK arm: bb88_open_mock, pure host, synthetic tokens (the bridge's
+//                     formula (1000 + prompt[0]*131 + step*17) % 240000).  No CUDA anywhere.
+//   PACK 0 m89real  - the REAL arm: bb88_open_real on the explicit configured GPU (uuid+pci checked by DLL,
+//                     external BLOOD_BB88_REAL_AUTH=*** exact, strict no-occupancy); the 32 GiB
+//                     pack loads once and every request runs through the resident session's real
+//                     reset/prefill/decode loop.
+//
+// The chat protocol layer is M85's verbatim: the same request parse (model id, plain text
+// system/user/assistant messages, greedy, stream true/false, max_tokens 1..32), the same segment
+// encode through the real tokenizer (parse_special=true scaffolding / plain data), the same SSE
+// chunk shape, the same non-stream JSON with the x_blood{prompt_ids,generated_ids} extension.
+// The mock's tokens are synthetic: no accuracy or performance is claimed for them.
+
+namespace bbm5a
+
+const M89_MAX_CONTEXT: u64 = 4096u64
+// M94 review: the M89 native arm generates up to 256 tokens per request (the M84/M85 in-process
+// TMA chain keeps its 32 cap; the bridge's single-row decode windows are not bound by it). The
+// parser is parameterized (m85_parse_request takes the cap) and the bridge's per-session
+// max_new_cap matches, so max_tokens 64/128/256 are accepted and anything larger is rejected.
+const M89_MAX_NEW: u64 = 256u64
+const M89_MAX_NEW_CAP: u64 = 256u64
+// M96: the official-fixture arm (the upstream pinned 09a63c289 v0.12.0 data/bench fixtures). The 64k
+// prefill body is scaled x4 (16647*4 = 66588) + before/after/nonce + generation + margin = 66661
+// context; struct decode generates 8192 tokens. The bounded override matches the bridge's
+// kFixtureContextCap / kMaxNewCapCap. Normal chat keeps 4096 / 256.
+const M89_BENCH_CONTEXT: u64 = 66661u64
+const M89_BENCH_MAX_NEW: u64 = 8192u64
+const M89_BENCH_VOCAB: u64 = 248320u64   // the pack's vocabulary (token_embd.weight rows)
+
+extern service BB88Bridge {
+    fn load() -> i32 = "bb_m89_load";
+    fn abi_info(mut info: [u8]) -> i32 = "bb_m89_abi_info";
+    fn open_mock(max_context: u64, max_new_cap: u64) -> i32 = "bb_m89_open_mock";
+    fn open_real(pack: [u8], max_context: u64, max_new_cap: u64,
+                 idle_min_free_mib: u64, spec: u64, prefill_chunk: u64, expert_cache: u64) -> i32 = "bb_m89_open_real";
+    fn handle() -> u64 = "bb_m89_handle";
+    fn enqueue(h: u64, tokens: [u32], max_new: u64) -> i32 = "bb_m89_enqueue";
+    fn poll(h: u64, mut toks: [u32]) -> i32 = "bb_m89_poll";
+    fn err(h: u64, mut buf: [u8]) -> i32 = "bb_m89_err";
+    fn cancel(h: u64) -> i32 = "bb_m89_cancel";
+    fn stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_stats";
+    fn release(h: u64) -> i32 = "bb_m89_release";
+}
+
+// Open the bridge (mock or real) and wait for the IDLE state. The real arm's 32 GiB load can take
+// minutes; the wait is bounded and fails closed. Returns the handle.
+fn m89_open_bridge(path: str, real: bool, max_context: u64, max_new_cap: u64) -> (u64, u64) needs { ChatHttp, BB88Bridge } fails { Invalid } {
+    // M90: load_ms = wall time from the open call to the IDLE state (the REAL arm's 32 GiB load
+    // dominates it). Blood-side measurement, reported in x_blood - not an invented native figure.
+    let t_open = ChatHttp.monotonic_ms();
+    let dll_rc = BB88Bridge.load();
+    if dll_rc != 0 { fail Invalid { reason: "m89_dll_load_rc=$dll_rc" }; }
+    let orc = if real {
+        BB88Bridge.open_real(std.bytes.of_str(path), max_context, max_new_cap,
+                             22000u64, 5u64, 1024u64, 0u64)
+    } else {
+        BB88Bridge.open_mock(max_context, max_new_cap)
+    };
+    if orc != 0 {
+        fail Invalid { reason: "m89_open_rc=$orc" };
+    }
+    let h = BB88Bridge.handle();
+    if h == 0u64 { fail Invalid { reason: "m89_no_handle" }; }
+    // wait for IDLE (state 1); FAILED (5) carries the bridge's reason.
+    let timeout_ms = if real { 600000u64 } else { 30000u64 };
+    let t0 = ChatHttp.monotonic_ms();
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    while true {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
+        let packed_u = packed.to_u64();
+        let state = packed_u / 1000000u64;
+        if state == 1u64 { return (h, ChatHttp.monotonic_ms() - t_open); }
+        if state == 5u64 {
+            let ebuf = Vec.filled<u8>(512, 0u8);
+            let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+            let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            fail Invalid { reason: "m89_bridge_failed: $reason" };
+        }
+        if ChatHttp.monotonic_ms() - t0 > timeout_ms { fail Invalid { reason: "m89_idle_timeout" }; }
+    }
+    (h, ChatHttp.monotonic_ms() - t_open)
+}
+
+// Match the Qwen adapter's exact two stop token names rather than the
+// single legacy pack metadata EOS. Resolve through this pack's tokenizer.
+fn m89_is_stop(tok: u64, tid: u64) -> bool needs { TextTok } fails { Invalid } {
+    let endtext = encode_chat_special(tok, "<|endoftext|>")?;
+    let imend = encode_chat_special(tok, "<|im_end|>")?;
+    return (endtext.len() == 1u64 && tid == endtext[0]) ||
+           (imend.len() == 1u64 && tid == imend[0]);
+}
+
+// One chat turn's generation through the bridge: enqueue the pre-tokenized prompt, then drain the
+// token events into the M85 SSE path (or the non-stream JSON). Returns (prompt_len, gen_count,
+// finish). The bridge is serial; a FAILED bridge surfaces as m89_bridge_failed (the caller
+// recovers by releasing and reopening).
+fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
+                     created: u64, stream: bool, eos: u64, load_ms: u64) -> (u64, u64, str)
+    needs { TextTok, ChatHttp, BB88Bridge } fails { Invalid } {
+    if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "m89_prompt_context" }; }
+    if ngen == 0u64 || ngen > M89_MAX_NEW { fail Invalid { reason: "m89_ngen" }; }
+    if stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client, std.bytes.of_str(hdr)) != 1 { fail Invalid { reason: "client_gone" }; }
+        if !m85_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}") {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    // M90: the per-request wall time (enqueue -> settled), Blood-side. The bridge exposes no
+    // native decode timer, so this is the request's wall, not an invented native figure.
+    let t_req = ChatHttp.monotonic_ms();
+    // the pre-tokenized prompt into the bridge's mailbox
+    let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
+    for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
+    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
+    if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
+    let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
+    let pending = std.bytes.Bytes.new();
+    let gen_count = 0u64;
+    // M94: raw generated (gen_count / usage.completion_tokens) vs the visible split. A token
+    // whose tokenizer decode is empty (a control token like </think> id 248069) is suppressed
+    // from the visible content - no stream delta, no non-stream text - but stays in the raw
+    // generated ids and usage.completion_tokens. hidden_count + visible_count == gen_count.
+    let hidden_count = 0u64;
+    let visible_count = 0u64;
+    // M94 review: the EXACT count of content deltas the engine puts on the wire (stream only).
+    // UTF-8 coalescing merges several tokens into one delta and a held tail can flush as an
+    // extra delta, so delta_count is NOT the visible token count; the scorer validates it
+    // against the parsed stream metadata independently.
+    let delta_count = 0u64;
+    let finish = "\"length\"";
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    let settled = false;
+    while !settled {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
+        let packed_u = packed.to_u64();
+        let state = packed_u / 1000000u64;
+        let n = packed_u - state * 1000000u64;
+        let i = 0u64;
+        while i < n {
+            let tid = tokbuf[i].to_u64();
+            gen_ids.push(tid);
+            gen_count += 1u64;
+            let piece = m85_token_bytes(tok, tid)?;
+            if piece.len() == 0u64 { hidden_count += 1u64; } else { visible_count += 1u64; }
+            if stream {
+                let (eok, edn) = m85_emit_token_piece(client, tag, created, piece, mut pending);
+                delta_count += edn;
+                if !eok {
+                    fail Invalid { reason: "client_gone" };
+                }
+            }
+            i += 1u64;
+        }
+        if state == 3u64 {   // DONE: the budget (or the bridge's eos) ended the request
+            settled = true;
+            if gen_count > 0u64 && m89_is_stop(tok, gen_ids[gen_count - 1u64])? { finish = "\"stop\""; }
+        } else if state == 4u64 {   // CANCELLED: no HTTP cancel path exists; the tokens so far stand
+            settled = true;
+        } else if state == 5u64 {   // FAILED: the bridge's reason is in err
+            let ebuf = Vec.filled<u8>(512, 0u8);
+            let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+            let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            fail Invalid { reason: "m89_bridge_failed: $reason" };
+        } else if stream && ChatHttp.connected(client) != 1 {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    let request_ms = ChatHttp.monotonic_ms() - t_req;
+    // the bridge's real counters (bb88_stats_of): requests/resets/prompt_tokens/emitted/cancelled
+    let sbuf = Vec.filled<u64>(6, 0u64);
+    let src = BB88Bridge.stats(h, mut sbuf.items.slice_mut(0u64, 6u64));
+    let st_req = if src == 0 { sbuf[0] } else { 0u64 };
+    let st_res = if src == 0 { sbuf[1] } else { 0u64 };
+    let st_pt = if src == 0 { sbuf[2] } else { 0u64 };
+    let st_em = if src == 0 { sbuf[3] } else { 0u64 };
+    let st_can = if src == 0 { sbuf[4] } else { 0u64 };
+    // ---- the tail: the stream final flush + the final chunk + [DONE], or the one non-stream
+    // JSON reply with usage (the M85 shape verbatim) ----
+    let prompt_len = prompt.len();
+    let total = prompt_len + gen_count;
+    if stream {
+        if !pending.is_empty() {
+            let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+            let _flushed = m85_sse_chunk(client, tag, created, "{\"content\":$lossy}");
+            delta_count += 1u64;
+            pending.clear();
+        }
+        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count}}\n\n";
+        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line));
+        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"));
+        return (prompt_len, gen_count, finish);
+    }
+    let content = decoded_text(tok, gen_ids.view_of())?;
+    let cj = std.json.encode(content);
+    let prompt_ids_j = std.json.encode(prompt);
+    let gen_ids_j = std.json.encode(gen_ids);
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms,\"stats\":{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can}}}";
+    m85_json_response(client, "200 OK", body);
+    return (prompt_len, gen_count, finish);
+}
+
+// One chat turn: parse -> encode -> enqueue -> drain. Returns (handle, alive). A failed request
+// never kills the service: the bridge is released and reopened (the same mode); a bridge that
+// will not come back degrades the service to 503.
+fn m89_chat_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
+                 eos: u64, load_ms: u64) -> (u64, bool) needs { TextTok, ChatHttp, BB88Bridge } {
+    let parsed = m85_parse_request(body, M89_MAX_NEW);
+    if parsed is .None {
+        m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT);
+        return (h, true);
+    }
+    let .Some(req) = parsed else { return (h, true); };
+    // Native Qwen4 v0.12 encoder inserts an effort system turn even in off
+    // mode; preserve that prompt contract on the supported plain-text lane.
+    let effort_text = if req.enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
+    let effort_turn: Vec<(str, bool)> = Vec.with_capacity(3u64);
+    effort_turn.push(("<|im_start|>system\n", true));
+    effort_turn.push((effort_text, false));
+    effort_turn.push(("<|im_end|>\n", true));
+    let (prompt_ids, prefix_err) = m85_try_encode_segments(tok, effort_turn);
+    let (content_ids, enc_err) = m85_try_encode_segments(tok, req.segments);
+    for id in content_ids { prompt_ids.push(id); }
+    if prefix_err != "" || enc_err != "" {
+        m85_error(client, "500 Internal Server Error", "tokenizer encode failed");
+        return (h, true);
+    }
+    if prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > M89_MAX_CONTEXT {
+        m85_error(client, "400 Bad Request", "prompt plus max_tokens exceeds the M89 context (4096)");
+        return (h, true);
+    }
+    let created = ChatHttp.epoch();
+    let r = m89_bb88_generate(h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, eos, load_ms) catch {
+        Invalid { reason } => {
+            if reason == "client_gone" { return (h, true); }
+            if !req.stream {
+                m85_error(client, "500 Internal Server Error", "candidate inference failed");
+            }
+            // recover: release the bridge, reopen the same mode, wait for IDLE
+            let _rel = BB88Bridge.release(h);
+            let (new_h, _new_load) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
+                Invalid { reason: _r2 } => { return (0u64, false); }
+            };
+            return (new_h, true);
+        }
+    };
+    let (_pt, _ct, _fin) = r;
+    return (h, true);
+}
+
+// The serial accept loop over the bridge. The session lives in the DLL (the model loads once);
+// each chat turn is one mailbox request. Returns the process status.
+fn m89_serve_loop(listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
+                      load_ms: u64) -> u8
+    needs { TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid } {
+    let h = h_in;
+    let tag = 0u64;
+    let bridge_dead = false;
+    let status = 0u8;
+    while true {
+        let client = ChatHttp.accept(listener);
+        if client == 18446744073709551615u64 { status = 0u8; break; }
+        if client == 0u64 { status = 4u8; break; }
+        tag += 1u64;
+        let buffer = Vec.filled<u8>(CHAT_HTTP_BUFFER, 0u8);
+        let n = ChatHttp.read(client, mut buffer.items.slice_mut(0u64, CHAT_HTTP_BUFFER));
+        if n <= 0 {
+            let status_code = match n {
+                -403 => "403 Forbidden", -408 => "408 Request Timeout", -413 => "413 Content Too Large",
+                -415 => "415 Unsupported Media Type", -417 => "417 Expectation Failed",
+                -431 => "431 Request Header Fields Too Large", _ => "400 Bad Request",
+            };
+            if n != 0 { m85_error(client, status_code, "request framing refused"); }
+            ChatHttp.close(client);
+        } else {
+            let raw = std.text.from_utf8_slice(buffer.view_of()[0u64..n.to_u64()]) ?? "";
+            let head = raw.find("\r\n\r\n") ?? 0u64;
+            let first = raw.find("\r\n") ?? 0u64;
+            if first == 0u64 || head < first {
+                m85_error(client, "400 Bad Request", "invalid request");
+                ChatHttp.close(client);
+            } else {
+                let line = raw[0u64..first];
+                let body = raw[head+4u64..raw.len()];
+                if line == "GET /v1/models HTTP/1.1" && body.is_empty() {
+                    m85_json_response(client, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"$CHAT_MODEL\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\"}]}");
+                    ChatHttp.close(client);
+                } else if line == "POST /v1/chat/completions HTTP/1.1" {
+                    if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_chat_turn(h, client, body, path, real, tok, tag, eos, load_ms);
+                        let (new_h, alive) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        ChatHttp.close(client);
+                    }
+                } else {
+                    m85_error(client, "404 Not Found", "route unavailable");
+                    ChatHttp.close(client);
+                }
+            }
+        }
+    }
+    return status;
+}
+
+fn m89_chat_serve_local(path: str, real: bool) -> u8
+    needs { PackIO, TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let id = PackIO.open(std.bytes.of_str(path));
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { let _file = PackIO.close(id); }
+    let pack = inspect(id)?;
+    let tok = tokenizer_for(id, pack)?;
+    defer { TextTok.close(tok); }
+    // the EOS id from the pack metadata (the M85鍙ｅ緞 verbatim; the bridge's own eos check is the
+    // REAL arm's - the mock never hits it, and the HTTP finish_reason uses this id)
+    let eos = EMBED_VOCAB;
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("tokenizer.ggml.eos_token_id") is .Some(stop) {
+            eos = stop.as_u64() ?? EMBED_VOCAB;
+        }
+    }
+    let (h, load_ms) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP)?;
+    let listener = ChatHttp.listen();
+    if listener == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    defer { ChatHttp.close(listener); }
+    let banner = if real {
+        "M89 native chat service (bb88_bridge.dll, REAL configured GPU) listening on http://127.0.0.1:18770\n"
+    } else {
+        "M89 native chat service (bb88_bridge.dll, MOCK pure host - synthetic tokens, no CUDA) listening on http://127.0.0.1:18770\n"
+    };
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed {
+        let _rel = BB88Bridge.release(h);
+        return 4u8;
+    }
+    let status = m89_serve_loop(listener, h, path, real, tok, eos, load_ms)?;
+    let _rel = BB88Bridge.release(h);
+    return status;
+}
+
+// ============================ M96: the official-fixture raw arm ============================
+// A separate explicit opt-in role (PACK 0 m89bench / m89benchreal) over the SAME M89 native bridge.
+// It serves the raw upstream fixtures (data/bench conv.ids/struct.ids/prose.ids/prefill.ids) with
+// RAW integer token ids - no chat template, no SSE - and exposes the bridge's NATIVE phase timing
+// (Blood-side around the bridge calls; the m93 stderr trace carries the bridge-internal
+// prefill/decode offsets, paired by req number in the script), the exact prompt/generated ids, EOS,
+// usage, and the raw token rate + prefill rate measured separately (NOT inferred from visible
+// deltas). The OpenAI chat path (/v1/chat/completions) and the guard are preserved verbatim.
+
+// One raw fixture generation: enqueue the exact prompt ids, drain the bridge's token events with
+// native Blood-side phase timing, reply with the raw completion JSON.
+fn m89_bench_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
+                      eos: u64, load_ms: u64) -> (u64, u64, str)
+    needs { TextTok, ChatHttp, BB88Bridge } fails { Invalid } {
+    let prompt_len = prompt.len();
+    // native phase timing, Blood-side around the bridge calls: t_enq (enqueue), t_first (the first
+    // token drained = the bridge's first generated token), t_settled (DONE). ttft = enq->first
+    // (prefill + the first decode step + ring latency); decode = first->settled; request = enq->settled.
+    let t_enq = ChatHttp.monotonic_ms();
+    let idbuf = Vec.filled<u32>(prompt_len, 0u32);
+    for i in 0u64..prompt_len { idbuf[i] = prompt[i].to_u32(); }
+    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt_len], ngen);
+    if erc != 0 { fail Invalid { reason: "m89_bench_enqueue_rc=$erc" }; }
+    let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
+    let gen_count = 0u64;
+    let t_first = 0u64;
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    let settled = false;
+    while !settled {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { fail Invalid { reason: "m89_bench_poll_rc=$packed" }; }
+        let packed_u = packed.to_u64();
+        let state = packed_u / 1000000u64;
+        let n = packed_u - state * 1000000u64;
+        let i = 0u64;
+        while i < n {
+            let tid = tokbuf[i].to_u64();
+            if gen_count == 0u64 { t_first = ChatHttp.monotonic_ms(); }
+            gen_ids.push(tid);
+            gen_count += 1u64;
+            i += 1u64;
+        }
+        if state == 3u64 {   // DONE
+            settled = true;
+        } else if state == 4u64 {   // CANCELLED
+            settled = true;
+        } else if state == 5u64 {   // FAILED
+            let ebuf = Vec.filled<u8>(512, 0u8);
+            let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+            let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bench_failed";
+            fail Invalid { reason: "m89_bench_failed: $reason" };
+        }
+    }
+    let t_settled = ChatHttp.monotonic_ms();
+    let ttft_ms = if t_first > 0u64 { t_first - t_enq } else { 0u64 };
+    let decode_ms = if t_settled > t_first { t_settled - t_first } else { 0u64 };
+    let request_ms = t_settled - t_enq;
+    // the RAW token rate: the generated count over the native decode wall (first token -> settled),
+    // measured separately from any visible-stream metric.
+    let raw_tok_per_s = if decode_ms > 0u64 { gen_count * 1000u64 / decode_ms } else { 0u64 };
+    let eos_hit = gen_count > 0u64 && m89_is_stop(tok, gen_ids[gen_count - 1u64])?;
+    let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
+    let eos_s = if eos_hit { "true" } else { "false" };
+    let total = prompt_len + gen_count;
+    let prompt_ids_j = std.json.encode(prompt);
+    let gen_ids_j = std.json.encode(gen_ids);
+    let body = "{\"object\":\"bench.completion\",\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"gen_count\":$gen_count,\"prompt_len\":$prompt_len,\"eos\":$eos_s,\"finish\":$finish,\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"ttft_ms\":$ttft_ms,\"decode_ms\":$decode_ms,\"request_ms\":$request_ms,\"raw_tok_per_s\":$raw_tok_per_s,\"load_ms\":$load_ms,\"x_blood\":{\"generated_count\":$gen_count,\"prompt_len\":$prompt_len}}";
+    m85_json_response(client, "200 OK", body);
+    return (prompt_len, gen_count, finish);
+}
+
+// One raw fixture request: parse {ids:[int], max_new:int}, validate range/context, generate.
+fn m89_bench_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
+                  eos: u64, load_ms: u64) -> (u64, bool) needs { TextTok, ChatHttp, BB88Bridge } {
+    let bv = std.json.Value.parse(body) ?? std.json.Value.Null;
+    if !bv.is_object() { m85_error(client, "400 Bad Request", "bench body must be a JSON object"); return (h, true); }
+    let .Some(ids_v) = bv.get_view("ids") else {
+        m85_error(client, "400 Bad Request", "bench needs ids (a non-empty array of integer token ids)");
+        return (h, true);
+    };
+    if !ids_v.is_array() || ids_v.len() == 0u64 {
+        m85_error(client, "400 Bad Request", "ids must be a non-empty array");
+        return (h, true);
+    }
+    let .Some(mn_v) = bv.get_view("max_new") else {
+        m85_error(client, "400 Bad Request", "bench needs max_new");
+        return (h, true);
+    };
+    let max_new = mn_v.as_u64() ?? 0u64;
+    let ids: Vec<u64> = Vec.with_capacity(ids_v.len());
+    let i = 0u64;
+    let bad = false;
+    while i < ids_v.len() {
+        let .Some(iv) = ids_v.at_view(i) else { bad = true; break; };
+        let id = iv.as_u64() ?? 18446744073709551615u64;
+        if id >= M89_BENCH_VOCAB { bad = true; break; }
+        ids.push(id);
+        i += 1u64;
+    }
+    if bad {
+        m85_error(client, "400 Bad Request", "ids must be integers in [0, 248320)");
+        return (h, true);
+    }
+    if max_new == 0u64 || max_new > M89_BENCH_MAX_NEW {
+        m85_error(client, "400 Bad Request", "max_new must be 1..8192 for the fixture arm");
+        return (h, true);
+    }
+    if ids.len() + max_new > M89_BENCH_CONTEXT {
+        m85_error(client, "400 Bad Request", "ids + max_new exceeds the fixture context (66661)");
+        return (h, true);
+    }
+    let r = m89_bench_generate(h, ids, max_new, tok, client, tag, eos, load_ms) catch {
+        Invalid { reason } => {
+            if reason == "client_gone" { return (h, true); }
+            m85_error(client, "500 Internal Server Error", "bench generation failed");
+            // recover: release the bridge, reopen the bench mode, wait for IDLE
+            let _rel = BB88Bridge.release(h);
+            let (new_h, _l) = m89_open_bridge(path, real, M89_BENCH_CONTEXT, M89_BENCH_MAX_NEW) catch {
+                Invalid { reason: _r2 } => { return (0u64, false); }
+            };
+            return (new_h, true);
+        }
+    };
+    let (_pt, _ct, _fin) = r;
+    return (h, true);
+}
+
+// The bench serve loop: /v1/models + the preserved OpenAI /v1/chat/completions + the raw
+// /bench/generate fixture endpoint. Serial over the one bridge (the fixture arm's bounded context).
+fn m89_bench_serve_loop(listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
+                        load_ms: u64) -> u8
+    needs { TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid } {
+    let h = h_in;
+    let tag = 0u64;
+    let bridge_dead = false;
+    let status = 0u8;
+    while true {
+        let client = ChatHttp.accept(listener);
+        if client == 18446744073709551615u64 { status = 0u8; break; }
+        if client == 0u64 { status = 4u8; break; }
+        tag += 1u64;
+        let buffer = Vec.filled<u8>(CHAT_HTTP_BUFFER, 0u8);
+        let n = ChatHttp.read(client, mut buffer.items.slice_mut(0u64, CHAT_HTTP_BUFFER));
+        if n <= 0 {
+            let status_code = match n {
+                -403 => "403 Forbidden", -408 => "408 Request Timeout", -413 => "413 Content Too Large",
+                -415 => "415 Unsupported Media Type", -417 => "417 Expectation Failed",
+                -431 => "431 Request Header Fields Too Large", _ => "400 Bad Request",
+            };
+            if n != 0 { m85_error(client, status_code, "request framing refused"); }
+            ChatHttp.close(client);
+        } else {
+            let raw = std.text.from_utf8_slice(buffer.view_of()[0u64..n.to_u64()]) ?? "";
+            let head = raw.find("\r\n\r\n") ?? 0u64;
+            let first = raw.find("\r\n") ?? 0u64;
+            if first == 0u64 || head < first {
+                m85_error(client, "400 Bad Request", "invalid request");
+                ChatHttp.close(client);
+            } else {
+                let line = raw[0u64..first];
+                let body = raw[head+4u64..raw.len()];
+                if line == "GET /v1/models HTTP/1.1" && body.is_empty() {
+                    m85_json_response(client, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"$CHAT_MODEL\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\"}]}");
+                    ChatHttp.close(client);
+                } else if line == "POST /v1/chat/completions HTTP/1.1" {
+                    if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_chat_turn(h, client, body, path, real, tok, tag, eos, load_ms);
+                        let (new_h, alive) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        ChatHttp.close(client);
+                    }
+                } else if line == "POST /bench/generate HTTP/1.1" {
+                    if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_bench_turn(h, client, body, path, real, tok, tag, eos, load_ms);
+                        let (new_h, alive) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        ChatHttp.close(client);
+                    }
+                } else {
+                    m85_error(client, "404 Not Found", "route unavailable");
+                    ChatHttp.close(client);
+                }
+            }
+        }
+    }
+    return status;
+}
+
+fn m89_bench_serve_local(path: str, real: bool) -> u8
+    needs { PackIO, TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let id = PackIO.open(std.bytes.of_str(path));
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { let _file = PackIO.close(id); }
+    let pack = inspect(id)?;
+    let tok = tokenizer_for(id, pack)?;
+    defer { TextTok.close(tok); }
+    let eos = EMBED_VOCAB;
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("tokenizer.ggml.eos_token_id") is .Some(stop) {
+            eos = stop.as_u64() ?? EMBED_VOCAB;
+        }
+    }
+    // the fixture arm's BOUNDED context override (66661) + per-request budget (8192); normal chat
+    // keeps 4096/256. The bridge's kFixtureContextCap/kMaxNewCapCap allow these.
+    let (h, load_ms) = m89_open_bridge(path, real, M89_BENCH_CONTEXT, M89_BENCH_MAX_NEW)?;
+    let listener = ChatHttp.listen();
+    if listener == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    defer { ChatHttp.close(listener); }
+    let banner = if real {
+        "M96 official-fixture service (bb88_bridge.dll, REAL configured GPU, bench context 66661) listening on http://127.0.0.1:18770\n"
+    } else {
+        "M96 official-fixture service (bb88_bridge.dll, MOCK pure host - synthetic tokens, no CUDA, bench context 66661) listening on http://127.0.0.1:18770\n"
+    };
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed {
+        let _rel = BB88Bridge.release(h);
+        return 4u8;
+    }
+    let status = m89_bench_serve_loop(listener, h, path, real, tok, eos, load_ms)?;
+    let _rel = BB88Bridge.release(h);
+    return status;
+}

@@ -1,0 +1,12 @@
+LIBRARY bb88_bridge
+EXPORTS
+    bb88_abi_info
+    bb88_open_mock
+    bb88_open_real
+    bb88_enqueue
+    bb88_poll
+    bb88_cancel
+    bb88_stats_of
+    bb88_release
+    bb88_guard_proof_collect
+    bb88_guard_proof_validate

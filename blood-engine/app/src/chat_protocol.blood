@@ -1,0 +1,256 @@
+namespace bbm5a
+
+const CHAT_MODEL: str = "qwen4-nvfp4-blood-chat"
+const CHAT_HTTP_BUFFER: u64 = 540673   // M96: header (8192) + the raw fixture body ceiling (524288) + margin; bb_m85_read requires capacity >= M85_MAX_HEADER+M85_MAX_BODY+1
+const CHAT_MAX_MESSAGES: u64 = 16u64
+const CHAT_MAX_CONTENT: u64 = 4096u64
+const CHAT_DEFAULT_MAX_NEW: u64 = 16u64
+const M85_STUB_TEXT: str = "浣犲ソ锛屼笘鐣岋紒Hello again. 娴佸紡娴嬭瘯馃帀缁撳熬"
+const M85_BAD_REQUEST_HINT: str = "expected the prototype model id, plain system/user/assistant text messages, greedy sampling (temperature 0 if given), stream true/false and max_tokens 1-32"
+
+extern service ChatHttp {
+    fn listen() -> u64 = "bb_m85_listen";
+    fn accept(server: u64) -> u64 = "bb_m85_accept";
+    fn accept_until(server: u64, deadline: u64) -> u64 = "bb_m85_accept_until";
+    fn monotonic_ms() -> u64 = "bb_m85_monotonic_ms";
+    fn read(client: u64, mut data: [u8]) -> i32 = "bb_m85_read";
+    fn send(client: u64, data: [u8]) -> i32 = "bb_m85_send";
+    fn connected(client: u64) -> i32 = "bb_m85_connected";
+    fn close(client: u64) = "bb_m85_close";
+    fn epoch() -> u64 = "bb_m85_epoch";
+    fn flush() = "bb_m85_flush";
+}
+
+struct ChatRequest {
+    segments: Vec<(str, bool)>,
+    max_new: u64,
+    stream: bool,
+    enable_thinking: bool,
+}
+
+// The vendored Qwen4 chat encoder form for plain text messages, as ordered segments
+// (text, special_ok): scaffolding segments recognize the control literals, data
+// segments do NOT (the production encoder's anti-injection split -- user text cannot
+// inject a turn boundary).  system/user turns, assistant history turns with the tight
+// empty <think></think> block, then the generation prompt.
+fn m85_render_messages(messages: std.json.Value) -> Option<Vec<(str, bool)>> {
+    if !messages.is_array() || messages.len() == 0u64 || messages.len() > CHAT_MAX_MESSAGES {
+        return .None;
+    }
+    let segs: Vec<(str, bool)> = Vec.with_capacity(messages.len() * 3u64 + 2u64);
+    let i = 0u64;
+    while i < messages.len() {
+        let mv = messages.at_view(i);
+        if mv is .None { return .None; }
+        let .Some(m) = mv else { return .None; };
+        if !m.is_object() { return .None; }
+        let .Some(role) = m.get_view("role") else { return .None; };
+        let role_name = role.as_str() ?? "";
+        let .Some(content) = m.get_view("content") else { return .None; };
+        let text = content.as_str();
+        if text is .None { return .None; }
+        let .Some(body_text) = text else { return .None; };
+        if body_text.len() == 0u64 || body_text.len() > CHAT_MAX_CONTENT || body_text.contains("\0") {
+            return .None;
+        }
+        if role_name == "system" {
+            segs.push(("<|im_start|>system\n", true));
+            segs.push((body_text.clone(), false));
+            segs.push(("<|im_end|>\n", true));
+        } else if role_name == "user" {
+            segs.push(("<|im_start|>user\n", true));
+            segs.push((body_text.clone(), false));
+            segs.push(("<|im_end|>\n", true));
+        } else if role_name == "assistant" {
+            segs.push(("<|im_start|>assistant\n", true));
+            segs.push(("<think>", true));
+            segs.push(("</think>", true));
+            segs.push((body_text.clone(), false));
+            segs.push(("<|im_end|>", true));
+            segs.push(("\n", true));
+        } else {
+            return .None;
+        }
+        i += 1u64;
+    }
+    .Some(segs)
+}
+
+fn m85_parse_request(raw: str, max_new_cap: u64) -> Option<ChatRequest> {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return .None; }
+    let .Some(model) = body.get_view("model") else { return .None; };
+    if (model.as_str() ?? "") != CHAT_MODEL { return .None; }
+    let .Some(messages) = body.get_view("messages") else { return .None; };
+    let rendered = m85_render_messages(messages);
+    if rendered is .None { return .None; }
+    let .Some(segs) = rendered else { return .None; };
+    let total_len = 0u64;
+    let si = 0u64;
+    while si < segs.len() {
+        let (t0, _b0) = segs[si];
+        total_len += t0.len();
+        si += 1u64;
+    }
+    if total_len > 8192u64 { return .None; }
+    let expected = 2u64;
+    let stream = false;
+    let enable_thinking = true;
+    let max_new = CHAT_DEFAULT_MAX_NEW;
+    let has_max_tokens = false;
+    let has_max_completion = false;
+    if body.get_view("stream") is .Some(value) {
+        let .Some(enabled) = value.as_bool() else { return .None; };
+        stream = enabled;
+        expected += 1u64;
+    }
+    if body.get_view("max_tokens") is .Some(value) {
+        max_new = value.as_u64() ?? 0u64;
+        expected += 1u64;
+        has_max_tokens = true;
+    }
+    if body.get_view("max_completion_tokens") is .Some(value) {
+        max_new = value.as_u64() ?? 0u64;
+        expected += 1u64;
+        has_max_completion = true;
+    }
+    if has_max_tokens && has_max_completion { return .None; }
+    if body.get_view("temperature") is .Some(value) {
+        if (value.as_f64() ?? -1.0f64) != 0.0f64 { return .None; }
+        expected += 1u64;
+    }
+    if body.get_view("enable_thinking") is .Some(value) {
+        let .Some(th) = value.as_bool() else { return .None; };
+        enable_thinking = th;
+        expected += 1u64;
+    }
+    if body.len() != expected { return .None; }
+    if max_new == 0u64 || max_new > max_new_cap { return .None; }
+    // the generation prompt (the vendored encoder's add_generation_prompt form)
+    segs.push(("<|im_start|>assistant\n", true));
+    segs.push(("<think>", true));
+    if !enable_thinking { segs.push(("</think>", true)); }
+    .Some(ChatRequest { segments: segs, max_new, stream, enable_thinking })
+}
+
+// The chat-protocol encode: the same native tokenizer, parse_special=true.
+fn encode_chat_special(tok: u64, text: str) -> Vec<u64> needs { TextTok } fails { Invalid } {
+    if text.len() == 0u64 || text.len() > 8192u64 || text.contains("\0") {
+        fail Invalid { reason: "text_prompt_size_or_character" };
+    }
+    let buffer = Vec.filled<u32>(MAX_SESSION_TOKENS, 0u32);
+    let len = TextTok.encode_chat(tok, std.bytes.of_str(text),
+                            mut buffer.items.slice_mut(0u64, MAX_SESSION_TOKENS));
+    if len <= 0 || len.to_u64() > MAX_SESSION_TOKENS { fail Invalid { reason: "tokenizer_encode" }; }
+    let ids: Vec<u64> = Vec.with_capacity(len.to_u64());
+    for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
+    ids
+}
+
+// The segment-wise encode: scaffolding segments (special_ok) go through the
+// parse_special chat encode, data segments through the plain completion encode (the
+// production encoder's allow_special split -- data cannot inject control tokens).
+// The ids concatenate across segment boundaries; the qwen35 pre-tokenizer splits at
+// the scaffolding edges anyway, so boundary merges are the only deviation from a
+// single-string encode (documented).
+fn m85_try_encode_segments(tok: u64, segments: Vec<(str, bool)>) -> (Vec<u64>, str) needs { TextTok } {
+    let ids: Vec<u64> = Vec.with_capacity(256u64);
+    let si = 0u64;
+    while si < segments.len() {
+        let (text, special) = segments[si];
+        if !text.is_empty() {
+            if special {
+                let part = encode_chat_special(tok, text) catch {
+                    Invalid { reason } => {
+                        return (Vec.with_capacity<u64>(0u64), reason);
+                    }
+                };
+                for t in part { ids.push(t); }
+            } else {
+                let part = encode_prompt(tok, text) catch {
+                    Invalid { reason } => {
+                        return (Vec.with_capacity<u64>(0u64), reason);
+                    }
+                };
+                for t in part { ids.push(t); }
+            }
+        }
+        si += 1u64;
+    }
+    (ids, "")
+}
+
+fn m85_json_response(client: u64, status: str, body: str) needs { ChatHttp } {
+    let len = body.len();
+    let header = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: $len\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    if ChatHttp.send(client, std.bytes.of_str(header)) == 1 {
+        let _sent = ChatHttp.send(client, std.bytes.of_str(body));
+    }
+}
+
+fn m85_error(client: u64, status: str, message: str) needs { ChatHttp } {
+    let text = std.json.encode(message);
+    m85_json_response(client, status, "{\"error\":{\"message\":$text,\"type\":\"invalid_request_error\"}}");
+}
+
+fn m85_sse_chunk(client: u64, tag: u64, created: u64, delta: str) -> bool needs { ChatHttp } {
+    let line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}\n\n";
+    ChatHttp.send(client, std.bytes.of_str(line)) == 1
+}
+
+// One generated token -> its raw tokenizer bytes -> the pending UTF-8 buffer.  A
+// complete-character run is sent as one SSE delta and cleared; an incomplete trailing
+// multi-byte sequence is held for the next token (byte-level BPE can split a character
+// across tokens), so no delta ever breaks a character.
+fn m85_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { TextTok } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(1u64);
+    codes.push(tid.to_u32());
+    let buffer = Vec.filled<u8>(256u64, 0u8);
+    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 256u64));
+    if size < 0 || size.to_u64() > 256u64 { fail Invalid { reason: "tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// M94: the pending-buffer emission, split from the decode so a caller can count hidden
+// (empty-decode, control-suppressed) vs visible tokens from the SAME piece it emits.
+// `piece` is the token's raw tokenizer bytes; an EMPTY piece (a control token like
+// </think> id 248069) pushes nothing and yields no delta - justified control suppression,
+// not a loss: the raw generated count still includes it (usage.completion_tokens).
+// M94 review: returns (ok, emitted) - `emitted` is the EXACT number of content deltas this
+// call put on the wire (0 when the piece is held incomplete in the pending buffer, 1 when a
+// complete-character run or a >24-byte lossy flush went out). The engine tracks delta_count
+// from this so the scorer can validate the stream metadata (engine delta_count == the parsed
+// content-delta count) independently of the raw/visible token arithmetic. UTF-8 coalescing is
+// real: several tokens can merge into ONE delta, and one token's held tail can flush as an
+// extra delta, so the delta count is NOT the visible token count and must not be compared to it.
+fn m85_emit_token_piece(client: u64, tag: u64, created: u64, piece: Vec<u8>, mut pending: std.bytes.Bytes) -> (bool, u64)
+    needs { ChatHttp } {
+    for b in piece { pending.push_byte(b); }
+    if pending.len() > 24u64 {
+        // A run that can never complete (lone continuation bytes): flush lossy, reset.
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+        let ok = m85_sse_chunk(client, tag, created, "{\"content\":$lossy}");
+        pending.clear();
+        return (ok, 1u64);
+    }
+    if !pending.is_empty() {
+        // An incomplete trailing multi-byte sequence (Malformed/None) is held for the
+        // next token; a complete-character run is sent as one delta and cleared.
+        let complete = std.text.from_utf8_slice(pending.view_of()) ?? "";
+        if !complete.is_empty() {
+            let tj = std.json.encode(complete);
+            let ok = m85_sse_chunk(client, tag, created, "{\"content\":$tj}");
+            pending.clear();
+            return (ok, 1u64);
+        }
+    }
+    (true, 0u64)
+}
+
+fn m85_emit_token(client: u64, tag: u64, created: u64, tok: u64, tid: u64, mut pending: std.bytes.Bytes) -> (bool, u64)
+    needs { ChatHttp, TextTok } fails { Invalid } {
+    let piece = m85_token_bytes(tok, tid)?;
+    m85_emit_token_piece(client, tag, created, piece, mut pending)
+}

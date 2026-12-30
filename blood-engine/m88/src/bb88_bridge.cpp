@@ -1,0 +1,1412 @@
+// m88/src/bb88_bridge.cpp - the persistent native bridge: the model loads once, requests flow through a
+// mailbox, the session lives on the worker (device-owning) thread inside the run_engine call.
+//
+// The M88 hook (m86/patch_v012.py) adds to the pinned dispatch.cpp (load/dispatch.cpp):
+// after upstream built the serve::Context (lines 154-230), under the explicit Blood opt-in (the hook
+// pointer installed below), it calls this module's serve_dispatch INSTEAD of serve::run(context). The
+// fallback (hook unset) is upstream's, byte for byte. The hook makes the real serve::Engine
+// (serve/engine.hpp:155) + serve::Session (serve/session.cpp:28) over that context - the context's
+// members reference the startup objects the load phase owns, which outlive the call (runtime_figures.hpp:
+// "All engine objects belong to startup and outlive run()") - and runs the mailbox loop on this thread.
+//
+// Two modes, two separate entries (the mock never touches the real path):
+//   bb88_open_mock -> BB88_MODE_CPU_MOCK (0) - PURE HOST: no pack read, no GPU parameter, no CUDA
+//     call, no upstream qwen4exp symbol. bb88_worker_mock: the mailbox, the bounded ring, its own
+//     reset counter and the synthetic tokens (tok = (1000 + prompt[0]*131 + step*17) % 240000, paced
+//     5 ms/token so the cancel test has tokens in flight). The dispatch hook stays uninstalled;
+//     generate::dispatch is never called.
+//   bb88_open_real -> BB88_MODE_REAL (1) - the GPU arm. The card gate runs on the worker BEFORE any
+//     CUDA call: NVML guard (uuid/PCI identity, idle floor default 22000 MiB, no implicit default card
+//     card even when named, fail closed rc 3/4/5) -> CUDA_VISIBLE_DEVICES narrowed to the chosen card
+//     via SetEnvironmentVariableA (the process environment block - cudart reads it at the process's
+//     first CUDA call and never re-reads it; upstream apply_gpus uses _putenv, the CRT copy) and read
+//     back (no mask = refused) -> upstream's own apply_gpus (same value) -> the expert profile the
+//     pack's key names (serve REFUSES a start without one, engine_run.cpp:132) -> Options ->
+//     register_builtin_models() (the upstream composition root) -> run_engine
+//     (load/engine_run.cpp:28): the load chain once, then dispatch -> the hook (REAL + gate-passed
+//     only) -> Engine::init + Session + prepare + the real loop: each request Session::reset (the
+//     upstream reset logic, serve/session.cpp:41), the prompt read in prefill_chunk parts
+//     (session.cpp:800), end_prompt, then one-row decode windows (session.cpp:190, sampling null =
+//     greedy) emitting each token into the bounded ring until the budget or the pack's eos.
+#include "bb88_abi.hpp"
+
+#include "models/qwen4exp/adapter.hpp"               // run_engine (src/models/qwen4exp/adapter.hpp:13)
+#include "models/qwen4exp/load/context.hpp"          // generate::Context (the load phase's view)
+#include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/program/qwen_forms.hpp"
+#include <algorithm>
+#include "basalt/models/qwen4exp/decode/layout.hpp"  // ModelGeometry
+#include "basalt/models/qwen4exp/shape.hpp"          // kA3bShape, shape_of
+#include "basalt/program/gpu_select.hpp"             // GpuCard, GpuMode, visible_gpus, apply_gpus
+#include "basalt/model/multi_gpu.hpp"                // GpuCards
+#include "basalt/core/model_file.hpp"                // ModelFile, model_sources, hc_fp8_read
+#include "basalt/artifact/gguf_reader.hpp"           // GgufFile (the pack's eos)
+#include "models/qwen4exp/meta.hpp"                  // geometry_from_meta
+#include "models/qwen4exp/cli/options.hpp"           // cli::profile_key
+#include "models/qwen4exp/serve/engine.hpp"          // serve::Engine, serve::Context
+#include "models/qwen4exp/serve/session.hpp"         // serve::Session
+#include "basalt/core/weights.hpp"
+#include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_source.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/dmtp.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/vision/encoder_cuda.hpp"
+#include "basalt/program/expert_spill.hpp"
+#include "basalt/model/stage_tuner.hpp"
+#include "basalt/platform/file.hpp"                  // install_root, file_size
+#include "basalt/platform/dynlib.hpp"                // DynLib::open_nvml
+#include "basalt/models/builtin.hpp"                 // register_builtin_models (the composition root)
+#include <nvml.h>
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <sstream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace qwen = basalt::models::qwen4exp;
+namespace bp = basalt::program;
+namespace qserve = qwen::serve;
+
+// The hook the patched dispatch.cpp calls (load/dispatch.cpp, the M88 patch). Null: upstream's
+// serve::run. bb88_open installs it before the worker starts.
+namespace basalt::models::qwen4exp::bb88_hook {
+int (*serve_dispatch)(qserve::Context&) = nullptr;
+}
+
+// ---------------------------------------------------------------- the bridge
+
+static const int kRingCap = 4096;          // the bounded token-event ring (the ticket's context ceiling)
+// M96: the official-fixture arm needs a bounded context override (the 64k prefill body is scaled
+// x4 to 66588 tokens, + before/after/nonce + generation + margin = 66661) and a per-request budget
+// above the ring (struct decode generates 8192 tokens; the ring CYCLES - the worker waits for room
+// and Blood drains - so a budget larger than kRingCap is fine). Normal chat still passes
+// max_context 4096 / max_new_cap 256; only the fixture arm raises them, up to these bounded caps.
+static const int64_t kFixtureContextCap = 66661;
+static const int64_t kMaxNewCapCap = 65536;
+static const int64_t kVocab = 248320;      // the pack's vocabulary (token_embd.weight rows)
+
+// M93: bounded phase diagnostics (see bb88_mailbox_loop). The first request logs its full phase
+// trace; the total line count is capped so the log stays bounded.
+static std::atomic<long long> g_m93_phase_lines{0};
+static const long long kM93PhaseCap = 512;
+
+struct bb88_request {
+    std::vector<int32_t> tokens;
+    int max_new = 0;
+};
+
+struct bb88_bridge {
+    // limits (filled at open, defaulted there)
+    int64_t max_context = 4096;
+    int64_t max_new_cap = 64;
+    int mode = BB88_MODE_CPU_MOCK;
+    int64_t prefill_chunk = 1024;
+    std::vector<int64_t> eos_ids;   // exact Qwen adapter stop IDs, resolved from the native pack vocabulary
+    std::string pack;
+
+    // the mailbox
+    std::mutex m;
+    std::condition_variable cv;
+    std::atomic<int> state{BB88_STATE_LOADING};
+    std::atomic<int> quit{0};
+    std::atomic<int> cancel{0};
+    std::atomic<bool> hook_reached{false};   // dispatch reached the hook (the load chain got through)
+    bb88_request pending;
+    bool pending_ready = false;
+
+    // the bounded token ring (worker pushes, bb88_poll drains)
+    int32_t ring[kRingCap];
+    int ring_head = 0, ring_count = 0;
+
+    std::string err;
+    std::string stderr_text;        // the engine's log when REAL mode pipes it (the load-phase timings)
+    std::atomic<bool> guard_passed{false};   // REAL only: the card gate passed (uuid/PCI, idle, mask read back)
+    // M91R: the pre/post-DLL-load bracket proof handed in through bb88_limits.proof (deep-copied
+    // at open_real on the calling thread - the worker reads it asynchronously). has_proof = 0:
+    // the empty-list exemption above the 32 MiB floor fails closed.
+    bb88_guard_proof proof{};
+    bool has_proof = false;
+    bb88_stats stats{};
+    std::thread worker;
+    bool worker_started = false;
+};
+
+static std::atomic<int> g_busy{0};   // one bridge at a time: the engine's tables are process-wide (bb87's rule)
+static bb88_bridge* g_bridge = nullptr;
+
+static void bb88_set_state(bb88_bridge* b, int s) {
+    {
+        std::lock_guard<std::mutex> g(b->m);
+        b->state.store(s);
+    }
+    b->cv.notify_all();
+}
+
+static void bb88_set_err(bb88_bridge* b, const std::string& e) {
+    std::lock_guard<std::mutex> g(b->m);
+    b->err = e;
+}
+
+static void bb88_ring_push(bb88_bridge* b, int32_t tok) {
+    std::unique_lock<std::mutex> g(b->m);
+    // bounded: the worker waits for room rather than growing (ring_drops stays 0)
+    while (b->ring_count == kRingCap && !b->quit.load(std::memory_order_acquire)) b->cv.wait(g);
+    if (b->quit.load(std::memory_order_acquire)) return;
+    b->ring[(b->ring_head + b->ring_count) % kRingCap] = tok;
+    b->ring_count++;
+    b->stats.emitted++;
+    g.unlock();
+    b->cv.notify_all();
+}
+
+// ---------------------------------------------------------------- the mailbox loop (the hook's body)
+
+// The synthetic decode of the CPU mock: a deterministic host function of the prompt and the step. The
+// contract checks the formula; no performance or accuracy is claimed for it.
+static int32_t bb88_mock_token(const bb88_request& r, int step) {
+    return (int32_t) ((1000u + (uint32_t) r.tokens[0] * 131u + (uint32_t) step * 17u) % 240000u);
+}
+
+// The REAL arm's mailbox loop (the hook's body): the prompt read in prefill_chunk parts
+// (session.cpp:800), then one-row decode windows (session.cpp:190). Positions [0, n-1) are read; the
+// first window holds the prompt's last token and emits the first generated token - the serve loop's
+// fold shape (request_prefill.cpp:94: fold_p0 = n - 1; decode_loop.hpp:57-58: the first window's rows
+// are prompt tokens, forced). The mock arm has its own pure-host loop (bb88_worker_mock) and never
+// reaches here.
+static int bb88_mailbox_loop(bb88_bridge* b, qserve::Session& session) {
+    b->hook_reached.store(true);
+    bb88_set_state(b, BB88_STATE_IDLE);
+    while (true) {
+        // wait for the next request (serial: one at a time)
+        bb88_request req;
+        {
+            std::unique_lock<std::mutex> g(b->m);
+            b->cv.wait(g, [&] { return b->pending_ready || b->quit.load(std::memory_order_acquire); });
+            if (b->quit.load(std::memory_order_acquire)) return 0;
+            req = std::move(b->pending);
+            b->pending_ready = false;
+            b->pending = bb88_request();
+            b->cancel.store(0);
+            b->stats.requests++;
+            b->stats.resets++;
+        }
+        // M93: bounded phase diagnostics (g_m93_phase_lines). The first request's trace pinpoints
+        // which phase wedges - M92's hang is inside the first decode window.
+        const long long req_no = b->stats.requests;
+        using M93Clock = std::chrono::steady_clock;
+        const auto req_t0 = M93Clock::now();
+        auto m93_log = [&](const std::string& what) {
+            if (g_m93_phase_lines.fetch_add(1) >= kM93PhaseCap) return;
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                M93Clock::now() - req_t0).count();
+            std::fprintf(stderr, "m93 phase: req=%lld %s t=+%lldms\n", req_no, what.c_str(), ms);
+            std::fflush(stderr);
+        };
+        m93_log("enqueue n=" + std::to_string(req.tokens.size()) + " max_new=" + std::to_string(req.max_new));
+        // the session's real reset logic (serve/session.cpp:41): the drafter's adaptation, the drawn bank
+        // and the slot's request bookkeeping start over; the weights and the loaded state do not.
+        m93_log("reset begin");
+        session.reset();
+        m93_log("reset end");
+        bb88_set_state(b, BB88_STATE_RUNNING);
+        {
+            std::lock_guard<std::mutex> g(b->m);
+            b->stats.prompt_tokens += (int64_t) req.tokens.size();
+        }
+
+        std::string fail;
+        bool cancelled = false;
+        const int64_t n = (int64_t) req.tokens.size();
+        int64_t pos = 0, remaining = n - 1;
+        m93_log("prefill begin");
+        while (remaining > 0 && !cancelled) {
+            const int64_t chunk = std::min<int64_t>(b->prefill_chunk, remaining);
+            basalt::model::PrefillRequest pr;
+            pr.tokens = req.tokens.data() + pos;
+            pr.n_tokens = (int) chunk;
+            pr.pos = pos;
+            pr.total_tokens = (int) remaining;
+            pr.more = remaining > chunk;
+            pr.stop = [b] { return b->cancel.load(std::memory_order_acquire) != 0; };
+            const basalt::model::Result r = session.prefill_chunk(pr);
+            if (!r.ok()) { fail = "prefill_chunk: " + r.message; break; }
+            if (b->cancel.load(std::memory_order_acquire) || b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+            pos += chunk;
+            remaining -= chunk;
+        }
+        if (fail.empty() && !cancelled) session.end_prompt();
+        m93_log("prefill end");
+
+        if (fail.empty() && !cancelled) {
+            // the windows: row 0 is the next position; sampling null = greedy (session.hpp's sampling():
+            // next_token is the argmax after the window's last row).
+            int32_t prev = req.tokens[(size_t) (n - 1)];
+            int64_t p = n - 1;
+            bool eos_hit = false;
+            int steps_done = 0;
+            m93_log("decode begin");
+            for (int step = 0; step < req.max_new; ++step) {
+                if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+                if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
+                int32_t g = 0;
+                basalt::model::DecodeRequest d;
+                d.tokens = &prev;
+                d.n_tokens = 1;
+                d.pos = p;
+                d.next_token = &g;
+                const basalt::model::Result r = session.decode_window(d);
+                if (!r.ok()) { fail = "decode_window: " + r.message; break; }
+                // M93: commit the window's kept row to the main sequence, as the serve loop's decode_kept
+                // does (session.cpp:209 -> solo_kept -> ver.commit_defer). Without this the solo windows'
+                // rows never commit: the slot's KV/GDN/PLE state never advances past the prompt read and
+                // every later window reads stale state. One-row window, greedy (no drafts): kept = 1.
+                basalt::model::ModelSession* kept_ss[1] = { &session };
+                const int kept[1] = { 1 };
+                const basalt::model::Result kr = session.decode_kept(kept_ss, kept, 1);
+                if (!kr.ok()) { fail = "decode_kept: " + kr.message; break; }
+                bb88_ring_push(b, g);
+                if (step == 0) m93_log("first token");
+                steps_done = step + 1;
+                prev = g;
+                p += 1;
+                if (std::find(b->eos_ids.begin(), b->eos_ids.end(), (int64_t)g) != b->eos_ids.end()) { eos_hit = true; break; }
+            }
+            m93_log("decode end steps=" + std::to_string(steps_done) +
+                    (eos_hit ? " eos" : "") + (cancelled ? " cancelled" : "") +
+                    (fail.empty() ? "" : " fail=" + fail));
+            if (fail.empty() && !cancelled && !eos_hit && p > b->max_context) fail = "the window passed max_context";
+        }
+
+        if (!fail.empty()) {
+            bb88_set_err(b, fail);
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return 1;
+        }
+        if (cancelled) {
+            b->stats.cancelled++;
+            bb88_set_state(b, BB88_STATE_CANCELLED);
+        } else {
+            bb88_set_state(b, BB88_STATE_DONE);
+        }
+    }
+}
+
+// The hook the patched dispatch.cpp calls: the real Engine + Session over the loaded context, then the
+// mailbox loop on this thread (the device-owning thread, inside the run_engine call).
+// STRICT GATE: the hook exists only for a REAL bridge that passed the card gate. The mock arm never
+// installs it and never calls dispatch - it is pure host (bb88_worker_mock).
+// M93: Engine::warm_serving - the serve() warm sequence (serve.cpp:332-342) for the bridge's direct
+// Session drive. Defined here (not serve.cpp) so the substrate lib stays untouched: it calls the
+// engine's existing private warms, whose definitions are linked by upstream CMake. The bridge
+// bypasses Engine::serve (its own mailbox loop drives the Session), so without this the first window's
+// dflash2 commit is the window_gemm module's first launch on a turns/solo start - under
+// CUDA_MODULE_LOADING=LAZY that launch loads the module and synchronizes with the context behind the
+// window just launched, while the window waits for this same host to serve it (solo.cpp:73-83: "the
+// launch waits for the window, the window for the launch"). The four warms run on the idle device,
+// before the mailbox loop, exactly as Engine::serve runs them before run_session.
+int qserve::Engine::warm_serving(qserve::Session& s) {
+    slot_shared.set_slots(std::max(o.batch, 1)); // v0.12 Engine::serve initializes shared slot bookkeeping
+    warm_solo_graphs();      // capture the solo window graphs now, on the idle device, not in the first request
+    warm_batch_graphs();     // the bucketed batch row counts (zero-doorbell: 1..max_t)
+    warm_dflash2_commit();   // the window_gemm module's first launch on an idle device - the M92 wedge fix
+    warm_prompt_path(s);     // the prompt path's modules + cuBLAS algorithm picks at chunk shapes
+    loan_return_ready_ = true;
+    return 0;
+}
+
+static int bb88_serve_hook(qserve::Context& context) {
+    bb88_bridge* b = g_bridge;
+    if (b == nullptr) return 1;
+    if (b->mode != BB88_MODE_REAL || !b->guard_passed.load(std::memory_order_acquire)) {
+        bb88_set_err(b, "hook refused: not a REAL bridge that passed the card gate (mode=" +
+                             std::to_string(b->mode) + ", guard_passed=" +
+                             std::to_string((int) b->guard_passed.load()) + ")");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return 1;
+    }
+    // The direct native hook bypasses CLI startup.cpp::pack_tokens. Resolve the exact
+    // same Qwen token names from the loaded pack (not a single GGUF metadata EOS).
+    // In particular stopping on <|im_end|> is essential for chat and fixture parity.
+    const auto names = basalt::program::qwen_token_names();
+    std::vector<uint8_t> text;
+    basalt::core::Json vocab;
+    std::string vocab_err;
+    const auto wanted = [&](const std::string& key) {
+        return std::find(names.eos.begin(), names.eos.end(), key) != names.eos.end();
+    };
+    if (!basalt::core::read_range(context.model_file.range("tokenizer/vocab.json"), text, vocab_err) ||
+        !basalt::core::parse_json((const char*)text.data(), text.size(), vocab, vocab_err, wanted)) {
+        bb88_set_err(b, "cannot resolve Qwen adapter stop IDs: " + vocab_err);
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return 1;
+    }
+    for (const auto& name : names.eos) {
+        for (const auto& [key, value] : vocab.members) {
+            if (key == name) { b->eos_ids.push_back((int64_t)value.u64()); break; }
+        }
+    }
+    if (b->eos_ids.size() != names.eos.size()) {
+        bb88_set_err(b, "Qwen pack does not name all adapter stop tokens");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return 1;
+    }
+    context.o.eos_ids = b->eos_ids;
+    fprintf(stderr, "bb88 stop ids:");
+    for (auto id : b->eos_ids) fprintf(stderr, " %lld", (long long)id);
+    fprintf(stderr, "\n");
+    qserve::Engine engine(context);
+    if (const int code = engine.init(); code != 0) {
+        bb88_set_err(b, "engine.init() exited " + std::to_string(code) + " - the reason is in the captured stderr");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return code;
+    }
+    qserve::Session session(engine, 0);
+    // v0.12 stock serve warms before run_session prepares the slot.
+    engine.warm_serving(session);
+    const basalt::model::Result r = session.prepare();
+    if (!r.ok()) {
+        bb88_set_err(b, "session prepare: " + r.message);
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return 1;
+    }
+    const int result = bb88_mailbox_loop(b, session);
+    engine.at_exit(); // v0.12 stock drains pending work and loan return before destroying the session
+    return result;
+}
+
+// ---------------------------------------------------------------- the REAL mode's guard (the bb87 copy)
+
+// M89: the pinned card. bb88_open_real is configured host index, exact uuid and exact pci bus
+// id. The identifiers are supplied explicitly at process launch: a limits field that disagrees is refused,
+// and the worker never falls back to another card - the mask is pinned, the identity is checked, and
+// any mismatch fails closed. No runtime card switching, ever.
+// An explicit launch-time device identity is required; no automatic selection.
+static std::string bb88_env_value(const char* name) {
+    char buf[160] = {};
+    const DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)sizeof buf);
+    return n > 0 && n < sizeof buf ? std::string(buf, n) : std::string();
+}
+static const std::string kPinUuidStorage = bb88_env_value("BLOOD_GPU_UUID");
+static const std::string kPinPciStorage = bb88_env_value("BLOOD_GPU_PCI");
+static const std::string kPinIndexStorage = bb88_env_value("BLOOD_GPU_INDEX");
+static const char* const kPinUuid = kPinUuidStorage.c_str();
+static const char* const kPinPci = kPinPciStorage.c_str();
+static int bb88_pin_index() {
+    if (kPinIndexStorage.empty() || kPinIndexStorage.size() > 4) return -1;
+    int n = 0;
+    for (char c : kPinIndexStorage) { if (c < '0' || c > '9') return -1; n = n*10 + c-'0'; }
+    return n;
+}
+static const int kPinIndex = bb88_pin_index();
+static bool bb88_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static bool bb88_pin_valid() {
+    if (kPinIndex < 0 || kPinUuidStorage.size() != 40 || kPinUuidStorage.compare(0,4,"GPU-") != 0 ||
+        kPinPciStorage.size() != 16) return false;
+    for (size_t i=4;i<40;++i) {
+        const bool hyphen = i==12 || i==17 || i==22 || i==27;
+        if (hyphen ? kPinUuidStorage[i]!='-' : !bb88_hex(kPinUuidStorage[i])) return false;
+    }
+    for (size_t i=0;i<16;++i) {
+        if (i==8 || i==11) { if(kPinPciStorage[i]!=':') return false; }
+        else if (i==14) { if(kPinPciStorage[i]!='.') return false; }
+        else if(!bb88_hex(kPinPciStorage[i])) return false;
+    }
+    return true;
+}
+// The strict no-occupancy floor: The configured device is reserved. Even a momentarily idle card is refused when any
+// process holds it - NVML used memory over this floor, a nonzero utilization, or a single compute
+// process all mean "occupied". The known baseline (misterdownloadmanager, ~22 MiB, 0%, no CUDA
+// context) fits under the floor; anything else is another process's territory.
+static const uint64_t kStrictUsedFloorMiB = 32;
+
+struct bb88_card {
+    int index = -1;
+    std::string uuid, name, pci;
+    uint64_t vram = 0, free_b = 0, used_b = 0;
+    uint64_t reserved_b = 0;        // M93: nvml v2 reserved (driver/firmware bookkeeping), separate
+                                    // from used_b (ALLOCATED). v1's `used` is reserved+allocated.
+    int cc_major = 0, cc_minor = 0;
+    int util_gpu = -1;             // M89: NVML utilization.gpu at guard time (-1 = not read)
+    std::vector<unsigned> compute_pids;
+    int compute_procs = -1;        // M89: NVML compute running-process count (-1 = not read)
+    // M91: the guard diagnostics - which NVML reads succeeded, and the per-pid bytes NVML
+    // reported (under WDDM that is always NVML_VALUE_NOT_AVAILABLE, nvml.h says so; the raw
+    // value is kept verbatim rather than guessed at).
+    int mem_rc = -1, util_rc = -1, procs3_rc = -1, procs2_rc = -1;
+    int procs_src = 0;             // 0 = no inventory, 1 = v3 query, 2 = v2 fallback
+    std::vector<unsigned long long> compute_pids_bytes;   // parallel to compute_pids
+};
+
+static std::string bb88_lower(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+    return s;
+}
+
+static int bb88_nvml_enum(std::vector<bb88_card>& out, std::string& err) {
+    const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
+    if (!lib) { err = "guard: the NVIDIA management library could not be opened (nvml.dll)"; return BB88_RC_GUARD; }
+    auto init = lib.sym<int (*)(void*)>("nvmlInit_v2");
+    auto shut = lib.sym<int (*)(void*)>("nvmlShutdown");
+    auto count = lib.sym<int (*)(unsigned*)>("nvmlDeviceGetCount_v2");
+    auto handle = lib.sym<int (*)(unsigned, void**)>("nvmlDeviceGetHandleByIndex_v2");
+    auto name_f = lib.sym<int (*)(void*, char*, unsigned)>("nvmlDeviceGetName");
+    auto uuid_f = lib.sym<int (*)(void*, char*, unsigned)>("nvmlDeviceGetUUID");
+    auto pci_f = lib.sym<int (*)(void*, nvmlPciInfo_t*)>("nvmlDeviceGetPciInfo_v3");
+    // NVML v2 distinguishes driver-reserved memory from allocated memory.
+    // The idle floor governs allocated memory; reservations are recorded separately.
+    auto mem_f = lib.sym<int (*)(void*, nvmlMemory_v2_t*)>("nvmlDeviceGetMemoryInfo_v2");
+    auto cc_f = lib.sym<int (*)(void*, int*, int*)>("nvmlDeviceGetCudaComputeCapability");
+    // M89: the strict no-occupancy reads - utilization and the compute-process list.
+    auto util_f = lib.sym<int (*)(void*, nvmlUtilization_t*)>("nvmlDeviceGetUtilizationRates");
+    auto procs3_f = lib.sym<int (*)(void*, unsigned*, nvmlProcessInfo_t*)>("nvmlDeviceGetComputeRunningProcesses_v3");
+    auto procs2_f = lib.sym<int (*)(void*, unsigned*, nvmlProcessInfo_v2_t*)>("nvmlDeviceGetComputeRunningProcesses_v2");
+    if (!init || !count || !handle || init(nullptr) != 0) { err = "guard: nvmlInit failed"; return BB88_RC_GUARD; }
+    unsigned n = 0;
+    if (count(&n) != 0) { err = "guard: nvmlDeviceGetCount failed"; if (shut) shut(nullptr); return BB88_RC_GUARD; }
+    for (unsigned i = 0; i < n; ++i) {
+        bb88_card c;
+        c.index = (int) i;
+        void* h = nullptr;
+        if (handle(i, &h) != 0) continue;
+        char b[128] = {0};
+        if (name_f && name_f(h, b, (unsigned) sizeof b) == 0) c.name = b;
+        char u[96] = {0};
+        if (uuid_f && uuid_f(h, u, (unsigned) sizeof u) == 0) c.uuid = u;
+        nvmlPciInfo_t pi;
+        std::memset(&pi, 0, sizeof pi);
+        if (pci_f && pci_f(h, &pi) == 0) c.pci = pi.busId;
+        nvmlMemory_v2_t mem;
+        std::memset(&mem, 0, sizeof mem);
+        mem.version = (2u << 24) | (unsigned) sizeof mem;   // NVML_STRUCT_VERSION(Memory, 2)
+        if (mem_f) {
+            c.mem_rc = mem_f(h, &mem);
+            if (c.mem_rc == 0) {
+                c.vram = mem.total; c.free_b = mem.free;
+                c.used_b = mem.used;            // M93: v2 used = ALLOCATED (v1's was reserved+allocated)
+                c.reserved_b = mem.reserved;    // M93: driver/firmware reservation, reported separately
+            }
+        }
+        int ma = 0, mi = 0;
+        if (cc_f && cc_f(h, &ma, &mi) == 0) { c.cc_major = ma; c.cc_minor = mi; }
+        nvmlUtilization_t ut;
+        std::memset(&ut, 0, sizeof ut);
+        if (util_f) {
+            c.util_rc = util_f(h, &ut);
+            if (c.util_rc == 0) c.util_gpu = (int) ut.gpu;
+        }
+        // M91: the process inventory with its query return codes recorded - the exemption below
+        // and the diagnostic line both key on whether the query SUCCEEDED (rc == 0), not just on
+        // the count it returned (WDDM returns an empty list for the caller's own context).
+        unsigned pc = 64;
+        nvmlProcessInfo_t pi3[64];
+        std::memset(pi3, 0, sizeof pi3);
+        if (procs3_f) {
+            const int rc3 = procs3_f(h, &pc, pi3);
+            c.procs3_rc = rc3;
+            if (rc3 == 0) {
+                c.procs_src = 1;
+                c.compute_procs = (int) pc;
+                for (unsigned j = 0; j < pc && j < 64; ++j) {
+                    c.compute_pids.push_back(pi3[j].pid);
+                    c.compute_pids_bytes.push_back(pi3[j].usedGpuMemory);
+                }
+            }
+        }
+        if (c.compute_procs < 0 && procs2_f) {
+            unsigned pc2 = 64;
+            nvmlProcessInfo_v2_t pi2[64];
+            std::memset(pi2, 0, sizeof pi2);
+            const int rc2 = procs2_f(h, &pc2, pi2);
+            c.procs2_rc = rc2;
+            if (rc2 == 0) {
+                c.procs_src = 2;
+                c.compute_procs = (int) pc2;
+                for (unsigned j = 0; j < pc2 && j < 64; ++j) {
+                    c.compute_pids.push_back(pi2[j].pid);
+                    c.compute_pids_bytes.push_back(pi2[j].usedGpuMemory);
+                }
+            }
+        }
+        out.push_back(c);
+    }
+    if (shut) shut(nullptr);
+    if (out.empty()) { err = "guard: NVML lists no cards"; return BB88_RC_GUARD; }
+    return BB88_RC_OK;
+}
+
+struct bb88_cfg {
+    int64_t max_context = 4096, max_new_cap = 64, prefill_chunk = 1024;
+    int spec = 5, expert_cache = 0, gpu_index = -1, idle_min_free_mib = 22000, force = 0;
+    std::string expert_profile, gpu_uuid, gpu_pci;
+};
+
+// M91R: pure validation of a bracket proof bundle - the empty-list exemption's prerequisite.
+// A bundle is valid for own_pid when it proves the pinned card was idle immediately before the
+// DLL load and only the caller's own startup context was added by it: version, own pid, the
+// external auth exactly "1", the mask exactly the pinned UUID, every NVML read's rc == 0 on both
+// halves, pre-load used <= the 32 MiB floor with utilization 0 and zero compute processes, and
+// post-load used <= the 2 GiB startup cap with zero foreign pids and the own pid on no other
+// card. No NVML, no CUDA, no side effects.
+static int bb88_guard_proof_validate_impl(const bb88_guard_proof* p, uint32_t own_pid) {
+    if (p == nullptr) return 0;
+    if (p->version != (uint64_t) BB88_GUARD_PROOF_VERSION) return 0;
+    if (p->own_pid != own_pid) return 0;
+    if (!p->auth_one || !p->mask_uuid) return 0;
+    if (!p->pre_rc_all || !p->post_rc_all) return 0;
+    if (p->pre_used_mib > (uint64_t) kStrictUsedFloorMiB) return 0;   // the pre-load idle floor
+    if (p->pre_util != 0) return 0;
+    if (p->pre_procs != 0) return 0;
+    if (p->post_used_mib > (2048ull)) return 0;                        // the startup-context cap (MiB)
+    if (p->post_foreign != 0) return 0;
+    if (p->post_own_other != 0) return 0;
+    if (p->post_procs > (int) BB88_GUARD_PROOF_PIDS) return 0;
+    return 1;
+}
+
+// M91: the guard's diagnostic line - every number the guard actually saw, no guessing: the
+// memory/util reads with their return codes, the process inventory with its query rc and the
+// exact pid list (per-pid bytes verbatim - NVML_VALUE_NOT_AVAILABLE under WDDM is printed as
+// the raw value, not interpreted), and the caller's own pid. M91R appends the proof's presence
+// and validity, since the empty-list exemption keys on it.
+static std::string bb88_guard_diag(const bb88_card& card, unsigned own_pid,
+                                   const bb88_guard_proof* proof) {
+    const int proof_valid = proof != nullptr &&
+                            bb88_guard_proof_validate_impl(proof, own_pid) == 1;
+    std::string s = "diag: own_pid=" + std::to_string(own_pid) +
+                    " used_alloc=" + std::to_string(card.used_b >> 20) + "MiB" +
+                    " reserved=" + std::to_string(card.reserved_b >> 20) + "MiB" +
+                    " free=" + std::to_string(card.free_b >> 20) + "MiB" +
+                    " total=" + std::to_string(card.vram >> 20) + "MiB" +
+                    " mem_rc=" + std::to_string(card.mem_rc) +
+                    " util=" + std::to_string(card.util_gpu) + "%(util_rc=" + std::to_string(card.util_rc) + ")" +
+                    " procs=" + std::to_string(card.compute_procs) +
+                    " procs3_rc=" + std::to_string(card.procs3_rc) +
+                    " procs2_rc=" + std::to_string(card.procs2_rc) +
+                    " procs_src=" + std::to_string(card.procs_src) +
+                    " proof_present=" + std::to_string(proof != nullptr ? 1 : 0) +
+                    " proof_valid=" + std::to_string(proof_valid) +
+                    " pids=[";
+    for (size_t i = 0; i < card.compute_pids.size(); ++i) {
+        if (i) s += ",";
+        s += std::to_string(card.compute_pids[i]) + ":" + std::to_string(card.compute_pids_bytes[i]);
+    }
+    s += "]";
+    return s;
+}
+
+static int bb88_guard_core(const bb88_cfg& c, bb88_card& card, std::string& msg,
+                           const bb88_guard_proof* proof) {
+    std::vector<bb88_card> all;
+    std::string err;
+    if (const int rc = bb88_nvml_enum(all, err); rc != BB88_RC_OK) { msg = err; return rc; }
+    // M89: the pinned card - the configured host index, UUID and PCI. A limits field that disagrees
+    // with the pin is refused at the entry (bb88_open_real checks too); the guard re-checks here
+    // because the NVML enumeration is the ground truth at run time.
+    if (c.gpu_index != kPinIndex) {
+        msg = "guard: the configured main card has index " + std::to_string(kPinIndex) +
+              "); asked for index " + std::to_string(c.gpu_index) + " - refused, no card switching";
+        return BB88_RC_LIMIT;
+    }
+    if (bb88_lower(c.gpu_uuid) != bb88_lower(kPinUuid)) {
+        msg = "guard: M89 pins the card uuid to " + std::string(kPinUuid) + "; asked for " + c.gpu_uuid + " - refused";
+        return BB88_RC_LIMIT;
+    }
+    if (bb88_lower(c.gpu_pci) != bb88_lower(kPinPci)) {
+        msg = "guard: M89 pins the card pci to " + std::string(kPinPci) + "; asked for " + c.gpu_pci + " - refused";
+        return BB88_RC_LIMIT;
+    }
+    const bb88_card* pick = nullptr;
+    for (const auto& x : all) if (x.uuid == kPinUuid) { pick = &x; break; }
+    if (!pick) {
+        msg = std::string("guard: the pinned card ") + kPinUuid + " is not present (" +
+              std::to_string(all.size()) + " cards listed) - refused, no fallback to another card";
+        return BB88_RC_GUARD;
+    }
+    card = *pick;
+    if (card.index != kPinIndex) {
+        msg = "guard: the pinned uuid card enumerates at index " + std::to_string(card.index) +
+              ", not the pinned index " + std::to_string(kPinIndex) + " - refused";
+        return BB88_RC_GUARD;
+    }
+    if (bb88_lower(card.pci) != bb88_lower(kPinPci)) {
+        msg = "guard: the pinned card's pci is " + card.pci + ", not " + std::string(kPinPci) + " - refused";
+        return BB88_RC_GUARD;
+    }
+    // M89: force is gone. The configured device is reserved; the strict no-occupancy rule is the only rule.
+    if (c.force) {
+        msg = "guard: M89 refuses force - The configured device is reserved and the strict no-occupancy check is mandatory";
+        return BB88_RC_LIMIT;
+    }
+    if (card.free_b < ((uint64_t) c.idle_min_free_mib << 20)) {
+        char buf[320];
+        std::snprintf(buf, sizeof buf,
+                      "guard: GPU %d (%s) has %llu MiB free, below the %d MiB idle floor",
+                      card.index, card.name.c_str(), (unsigned long long) (card.free_b >> 20), c.idle_min_free_mib);
+        msg = buf;
+        return BB88_RC_GPU_BUSY;
+    }
+    // The strict no-occupancy triple: ALLOCATED memory under the floor, zero utilization, zero compute
+    // processes. A momentarily idle card held by ANY process fails here - the reservation stands.
+    // M93 correction: the ~1262 MiB the M91R guard saw is NOT the caller's startup context and NOT
+    // the DLL - it is the driver's RESERVED memory (nvml v1 `used` = reserved + allocated; the guard
+    // ran before any CUDA call, and the shim's v2 bracket read used=0 both sides of the DLL load).
+    // The guard now reads nvmlDeviceGetMemoryInfo_v2: used_b = ALLOCATED, reserved_b reported
+    // separately. The 32 MiB floor governs allocated memory - a foreign process's memory and the
+    // caller's own context are both allocated; the driver's reservation is present on every card
+    // state and was never occupancy. This matches nvidia-smi (the external pre-gate saw used=0 idle).
+    // M91: the first exemption attempt required compute_procs > 0 with every pid == own_pid; that
+    // is dead on this stack: WDDM's compute-process enumeration returns an EMPTY list for the
+    // caller's own headless context (and per-pid usedGpuMemory is always NVML_VALUE_NOT_AVAILABLE
+    // under WDDM - nvml.h documents it), so own_only was never true and the caller's own ~1262 MiB
+    // rejected the run. The fixed rule, still strict and bounded:
+    //   * the NVML process inventory query must have SUCCEEDED (rc == 0; a failed query = no
+    //     inventory = refuse, fail closed);
+    //   * zero FOREIGN pids on the pinned card - an empty list counts as zero foreign, because
+    //     that IS WDDM's documented behavior for our own context;
+    //   * our own pid on no other card (the mask-leak check below);
+    //   * used <= 2 GiB (the startup-context cap). The 32 MiB floor still governs everything
+    //     that is not the caller's own bounded startup context.
+    const unsigned own_pid = (unsigned)GetCurrentProcessId();
+    bool inventory_ok = (card.procs_src == 1 && card.procs3_rc == 0) ||
+                        (card.procs_src == 2 && card.procs2_rc == 0);
+    for (const auto& x : all) {
+        if (x.index == kPinIndex) continue;
+        if (x.compute_procs < 0) { msg = "guard: other GPU process inventory unavailable"; return BB88_RC_GUARD; }
+        for (unsigned pid : x.compute_pids) if (pid == own_pid) {
+            msg = "guard: caller context found on a non-pinned GPU"; return BB88_RC_GUARD;
+        }
+    }
+    // M91R: the ownership verdict at guard time, three cases:
+    //   * EXPLICIT OWNER: WDDM listed pids and every one is our own pid - positive proof of
+    //     ownership, no bundle needed; the used memory stays capped at the 2 GiB startup ceiling.
+    //   * EMPTY LIST: used <= the 32 MiB floor is the old strict baseline verbatim (the card is
+    //     genuinely idle at guard time; no exemption involved). ABOVE the floor the empty list is
+    //     NOT standalone proof of ownership - WDDM might omit a foreign owner too - so a valid
+    //     pre/post-DLL-load bracket proof is required (pre-load idle + auth '1' + exact mask +
+    //     all rc's 0; post-load self-only under 2 GiB, no foreign pid, own pid on no other card)
+    //     and the guard's own fresh read must agree (used <= 2 GiB). Without it: fail closed.
+    //   * FOREIGN PID present: own_context stays false - the strict refusals stand as before.
+    bool own_context = false;
+    if (inventory_ok && card.compute_procs >= 0) {
+        if (!card.compute_pids.empty()) {
+            bool all_own = true;
+            for (unsigned pid : card.compute_pids) if (pid != own_pid) all_own = false;
+            if (all_own) own_context = card.used_b <= (2048ull << 20);
+        } else if (card.used_b > (kStrictUsedFloorMiB << 20)) {
+            const bool proof_valid = proof != nullptr &&
+                                     bb88_guard_proof_validate_impl(proof, own_pid) == 1;
+            own_context = proof_valid && card.used_b <= (2048ull << 20);
+        }
+    }
+    const std::string diag = bb88_guard_diag(card, own_pid, proof);
+    if (card.used_b > (kStrictUsedFloorMiB << 20) && !own_context) {
+        char buf[700];
+        std::snprintf(buf, sizeof buf,
+                      "guard: GPU %d (%s) is occupied: %llu MiB used (strict floor %llu MiB) - the "
+                      "empty-list exemption requires a valid pre/post-DLL-load bracket proof (or "
+                      "WDDM listing our own pid) and <= 2048 MiB; none present/valid -> refused | %s",
+                      card.index, card.name.c_str(), (unsigned long long) (card.used_b >> 20),
+                      (unsigned long long) kStrictUsedFloorMiB, diag.c_str());
+        msg = buf;
+        return BB88_RC_GPU_BUSY;
+    }
+    if (card.util_gpu != 0) {
+        char buf[512];
+        std::snprintf(buf, sizeof buf,
+                      "guard: GPU %d (%s) utilization is %d%% (strict: 0%%) - occupied, refused | %s",
+                      card.index, card.name.c_str(), card.util_gpu, diag.c_str());
+        msg = buf;
+        return BB88_RC_GPU_BUSY;
+    }
+    if (card.compute_procs != 0 && !own_context) {
+        char buf[512];
+        std::snprintf(buf, sizeof buf,
+                      "guard: GPU %d (%s) has %d compute process(es) (strict: 0) - the card is reserved, "
+                      "refused even if momentarily idle | %s",
+                      card.index, card.name.c_str(), card.compute_procs, diag.c_str());
+        msg = buf;
+        return BB88_RC_GPU_BUSY;
+    }
+    return BB88_RC_OK;
+}
+
+// The profile the pack's key names, under the install roots (the bb87 resolution: the explicit path when
+// given, else <install_root>/data/profiles/<key>.prof, else the configured upstream source root). Serving REFUSES a start whose
+// shipped profile is missing (engine_run.cpp:132), so an empty result here is fatal in REAL mode.
+static std::string bb88_resolve_profile(const std::string& explicit_path, const std::string& pack, std::string& key_out) {
+    uint64_t sz = 0;
+    if (!explicit_path.empty()) {
+        if (!basalt::platform::file_size(explicit_path, sz) || sz == 0) return "";
+        return explicit_path;
+    }
+    try {
+        basalt::core::ModelFile mf;
+        std::string e;
+        if (!mf.open(pack, e) || !mf.load_meta(e)) return "";
+        const std::string key = qwen::cli::profile_key(mf.meta());
+        key_out = key;
+        if (key.empty()) return "";
+        const std::vector<std::string> roots = {basalt::platform::install_root(), bb88_env_value("BLOOD_BASALT_ROOT")};
+        for (const auto& root : roots) {
+            if (root.empty()) continue;
+            if (root.empty()) continue;
+            const std::string cand = root + "/data/profiles/" + key + ".prof";
+            if (basalt::platform::file_size(cand, sz) && sz > 0) return cand;
+        }
+    } catch (...) {
+    }
+    return "";
+}
+
+// The pack's eos (M84's decode_session caliber: the pack metadata's own eos), -1 when the pack names none.
+static int64_t bb88_pack_eos(const std::string& pack) {
+    try {
+        const basalt::GgufFile g(pack);
+        if (const auto* v = g.get("qwen4exp.ple.eos_token_id")) return (int64_t) v->u;
+        if (const auto* v = g.get("tokenizer.ggml.eos_token_id")) return (int64_t) v->u;
+    } catch (...) {
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------- the workers
+
+static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
+    bb88_card card;
+    std::string msg;
+    const bb88_guard_proof* proof = b->has_proof ? &b->proof : nullptr;
+    const int grc = bb88_guard_core(c, card, msg, proof);
+    // M91: the guard's diagnostic line on stderr - every NVML number it saw, on BOTH the pass and
+    // the refusal path, so stderr carries the
+    // verdict's inputs without a separate instrumented build. M91R: the proof's presence/validity
+    // rides along (the empty-list exemption keys on it).
+    fprintf(stderr, "m88 guard %s: %s\n", grc == BB88_RC_OK ? "PASSED" : "REFUSED",
+            bb88_guard_diag(card, (unsigned) GetCurrentProcessId(), proof).c_str());
+    if (grc != BB88_RC_OK) {
+        bb88_set_err(b, msg);
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    // uuid AND pci must name the SAME card: the guard picked by uuid; the pci must agree.
+    if (!c.gpu_pci.empty() && bb88_lower(card.pci) != bb88_lower(c.gpu_pci)) {
+        bb88_set_err(b, "guard: the uuid card (GPU " + std::to_string(card.index) + ", pci " + card.pci +
+                             ") does not match the required pci " + c.gpu_pci);
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    // The mask BEFORE any upstream call: cudart reads CUDA_VISIBLE_DEVICES at the process's first CUDA
+    // call and never re-reads it; the mock arm is pure host, so this worker's narrowing is the
+    // process's first chance to bind the runtime to the chosen card. Raw Win32 first (process
+    // environment block), then upstream's own apply_gpus (same value, idempotent). M89: the mask is
+    // the PINNED index - never another card, no runtime switching.
+    const std::string mask = kPinUuidStorage;
+    SetEnvironmentVariableA("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    SetEnvironmentVariableA("CUDA_VISIBLE_DEVICES", mask.c_str());
+    char readback[64] = {0};
+    if (GetEnvironmentVariableA("CUDA_VISIBLE_DEVICES", readback, (DWORD) sizeof readback) <= 0 || readback[0] == 0) {
+        bb88_set_err(b, "guard: no device mask after narrowing - refused (default no-mask rejection)");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    std::string key;
+    const std::string prof = bb88_resolve_profile(c.expert_profile, b->pack, key);
+    if (!key.empty() && prof.empty()) {
+        bb88_set_err(b, "no expert profile for " + key + " under the install roots; serving refuses a start without "
+                             "one (engine_run.cpp:132)");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    // Qwen adapter stop IDs are resolved from the vocab in the native serve hook.
+
+    // upstream's own narrowing (NVML-only, no CUDA call): the same mask, via the pinned entries
+    bool known = false;
+    const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
+    bp::GpuCard info;
+    info.token = mask;
+    info.smi = card.index;
+    info.name = card.name;
+    info.vram = card.vram;
+    info.cc_major = card.cc_major;
+    info.cc_minor = card.cc_minor;
+    if (!known || visible.size() != 1 || visible[0].token != mask ||
+        visible[0].smi != card.index) {
+        bb88_set_err(b, "guard: the explicit mask does not map to exactly the selected NVML card");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    bp::apply_gpus(visible, {0});
+    if (bb88_env_value("CUDA_VISIBLE_DEVICES") != mask) {
+        bb88_set_err(b, "guard: exact UUID mask changed during device selection");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    {
+        int device_count = -1;
+        const cudaError_t ce = cudaGetDeviceCount(&device_count);
+        if (ce != cudaSuccess) {
+            bb88_set_err(b, std::string("guard: cudaGetDeviceCount failed under the pinned mask: ") +
+                                 cudaGetErrorString(ce));
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        if (device_count != 1) {
+            bb88_set_err(b, "guard: CUDA_VISIBLE_DEVICES=" + mask + " must expose exactly 1 device, got " +
+                                 std::to_string(device_count) + " - refused");
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        cudaDeviceProp prop;
+        std::memset(&prop, 0, sizeof prop);
+        const cudaError_t e = cudaGetDeviceProperties(&prop, 0);
+        if (e != cudaSuccess) {
+            bb88_set_err(b, std::string("guard: cudaGetDeviceProperties failed under the pinned mask: ") +
+                                 cudaGetErrorString(e));
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        // The pinned NVML uuid string -> its 16 raw bytes ("GPU-" + 4-2-2-2-6 hex groups).
+        auto uuid_bytes = [](const std::string& u, unsigned char out[16]) -> bool {
+            std::string h;
+            const std::string prefix = "GPU-";
+            if (u.size() <= prefix.size() || bb88_lower(u.substr(0, prefix.size())) != bb88_lower(prefix)) return false;
+            for (size_t i = prefix.size(); i < u.size(); ++i)
+                if (u[i] != '-') h += u[i];
+            if (h.size() != 32) return false;
+            for (int i = 0; i < 16; ++i) {
+                const std::string byte = h.substr((size_t) i * 2, 2);
+                char* end = nullptr;
+                const unsigned long v = std::strtoul(byte.c_str(), &end, 16);
+                if (end == byte.c_str() || *end != 0) return false;
+                out[i] = (unsigned char) v;
+            }
+            return true;
+        };
+        unsigned char want_uuid[16] = {0}, got_uuid[16] = {0};
+        if (!uuid_bytes(card.uuid, want_uuid)) {
+            bb88_set_err(b, "guard: the pinned card's NVML uuid \"" + card.uuid +
+                                 "\" does not parse to 16 bytes - refused");
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        std::memcpy(got_uuid, prop.uuid.bytes, 16);
+        if (std::memcmp(want_uuid, got_uuid, 16) != 0) {
+            char want_hex[40] = {0}, got_hex[40] = {0};
+            for (int i = 0; i < 16; ++i) {
+                std::snprintf(want_hex + i * 2, 3, "%02x", want_uuid[i]);
+                std::snprintf(got_hex + i * 2, 3, "%02x", got_uuid[i]);
+            }
+            bb88_set_err(b, std::string("guard: the CUDA device 0 under the pinned mask has uuid bytes ") +
+                                 got_hex + ", the pinned card's are " + want_hex + " - refused");
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        // pci normalization, parsed not guessed: NVML busId in domain:bus:device.function form is
+        // domain:bus:device.function (4 hex fields); cudaDeviceGetPCIBusId on Windows returns
+        // a concatenated domain+bus value - 3 fields whose first is domain(4 hex)+bus(2 hex) merged. Both parse to
+        // the numeric (domain, bus, device, function) tuple and are compared as numbers.
+        auto parse_pci = [](const std::string& raw, unsigned& dom, unsigned& bus, unsigned& dev,
+                            unsigned& func) -> bool {
+            std::vector<std::string> parts;
+            std::string cur;
+            for (char ch : raw) {
+                if (ch == ':' || ch == '.') {
+                    if (!cur.empty()) parts.push_back(cur);
+                    cur.clear();
+                } else {
+                    cur += ch;
+                }
+            }
+            if (!cur.empty()) parts.push_back(cur);
+            char* end = nullptr;
+            auto hx = [&](const std::string& s) -> unsigned {
+                return (unsigned) std::strtoul(s.c_str(), &end, 16);
+            };
+            if (parts.size() == 4) {
+                dom = hx(parts[0]); bus = hx(parts[1]); dev = hx(parts[2]); func = hx(parts[3]);
+                return true;
+            }
+            if (parts.size() == 3) {
+                const std::string& f0 = parts[0];
+                if (f0.size() <= 2) {
+                    dom = 0; bus = hx(f0);
+                } else {
+                    dom = hx(f0.substr(0, f0.size() - 2));
+                    bus = hx(f0.substr(f0.size() - 2));
+                }
+                dev = hx(parts[1]); func = hx(parts[2]);
+                return true;
+            }
+            return false;
+        };
+        unsigned wdom = 0, wbus = 0, wdev = 0, wfunc = 0, gdom = 0, gbus = 0, gdev = 0, gfunc = 0;
+        if (!parse_pci(card.pci, wdom, wbus, wdev, wfunc)) {
+            bb88_set_err(b, "guard: the pinned pci \"" + card.pci + "\" does not parse - refused");
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        char pci_buf[64] = {0};
+        const cudaError_t pe = cudaDeviceGetPCIBusId(pci_buf, (int) sizeof pci_buf, 0);
+        if (pe != cudaSuccess) {
+            bb88_set_err(b, std::string("guard: cudaDeviceGetPCIBusId failed under the pinned mask: ") +
+                                 cudaGetErrorString(pe));
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        if (!parse_pci(pci_buf, gdom, gbus, gdev, gfunc)) {
+            bb88_set_err(b, std::string("guard: the CUDA device 0's pci \"") + pci_buf +
+                                 "\" does not parse - refused");
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        if (wdom != gdom || wbus != gbus || wdev != gdev || wfunc != gfunc) {
+            char want_s[64], got_s[64];
+            std::snprintf(want_s, sizeof want_s, "%x:%x:%x:%x", wdom, wbus, wdev, wfunc);
+            std::snprintf(got_s, sizeof got_s, "%x:%x:%x:%x", gdom, gbus, gdev, gfunc);
+            std::string m = "guard: the CUDA device 0 under the pinned mask is pci (dom:bus:dev:func) ";
+            m += got_s;
+            m += " (raw \"";
+            m += pci_buf;
+            m += "\"), the pinned card is ";
+            m += want_s;
+            m += " (raw \"";
+            m += card.pci;
+            m += "\") - refused";
+            bb88_set_err(b, m);
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        std::string n1 = card.name, n2 = prop.name;
+        for (char& ch : n1) ch = (char) std::tolower((unsigned char) ch);
+        for (char& ch : n2) ch = (char) std::tolower((unsigned char) ch);
+        if (n1 != n2) {
+            bb88_set_err(b, std::string("guard: the CUDA device 0 is \"") + prop.name +
+                             "\", not the pinned card's \"" + card.name + "\" - refused");
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+    }
+    b->guard_passed.store(true);
+
+    // the Options the serve start carries into run_engine (the bb87 fill, o.serve = true: the load chain
+    // runs once; the prompts come per request through the mailbox, so o.tokens stays empty)
+    qwen::Options o;
+    o.model = b->pack;
+    o.max_new = (int) b->max_new_cap;
+    o.max_context = b->max_context;
+    o.spec = c.spec;
+    o.prefill_chunk = b->prefill_chunk;
+    o.prefill_given = true;
+    o.greedy = true;
+    o.kv = "fp16";       // explicit v0.12 default, match the stock comparator
+    o.prompt_cache = 0;  // mailbox rereads each prompt; do not allocate unused stock checkpoints
+    o.serve = true;
+    o.batch = 1;
+    o.gpu = info.token;
+    o.expert_cache = c.expert_cache;
+    o.expert_profile = prof;
+    o.gpus = basalt::model::GpuCards{};
+    o.gpus.mode = bp::GpuMode::One;
+    basalt::model::GpuCards::Card gc;
+    gc.device = 0;
+    gc.info = info;
+    gc.index = card.index;
+    gc.label = "GPU " + std::to_string(card.index) + " (" + card.name + ")";
+    gc.free = card.free_b;
+    o.gpus.cards.push_back(gc);
+    std::vector<bp::GpuCard> chosen_cards;
+    chosen_cards.push_back(info);
+
+    // The engine's DynLib loader looks for cublas64_13/cublasLt64_13 beside the exe or on PATH; the
+    // bridge's daily use must not depend on the shell it was launched from. Append the CUDA toolkit's
+    // bin\x64 under explicit CUDA_PATH to the process PATH.
+    {
+        char path_buf[4096] = {0};
+        const DWORD got = GetEnvironmentVariableA("PATH", path_buf, (DWORD) sizeof path_buf);
+        std::string cuda_bin;
+        char cuda_path[1024] = {0};
+        if (GetEnvironmentVariableA("CUDA_PATH", cuda_path, (DWORD) sizeof cuda_path) > 0 && cuda_path[0] != 0) {
+            cuda_bin = std::string(cuda_path) + "\\bin\\x64";
+        } else {
+            cuda_bin.clear(); // no private or implicit fallback; rely on CUDA_PATH or existing PATH
+        }
+        if (got > 0 && strstr(path_buf, cuda_bin.c_str()) == nullptr) {
+            const std::string new_path = std::string(path_buf) + ";" + cuda_bin;
+            SetEnvironmentVariableA("PATH", new_path.c_str());
+        }
+    }
+
+    try {
+        // The direct bridge does not run the native CLI parser. Normalize model flags using the
+        // same finalization routine as upstream before entering its loader.
+        if (const auto code = qwen::finish_flags(o)) {
+            bb88_set_err(b, "v0.12 model flag validation failed: " + std::to_string(*code));
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        const int rc = qwen::run_engine(o, chosen_cards);
+        // run_engine returns only after the mailbox loop ended (release) or the load chain failed.
+        if (rc != 0 && !b->hook_reached.load()) {
+            bb88_set_err(b, "run_engine exited " + std::to_string(rc) + " before the dispatch hook - the load chain "
+                             "named the reason (the engine's log)");
+            bb88_set_state(b, BB88_STATE_FAILED);
+        }
+    } catch (const std::exception& e) {
+        bb88_set_err(b, std::string("run_engine threw: ") + e.what());
+        bb88_set_state(b, BB88_STATE_FAILED);
+    } catch (...) {
+        bb88_set_err(b, "run_engine threw an unknown exception");
+        bb88_set_state(b, BB88_STATE_FAILED);
+    }
+}
+
+static void bb88_worker_mock(bb88_bridge* b) {
+    // PURE HOST: no generate::dispatch, no hook, no Engine/Session construction, no session reset, no
+    // CUDA call of any kind. The mock's whole world: the mailbox, the bounded ring, its own reset
+    // counter and the synthetic tokens. The real dispatch/hook/Engine/Session/reset run only in the
+    // REAL arm (bb88_open_real), behind the strict card gate.
+    b->hook_reached.store(true);
+    bb88_set_state(b, BB88_STATE_IDLE);
+    while (true) {
+        bb88_request req;
+        {
+            std::unique_lock<std::mutex> g(b->m);
+            b->cv.wait(g, [&] { return b->pending_ready || b->quit.load(std::memory_order_acquire); });
+            if (b->quit.load(std::memory_order_acquire)) return;
+            req = std::move(b->pending);
+            b->pending_ready = false;
+            b->pending = bb88_request();
+            b->cancel.store(0);
+            b->stats.requests++;
+            b->stats.resets++;   // the mock's own reset (the real Session::reset is REAL-only)
+            b->stats.prompt_tokens += (int64_t) req.tokens.size();
+        }
+        bb88_set_state(b, BB88_STATE_RUNNING);
+        bool cancelled = false;
+        for (int step = 0; step < req.max_new; ++step) {
+            if (b->quit.load(std::memory_order_acquire)) { cancelled = true; break; }
+            if (b->cancel.load(std::memory_order_acquire)) { cancelled = true; break; }
+            bb88_ring_push(b, bb88_mock_token(req, step));
+            // the mock paces itself (5 ms a token): the contract's cancel test needs tokens still in
+            // flight when it cancels; the real loop's pace is the device's.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (cancelled) {
+            b->stats.cancelled++;
+            bb88_set_state(b, BB88_STATE_CANCELLED);
+        } else {
+            bb88_set_state(b, BB88_STATE_DONE);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the C ABI
+
+extern "C" int bb88_abi_info(char* out, int cap) {
+    const char* s = "m88 bridge: the persistent native session over upstream basalt v0.12.0 "
+                    "09a63c28966a905ba28752d74fd99a7ce970c961 - separate mock/real entries: bb88_open_mock "
+                    "is pure host (mailbox + bounded ring + synthetic tokens, no CUDA, no upstream symbol); "
+                    "bb88_open_real is the GPU arm (card gate: uuid/PCI, explicit identity required, idle floor, mask "
+                    "narrowed and read back before any CUDA call; the M88 dispatch hook hands the loaded "
+                    "serve::Context to a resident Engine+Session on the worker thread; real Session::reset "
+                    "per request; serial mailbox open/enqueue/poll/cancel/release)";
+    if (cap <= 0) return (int) std::strlen(s) + 1;
+    std::snprintf(out, (size_t) cap, "%s", s);
+    return BB88_RC_OK;
+}
+
+// The MOCK entry: pure host, no pack read, no GPU parameter, no CUDA. The worker is bb88_worker_mock
+// (mailbox + bounded ring + synthetic tokens + its own reset counter); the hook stays uninstalled and
+// generate::dispatch is never called - the mock touches no upstream qwen4exp symbol at all.
+extern "C" int bb88_open_mock(int64_t max_context, int64_t max_new_cap, bb88_bridge** out) {
+    if (out == nullptr) return BB88_RC_ERR;
+    *out = nullptr;
+    int expected = 0;
+    if (!g_busy.compare_exchange_strong(expected, 1)) return BB88_RC_BUSY;
+    bb88_bridge* b = new (std::nothrow) bb88_bridge();
+    if (b == nullptr) { g_busy = 0; return BB88_RC_ERR; }
+    b->max_context = max_context > 0 ? max_context : 4096;
+    if (b->max_context > kFixtureContextCap) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
+    b->max_new_cap = max_new_cap > 0 ? max_new_cap : 64;
+    if (b->max_new_cap > kMaxNewCapCap) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
+    b->mode = BB88_MODE_CPU_MOCK;
+    b->prefill_chunk = 1024;
+    g_bridge = b;
+    b->worker_started = true;
+    b->worker = std::thread([b] { bb88_worker_mock(b); });
+    *out = b;
+    return BB88_RC_OK;
+}
+
+// The REAL entry: the GPU arm. The pack must exist; the card gate (uuid/PCI identity, explicit identity required,
+// idle floor, mask read back) runs on the worker before any CUDA call; the hook is installed only
+// here. limits: bb88_limits (gpu_uuid/gpu_pci/gpu_index/idle_min_free_mib/force/spec/prefill_chunk/
+// expert_cache/expert_profile/max_context/max_new_cap).
+extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb88_bridge** out) {
+    if (out == nullptr) return BB88_RC_ERR;
+    *out = nullptr;
+    if (pack_path == nullptr || pack_path[0] == 0) return BB88_RC_ERR;
+    // explicit environment authorization: the REAL entry never touches a GPU without it. M89: the
+    // value must be EXACTLY "1" (strcmp - not a first-character check), and it must come from the
+    // EXTERNAL environment: no component of this bridge sets it for itself.
+    char auth[16] = {0};
+    GetEnvironmentVariableA("BLOOD_BB88_REAL_AUTH", auth, (DWORD) sizeof auth);
+    if (!bb88_pin_valid() || bb88_env_value("CUDA_VISIBLE_DEVICES") != kPinUuidStorage) return BB88_RC_LIMIT;
+    if (std::strcmp(auth, "1") != 0) {
+        return BB88_RC_LIMIT;   // BLOOD_BB88_REAL_AUTH must be exactly "1" in the external environment
+    }
+    // The pinned card: BOTH gpu_uuid and gpu_pci must be given AND must match the M89 pin exactly
+    // (case-insensitive); the worker re-checks against the live NVML enumeration. gpu_index, when
+    // given, must be the explicitly configured host index. force is refused outright - The configured device is reserved, strict only.
+    if (lim == nullptr || lim->gpu_uuid == nullptr || lim->gpu_uuid[0] == 0 ||
+        lim->gpu_pci == nullptr || lim->gpu_pci[0] == 0) {
+        return BB88_RC_LIMIT;
+    }
+    if (bb88_lower(lim->gpu_uuid) != bb88_lower(kPinUuid) || bb88_lower(lim->gpu_pci) != bb88_lower(kPinPci)) {
+        return BB88_RC_LIMIT;
+    }
+    if (lim->gpu_index != kPinIndex) return BB88_RC_LIMIT;
+    if (lim->force) return BB88_RC_LIMIT;
+    uint64_t pack_bytes = 0;
+    if (!basalt::platform::file_size(pack_path, pack_bytes) || pack_bytes == 0) return BB88_RC_ERR;
+    int expected = 0;
+    if (!g_busy.compare_exchange_strong(expected, 1)) return BB88_RC_BUSY;
+
+    bb88_bridge* b = new (std::nothrow) bb88_bridge();
+    if (b == nullptr) { g_busy = 0; return BB88_RC_ERR; }
+    b->pack = pack_path;
+    b->max_context = (lim && lim->max_context > 0) ? lim->max_context : 4096;
+    if (b->max_context > kFixtureContextCap) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
+    b->max_new_cap = (lim && lim->max_new_cap > 0) ? lim->max_new_cap : 64;
+    if (b->max_new_cap > kMaxNewCapCap) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
+    b->mode = BB88_MODE_REAL;
+    b->prefill_chunk = (lim && lim->prefill_chunk > 0) ? lim->prefill_chunk : 1024;
+    if (b->prefill_chunk > b->max_context) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
+
+    bb88_cfg c;
+    c.spec = (lim && lim->spec > 0) ? lim->spec : 5;
+    if (c.spec < 2) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
+    c.expert_cache = (lim && lim->expert_cache > 0) ? lim->expert_cache : 0;
+    c.gpu_index = lim->gpu_index;
+    c.idle_min_free_mib = (lim && lim->idle_min_free_mib > 0) ? lim->idle_min_free_mib : 22000;
+    c.force = lim ? lim->force : 0;
+    if (lim && lim->expert_profile && lim->expert_profile[0]) c.expert_profile = lim->expert_profile;
+    if (lim && lim->gpu_uuid && lim->gpu_uuid[0]) c.gpu_uuid = lim->gpu_uuid;
+    if (lim && lim->gpu_pci && lim->gpu_pci[0]) c.gpu_pci = lim->gpu_pci;
+    // M91R: the bracket proof, deep-copied on the calling thread (the worker reads it later).
+    // NULL = no proof: the empty-list exemption above the 32 MiB floor fails closed.
+    if (lim && lim->proof) { b->proof = *lim->proof; b->has_proof = true; }
+
+    // the composition root first: the load chain's native-embedding phase looks the architecture up in
+    // the adapter registry (register_builtin_models is idempotent per process).
+    basalt::models::register_builtin_models();
+    // the hook: installed only for the REAL arm; the patched dispatch.cpp reads it at dispatch time.
+    basalt::models::qwen4exp::bb88_hook::serve_dispatch = &bb88_serve_hook;
+    g_bridge = b;
+    b->worker_started = true;
+    b->worker = std::thread([b, c] { bb88_worker_real(b, c); });
+    *out = b;
+    return BB88_RC_OK;
+}
+
+extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int max_new) {
+    if (b == nullptr || tokens == nullptr || n < 1) return BB88_RC_ERR;
+    if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
+    if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
+    for (int i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= (int32_t) kVocab) return BB88_RC_LIMIT;
+    }
+    std::lock_guard<std::mutex> g(b->m);
+    const int s = b->state.load();
+    if (s == BB88_STATE_LOADING || s == BB88_STATE_RUNNING) return BB88_RC_BUSY;
+    if (s == BB88_STATE_FAILED) return BB88_RC_ERR;
+    b->pending.tokens.assign(tokens, tokens + n);
+    b->pending.max_new = max_new;
+    b->pending_ready = true;
+    b->state.store(BB88_STATE_RUNNING);
+    b->cv.notify_all();
+    return BB88_RC_OK;
+}
+
+extern "C" int bb88_poll(bb88_bridge* b, int32_t* out, int cap, int* out_n, int* state, char* err, int err_cap) {
+    if (b == nullptr || out_n == nullptr || state == nullptr) return BB88_RC_ERR;
+    *out_n = 0;
+    std::unique_lock<std::mutex> g(b->m);
+    const int take = std::min(cap, b->ring_count);
+    for (int i = 0; i < take; ++i) {
+        out[i] = b->ring[(b->ring_head + i) % kRingCap];
+    }
+    b->ring_head = (b->ring_head + take) % kRingCap;
+    b->ring_count -= take;
+    *out_n = take;
+    *state = b->state.load();
+    if (err != nullptr && err_cap > 0) {
+        const size_t copy = std::min(b->err.size(), (size_t) err_cap - 1);
+        std::memcpy(err, b->err.data(), copy);
+        err[copy] = 0;
+    }
+    g.unlock();
+    b->cv.notify_all();   // wake the worker when ring room appeared
+    return BB88_RC_OK;
+}
+
+extern "C" int bb88_cancel(bb88_bridge* b) {
+    if (b == nullptr) return BB88_RC_ERR;
+    b->cancel.store(1);
+    b->cv.notify_all();
+    return BB88_RC_OK;
+}
+
+extern "C" int bb88_stats_of(bb88_bridge* b, bb88_stats* out) {
+    if (b == nullptr || out == nullptr) return BB88_RC_ERR;
+    std::lock_guard<std::mutex> g(b->m);
+    *out = b->stats;
+    return BB88_RC_OK;
+}
+
+extern "C" int bb88_release(bb88_bridge* b) {
+    if (b == nullptr) return BB88_RC_ERR;
+    if (b->worker_started) {
+        b->quit.store(1);
+        b->cv.notify_all();
+        if (b->worker.joinable()) b->worker.join();   // the load chain unwinds; the Engine/Session die
+    }
+    if (g_bridge == b) g_bridge = nullptr;
+    if (g_busy.load() == 1) g_busy = 0;
+    delete b;
+    return BB88_RC_OK;
+}
+
+// M91R: collect a fresh NVML bracket snapshot of the pinned card. The pre_ and post_ halves are
+// filled identically from this single read - the shim (bb_m89_load) calls collect twice, once
+// immediately before and once immediately after the LoadLibraryExW of bb88_bridge.dll, and keeps
+// the pre half from its first call, the post half from its second. Every NVML read's rc feeds
+// *_rc_all (a failed read invalidates the whole bundle). No CUDA call.
+extern "C" int bb88_guard_proof_collect(bb88_guard_proof* out) {
+    if (out == nullptr) return BB88_RC_ERR;
+    std::memset(out, 0, sizeof *out);
+    if (!bb88_pin_valid() || bb88_env_value("CUDA_VISIBLE_DEVICES") != kPinUuidStorage || bb88_env_value("BLOOD_BB88_REAL_AUTH") != "1") return BB88_RC_GUARD;
+    out->version = (uint64_t) BB88_GUARD_PROOF_VERSION;
+    const unsigned own = (unsigned) GetCurrentProcessId();
+    out->own_pid = own;
+    char auth[16] = {0};
+    GetEnvironmentVariableA("BLOOD_BB88_REAL_AUTH", auth, (DWORD) sizeof auth);
+    out->auth_one = (std::strcmp(auth, "1") == 0) ? 1 : 0;
+    char mask[160] = {0};
+    GetEnvironmentVariableA("CUDA_VISIBLE_DEVICES", mask, (DWORD) sizeof mask);
+    out->mask_uuid = (std::strcmp(mask, kPinUuid) == 0) ? 1 : 0;
+
+    const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
+    if (!lib) return BB88_RC_GUARD;
+    auto init = lib.sym<int (*)(void*)>("nvmlInit_v2");
+    auto shut = lib.sym<int (*)(void*)>("nvmlShutdown");
+    auto count = lib.sym<int (*)(unsigned*)>("nvmlDeviceGetCount_v2");
+    auto handle = lib.sym<int (*)(unsigned, void**)>("nvmlDeviceGetHandleByIndex_v2");
+    auto uuid_f = lib.sym<int (*)(void*, char*, unsigned)>("nvmlDeviceGetUUID");
+    // M93: v2 memory - used = ALLOCATED, reserved separate (v1's used is reserved+allocated; the
+    // M91R guard's ~1262 MiB at idle was the driver reservation, not a CUDA context).
+    auto mem_f = lib.sym<int (*)(void*, nvmlMemory_v2_t*)>("nvmlDeviceGetMemoryInfo_v2");
+    auto util_f = lib.sym<int (*)(void*, nvmlUtilization_t*)>("nvmlDeviceGetUtilizationRates");
+    auto procs3_f = lib.sym<int (*)(void*, unsigned*, nvmlProcessInfo_t*)>("nvmlDeviceGetComputeRunningProcesses_v3");
+    auto procs2_f = lib.sym<int (*)(void*, unsigned*, nvmlProcessInfo_v2_t*)>("nvmlDeviceGetComputeRunningProcesses_v2");
+    if (!init || !count || !handle || init(nullptr) != 0) {
+        if (shut) shut(nullptr);
+        return BB88_RC_GUARD;
+    }
+    unsigned n = 0;
+    int rc_all = 1;
+    if (count(&n) != 0) rc_all = 0;
+    void* pin_h = nullptr;
+    nvmlMemory_v2_t mem;
+    std::memset(&mem, 0, sizeof mem);
+    mem.version = (2u << 24) | (unsigned) sizeof mem;   // NVML_STRUCT_VERSION(Memory, 2)
+    nvmlUtilization_t ut;
+    std::memset(&ut, 0, sizeof ut);
+    std::vector<unsigned> pids;
+    int procs_rc = -1;
+    int own_other = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        void* h = nullptr;
+        if (handle(i, &h) != 0) { rc_all = 0; continue; }
+        char u[96] = {0};
+        std::string cu;
+        if (uuid_f && uuid_f(h, u, (unsigned) sizeof u) == 0) cu = u;
+        if (cu == kPinUuid) {
+            pin_h = h;
+            if (!mem_f || mem_f(h, &mem) != 0) rc_all = 0;
+            if (!util_f || util_f(h, &ut) != 0) rc_all = 0;
+            unsigned pc = BB88_GUARD_PROOF_PIDS;
+            nvmlProcessInfo_t pi3[BB88_GUARD_PROOF_PIDS];
+            std::memset(pi3, 0, sizeof pi3);
+            if (procs3_f) {
+                procs_rc = procs3_f(h, &pc, pi3);
+                if (procs_rc == 0) {
+                    for (unsigned j = 0; j < pc && j < BB88_GUARD_PROOF_PIDS; ++j) pids.push_back(pi3[j].pid);
+                } else if (procs2_f) {
+                    unsigned pc2 = BB88_GUARD_PROOF_PIDS;
+                    nvmlProcessInfo_v2_t pi2[BB88_GUARD_PROOF_PIDS];
+                    std::memset(pi2, 0, sizeof pi2);
+                    procs_rc = procs2_f(h, &pc2, pi2);
+                    if (procs_rc == 0) {
+                        for (unsigned j = 0; j < pc2 && j < BB88_GUARD_PROOF_PIDS; ++j) pids.push_back(pi2[j].pid);
+                    } else rc_all = 0;
+                } else rc_all = 0;
+            } else rc_all = 0;
+        } else {
+            // a non-pinned card: is our own pid a compute app on it (the mask-leak signal)?
+            unsigned pcx = 64;
+            nvmlProcessInfo_t pix[64];
+            std::memset(pix, 0, sizeof pix);
+            if (procs3_f && procs3_f(h, &pcx, pix) == 0) {
+                for (unsigned j = 0; j < pcx && j < 64; ++j)
+                    if (pix[j].pid == own) own_other = 1;
+            }
+        }
+    }
+    if (shut) shut(nullptr);
+    if (!pin_h) return BB88_RC_GUARD;
+    const uint64_t used_mib = mem.used >> 20, free_mib = mem.free >> 20, total_mib = mem.total >> 20;
+    const uint64_t reserved_mib = mem.reserved >> 20;   // M93: driver reservation, v2 separate field
+    const int util = (int) ut.gpu;
+    const int procs = (procs_rc == 0) ? (int) pids.size() : 0;
+    // both halves from this single read (the shim assembles pre from its first call, post from
+    // its second; a single-read caller - the contract runner - gets pre == post == now)
+    out->pre_rc_all = rc_all;
+    out->pre_used_mib = used_mib; out->pre_free_mib = free_mib; out->pre_total_mib = total_mib;
+    out->pre_reserved_mib = reserved_mib;
+    out->pre_util = util; out->pre_procs = procs;
+    out->post_rc_all = rc_all;
+    out->post_used_mib = used_mib; out->post_free_mib = free_mib; out->post_total_mib = total_mib;
+    out->post_reserved_mib = reserved_mib;
+    out->post_util = util; out->post_procs = procs;
+    int foreign = 0;
+    for (size_t i = 0; i < pids.size() && (int) i < BB88_GUARD_PROOF_PIDS; ++i) {
+        out->post_pids[i] = pids[i];
+        if (pids[i] != own) foreign = 1;
+    }
+    out->post_foreign = foreign;
+    out->post_own_other = own_other;
+    return rc_all ? BB88_RC_OK : BB88_RC_GUARD;
+}
+
+// M91R: the pure proof validation (no NVML, no CUDA) - exported so the contract runner and any
+// CPU-side test can exercise the exemption's prerequisite without a GPU.
+extern "C" int bb88_guard_proof_validate(const bb88_guard_proof* p, uint32_t own_pid) {
+    return bb88_guard_proof_validate_impl(p, own_pid);
+}
