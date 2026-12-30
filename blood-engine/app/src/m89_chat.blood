@@ -33,7 +33,9 @@ const M89_MAX_NEW_CAP: u64 = 256u64
 // kFixtureContextCap / kMaxNewCapCap. Normal chat keeps 4096 / 256.
 const M89_BENCH_CONTEXT: u64 = 66661u64
 const M89_BENCH_MAX_NEW: u64 = 8192u64
-const M89_BENCH_VOCAB: u64 = 248320u64   // the pack's vocabulary (token_embd.weight rows)
+const M89_BENCH_VOCAB: u64 = 248320u64   // the Qwen pack's vocabulary (token_embd.weight rows); M104: the
+                                         // generic raw arm probes the pack's OWN n_vocab instead (m89_probe_pack)
+const M89_PROBE_EOS: u64 = 16u64         // M104: the eos slots in the probe's out buffer (out[2..2+16])
 
 extern service BB88Bridge {
     fn load(real: u64) -> i32 = "bb_m89_load";
@@ -49,7 +51,45 @@ extern service BB88Bridge {
     fn stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_stats";
     fn spec_stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_spec_stats";   // M99: the length-checked draft counters
     fn prefill_stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_prefill_stats";   // M101: the length-checked prompt-read-plan counters
+    fn generic_probe(pack: [u8], mut out: [u64], mut arch: [u8], mut err: [u8]) -> i32 = "bb_m89_generic_probe";   // M104
+    fn adapter_names(mut out: [u8]) -> i32 = "bb_m89_adapter_names";   // M104
     fn release(h: u64) -> i32 = "bb_m89_release";
+    fn today(mut out: [u8]) -> i32 = "bb_m89_today";   // M105: the stock serve's session_date
+}
+
+// M104: probe the pack's own architecture -> the registered adapter's REAL n_vocab + context + the
+// stop-token IDs resolved from the pack's vocabulary (tokenizer.ggml.tokens; the array index IS the id).
+// Pure host: the DLL reads the pack metadata + the adapter registry, no CUDA, no session. out[0] = n_vocab,
+// out[1] = context, out[2..2+M89_PROBE_EOS] = the eos IDs (-1 / all-ones when the pack named none).
+// Returns (rc, n_vocab, eos_ids, arch). rc 0 = ok; otherwise n_vocab is 0, eos_ids empty, arch empty.
+fn m89_probe_pack(path: str) -> (i32, u64, Vec<u64>, str) needs { BB88Bridge } {
+    let out = Vec.filled<u64>(2u64 + M89_PROBE_EOS, 0u64);
+    let archbuf = Vec.filled<u8>(128, 0u8);
+    let errbuf = Vec.filled<u8>(512, 0u8);
+    let rc = BB88Bridge.generic_probe(std.bytes.of_str(path), mut out.items.slice_mut(0u64, 2u64 + M89_PROBE_EOS),
+                                      mut archbuf.items.slice_mut(0u64, 128u64), mut errbuf.items.slice_mut(0u64, 512u64));
+    let n_vocab = if rc == 0 { out[0] } else { 0u64 };
+    let eos_ids: Vec<u64> = Vec.with_capacity(M89_PROBE_EOS);
+    if rc == 0 {
+        let i = 0u64;
+        while i < M89_PROBE_EOS {
+            let e = out[2u64 + i];
+            if e != 18446744073709551615u64 { eos_ids.push(e); }   // -1 (all bits) = the pack named no such stop token
+            i += 1u64;
+        }
+    }
+    // the arch is a NUL-terminated C string in a 128-byte buffer: read the bytes up to the first NUL.
+    let arch_s: str = "";
+    if rc == 0 {
+        let cut = 128u64;
+        let j = 0u64;
+        while j < 128u64 {
+            if archbuf[j] == 0u8 { cut = j; break; }
+            j += 1u64;
+        }
+        arch_s = std.text.from_utf8_slice(archbuf.view_of()[0u64..cut]) ?? "";
+    }
+    return (rc, n_vocab, eos_ids, arch_s);
 }
 
 // Open the bridge (mock or real) and wait for the IDLE state. The real arm's 32 GiB load can take
@@ -344,14 +384,30 @@ fn m89_serve_loop(listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos
 }
 
 fn m89_chat_serve_local(path: str, real: bool) -> u8
-    needs { PackIO, TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    needs { PackIO, TextTok, ChatHttp, BB88Bridge, MuseTok, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
     let id = PackIO.open(std.bytes.of_str(path));
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
     defer { let _file = PackIO.close(id); }
     let pack = inspect(id)?;
+    // M104 gate: the chat arm routes on the pack's own architecture. M105: qwen4exp keeps the Qwen
+    // chat template + the Qwen BPE tokenizer (the pack's tokenizer/tokenizer.json must declare
+    // pre=qwen4 / vocab_size=248320) verbatim below; museglimmer gets the native harmony chat (the
+    // o200k tokenizer, the stock template/forms/stop). Fail closed on any other architecture BEFORE
+    // the tokenizer, the bridge, or any GPU; the raw /bench/generate arm (m89benchreal) is the route
+    // for other architectures.
+    let chat_arch = "";
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(a) { chat_arch = a.as_str() ?? ""; }
+    }
+    if chat_arch == "museglimmer" {
+        return m89_muse_serve_local(path, real)?;
+    }
+    if chat_arch != "qwen4exp" {
+        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp or museglimmer (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
+    }
     let tok = tokenizer_for(id, pack)?;
     defer { TextTok.close(tok); }
-    // the EOS id from the pack metadata (the M85鍙ｅ緞 verbatim; the bridge's own eos check is the
+    // the EOS id from the pack metadata (the M85口径 verbatim; the bridge's own eos check is the
     // REAL arm's - the mock never hits it, and the HTTP finish_reason uses this id)
     let eos = EMBED_VOCAB;
     if pack.meta.get_view("gguf_kv") is .Some(kv) {
@@ -396,7 +452,7 @@ fn m89_chat_serve_local(path: str, real: bool) -> u8
 // One raw fixture generation: enqueue the exact prompt ids, drain the bridge's token events with
 // native Blood-side phase timing, reply with the raw completion JSON.
 fn m89_bench_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
-                      eos: u64, load_ms: u64) -> (u64, u64, str)
+                      eos_ids: Vec<u64>, arch: str, n_vocab: u64, load_ms: u64) -> (u64, u64, str)
     needs { TextTok, ChatHttp, BB88Bridge } fails { Invalid } {
     let prompt_len = prompt.len();
     // native phase timing, Blood-side around the bridge calls: t_enq (enqueue), t_first (the first
@@ -469,20 +525,43 @@ fn m89_bench_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64
     let pfrc_post = BB88Bridge.prefill_stats(h, mut pfo.items.slice_mut(0u64, 2u64));
     let d_pf_calls = if pfrc_pre == 0 && pfrc_post == 0 && pfo[0] >= pre_pf_calls { pfo[0] - pre_pf_calls } else { 0u64 };
     let pf_chunk = if pfrc_post == 0 { pfo[1] } else { 0u64 };
-    let eos_hit = gen_count > 0u64 && m89_is_stop(tok, gen_ids[gen_count - 1u64])?;
+    // M104: the stop check is against the probed pack's OWN eos IDs (museglimmer's <|eot|>/<|end_of_text|>,
+    // Qwen's <|endoftext|>/<|im_end|>), not the Qwen-only m89_is_stop. The bridge's native loop already
+    // stops on these (bb88_run_generic resolves them from the adapter's token_names); this only decides the
+    // reported finish_reason.
+    let eos_n = eos_ids.len();
+    let eos_hit = false;
+    if gen_count > 0u64 {
+        let last_gen = gen_ids[gen_count - 1u64];
+        if eos_n > 0u64 {
+            let k = 0u64;
+            while k < eos_n {
+                if eos_ids[k] == last_gen { eos_hit = true; break; }
+                k += 1u64;
+            }
+        } else if tok != 0u64 {
+            // the probe resolved no stop tokens (should not happen after a successful probe): fall back to
+            // the Qwen adapter's own stop check when a Qwen tokenizer handle exists; a generic arm (tok=0,
+            // no tokenizer) simply does not stop on eos.
+            eos_hit = m89_is_stop(tok, last_gen)?;
+        }
+    }
     let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
     let eos_s = if eos_hit { "true" } else { "false" };
     let total = prompt_len + gen_count;
     let prompt_ids_j = std.json.encode(prompt);
     let gen_ids_j = std.json.encode(gen_ids);
-    let body = "{\"object\":\"bench.completion\",\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"gen_count\":$gen_count,\"prompt_len\":$prompt_len,\"eos\":$eos_s,\"finish\":$finish,\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"ttft_ms\":$ttft_ms,\"decode_ms\":$decode_ms,\"request_ms\":$request_ms,\"raw_tok_per_s\":$raw_tok_per_s,\"load_ms\":$load_ms,\"x_blood\":{\"generated_count\":$gen_count,\"prompt_len\":$prompt_len,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}";
+    let body = "{\"object\":\"bench.completion\",\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"gen_count\":$gen_count,\"prompt_len\":$prompt_len,\"eos\":$eos_s,\"finish\":$finish,\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"ttft_ms\":$ttft_ms,\"decode_ms\":$decode_ms,\"request_ms\":$request_ms,\"raw_tok_per_s\":$raw_tok_per_s,\"load_ms\":$load_ms,\"x_blood\":{\"arch\":\"$arch\",\"n_vocab\":$n_vocab,\"eos_count\":$eos_n,\"generated_count\":$gen_count,\"prompt_len\":$prompt_len,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}";
     m85_json_response(client, "200 OK", body);
     return (prompt_len, gen_count, finish);
 }
 
 // One raw fixture request: parse {ids:[int], max_new:int}, validate range/context, generate.
+// M104: the id range is the probed pack's OWN n_vocab (not the hardcoded Qwen 248320), and the eos /
+// arch ride through to the generation for the finish_reason and the x_blood report.
 fn m89_bench_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
-                  eos: u64, load_ms: u64) -> (u64, bool) needs { TextTok, ChatHttp, BB88Bridge } {
+                  eos_ids: Vec<u64>, arch: str, n_vocab: u64, load_ms: u64) -> (u64, bool)
+    needs { TextTok, ChatHttp, BB88Bridge } {
     let bv = std.json.Value.parse(body) ?? std.json.Value.Null;
     if !bv.is_object() { m85_error(client, "400 Bad Request", "bench body must be a JSON object"); return (h, true); }
     let .Some(ids_v) = bv.get_view("ids") else {
@@ -501,15 +580,18 @@ fn m89_bench_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u6
     let ids: Vec<u64> = Vec.with_capacity(ids_v.len());
     let i = 0u64;
     let bad = false;
+    // M104: the pack's OWN vocabulary (from the probe); the Qwen 248320 only as a fallback when the
+    // probe returned nothing (n_vocab 0).
+    let vocab = if n_vocab > 0u64 { n_vocab } else { M89_BENCH_VOCAB };
     while i < ids_v.len() {
         let .Some(iv) = ids_v.at_view(i) else { bad = true; break; };
         let id = iv.as_u64() ?? 18446744073709551615u64;
-        if id >= M89_BENCH_VOCAB { bad = true; break; }
+        if id >= vocab { bad = true; break; }
         ids.push(id);
         i += 1u64;
     }
     if bad {
-        m85_error(client, "400 Bad Request", "ids must be integers in [0, 248320)");
+        m85_error(client, "400 Bad Request", "ids must be integers in [0, $vocab)");
         return (h, true);
     }
     if max_new == 0u64 || max_new > M89_BENCH_MAX_NEW {
@@ -520,7 +602,7 @@ fn m89_bench_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u6
         m85_error(client, "400 Bad Request", "ids + max_new exceeds the fixture context (66661)");
         return (h, true);
     }
-    let r = m89_bench_generate(h, ids, max_new, tok, client, tag, eos, load_ms) catch {
+    let r = m89_bench_generate(h, ids, max_new, tok, client, tag, eos_ids, arch, n_vocab, load_ms) catch {
         Invalid { reason } => {
             if reason == "client_gone" { return (h, true); }
             m85_error(client, "500 Internal Server Error", "bench generation failed");
@@ -539,7 +621,7 @@ fn m89_bench_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u6
 // The bench serve loop: /v1/models + the preserved OpenAI /v1/chat/completions + the raw
 // /bench/generate fixture endpoint. Serial over the one bridge (the fixture arm's bounded context).
 fn m89_bench_serve_loop(listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
-                        load_ms: u64) -> u8
+                        eos_ids: Vec<u64>, arch: str, n_vocab: u64, load_ms: u64) -> u8
     needs { TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid } {
     let h = h_in;
     let tag = 0u64;
@@ -589,7 +671,7 @@ fn m89_bench_serve_loop(listener: u64, h_in: u64, path: str, real: bool, tok: u6
                         m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
                         ChatHttp.close(client);
                     } else {
-                        let recovered = m89_bench_turn(h, client, body, path, real, tok, tag, eos, load_ms);
+                        let recovered = m89_bench_turn(h, client, body, path, real, tok, tag, eos_ids, arch, n_vocab, load_ms);
                         let (new_h, alive) = recovered;
                         h = new_h;
                         bridge_dead = !alive;
@@ -611,17 +693,36 @@ fn m89_bench_serve_local(path: str, real: bool) -> u8
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
     defer { let _file = PackIO.close(id); }
     let pack = inspect(id)?;
-    let tok = tokenizer_for(id, pack)?;
-    defer { TextTok.close(tok); }
-    let eos = EMBED_VOCAB;
-    if pack.meta.get_view("gguf_kv") is .Some(kv) {
-        if kv.get_view("tokenizer.ggml.eos_token_id") is .Some(stop) {
-            eos = stop.as_u64() ?? EMBED_VOCAB;
-        }
-    }
     // the fixture arm's BOUNDED context override (66661) + per-request budget (8192); normal chat
     // keeps 4096/256. The bridge's kFixtureContextCap/kMaxNewCapCap allow these.
     let (h, load_ms) = m89_open_bridge(path, real, M89_BENCH_CONTEXT, M89_BENCH_MAX_NEW)?;
+    // M104: probe the pack's own architecture -> the REAL n_vocab + context + the stop-token IDs. The raw
+    // /bench/generate arm validates its ids against THIS n_vocab (not the hardcoded Qwen 248320) and
+    // reports finish_reason from these eos IDs. Pure host (the DLL reads the pack metadata + the adapter
+    // registry, no CUDA); the probe is a DLL export, so it runs AFTER m89_open_bridge loaded the DLL.
+    // Fail closed when the architecture has no registered adapter.
+    let (probe_rc, n_vocab, eos_ids, arch) = m89_probe_pack(path);
+    if probe_rc != 0 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "m89_probe_failed: the pack's architecture has no registered adapter" };
+    }
+    // M104 gate: the Qwen BPE tokenizer (tokenizer_for) requires the pack's tokenizer/tokenizer.json to
+    // declare pre=qwen4 / vocab_size=248320 - it is Qwen-specific. The raw /bench/generate arm is RAW ids
+    // (no text encode/decode) and its stop IDs come from the probe, so a non-Qwen architecture needs NO
+    // text tokenizer: tok=0 (unused; the probe resolved eos), and TextTok.close(0) = delete nullptr (safe).
+    let tok = if arch == "qwen4exp" { tokenizer_for(id, pack)? } else { 0u64 };
+    defer { TextTok.close(tok); }
+    // the eos fallback id for the Qwen chat endpoint: the Qwen pack's metadata (EMBED_VOCAB /
+    // tokenizer.ggml.eos_token_id). The generic arm takes NO hardcoded Qwen fallback - its stop IDs are the
+    // probe's (eos_ids), and the Qwen m89_is_stop only runs when the probe resolved none (and tok != 0).
+    let eos = if arch == "qwen4exp" { EMBED_VOCAB } else { 0u64 };
+    if arch == "qwen4exp" {
+        if pack.meta.get_view("gguf_kv") is .Some(kv) {
+            if kv.get_view("tokenizer.ggml.eos_token_id") is .Some(stop) {
+                eos = stop.as_u64() ?? EMBED_VOCAB;
+            }
+        }
+    }
     let listener = ChatHttp.listen();
     if listener == 0u64 {
         let _rel = BB88Bridge.release(h);
@@ -641,7 +742,7 @@ fn m89_bench_serve_local(path: str, real: bool) -> u8
         let _rel = BB88Bridge.release(h);
         return 4u8;
     }
-    let status = m89_bench_serve_loop(listener, h, path, real, tok, eos, load_ms)?;
+    let status = m89_bench_serve_loop(listener, h, path, real, tok, eos, eos_ids, arch, n_vocab, load_ms)?;
     let _rel = BB88Bridge.release(h);
     return status;
 }

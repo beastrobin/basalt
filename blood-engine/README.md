@@ -1,8 +1,17 @@
 # Blood Basalt Engine (experimental, Windows / Blackwell)
 
-A small **Blood 0.0.21** HTTP/SSE frontend with a persistent native inference session, using the existing Basalt **v0.12.0** C/C++/CUDA engine. This is a hybrid implementation, not a rewrite of the GPU kernels into Blood. The native bridge loads the model once and keeps it resident, drives one greedy token at a time through the upstream Engine/Session, and exposes a bounded serial C ABI mailbox. The Blood frontend handles the loopback API, tokenizer integration, request validation, streaming and raw fixture requests.
+A small **Blood 0.0.21** HTTP/SSE frontend with a persistent native inference session, using the existing Basalt **v0.12.0** C/C++/CUDA engine. This is a hybrid implementation, not a rewrite of the GPU kernels into Blood. The native bridge loads the model once and keeps it resident, drives bounded greedy decode or the opt-in Qwen4 native speculative path through the upstream Engine/Session, and exposes a bounded serial C ABI mailbox. The Blood frontend handles the loopback API, tokenizer integration, request validation, streaming and raw fixture requests.
 
-This is an early experimental draft, not a drop-in replacement for Basalt. One model family (Qwen4-35B-A3B, compatible NVFP4 Basalt pack), one selected GPU, one request at a time. No tools, arbitrary sampling, full upstream scheduling/service parity, multi-GPU, or general model coverage. Normal chat context 4096 / max output 256; separate opt-in raw fixture mode context 66661 / max output 8192. The default spec=5 capacity is used one greedy row at a time; opt-in native speculative windows use the upstream draft/verify/commit path.
+This is an early experimental draft, **not a drop-in replacement for Basalt**. One selected GPU, one request at a time, bounded context and output, no multi-GPU or full upstream service parity. The native bridge dispatches through the pinned upstream architecture registry. Only the explicitly tested families and routes below are in scope.
+
+| Pack family (Basalt v0.12.0 format) | Raw integer fixture | Plain text chat / SSE | Native speculative decode |
+|---|---|---|---|
+| Qwen4-35B-A3B NVFP4 | Tested | Tested | Opt-in, tested on the prior tuned package |
+| Muse Glimmer 1.5 30B NVFP4 | Tested | Tested (bounded greedy, no tools/media) | Not validated |
+| Gemma 4 31B Dense NVFP4-F8 | Tested | Not supported in this stage | Not validated |
+| Gemma 4 26B-A4B MoE NVFP4-F8 | Tested | Not supported in this stage | Not validated |
+
+Normal chat context is 4096 / max output 256; separate raw fixture mode context 66661 / max output 8192, subject to the pack's actual supported bounds. This is not evidence of full context-length coverage for every model. No tools, image/video, arbitrary sampling, multi-user concurrency or universal architecture support.
 
 ## Build
 
@@ -12,7 +21,7 @@ From this directory, pass installed tool paths explicitly (example placeholders)
 
     powershell -File build.ps1 -BasaltRoot <basalt-checkout> -BloodExe <blood.exe> -BloodStdStore <matching-std-store> -LLVMRoot <llvm-bin>
 
-Override -VsRoot, -MsvcRoot, -KitsRoot, -SdkVersion, -CudaRoot, -CMakeExe, -NinjaExe, -GitExe, -PythonExe as needed. The build uses a fresh isolated upstream archive and upstream CMake source closure, with only a minimal dispatch hook and warm-serving declaration. No obsolete 0.9 reference engine is built. The staging directory and other artifacts under build/ are local and ignored. The command checks Blood's exact version, builds and runs the host-only 52-check native contract with devices hidden, verifies the DLL copy hash, and builds the Blood frontend plus pinned tokenizer adapter. It never starts an inference server.
+Override -VsRoot, -MsvcRoot, -KitsRoot, -SdkVersion, -CudaRoot, -CMakeExe, -NinjaExe, -GitExe, -PythonExe as needed. The build uses a fresh isolated upstream archive and upstream CMake source closure, with only a minimal dispatch hook and warm-serving declaration. No obsolete 0.9 reference engine is built. The staging directory and other artifacts under build/ are local and ignored. The command checks Blood's exact version, builds and runs the host-only 61-check native contract with devices hidden, verifies the DLL copy hash, and builds the Blood frontend plus pinned tokenizer adapter. It never starts an inference server. Optional -MusePack, -Gemma31Pack and -Gemma26Pack explicitly select local packs for metadata-only CPU checks; without them, the corresponding invalid-path branches are tested, not real model metadata. No pack is downloaded or implicitly located. -FrontendOnly stages a frontend without the bridge DLL and is a compile-only check; it is not a complete runnable release.
 
 Stock baseline builder: use m86/build-v012.ps1 -BasaltRoot <basalt-checkout> -StockOnly. This uses a separate pristine checkout of the same release commit and upstream targets basalt and basalt-bench, without the bridge patch.
 
@@ -20,7 +29,7 @@ Stock baseline builder: use m86/build-v012.ps1 -BasaltRoot <basalt-checkout> -St
 
 The frontend binds to IPv4 **127.0.0.1** only, default port 18770 (override BLOOD_M89_PORT to an unused local port). It is not a remotely secured API. It must not be exposed to an untrusted network. The API accepts plain text chat and raw integer benchmark input only, with strict bounded sizes.
 
-Mock mode, with CUDA_VISIBLE_DEVICES=-1 and no BLOOD_BB88_REAL_AUTH, uses synthetic host tokens, not real inference. The user-supplied compatible pack is only used for tokenizer metadata. Run:
+Qwen4 mock mode, with CUDA_VISIBLE_DEVICES=-1 and no BLOOD_BB88_REAL_AUTH, uses synthetic host tokens, not real inference. The user-supplied compatible pack is only used for tokenizer metadata. Run:
 
     blood-basalt.exe <pack> 0 m89chat
     blood-basalt.exe <pack> 0 m89bench
@@ -30,13 +39,13 @@ Real mode requires explicit **BLOOD_BB88_REAL_AUTH=1**, BLOOD_GPU_UUID (full NVM
     blood-basalt.exe <pack> 0 m89real
     blood-basalt.exe <pack> 0 m89benchreal
 
-Use python tests/mock_http.py --exe <built-exe> --pack <local-pack> for the CPU-only mock HTTP and fail-closed configuration smoke. Keep the DLL beside the executable.
+For Qwen4, use python tests/mock_http.py --exe <built-exe> --pack <local-qwen4-pack> for the CPU-only mock HTTP and fail-closed configuration smoke. Keep the DLL beside the executable.
 
 The C ABI, native C/C++/CUDA libraries, custom HTTP transport, host operating system and driver are trust boundaries; the Blood type system does not sandbox them. No claim is made that this implementation is safer or more stable than stock Basalt. Do not expose it publicly or replace a working production backend without fresh local validation.
 
 ## Optional tuning
 
-The safe default is unchanged: one-row greedy decoding with fixed 1024-token logical prompt reads. All optimizations are explicit launch-time opt-ins:
+One-row greedy decoding with fixed 1024-token logical prompt reads is the default Qwen4 path. The generic Muse/Gemma route is validated only for bounded greedy generation, not the Qwen4 speculative options below. All listed Qwen4 optimizations are explicit launch-time opt-ins:
 
 | Environment variable | Effect |
 |---|---|
@@ -50,9 +59,9 @@ The old six-counter ABI retains exactly 48 bytes; optional speculative counters 
 
 ## Packaging and CPU-only tests
 
-The source includes the 52-check native host contract and mock HTTP smoke. They exercise precise window acceptance/budget/EOS rules, oversized/short ABI buffer canaries, fixed/adaptive synthetic draft arithmetic, logical prompt plans, cancellation, invalid inputs and authorization guards. These are host-only tests, not a measurement of actual GPU inference or long-context stability. The current packaged build completed a fresh native compilation, passed all 52 native contract checks, and passed the mock HTTP smoke in both default and opt-in modes, including raw, JSON chat and SSE counter verification. Unauthorized and unconfigured real launches and unmasked mock launches fail before native DLL loading.
+The source includes the 61-check native host contract and Qwen4 mock HTTP smoke. They exercise precise window acceptance/budget/EOS rules, oversized/short ABI buffer canaries, fixed/adaptive synthetic draft arithmetic, logical prompt plans, cancellation, invalid inputs and authorization guards. These are host-only tests, not a measurement of actual GPU inference or long-context stability. The previous Qwen4-only packaged build passed its then-current 52-check host contract and both default and opt-in Qwen4 mock HTTP smoke modes, including raw, JSON chat and SSE counters. The expanded contract adds registry, metadata, invalid pack and vocabulary-bound checks. This staged source has a fresh frontend check/build; a fresh full multi-model native build and independent packaged GPU retest remain release gates. Prior validated runs below refer to the corresponding implementation commits before this packaging-only stage.
 
-For this Windows build the frontend executable is 402,944 bytes and the native bridge DLL is 195,185,664 bytes (195,588,608 bytes combined). This is the application binary footprint only and excludes the pack, profiles, driver, dynamic CUDA/cuBLAS libraries and operating system; it is not a claim about total deployment size.
+The Qwen4-only tuned build had a frontend executable of 402,944 bytes and a native bridge DLL of 195,185,664 bytes (195,588,608 bytes combined). This is the application binary footprint only and excludes weights, profiles, driver, dynamic CUDA/cuBLAS libraries and OS. It does not estimate the new multi-family package size.
 
 ## Previously validated prototype baseline (not a packaged release result)
 
@@ -93,8 +102,17 @@ All 10/10 raw output ID sequences and finish statuses matched, 18,780 generated 
 | total guarded wall time (seconds) | 52.81 | 59.59 |
 | application binary bytes (excludes common dependencies) | 195,424,768 | 195,588,608 |
 
-Weighted decode aggregates actual generated tokens divided by native decode elapsed time across both repetitions; prefill uses native prompt time, whose instrumentation boundaries may differ slightly. Power is a sampled arithmetic mean including idle/startup, not energy or power-normalized throughput. Sampled VRAM/RSS peaks are not exact allocator peaks. Results are two repetitions on one machine, not general latency or throughput guarantees. This candidate achieves about 85% of same-setting stock decode throughput, with nearly equal measured 16K prefill, not an overall speed/size advantage. One model, greedy mode and bounded serial fixtures are the validated scope; multimodal requests, full upstream features, general model coverage, long-running production stability and multi-user concurrency are not established.
+Weighted decode aggregates actual generated tokens divided by native decode elapsed time across both repetitions; prefill uses native prompt time, whose instrumentation boundaries may differ slightly. Power is a sampled arithmetic mean including idle/startup, not energy or power-normalized throughput. Sampled VRAM/RSS peaks are not exact allocator peaks. Results are two repetitions on one machine, not general latency or throughput guarantees. The Qwen4-only tuned candidate achieves 85.4% of same-setting stock aggregate decode throughput, with nearly equal measured 16K prefill, not an overall speed/size advantage. These are Qwen4-only, greedy and bounded serial fixture results; the new multi-family package must be measured separately. Multimodal requests, full upstream features, general model coverage, long-running production stability and multi-user concurrency are not established.
+
+## Additional architecture validation (implementation checkpoints)
+
+The following are prior real-device correctness checks of the expanded implementation, **not a new full-package benchmark**. They used stock Basalt v0.12.0 as the reference, the same pack for each pair, the same RTX PRO 6000 Blackwell PCIe Gen4 device at 300 W, and bounded greedy generation. Exact IDs are a narrow implementation-parity signal, not a model-accuracy or general-performance claim.
+
+- Muse Glimmer 1.5 30B NVFP4: four raw fixture sequences of 64 generated IDs each matched stock exactly (256 generated IDs). Native Blood plain/SSE chat was verified through three real prompts yielding OK, 你好 and JADE; the combined 91 generated IDs matched the stock reference. The plain-text path uses the pinned upstream tokenizer recipe and harmony framing, with reasoning separated from answer content. Tools, media and arbitrary sampling are outside the supported path.
+- Gemma 4 31B Dense NVFP4-F8: 256 generated raw IDs matched stock; Gemma 4 26B-A4B MoE NVFP4-F8: 136 generated raw IDs matched stock. Generic route checks also exercised high valid vocabulary IDs, rejected out-of-vocabulary IDs and verified request reset behavior. Only raw integer fixtures are supported in this stage, not Gemma chat or a production serving contract.
+
+The stock and Blood implementations share native upstream CUDA execution; these short test sequences do not establish long-context performance, GPU kernel throughput, or all-model coverage. No private evaluation data, weights or binaries accompany this source snapshot.
 
 ## Attribution
 
-Basalt, copyright 2026 Jesús Gulfo, MIT. See LICENSE and THIRD_PARTY_LICENSES, including the Apache-2.0 Qwen4 chat encoding attribution. Blood is developed by Anomaly Co; build it using the upstream Blood 0.0.21 toolchain. This experimental bridge is not an official Basalt or Blood project.
+Basalt, copyright 2026 Jesús Gulfo, MIT. See LICENSE and THIRD_PARTY_LICENSES, including the Apache-2.0 Qwen4 chat encoding attribution. The Muse plain-text formatting and parser follow the pinned Basalt serve/models/museglimmer.py and serve/tests/fixtures/museglimmer_chat_template.jinja; the tokenizer adapter uses the pinned Basalt source closure. Model pack licenses are separate from the MIT source license; users must obtain compatible packs lawfully. Blood is developed by Anomaly Co; build it using the upstream Blood 0.0.21 toolchain. This experimental bridge is not an official Basalt or Blood project.

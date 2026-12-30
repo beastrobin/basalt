@@ -99,25 +99,45 @@ fn inspect(id: u64) -> Pack needs { PackIO } fails { Invalid } {
         }
         sections.push(Section { name, offset, bytes });
     }
-    let experts = section(sections.view_of(), "experts")?;
-    let layout = section(sections.view_of(), "experts.layout")?;
     let meta = section(sections.view_of(), "meta")?;
-    if experts.bytes != TOTAL_EXPERT_BYTES || layout.bytes > 4096u64 || meta.bytes > 16777216u64 {
+    if meta.bytes > 16777216u64 {
         fail Invalid { reason: "unsupported_profile_size" };
     }
     let metadata = range(id, meta.offset, meta.bytes)?;
     let meta_value = std.json.Value.parse(utf8(metadata.view_of())?) ?? std.json.Value.Null;
-    if !check_meta(meta_value) { fail Invalid { reason: "unsupported_model_geometry" }; }
-
-    // Expect the canonical v6 directory of this profile, including every layer offset and stride.
-    let expected = "# experts v6: layer gu_type d_type offset blob_bytes (n_expert $EXPERTS, total $TOTAL_EXPERT_BYTES); an NVFP4 blob ends in FP32 {s_gate, s_up, s_down, 0}\n";
-    for layer in 0u64..LAYERS {
-        let offset = layer * EXPERTS * BLOB_BYTES;
-        expected = "${expected}$layer 40 40 $offset $BLOB_BYTES\n";
+    // M104: the pack's own architecture (meta gguf_kv). qwen4exp keeps the full expert-geometry enforcement
+    // (the check_meta keys, the experts blob size, the canonical v6 layout directory); any other registered
+    // architecture (museglimmer first) takes the generic path - the M89 chat/bench arms drive the bridge's
+    // native load, not Blood-side expert sampling, so they need the meta (gguf_kv) + the sections, not the
+    // Qwen expert geometry (and the Muse pack has no experts/experts.layout section at all).
+    let arch = "";
+    if meta_value.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(a) { arch = a.as_str() ?? ""; }
     }
-    let text = range(id, layout.offset, layout.bytes)?;
-    if utf8(text.view_of())? != expected { fail Invalid { reason: "unsupported_experts_layout" }; }
-    Pack { version, experts, sections, meta: meta_value }
+    if arch == "qwen4exp" {
+        let experts = section(sections.view_of(), "experts")?;
+        let layout = section(sections.view_of(), "experts.layout")?;
+        if experts.bytes != TOTAL_EXPERT_BYTES || layout.bytes > 4096u64 {
+            fail Invalid { reason: "unsupported_profile_size" };
+        }
+        if !check_meta(meta_value) { fail Invalid { reason: "unsupported_model_geometry" }; }
+        // Expect the canonical v6 directory of this profile, including every layer offset and stride.
+        let expected = "# experts v6: layer gu_type d_type offset blob_bytes (n_expert $EXPERTS, total $TOTAL_EXPERT_BYTES); an NVFP4 blob ends in FP32 {s_gate, s_up, s_down, 0}\n";
+        for layer in 0u64..LAYERS {
+            let offset = layer * EXPERTS * BLOB_BYTES;
+            expected = "${expected}$layer 40 40 $offset $BLOB_BYTES\n";
+        }
+        let text = range(id, layout.offset, layout.bytes)?;
+        if utf8(text.view_of())? != expected { fail Invalid { reason: "unsupported_experts_layout" }; }
+        Pack { version, experts, sections, meta: meta_value }
+    } else {
+        // generic: the experts section is optional (the M89 arms never read it); a null section stands in.
+        let experts = Section { name: "experts", offset: 0u64, bytes: 0u64 };
+        for entry in sections {
+            if entry.name == "experts" { experts = entry.clone(); break; }
+        }
+        Pack { version, experts, sections, meta: meta_value }
+    }
 }
 
 fn projection_scale(tail: [u8], role: u64) -> f32 fails { Invalid } {

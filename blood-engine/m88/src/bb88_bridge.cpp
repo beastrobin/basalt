@@ -39,6 +39,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"          // kA3bShape, shape_of
 #include "basalt/program/gpu_select.hpp"             // GpuCard, GpuMode, visible_gpus, apply_gpus
 #include "basalt/model/multi_gpu.hpp"                // GpuCards
+#include "basalt/model/adapter.hpp"                  // M104: the generic ModelAdapter/ModelSession route
 #include "basalt/core/model_file.hpp"                // ModelFile, model_sources, hc_fp8_read
 #include "basalt/artifact/gguf_reader.hpp"           // GgufFile (the pack's eos)
 #include "models/qwen4exp/meta.hpp"                  // geometry_from_meta
@@ -126,7 +127,11 @@ struct bb88_bridge {
     // prompt path's own GPU sub-chunks (want <= o.prefill_chunk when loaned) with one setup/loan/
     // allocation instead of one per 1024. The greedy/spec defaults are unchanged.
     int prefill_large = 0;
-    std::vector<int64_t> eos_ids;   // exact Qwen adapter stop IDs, resolved from the native pack vocabulary
+    std::vector<int64_t> eos_ids;   // exact adapter stop IDs, resolved from the pack's tokenizer/vocab.json
+    // M104: the per-bridge authoritative vocabulary bound. kVocab (248320) for the mock/Qwen arm; the
+    // generic route sets it to desc.n_vocab before READY. bb88_enqueue validates prompt ids against THIS,
+    // read under the lock after the state check so the worker's pre-READY write is visible.
+    int64_t vocab = kVocab;
     std::string pack;
     // M99: the opt-in native speculative mode. spec_mode 0 (default) = the one-row greedy decode
     // windows; 1 = the native dflash2 speculative path (REAL: draft_begin/draft_end/decode_window +
@@ -310,13 +315,113 @@ extern "C" int bb88_prefill_plan(int64_t n, int64_t chunk, int large_read,
     return BB88_RC_OK;
 }
 
+// M104: the registered adapter names (the generic architecture dispatch's registry), comma-separated.
+// Pure host: register_builtin_models + the registry's own name list - no pack read, no CUDA. The CPU
+// contract checks museglimmer and qwen4exp are both registered (the build's BASALT_MODELS decides which).
+extern "C" int bb88_adapter_names(char* out, int cap) {
+    basalt::models::register_builtin_models();
+    const std::vector<std::string> names = basalt::model::adapter_names();
+    if (!out || cap <= 0) return (int) names.size();
+    std::string joined;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i) joined += ",";
+        joined += names[i];
+    }
+    out[0] = 0;
+    if ((int) joined.size() >= cap) return BB88_RC_ERR;   // does not fit: refused, not truncated
+    std::memcpy(out, joined.data(), joined.size() + 1);
+    return BB88_RC_OK;
+}
+
+// M104: the generic architecture probe - pure host, no CUDA, no session. Reads the pack's own
+// general.architecture, finds its registered adapter, validates + describes it (the REAL n_vocab and
+// context, never a hardcoded Qwen number), and resolves the adapter's stop-token names to IDs from the
+// pack's vocabulary (tokenizer.ggml.tokens: the array index IS the token ID; a scalar eos id is the
+// fallback). The generic raw route and the CPU contract both use this: the contract checks the
+// dispatch/metadata/vocab boundary and the error cases without a GPU.
+extern "C" int bb88_generic_probe(const char* pack_path, char* arch_out, int arch_cap,
+                                  int64_t* n_vocab_out, int64_t* context_out,
+                                  int64_t* eos_out, int eos_cap, char* err_out, int err_cap) {
+    if (arch_out && arch_cap > 0) arch_out[0] = 0;
+    if (n_vocab_out) *n_vocab_out = 0;
+    if (context_out) *context_out = 0;
+    if (eos_out) for (int i = 0; i < eos_cap; ++i) eos_out[i] = -1;
+    auto seterr = [&](const std::string& e) {
+        if (err_out && err_cap > 0) {
+            std::snprintf(err_out, (size_t) err_cap, "%s", e.c_str());
+            err_out[err_cap - 1] = 0;
+        }
+    };
+    if (pack_path == nullptr || pack_path[0] == 0) { seterr("generic probe: no pack path"); return BB88_RC_ERR; }
+    basalt::models::register_builtin_models();
+    // The .basalt pack is a BASALTMF container, not raw GGUF: register its metadata as a GGUF view first
+    // (the run_session_model pattern: ModelFile.open + load_meta + register_gguf_view), after which
+    // GgufFile(path) serves meta.gguf_kv. model_file stays alive for the GgufFile's use.
+    basalt::core::ModelFile model_file;
+    {
+        std::string merr;
+        if (!model_file.open(pack_path, merr, true) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
+            seterr("generic probe: cannot load the pack meta: " + merr);
+            return BB88_RC_ERR;
+        }
+    }
+    std::unique_ptr<basalt::GgufFile> g;
+    try {
+        g = std::make_unique<basalt::GgufFile>(pack_path);
+    } catch (const std::exception& e) {
+        seterr(std::string("generic probe: cannot open the pack: ") + e.what());
+        return BB88_RC_ERR;
+    }
+    const basalt::MetaValue* av = g->get("general.architecture");
+    if (av == nullptr || av->s.empty()) { seterr("generic probe: the pack names no general.architecture"); return BB88_RC_ERR; }
+    const std::string arch = av->s;
+    if (arch_out && arch_cap > 0) {
+        std::snprintf(arch_out, (size_t) arch_cap, "%s", arch.c_str());
+        arch_out[arch_cap - 1] = 0;
+    }
+    const basalt::model::ModelAdapter* adapter = basalt::model::find_adapter(arch);
+    if (adapter == nullptr) {
+        seterr("generic probe: no adapter for '" + arch + "' (" + basalt::model::unavailable_architecture(arch) + ")");
+        return BB88_RC_ERR;
+    }
+    if (const std::string verr = adapter->validate(*g); !verr.empty()) { seterr("generic probe: " + verr); return BB88_RC_ERR; }
+    const basalt::model::ModelDesc desc = adapter->describe(*g);
+    if (n_vocab_out) *n_vocab_out = desc.n_vocab;
+    if (context_out) *context_out = desc.context_length;
+    // The stock pack_tokens eos (pristine startup.cpp:83): the pack's tokenizer/vocab.json, parsed with the
+    // stop-name filter; resolve each eos name to its id, skipping the names the pack's vocab lacks (the stock
+    // allows a name missing individually while the remaining EOS are present). Fail only when none resolved.
+    const basalt::model::TokenNames names = adapter->token_names();
+    std::vector<uint8_t> text;
+    basalt::core::Json vocab;
+    std::string vocab_err;
+    const auto wanted = [&](const std::string& key) {
+        return std::find(names.eos.begin(), names.eos.end(), key) != names.eos.end();
+    };
+    int neos = 0;
+    if (eos_out) for (int i = 0; i < eos_cap; ++i) eos_out[i] = -1;
+    if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), text, vocab_err) &&
+        basalt::core::parse_json((const char*) text.data(), text.size(), vocab, vocab_err, wanted)) {
+        for (const std::string& name : names.eos)
+            for (const auto& [key, value] : vocab.members)
+                if (key == name) { if (eos_out && neos < eos_cap) eos_out[neos] = (int64_t) value.u64(); ++neos; break; }
+    }
+    if (neos == 0) {
+        seterr("generic probe: the pack's tokenizer/vocab.json named none of the adapter's stop tokens"
+               + (vocab_err.empty() ? std::string() : " (" + vocab_err + ")"));
+        return BB88_RC_ERR;
+    }
+    return BB88_RC_OK;
+}
+
 // The REAL arm's mailbox loop (the hook's body): the prompt read in prefill_chunk parts
 // (session.cpp:800), then one-row decode windows (session.cpp:190). Positions [0, n-1) are read; the
 // first window holds the prompt's last token and emits the first generated token - the serve loop's
 // fold shape (request_prefill.cpp:94: fold_p0 = n - 1; decode_loop.hpp:57-58: the first window's rows
 // are prompt tokens, forced). The mock arm has its own pure-host loop (bb88_worker_mock) and never
 // reaches here.
-static int bb88_mailbox_loop(bb88_bridge* b, qserve::Session& session) {
+static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& session,
+                             const std::function<void()>& reset_hook) {
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     while (true) {
@@ -349,7 +454,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, qserve::Session& session) {
         // the session's real reset logic (serve/session.cpp:41): the drafter's adaptation, the drawn bank
         // and the slot's request bookkeeping start over; the weights and the loaded state do not.
         m93_log("reset begin");
-        session.reset();
+        reset_hook();
         m93_log("reset end");
         bb88_set_state(b, BB88_STATE_RUNNING);
         {
@@ -717,7 +822,7 @@ static int bb88_serve_hook(qserve::Context& context) {
                                session.measured_rounds() && session.copy_drafts();
         b->policy = std::make_unique<basalt::spec::DraftPolicy>(lookup, 0.03, timed, off_card, wide_solo);
     }
-    const int result = bb88_mailbox_loop(b, session);
+    const int result = bb88_mailbox_loop(b, session, [&] { session.reset(); });
     engine.at_exit(); // v0.12 stock drains pending work and loan return before destroying the session
     return result;
 }
@@ -1127,6 +1232,181 @@ static int64_t bb88_pack_eos(const std::string& pack) {
 
 // ---------------------------------------------------------------- the workers
 
+// M104: the generic ModelAdapter route for a non-qwen4exp architecture (museglimmer first). The pack's
+// general.architecture names the adapter; validate + describe give the real geometry (n_vocab, context)
+// and the adapter's own stop-token names; the adapter's start loads it (plan/place/attach) into a resident
+// ModelSession the mailbox loop drives exactly as the qwen4exp path drives its serve::Session. Greedy
+// first (spec 0): one-row decode windows, no drafter state, so the per-request reset is a no-op - the
+// pos=0 prefill resizes the session's history to 0 and overwrites the KV from there (museglimmer's
+// prefill_chunk). The strict card gate already ran (guard_passed); the mask is the pinned single visible
+// device (index 0 under it). No CUDA kernel edits, no stock GPU selection that changes the mask.
+static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card& card, const bp::GpuCard& info,
+                             const std::string& arch) {
+    using namespace basalt::model;
+    basalt::models::register_builtin_models();
+    // M104 gate: the generic route is greedy-first (spec 0). museglimmer's DFlash2 drafter is not wired yet
+    // and the mailbox loop's generic branch drives one-row decode windows with no draft state, so an explicit
+    // spec/adaptive request is rejected before loading rather than silently running spec on a route that
+    // cannot draft.
+    if (b->spec_mode || b->adaptive) {
+        bb88_set_err(b, "generic: greedy-only route (spec 0) - BLOOD_BB88_SPEC_MODE/BLOOD_BB88_ADAPTIVE are not "
+                         "wired for non-qwen4exp packs yet");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    // The .basalt pack is BASALTMF, not raw GGUF: register the GGUF metadata view first (run_session_model's
+    // pattern: ModelFile.open + load_meta + register_gguf_view). model_file stays alive for the GgufFile.
+    basalt::core::ModelFile model_file;
+    {
+        std::string merr;
+        if (!model_file.open(b->pack, merr, true) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
+            bb88_set_err(b, "generic: cannot load the pack meta: " + merr);
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+    }
+    std::unique_ptr<basalt::GgufFile> g;
+    try {
+        g = std::make_unique<basalt::GgufFile>(b->pack);
+    } catch (const std::exception& e) {
+        bb88_set_err(b, std::string("generic: cannot open the pack: ") + e.what());
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    const ModelAdapter* adapter = find_adapter(arch);
+    if (adapter == nullptr) {
+        bb88_set_err(b, "generic: no adapter for architecture '" + arch + "' (" + unavailable_architecture(arch) + ")");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    if (const std::string verr = adapter->validate(*g); !verr.empty()) {
+        bb88_set_err(b, "generic: " + arch + " validation: " + verr);
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    const ModelDesc desc = adapter->describe(*g);
+    if (desc.n_vocab <= 0) {
+        bb88_set_err(b, "generic: " + arch + " describes no vocabulary");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    // M104: the per-bridge authoritative vocabulary bound - bb88_enqueue validates prompt ids against this
+    // (set before the route reaches READY).
+    b->vocab = desc.n_vocab;
+    // The stock pack_tokens eos (pristine startup.cpp:83): read the pack's tokenizer/vocab.json, parse it
+    // with the stop-name filter, and resolve each of the adapter's eos names to its id. The stock allows a
+    // name to be missing individually while the remaining EOS are present - skip the names the pack's vocab
+    // lacks, and fail only when NONE resolved. No GGUF array items, no hardcoded stop IDs.
+    const TokenNames names = adapter->token_names();
+    std::vector<uint8_t> text;
+    basalt::core::Json vocab;
+    std::string vocab_err;
+    const auto wanted = [&](const std::string& key) {
+        return std::find(names.eos.begin(), names.eos.end(), key) != names.eos.end();
+    };
+    b->eos_ids.clear();
+    if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), text, vocab_err) &&
+        basalt::core::parse_json((const char*) text.data(), text.size(), vocab, vocab_err, wanted)) {
+        for (const std::string& name : names.eos)
+            for (const auto& [key, value] : vocab.members)
+                if (key == name) { b->eos_ids.push_back((int64_t) value.u64()); break; }
+    }
+    if (b->eos_ids.empty()) {
+        bb88_set_err(b, "generic: " + arch + " pack's tokenizer/vocab.json named none of the adapter's stop tokens"
+                         + (vocab_err.empty() ? std::string() : " (" + vocab_err + ")"));
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    // M104: the stop IDs must sit inside the model's own vocabulary bound.
+    for (int64_t e : b->eos_ids) {
+        if (e < 0 || e >= b->vocab) {
+            bb88_set_err(b, "generic: " + arch + " stop token id " + std::to_string(e) +
+                             " outside the vocabulary [0, " + std::to_string(b->vocab) + ")");
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+    }
+    // the geometry the generic route runs with: greedy (spec 0), the bridge's max_context bounded by the
+    // model's own, one resident session, the pinned single card.
+    std::unique_ptr<bp::CommonOptions> own = adapter->make_options();
+    if (!own) {
+        bb88_set_err(b, "generic: " + arch + " made no options");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    bp::CommonOptions& o = *own;
+    o.model = b->pack;
+    o.native_shards = { b->pack };
+    o.max_context = b->max_context;
+    o.max_new = (int) b->max_new_cap;
+    o.spec = 0;
+    o.spec_given = true;          // greedy first: no drafter, one-row decode windows
+    o.kv = "fp16";
+    o.serve = false;              // the mailbox loop drives the ModelSession directly
+    o.batch = 1;
+    o.greedy = true;
+    // no o.prefill_chunk here: CommonOptions (the generic adapter's options) carries no prefill_chunk -
+    // that is qwen4exp Options' own field. The mailbox loop drives the prompt read in b->prefill_chunk
+    // pieces (bb88_prefill_plan), and the model's prefill_chunk internally sub-chunks each call.
+    o.prompt_cache_every = 0;
+    o.expert_cache = c.expert_cache;
+    o.gpus = basalt::model::GpuCards{};
+    o.gpus.mode = bp::GpuMode::One;
+    o.gpu = info.token;
+    basalt::model::GpuCards::Card gc;
+    gc.device = 0;
+    gc.info = info;
+    gc.index = card.index;
+    gc.label = "GPU " + std::to_string(card.index) + " (" + card.name + ")";
+    gc.free = card.free_b;
+    o.gpus.cards.push_back(gc);
+    if (const auto code = adapter->finish_flags(o); code && *code != 0) {
+        bb88_set_err(b, "generic: " + arch + " flag validation failed: " + std::to_string(*code));
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    // the LoadRequest the adapter's start consumes (the generate/adapter.cpp load_request fill, minimal)
+    LoadRequest lreq;
+    lreq.paths = { b->pack };
+    lreq.gpus = o.gpus;
+    lreq.max_context = o.max_context;
+    lreq.sessions = 1;
+    lreq.expert_cache = o.expert_cache;
+    lreq.spec = 0;
+    lreq.draft = false;
+    lreq.kv = o.kv;
+    lreq.prompt_skip = true;
+    lreq.prompt_cache_every = 0;
+    lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
+    Started started;
+    basalt::model::Result r;
+    try {
+        r = adapter->start(lreq, started);
+    } catch (const std::exception& e) {
+        bb88_set_err(b, std::string("generic: start threw: ") + e.what());
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    if (!r.ok() || started.sessions.empty()) {
+        bb88_set_err(b, "generic: " + arch + " start: " + r.message);
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    if (started.model->context() != 0) b->max_context = std::min(b->max_context, started.model->context());
+    ModelSession* session = started.sessions[0].get();
+    if (const basalt::model::Result pr = session->prepare(); !pr.ok()) {
+        bb88_set_err(b, "generic: session prepare: " + pr.message);
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    fprintf(stderr, "bb88 generic route: arch=%s n_vocab=%lld context=%lld eos_ids=%zu (greedy, spec 0)\n", arch.c_str(),
+            (long long) desc.n_vocab, (long long) started.model->context(), b->eos_ids.size());
+    // the mailbox loop drives the resident ModelSession; `started` (model + sessions) stays alive until it
+    // returns. The per-request reset is a no-op for the greedy generic route (the pos=0 prefill resizes the
+    // history to 0 and overwrites the KV from there).
+    bb88_mailbox_loop(b, *session, [] {});
+}
+
 static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
     bb88_card card;
     std::string msg;
@@ -1164,15 +1444,9 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
         bb88_set_state(b, BB88_STATE_FAILED);
         return;
     }
-    std::string key;
-    const std::string prof = bb88_resolve_profile(c.expert_profile, b->pack, key);
-    if (!key.empty() && prof.empty()) {
-        bb88_set_err(b, "no expert profile for " + key + " under the install roots; serving refuses a start without "
-                             "one (engine_run.cpp:132)");
-        bb88_set_state(b, BB88_STATE_FAILED);
-        return;
-    }
-    // Qwen adapter stop IDs are resolved from the vocab in the native serve hook.
+    // Qwen adapter stop IDs are resolved from the vocab in the native serve hook. The expert-profile lookup
+    // is Qwen-specific (qwen::cli::profile_key over the pack meta) and moved into the qwen4exp branch below -
+    // the generic route neither uses nor requires it, and must not be blocked by a missing Qwen profile.
 
     // upstream's own narrowing (NVML-only, no CUDA call): the same mask, via the pinned entries
     bool known = false;
@@ -1342,6 +1616,51 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
         }
     }
     b->guard_passed.store(true);
+
+    // M104: the pack's architecture picks the route. qwen4exp keeps the dedicated serve::Engine/Session path
+    // verbatim below; any other registered architecture (museglimmer first) runs the generic ModelAdapter
+    // route. The arch is read from the pack's own metadata - never hardcoded, never a caller claim.
+    std::string pack_arch;
+    {
+        // The .basalt pack is BASALTMF, not raw GGUF: register the GGUF metadata view first so
+        // GgufFile(path) serves meta.gguf_kv (the run_session_model pattern).
+        basalt::core::ModelFile mf;
+        std::string merr;
+        if (!mf.open(b->pack, merr, true) || !mf.load_meta(merr) || !mf.register_gguf_view(merr)) {
+            bb88_set_err(b, "cannot load the pack meta: " + merr);
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        std::unique_ptr<basalt::GgufFile> pg;
+        try {
+            pg = std::make_unique<basalt::GgufFile>(b->pack);
+        } catch (const std::exception& e) {
+            bb88_set_err(b, std::string("cannot read the pack architecture: ") + e.what());
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+        if (const basalt::MetaValue* av = pg->get("general.architecture"); av != nullptr && !av->s.empty())
+            pack_arch = av->s;
+        else {
+            bb88_set_err(b, "the pack names no general.architecture - cannot pick the model route");
+            bb88_set_state(b, BB88_STATE_FAILED);
+            return;
+        }
+    }
+    if (pack_arch != "qwen4exp") {
+        bb88_run_generic(b, c, card, info, pack_arch);
+        return;
+    }
+    // M104: the expert-profile lookup is Qwen-specific (qwen::cli::profile_key over the pack meta); it runs
+    // only on the qwen4exp path. run_generic does not use it.
+    std::string key;
+    const std::string prof = bb88_resolve_profile(c.expert_profile, b->pack, key);
+    if (!key.empty() && prof.empty()) {
+        bb88_set_err(b, "no expert profile for " + key + " under the install roots; serving refuses a start without "
+                             "one (engine_run.cpp:132)");
+        bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
 
     // the Options the serve start carries into run_engine (the bb87 fill, o.serve = true: the load chain
     // runs once; the prompts come per request through the mailbox, so o.tokens stays empty)
@@ -1726,13 +2045,16 @@ extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int ma
     if (b == nullptr || tokens == nullptr || n < 1) return BB88_RC_ERR;
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
-    for (int i = 0; i < n; ++i) {
-        if (tokens[i] < 0 || tokens[i] >= (int32_t) kVocab) return BB88_RC_LIMIT;
-    }
     std::lock_guard<std::mutex> g(b->m);
     const int s = b->state.load();
     if (s == BB88_STATE_LOADING || s == BB88_STATE_RUNNING) return BB88_RC_BUSY;
     if (s == BB88_STATE_FAILED) return BB88_RC_ERR;
+    // M104: the per-bridge authoritative vocabulary (kVocab 248320 for the mock/Qwen arm; desc.n_vocab for
+    // the generic route, set before READY). Read under the lock after the state check, so the worker's
+    // pre-READY write to b->vocab is visible (the seq_cst state load orders it).
+    for (int i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || (int64_t) tokens[i] >= b->vocab) return BB88_RC_LIMIT;
+    }
     b->pending.tokens.assign(tokens, tokens + n);
     b->pending.max_new = max_new;
     b->pending_ready = true;

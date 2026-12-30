@@ -5,3 +5,8 @@
 *.dll
 *.obj
 *.lib
+
+.blood/
+__pycache__/
+*.basalt
+*.log

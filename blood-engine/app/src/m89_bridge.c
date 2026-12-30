@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* The mirror of bb88_limits (m88/src/bb88_abi.hpp): field order and types must match the DLL's
  * ABI exactly. */
@@ -46,6 +47,8 @@ typedef int (*fn_cancel)(bb88_bridge*);
 typedef int (*fn_stats_of)(bb88_bridge*, uint64_t*);
 typedef int (*fn_spec_stats_of)(bb88_bridge*, int64_t*, int);   /* M99: the length-checked draft-counter getter */
 typedef int (*fn_prefill_stats_of)(bb88_bridge*, int64_t*, int); /* M101: the length-checked prompt-read-plan getter */
+typedef int (*fn_generic_probe)(const char*, char*, int, int64_t*, int64_t*, int64_t*, int, char*, int); /* M104 */
+typedef int (*fn_adapter_names)(char*, int);                                                     /* M104 */
 typedef int (*fn_release)(bb88_bridge*);
 
 static HMODULE g_m89_mod = NULL;
@@ -58,6 +61,8 @@ static fn_cancel g_cancel = NULL;
 static fn_stats_of g_stats_of = NULL;
 static fn_spec_stats_of g_spec_stats_of = NULL;   /* M99: the length-checked draft-counter getter */
 static fn_prefill_stats_of g_prefill_stats_of = NULL;   /* M101: the length-checked prompt-read-plan getter */
+static fn_generic_probe g_generic_probe = NULL;   /* M104: the generic architecture probe (optional) */
+static fn_adapter_names g_adapter_names = NULL;   /* M104: the registered adapter names (optional) */
 static fn_release g_release = NULL;
 static bb88_bridge* g_last = NULL;   /* the serial single-bridge handle (the DLL itself enforces one) */
 
@@ -254,6 +259,8 @@ int bb_m89_load(uint64_t real) {
     g_stats_of = (fn_stats_of)GetProcAddress(mod, "bb88_stats_of");
     g_spec_stats_of = (fn_spec_stats_of)GetProcAddress(mod, "bb88_spec_stats_of");
     g_prefill_stats_of = (fn_prefill_stats_of)GetProcAddress(mod, "bb88_prefill_stats_of");
+    g_generic_probe = (fn_generic_probe)GetProcAddress(mod, "bb88_generic_probe");       /* M104: optional */
+    g_adapter_names = (fn_adapter_names)GetProcAddress(mod, "bb88_adapter_names");       /* M104: optional */
     g_release = (fn_release)GetProcAddress(mod, "bb88_release");
     if (!g_abi_info || !g_open_mock || !g_open_real || !g_enqueue || !g_poll || !g_cancel ||
         !g_stats_of || !g_spec_stats_of || !g_prefill_stats_of || !g_release) {
@@ -425,9 +432,68 @@ int bb_m89_prefill_stats(uint64_t h, int64_t* out, uint64_t cap) {
     return g_prefill_stats_of(g_last, out, (int)cap);
 }
 
+/* M104: the generic architecture probe - the pack's own general.architecture -> the registered adapter's
+ * REAL n_vocab + context + the stop-token IDs resolved from the pack's vocabulary. pack comes in as Blood's
+ * [u8] (ptr + len). out is Blood's [u64]: out[0] = n_vocab, out[1] = context, out[2..] = the resolved eos
+ * IDs (-1 when the pack named none). arch and err are Blood's [u8] NUL-terminated buffers. Returns the DLL's
+ * rc (0 = ok, 1 = refused with the reason in err). Pure host: no CUDA, no session - the probe reads the pack
+ * metadata and the adapter registry only. */
+int bb_m89_generic_probe(const uint8_t* pack, uint64_t pack_len, uint64_t* out, uint64_t out_cap,
+                         char* arch, uint64_t arch_cap, char* err, uint64_t err_cap) {
+    if (!g_generic_probe || !pack || pack_len == 0 || pack_len >= 4096 ||
+        memchr(pack, 0, (size_t)pack_len) || !out || out_cap < 3) return -1;
+    char pack_buf[4096];
+    memcpy(pack_buf, pack, (size_t)pack_len);
+    pack_buf[pack_len] = 0;
+    int64_t nv = 0, ctx = 0;
+    int64_t eos[16];
+    int eos_cap = (int)(out_cap - 2);
+    if (eos_cap > 16) eos_cap = 16;
+    char a[128];
+    char er[512];
+    a[0] = 0;
+    er[0] = 0;
+    const int rc = g_generic_probe(pack_buf, a, (int)sizeof a, &nv, &ctx, eos, eos_cap, er, (int)sizeof er);
+    if (rc == 0) {
+        out[0] = (uint64_t)nv;
+        out[1] = (uint64_t)ctx;
+        for (int i = 0; i < eos_cap; ++i) out[2 + (size_t)i] = (uint64_t)eos[i];
+    }
+    if (arch && arch_cap > 0) {
+        const size_t al = strlen(a);
+        const uint64_t c = al < arch_cap - 1 ? al : arch_cap - 1;
+        memcpy(arch, a, (size_t)c);
+        arch[c] = 0;
+    }
+    if (err && err_cap > 0) {
+        const size_t el = strlen(er);
+        const uint64_t c = el < err_cap - 1 ? el : err_cap - 1;
+        memcpy(err, er, (size_t)c);
+        err[c] = 0;
+    }
+    return rc;
+}
+
+/* M104: the registered adapter names, comma-separated (the generic architecture dispatch's registry). */
+int bb_m89_adapter_names(char* out, uint64_t cap) {
+    if (!g_adapter_names || !out || cap == 0) return -1;
+    return g_adapter_names(out, (int)cap);
+}
+
 int bb_m89_release(uint64_t h) {
     if (!g_release || !g_last) return -1;
     const int rc = g_release(g_last);
     g_last = NULL;
     return rc;
+}
+
+/* M105: today's date as YYYY-MM-DD - the stock serve's session_date, which the Muse template writes
+ * as "Current date: <today>." in the system message. Local time, the same day the stock server writes. */
+int bb_m89_today(char* out, uint64_t cap) {
+    if (!out || cap < 11) return -1;
+    const time_t t = time(NULL);
+    struct tm tm_buf;
+    localtime_s(&tm_buf, &t);
+    strftime(out, (size_t) cap, "%Y-%m-%d", &tm_buf);
+    return 0;
 }

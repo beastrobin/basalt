@@ -232,6 +232,20 @@ int bb88_spec_reply(const int32_t* window, const int32_t* outv, int Tw, int tree
 int bb88_prefill_plan(int64_t n, int64_t chunk, int large_read,
                       int64_t* calls_out, int64_t* chunk_out);
 
+/* M104: the generic architecture dispatch + metadata probe. bb88_adapter_names writes the registered
+ * adapter names comma-separated (cap = the out buffer's bytes; BB88_RC_ERR when they do not fit, never
+ * truncated); returns the count when out is null. bb88_generic_probe reads a pack's own
+ * general.architecture, finds + validates + describes its registered adapter, and resolves the
+ * adapter's stop-token names to IDs from the pack's vocabulary. Writes *arch_out (the arch), *n_vocab_out
+ * and *context_out (the model's REAL geometry), and up to eos_cap resolved stop-token IDs into eos_out
+ * (-1-filled). BB88_RC_ERR on a missing/unparseable pack, an unregistered architecture, a failed
+ * validation, or a vocabulary that does not name the stop tokens (the reason in err_out). Pure host:
+ * no CUDA, no session. */
+int bb88_adapter_names(char* out, int cap);
+int bb88_generic_probe(const char* pack_path, char* arch_out, int arch_cap,
+                       int64_t* n_vocab_out, int64_t* context_out,
+                       int64_t* eos_out, int eos_cap, char* err_out, int err_cap);
+
 /* M101: the prompt-read counters, length-checked. cap = the caller's out buffer's int64 slots.
  * cap < BB88_PREFILL_STATS_FIELDS (2): BB88_RC_LIMIT, writes NOTHING. cap >= 2: writes the 2 fields
  * (16 bytes), BB88_RC_OK. prefill_calls is cumulative over the bridge's lifetime; prefill_chunk is

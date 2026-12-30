@@ -7,7 +7,7 @@ param(
     [string]$VsRoot, [string]$MsvcRoot, [string]$KitsRoot,
     [string]$SdkVersion='10.0.26100.0', [string]$CudaRoot,
     [string]$CMakeExe, [string]$NinjaExe, [string]$GitExe, [string]$PythonExe,
-    [int]$Jobs=6, [switch]$FrontendOnly
+    [int]$Jobs=6, [switch]$FrontendOnly, [string]$MusePack, [string]$Gemma31Pack, [string]$Gemma26Pack
 )
 $ErrorActionPreference='Stop'
 $repo=$PSScriptRoot
@@ -23,7 +23,7 @@ $version=& $BloodExe --version
 if($LASTEXITCODE -ne 0 -or $version -notmatch '^blood 0\.0\.21 \('){throw 'Expected Blood 0.0.21'}
 if(!(Test-Path -LiteralPath $BloodStdStore -PathType Container)){throw 'Blood std store missing'}
 if(!$FrontendOnly){
-    & (Join-Path $repo 'm86/build-v012.ps1') -BasaltRoot $BasaltRoot -Jobs $Jobs -StageRuntime -VsRoot $VsRoot -MsvcRoot $MsvcRoot -KitsRoot $KitsRoot -SdkVersion $SdkVersion -CudaRoot $CudaRoot -CMakeExe $CMakeExe -NinjaExe $NinjaExe -GitExe $GitExe -PythonExe $PythonExe
+    & (Join-Path $repo 'm86/build-v012.ps1') -BasaltRoot $BasaltRoot -Jobs $Jobs -StageRuntime -VsRoot $VsRoot -MsvcRoot $MsvcRoot -KitsRoot $KitsRoot -SdkVersion $SdkVersion -CudaRoot $CudaRoot -CMakeExe $CMakeExe -NinjaExe $NinjaExe -GitExe $GitExe -PythonExe $PythonExe -MusePack $MusePack -Gemma31Pack $Gemma31Pack -Gemma26Pack $Gemma26Pack
 }
 $env:Path=@("$env:SystemRoot/System32",$env:SystemRoot,$hostbin,"$kit/bin/$SdkVersion/x64","$cuda/bin","$cuda/bin/x64",$LLVMRoot) -join ';'
 $env:INCLUDE=@("$vc/include","$kit/Include/$SdkVersion/ucrt","$kit/Include/$SdkVersion/um","$kit/Include/$SdkVersion/shared") -join ';'
@@ -43,8 +43,8 @@ $archive=Join-Path $stage 'tokenizer.tar'
 Invoke-Checked $git @('-c','core.autocrlf=false','-c','core.eol=lf','-C',$BasaltRoot,'archive','--format=tar','-o',$archive,$pin,'include/basalt','src/program/tokenizer','src/program/json_scan.cpp')
 Invoke-Checked "$env:SystemRoot/System32/tar.exe" @('-xf',$archive,'-C',$tokenizerSource)
 $tokenizer=Join-Path $tokenizerSource 'src/program/tokenizer'
-Invoke-Checked (Join-Path $hostbin 'cl.exe') @('/nologo','/c','/std:c++20','/EHsc','/MD','/O2','/utf-8',"/I$tokenizerSource/include","/Fo$native/","$tokenizer/bpe.cpp","$tokenizer/bpe_merge.cpp","$tokenizer/pretok_qwen35.cpp","$tokenizer/unicode_flags.cpp","$tokenizerSource/src/program/json_scan.cpp",(Join-Path $src 'tokenizer_adapter.cpp'))
-Invoke-Checked (Join-Path $hostbin 'lib.exe') @('/nologo',"/OUT:$native/bb_qwen_tokenizer.lib","$native/bpe.obj","$native/bpe_merge.obj","$native/pretok_qwen35.obj","$native/unicode_flags.obj","$native/json_scan.obj","$native/tokenizer_adapter.obj")
+Invoke-Checked (Join-Path $hostbin 'cl.exe') @('/nologo','/c','/std:c++20','/EHsc','/MD','/O2','/utf-8',"/I$tokenizerSource/include","/I$tokenizer","/Fo$native/","$tokenizer/bpe.cpp","$tokenizer/bpe_merge.cpp","$tokenizer/pretok_qwen35.cpp","$tokenizer/pretok_cased.cpp","$tokenizer/unicode_flags.cpp","$tokenizerSource/src/program/json_scan.cpp",(Join-Path $src 'tokenizer_adapter.cpp'))
+Invoke-Checked (Join-Path $hostbin 'lib.exe') @('/nologo',"/OUT:$native/bb_qwen_tokenizer.lib","$native/bpe.obj","$native/bpe_merge.obj","$native/pretok_qwen35.obj","$native/pretok_cased.obj","$native/unicode_flags.obj","$native/json_scan.obj","$native/tokenizer_adapter.obj")
 Push-Location $stage
 try {
     Invoke-Checked $BloodExe @('--db',"$stage/blood-store",'check')

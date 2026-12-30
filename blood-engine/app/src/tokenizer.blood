@@ -8,6 +8,18 @@ extern service TextTok {
     fn close(handle: u64) = "bb_qwen_tok_free";
 }
 
+// M105: the Muse Glimmer o200k tokenizer over the pack's OWN tables (vocab.json/merges.txt/
+// token_type.json), the GPT4O/o200k cased pretokenizer (pretok_cased {contractions, no digit-group})
+// with ignore_merges. bb_muse_tok_encode is the stock serve's single parse_special=True encode of the
+// whole rendered prompt; bb_muse_tok_decode spells every token, the framing specials (<|start|>,
+// <|message|>, <|eom|>, <|eot|>) coming back as their literal text for the reply parser.
+extern service MuseTok {
+    fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_muse_tok_new";
+    fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_muse_tok_encode";
+    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_muse_tok_decode";
+    fn close(handle: u64) = "bb_muse_tok_free";
+}
+
 fn tokenizer_table(id: u64, pack: Pack, name: str, cap: u64) -> Vec<u8>
     needs { PackIO } fails { Invalid } {
     let entry = section(pack.sections.view_of(), name)?;
@@ -75,4 +87,52 @@ fn tokenize_request(id: u64, pack: Pack, text: str) -> str
     };
     TextTok.close(tok);
     result
+}
+
+// M105: the Muse o200k tokenizer from the pack's own tables. No Qwen tokenizer.json profile check -
+// the pack's pre is "museglimmer" (vocab 202048); bb_muse_tok_new loads whatever vocab.json names.
+fn muse_tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, MuseTok } fails { Invalid } {
+    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
+    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
+    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    let tok = MuseTok.open(vocab.view_of(), merges.view_of(), types.view_of());
+    if tok == 0u64 { fail Invalid { reason: "muse_tokenizer_load" }; }
+    tok
+}
+
+// One encode of the whole rendered prompt (parse_special=True inside): the framing specials become
+// their single ids. The prompt is built as bytes (muse_render_prompt) and passed straight through.
+fn muse_encode(tok: u64, text: [u8]) -> Vec<u64> needs { MuseTok } fails { Invalid } {
+    let buffer = Vec.filled<u32>(65536u64, 0u32);
+    let len = MuseTok.encode(tok, text, mut buffer.items.slice_mut(0u64, 65536u64));
+    if len <= 0 || len.to_u64() > 65536u64 { fail Invalid { reason: "muse_tokenizer_encode" }; }
+    let ids: Vec<u64> = Vec.with_capacity(len.to_u64());
+    for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
+    ids
+}
+
+// One generated token -> its raw bytes (the framing specials come back as their literal text).
+fn muse_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { MuseTok } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(1u64);
+    codes.push(tid.to_u32());
+    let buffer = Vec.filled<u8>(4096u64, 0u8);
+    let size = MuseTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 4096u64));
+    if size < 0 || size.to_u64() > 4096u64 { fail Invalid { reason: "muse_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// The whole reply's generated ids -> their text (the framing specials included as literals; the
+// caller's Glimmer parser reads them).
+fn muse_decode_all(tok: u64, ids: [u64]) -> Vec<u8> needs { MuseTok } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for id in ids { codes.push(id.to_u32()); }
+    let capacity = 1048576u64;
+    let buffer = Vec.filled<u8>(capacity, 0u8);
+    let size = MuseTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
+    if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "muse_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
 }

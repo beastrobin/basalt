@@ -1,5 +1,5 @@
 # CPU-only fresh Basalt v0.12 native bridge build. No real inference or GPU access.
-param([Parameter(Mandatory=$true)][string]$BasaltRoot, [int]$Jobs=8, [switch]$ConfigureOnly, [switch]$StockOnly, [switch]$StageRuntime, [string]$VsRoot, [string]$MsvcRoot, [string]$KitsRoot, [string]$SdkVersion='10.0.26100.0', [string]$CudaRoot, [string]$CMakeExe, [string]$NinjaExe, [string]$GitExe, [string]$PythonExe)
+param([Parameter(Mandatory=$true)][string]$BasaltRoot, [int]$Jobs=8, [switch]$ConfigureOnly, [switch]$StockOnly, [switch]$StageRuntime, [string]$VsRoot, [string]$MsvcRoot, [string]$KitsRoot, [string]$SdkVersion='10.0.26100.0', [string]$CudaRoot, [string]$CMakeExe, [string]$NinjaExe, [string]$GitExe, [string]$PythonExe, [string]$MusePack, [string]$Gemma31Pack, [string]$Gemma26Pack)
 $ErrorActionPreference='Stop'
 if($StockOnly -and $StageRuntime){throw 'StockOnly cannot stage the Blood runtime'}
 $repo=(Split-Path $PSScriptRoot -Parent).Replace("\","/")
@@ -26,7 +26,7 @@ $env:WindowsSdkDir="$kit/"
 $env:WindowsSDKVersion="$sdk/"
 $env:INCLUDE=@("$vc/include","$kit/Include/$sdk/ucrt","$kit/Include/$sdk/um","$kit/Include/$sdk/shared") -join ';'
 $env:LIB=@("$vc/lib/x64","$kit/Lib/$sdk/ucrt/x64","$kit/Lib/$sdk/um/x64","$cuda/lib/x64") -join ';'
-foreach($name in 'LIBPATH','CL','_CL_','LINK','_LINK_','NVCC_PREPEND_FLAGS','NVCC_APPEND_FLAGS','NVCC_CCBIN','BLOOD_BB88_REAL_AUTH','BLOOD_BB88_STOCK_AUTH','BLOOD_BB88_SPEC_MODE','BLOOD_BB88_SPEC_WIDTH','BLOOD_BB88_ADAPTIVE','BLOOD_BB88_PREFILL_MODE') {[Environment]::SetEnvironmentVariable($name,$null,'Process')}
+foreach($name in 'LIBPATH','CL','_CL_','LINK','_LINK_','NVCC_PREPEND_FLAGS','NVCC_APPEND_FLAGS','NVCC_CCBIN','BLOOD_BB88_REAL_AUTH','BLOOD_BB88_STOCK_AUTH','BLOOD_GPU_UUID','BLOOD_GPU_PCI','BLOOD_GPU_INDEX','BLOOD_BB88_SPEC_MODE','BLOOD_BB88_SPEC_WIDTH','BLOOD_BB88_ADAPTIVE','BLOOD_BB88_PREFILL_MODE') {[Environment]::SetEnvironmentVariable($name,$null,'Process')}
 $env:CUDA_VISIBLE_DEVICES='-1'
 function Invoke-Checked($exe,[string[]]$arguments){ & $exe @arguments; if($LASTEXITCODE -ne 0){throw "$exe failed: $LASTEXITCODE"} }
 if($StockOnly){
@@ -50,7 +50,7 @@ if(!(Test-Path "$stage/.bb_pin")){
 if((Get-Content "$stage/.bb_pin" -Raw).Trim() -ne $pin){throw 'Source stage pin mismatch'}
 Invoke-Checked $py @((Join-Path $PSScriptRoot 'patch_v012.py'),$stage)
 }
-Invoke-Checked $cmake @('-S',$stage,'-B',$build,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$ninja","-DCMAKE_C_COMPILER=$hostbin/cl.exe","-DCMAKE_CXX_COMPILER=$hostbin/cl.exe","-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe","-DCMAKE_CUDA_HOST_COMPILER=$hostbin/cl.exe",'-DCMAKE_CUDA_ARCHITECTURES=120','-DBASALT_MODELS=qwen4exp','-DBUILD_TESTING=OFF','-DBASALT_PYTHON_ENV=OFF','-DCMAKE_BUILD_TYPE=Release',"-DBB_REPO=$repo")
+Invoke-Checked $cmake @('-S',$stage,'-B',$build,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$ninja","-DCMAKE_C_COMPILER=$hostbin/cl.exe","-DCMAKE_CXX_COMPILER=$hostbin/cl.exe","-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe","-DCMAKE_CUDA_HOST_COMPILER=$hostbin/cl.exe",'-DCMAKE_CUDA_ARCHITECTURES=120','-DBASALT_MODELS=qwen4exp;museglimmer;gemma4','-DBUILD_TESTING=OFF','-DBASALT_PYTHON_ENV=OFF','-DCMAKE_BUILD_TYPE=Release',"-DBB_REPO=$repo")
 if(!$ConfigureOnly){
     if($StockOnly){Invoke-Checked $cmake @('--build',$build,'--target','basalt','basalt-bench','--parallel',"$Jobs")}
     else{Invoke-Checked $cmake @('--build',$build,'--target','bb88_bridge','bb88_contract','--parallel',"$Jobs")}
@@ -61,9 +61,19 @@ if(!$ConfigureOnly){
 
 if($StageRuntime -and !$ConfigureOnly){
     $report=Join-Path $work 'mock-stage.json'
+    # Optional local pack metadata probes. No paths are inferred from the host;
+    # omitted packs exercise the explicit invalid-path branches in the host contract.
+    foreach($entry in @(@('BLOOD_M104_MUSE_PACK',$MusePack),@('BLOOD_M106_GEMMA_PACK_31B',$Gemma31Pack),@('BLOOD_M106_GEMMA_PACK_26B',$Gemma26Pack))){
+        $name=$entry[0]; $path=$entry[1]
+        [Environment]::SetEnvironmentVariable($name,$null,'Process')
+        if($path){
+            if(!(Test-Path -LiteralPath $path -PathType Leaf)){throw "Optional metadata pack not found: $name"}
+            [Environment]::SetEnvironmentVariable($name,(Resolve-Path -LiteralPath $path).Path,'Process')
+        }
+    }
     Invoke-Checked (Join-Path $build 'bb88_contract.exe') @('--report',$report)
     $mock=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-    if($mock.fail -ne 0 -or $mock.pass -ne 52){throw 'CPU mock contract failed; refusing runtime stage'}
+    if($mock.fail -ne 0 -or $mock.pass -ne 61){throw 'CPU mock contract failed; refusing runtime stage'}
     $dll=Join-Path $build 'bb88_bridge.dll'
     $destination=Join-Path $repo 'm89/native'
     New-Item -ItemType Directory -Force -Path $destination | Out-Null

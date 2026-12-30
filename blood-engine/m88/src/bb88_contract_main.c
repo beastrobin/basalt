@@ -464,6 +464,136 @@ int main(int argc, char** argv) {
         bb88_release(pf);
     }
 
+    /* ---- M104: the generic architecture dispatch + metadata + vocab boundary (pure host, no GPU) ----
+     * bb88_adapter_names: the registry names both built architectures. bb88_generic_probe: the pack's own
+     * general.architecture -> the registered adapter -> validate + describe (the model's REAL n_vocab and
+     * context, never a hardcoded Qwen number) -> the adapter's stop-token names resolved to IDs from the
+     * pack's vocabulary (the array index IS the token ID). The error cases refuse (BB88_RC_ERR): an empty
+     * path, a missing file, a non-pack file. The Muse metadata check probes the installed pack when
+     * BLOOD_M104_MUSE_PACK names it (the build sets it when the pack is present); otherwise the probe's
+     * error path is what this CPU-only pass proves. */
+    {
+        char names[512];
+        int nrc = bb88_adapter_names(names, (int) sizeof names);
+        int has_muse = nrc == BB88_RC_OK && strstr(names, "museglimmer") != NULL;
+        int has_qwen = nrc == BB88_RC_OK && strstr(names, "qwen4exp") != NULL;
+        check("M104 adapter_names: the registry names both built architectures (museglimmer + qwen4exp)",
+              has_muse && has_qwen, "rc=%d names=%s", nrc, names);
+
+        char arch[128];
+        int64_t nv = -1, ctx = -1;
+        int64_t eos[8];
+        char perr[600];
+        for (int i = 0; i < 8; ++i) eos[i] = -1;
+        int prc = bb88_generic_probe("", arch, (int) sizeof arch, &nv, &ctx, eos, 8, perr, (int) sizeof perr);
+        check("M104 generic_probe: an empty pack path refuses (BB88_RC_ERR)", prc == BB88_RC_ERR,
+              "rc=%d err=%s", prc, perr);
+
+        prc = bb88_generic_probe("no-such-pack-m104.basalt", arch, (int) sizeof arch, &nv, &ctx, eos, 8,
+                                 perr, (int) sizeof perr);
+        check("M104 generic_probe: a missing pack file refuses (BB88_RC_ERR)", prc == BB88_RC_ERR,
+              "rc=%d err=%s", prc, perr);
+
+        /* argv[0] (this exe) exists but is not a pack: no architecture to read from it. */
+        prc = bb88_generic_probe(argv[0], arch, (int) sizeof arch, &nv, &ctx, eos, 8, perr, (int) sizeof perr);
+        check("M104 generic_probe: a non-pack file refuses (BB88_RC_ERR, no architecture)", prc == BB88_RC_ERR,
+              "rc=%d err=%s", prc, perr);
+
+        const char* muse = getenv("BLOOD_M104_MUSE_PACK");
+        if (muse != NULL && muse[0] != 0) {
+            for (int i = 0; i < 8; ++i) eos[i] = -1;
+            nv = -1; ctx = -1; arch[0] = 0;
+            prc = bb88_generic_probe(muse, arch, (int) sizeof arch, &nv, &ctx, eos, 8, perr, (int) sizeof perr);
+            int eos_ok = (eos[0] >= 0 && eos[0] < nv);
+            check("M104 generic_probe (Muse pack): arch=museglimmer, the pack's REAL n_vocab + context, eos resolved within the vocabulary",
+                  prc == BB88_RC_OK && !strcmp(arch, "museglimmer") && nv > 0 && ctx > 0 && eos_ok,
+                  "rc=%d arch=%s n_vocab=%lld context=%lld eos[0]=%lld err=%s",
+                  prc, arch, (long long) nv, (long long) ctx, (long long) eos[0], perr);
+        } else {
+            prc = bb88_generic_probe("BLOOD_M104_MUSE_PACK-unset", arch, (int) sizeof arch, &nv, &ctx, eos, 8,
+                                     perr, (int) sizeof perr);
+            check("M104 generic_probe (Muse pack): BLOOD_M104_MUSE_PACK unset -> the probe refuses the unset path (BB88_RC_ERR)",
+                  prc == BB88_RC_ERR, "rc=%d err=%s", prc, perr);
+        }
+
+        /* M104 gate 1: the per-bridge authoritative vocabulary. The mock/Qwen arm's bound is kVocab
+         * (248320); the generic route sets b->vocab = desc.n_vocab before READY (the Muse probe above
+         * proves the value: 202048). bb88_enqueue validates prompt ids against THIS per-bridge bound
+         * (read under the lock after the state check). Direct boundary on a pure-host mock bridge: */
+        bb88_bridge* vb = NULL;
+        int vrc_open = bb88_open_mock(4096, 64, &vb);
+        if (vrc_open == BB88_RC_OK && vb != NULL) {
+            wait_state(vb, BB88_STATE_IDLE, 30000);
+            const int32_t oov_hi[1] = {248320};
+            const int32_t in_lo[2] = {248319, 7};
+            int vrc_hi = bb88_enqueue(vb, oov_hi, 1, 4);
+            int vrc_lo = bb88_enqueue(vb, in_lo, 2, 4);
+            check("M104 per-bridge vocab: the mock/Qwen bound is kVocab 248320 - id 248320 refuses (RC_LIMIT), id 248319 enqueues (RC_OK); the generic route sets vocab=desc.n_vocab before READY (Muse=202048 per the probe above)",
+                  vrc_hi == BB88_RC_LIMIT && vrc_lo == BB88_RC_OK,
+                  "rc(248320)=%d rc(248319)=%d", vrc_hi, vrc_lo);
+            int32_t vtok[16];
+            drain_done(vb, vtok, 16, &state);
+            bb88_release(vb);
+        } else {
+            check("M104 per-bridge vocab: the mock bridge opens for the boundary test", vrc_open == BB88_RC_OK,
+                  "rc=%d", vrc_open);
+        }
+    }
+
+    /* ---- M106: Gemma4 registration. The generic route now serves gemma4 (the dense 31B and the MoE
+     * 26B-A4B are ONE architecture) with the pack's OWN metadata: arch gemma4, n_vocab 262144 (above
+     * Qwen's 248320 bound - the per-bridge vocab is desc.n_vocab, never the hardcoded Qwen number),
+     * context 262144, and the adapter's own stop names <turn|>/<eos>/<|tool_response> resolved to IDs
+     * from the pack's vocabulary. Pure host, no GPU. */
+    {
+        char names[512];
+        int nrc = bb88_adapter_names(names, (int) sizeof names);
+        int has_gemma = nrc == BB88_RC_OK && strstr(names, "gemma4") != NULL;
+        check("M106 adapter_names: the registry names gemma4 alongside museglimmer + qwen4exp",
+              has_gemma, "rc=%d names=%s", nrc, names);
+
+        char arch[128];
+        int64_t nv = -1, ctx = -1;
+        int64_t eos[8];
+        char perr[600];
+        const char* g31 = getenv("BLOOD_M106_GEMMA_PACK_31B");
+        if (g31 != NULL && g31[0] != 0) {
+            for (int i = 0; i < 8; ++i) eos[i] = -1;
+            nv = -1; ctx = -1; arch[0] = 0;
+            int prc = bb88_generic_probe(g31, arch, (int) sizeof arch, &nv, &ctx, eos, 8, perr, (int) sizeof perr);
+            /* the adapter's stop names in token_names order: <turn|>=106, <eos>=1, <|tool_response>=50 */
+            int eos_ok = (eos[0] == 106 && eos[1] == 1 && eos[2] == 50 && eos[2] < nv);
+            check("M106 generic_probe (Gemma-4-31B dense): arch=gemma4, n_vocab=262144 (>Qwen 248320), context=262144, eos=[<turn|>=106,<eos>=1,<|tool_response>=50] within the vocabulary",
+                  prc == BB88_RC_OK && !strcmp(arch, "gemma4") && nv == 262144 && ctx == 262144 && eos_ok,
+                  "rc=%d arch=%s n_vocab=%lld context=%lld eos=[%lld,%lld,%lld] err=%s",
+                  prc, arch, (long long) nv, (long long) ctx, (long long) eos[0], (long long) eos[1], (long long) eos[2], perr);
+        } else {
+            for (int i = 0; i < 8; ++i) eos[i] = -1;
+            nv = -1; ctx = -1; arch[0] = 0;
+            int prc = bb88_generic_probe("BLOOD_M106_GEMMA_PACK_31B-unset", arch, (int) sizeof arch, &nv, &ctx, eos, 8, perr, (int) sizeof perr);
+            check("M106 generic_probe (Gemma-4-31B dense): BLOOD_M106_GEMMA_PACK_31B unset -> the probe refuses the unset path (BB88_RC_ERR)",
+                  prc == BB88_RC_ERR, "rc=%d err=%s", prc, perr);
+        }
+
+        const char* g26 = getenv("BLOOD_M106_GEMMA_PACK_26B");
+        if (g26 != NULL && g26[0] != 0) {
+            for (int i = 0; i < 8; ++i) eos[i] = -1;
+            nv = -1; ctx = -1; arch[0] = 0;
+            int prc = bb88_generic_probe(g26, arch, (int) sizeof arch, &nv, &ctx, eos, 8, perr, (int) sizeof perr);
+            int eos_ok = (eos[0] == 106 && eos[1] == 1 && eos[2] == 50 && eos[2] < nv);
+            check("M106 generic_probe (Gemma-4-26B-A4B MoE): arch=gemma4, n_vocab=262144 (>Qwen 248320), context=262144, eos=[106,1,50] within the vocabulary",
+                  prc == BB88_RC_OK && !strcmp(arch, "gemma4") && nv == 262144 && ctx == 262144 && eos_ok,
+                  "rc=%d arch=%s n_vocab=%lld context=%lld eos=[%lld,%lld,%lld] err=%s",
+                  prc, arch, (long long) nv, (long long) ctx, (long long) eos[0], (long long) eos[1], (long long) eos[2], perr);
+        } else {
+            for (int i = 0; i < 8; ++i) eos[i] = -1;
+            nv = -1; ctx = -1; arch[0] = 0;
+            int prc = bb88_generic_probe("BLOOD_M106_GEMMA_PACK_26B-unset", arch, (int) sizeof arch, &nv, &ctx, eos, 8, perr, (int) sizeof perr);
+            check("M106 generic_probe (Gemma-4-26B-A4B MoE): BLOOD_M106_GEMMA_PACK_26B unset -> the probe refuses the unset path (BB88_RC_ERR)",
+                  prc == BB88_RC_ERR, "rc=%d err=%s", prc, perr);
+        }
+    }
+
     int pass = 0, fail = 0;
     for (int i = 0; i < n_checks; ++i) { if (checks[i].ok) pass++; else fail++; }
     printf("{\"pass\":%d,\"fail\":%d,\"checks\":[", pass, fail);

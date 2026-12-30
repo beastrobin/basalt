@@ -1,0 +1,909 @@
+// M105: the Muse Glimmer native chat - the blood bridge's generic ModelSession route (M104) behind a
+// BLOOD-side harmony chat layer that is the stock v0.12 Muse Glimmer dialect, not the Qwen forms.
+//
+//   prompt   = the pack's own chat_template.jinja plain path (no tools): <|begin_of_text|> + a system
+//              turn (the Meta Superintelligence Labs base, the knowledge cutoff, the current date, the
+//              caller's instructions with "Reasoning effort" renormalised to "Reasoning strength", the
+//              reasoning-strength line, the recipient guide) + every message in the rest + the
+//              <|start|>assistant generation prompt. The framing specials (<|start|>, <|message|>,
+//              <|eom|>, <|eot|>) are the template's own; user/assistant text is escaped (<| -> < |>)
+//              exactly as the template's esc macro does, so content cannot inject structure.
+//   encode   = bb_muse_tok_encode: the pack's o200k tokenizer (pretok_cased {contractions, no
+//              digit-group}, ignore_merges), the stock serve's single parse_special=True encode of the
+//              whole rendered prompt.
+//   reply    = the Glimmer dialect: the model writes " to=RECIPIENT<|message|>" + body + <|eom|> (the
+//              next message) or <|eot|> (the turn is over). self = reasoning, user = the answer,
+//              commentary = an intermediate update, any other name = a tool call (the atem block). The
+//              parser reads the framing out of the decoded token stream; reasoning goes to
+//              reasoning_content, the answer to content. A tool call in the reply fails closed.
+//   stop     = <|eot|> (the turn) / <|end_of_text|> (the text): the bridge's eos ids (the probe
+//              resolved them from the pack's tokenizer/vocab.json), so finish_reason is stop on <|eot|>.
+//
+// The Qwen chat path (m89_chat_serve_local's qwen4exp arm, m89_chat_turn, m89_bb88_generate) is
+// untouched; this file is the museglimmer arm the chat role dispatches to.
+
+namespace bbm5a
+
+const MUSE_CHAT_MODEL: str = "muse-glimmer-blood-chat"
+const MUSE_MAX_MESSAGES: u64 = 16u64
+const MUSE_MAX_NEW: u64 = 256u64
+const MUSE_BOS: str = "<|begin_of_text|>"
+const MUSE_START: str = "<|start|>"
+const MUSE_MESSAGE: str = "<|message|>"
+const MUSE_EOM: str = "<|eom|>"
+const MUSE_EOT: str = "<|eot|>"
+const MUSE_ENDTXT: str = "<|end_of_text|>"
+
+// ---- byte helpers (the prompt is built as bytes and fed straight to the o200k encode) ----
+
+fn muse_push(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s);
+    for x in b { out.push(x); }
+}
+
+// ASCII-lowercase (the stock template's `| lower` on the instructions, for the reasoning-strength check;
+// the marker is ASCII so an ASCII fold is exact here)
+fn muse_to_lower(s: str) -> str {
+    let b = std.bytes.of_str(s);
+    let out: Vec<u8> = Vec.with_capacity(b.len());
+    for x in b {
+        if x >= 65u8 && x <= 90u8 { out.push(x + 32u8); } else { out.push(x); }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// drop the first n bytes of buf, returning the rest (Vec has no in-place remove_range)
+fn muse_drop_front(buf: Vec<u8>, n: u64) -> Vec<u8> {
+    let cap = if buf.len() > n { buf.len() - n } else { 0u64 };
+    let out: Vec<u8> = Vec.with_capacity(cap);
+    let k = n;
+    while k < buf.len() { out.push(buf[k]); k += 1u64; }
+    out
+}
+
+fn muse_lit_at(buf: Vec<u8>, i: u64, lit: Vec<u8>) -> bool {
+    if i + lit.len() > buf.len() { return false; }
+    let k = 0u64;
+    while k < lit.len() {
+        if buf[i + k] != lit[k] { return false; }
+        k += 1u64;
+    }
+    true
+}
+
+fn muse_find(buf: Vec<u8>, lit: Vec<u8>, from: u64) -> i64 {
+    if lit.len() == 0u64 { return from.to_i64(); }
+    let i = from;
+    while i + lit.len() <= buf.len() {
+        if muse_lit_at(buf, i, lit) { return i.to_i64(); }
+        i += 1u64;
+    }
+    -1i64
+}
+
+fn muse_replace_all(s: Vec<u8>, from: Vec<u8>, to: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 16u64);
+    let i = 0u64;
+    while i < s.len() {
+        if i + from.len() <= s.len() && muse_lit_at(s, i, from) {
+            for x in to { out.push(x); }
+            i += from.len();
+        } else {
+            out.push(s[i]);
+            i += 1u64;
+        }
+    }
+    out
+}
+
+// the template's esc macro: break "<|", "<image>" and "<video>" so caller text cannot read as a
+// framing marker. esc_header flattens newlines; esc_attr escapes the XML attribute body.
+fn muse_esc(s: Vec<u8>) -> Vec<u8> {
+    let a = muse_replace_all(s, std.bytes.of_str("<|"), std.bytes.of_str("< |"));
+    let b = muse_replace_all(a, std.bytes.of_str("<image>"), std.bytes.of_str("< image>"));
+    muse_replace_all(b, std.bytes.of_str("<video>"), std.bytes.of_str("< video>"))
+}
+
+fn muse_esc_header(s: Vec<u8>) -> Vec<u8> {
+    let e = muse_esc(s);
+    let a = muse_replace_all(e, std.bytes.of_str("\r"), std.bytes.of_str(" "));
+    muse_replace_all(a, std.bytes.of_str("\n"), std.bytes.of_str(" "))
+}
+
+fn muse_esc_attr(s: Vec<u8>) -> Vec<u8> {
+    let h = muse_esc_header(s);
+    let a = muse_replace_all(h, std.bytes.of_str("&"), std.bytes.of_str("&amp;"));
+    let b = muse_replace_all(a, std.bytes.of_str("\""), std.bytes.of_str("&quot;"));
+    let c = muse_replace_all(b, std.bytes.of_str("'"), std.bytes.of_str("&#39;"));
+    let d = muse_replace_all(c, std.bytes.of_str("<"), std.bytes.of_str("&lt;"));
+    muse_replace_all(d, std.bytes.of_str(">"), std.bytes.of_str("&gt;"))
+}
+
+// render_content: a string content is escaped; a parts array renders each part (image -> <|patch|>,
+// video -> <|video|>, text -> escaped).
+fn muse_render_content(cv: std.json.Value) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(2048u64);
+    if cv.is_array() {
+        let n = cv.len();
+        let i = 0u64;
+        while i < n {
+            let part = cv.at_view(i) ?? std.json.Value.Null;
+            let ptype = "";
+            if part.get_view("type") is .Some(tv) { ptype = tv.as_str() ?? ""; }
+            if ptype == "image" || ptype == "input_image" || ptype == "image_url" {
+                muse_push(mut out, "<|patch|>");
+            } else if ptype == "video" || ptype == "input_video" || ptype == "video_url" {
+                muse_push(mut out, "<|video|>");
+            } else {
+                let txt = "";
+                if part.get_view("text") is .Some(xv) { txt = xv.as_str() ?? ""; }
+                let e = muse_esc(std.bytes.of_str(txt));
+                for x in e { out.push(x); }
+            }
+            i += 1u64;
+        }
+    } else {
+        let e = muse_esc(std.bytes.of_str(cv.as_str() ?? ""));
+        for x in e { out.push(x); }
+    }
+    out
+}
+
+// render_atem: one tool call as the template writes it (each argument key an <atem:parameter>).
+fn muse_render_atem(mut out: Vec<u8>, name: str, args: std.json.Value) {
+    muse_push(mut out, "<atem:function_calls>\n<atem:invoke name=\"");
+    let nb = muse_esc_attr(std.bytes.of_str(name));
+    for x in nb { out.push(x); }
+    muse_push(mut out, "\">\n");
+    // args is a dict: the Object's members in the order written (keys[i] names values[i])
+    match args {
+        std.json.Value.Object { keys, values } => {
+            let n = keys.len();
+            let i = 0u64;
+            while i < n {
+                let k = keys[i];
+                let v = values[i];
+                muse_push(mut out, "<atem:parameter name=\"");
+                let kb = muse_esc_attr(std.bytes.of_str(k));
+                for x in kb { out.push(x); }
+                muse_push(mut out, "\">");
+                muse_render_json_value(mut out, v);
+                muse_push(mut out, "</atem:parameter>\n");
+                i += 1u64;
+            }
+        }
+        _ => {}
+    }
+    muse_push(mut out, "</atem:invoke>\n</atem:function_calls>");
+}
+
+// one argument value as the template writes it: bool true/false, null, a string as escaped text,
+// anything else (number/list/object) as escaped JSON
+fn muse_render_json_value(mut out: Vec<u8>, v: std.json.Value) {
+    match v {
+        std.json.Value.Null => { muse_push(mut out, "null"); }
+        std.json.Value.Bool { value } => { muse_push(mut out, if value { "true" } else { "false" }); }
+        std.json.Value.Str { value } => {
+            let vb = muse_esc(std.bytes.of_str(value));
+            for x in vb { out.push(x); }
+        }
+        _ => {
+            let js = std.json.encode(v);
+            let vb = muse_esc(std.bytes.of_str(js));
+            for x in vb { out.push(x); }
+        }
+    }
+}
+
+// the recipients guide the template writes with no tools
+fn muse_recipients() -> str {
+    "Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\"."
+}
+
+// The whole rendered prompt (the template's plain, no-tools path), as bytes ready for the encode.
+fn muse_render_prompt(messages: std.json.Value, reasoning_effort: str, current_date: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8192u64);
+    muse_push(mut out, MUSE_BOS);
+    let n = messages.len();
+    let first_role = "";
+    let instructions: Vec<u8> = Vec.with_capacity(0u64);
+    let start = 0u64;
+    if n > 0u64 {
+        let m0 = messages.at_view(0) ?? std.json.Value.Null;
+        if m0.get_view("role") is .Some(rv) { first_role = rv.as_str() ?? ""; }
+        if first_role == "system" || first_role == "developer" {
+            let c = m0.get_view("content") ?? std.json.Value.Null;
+            let rc = muse_render_content(c);
+            instructions = muse_replace_all(
+                muse_replace_all(
+                    muse_replace_all(
+                        muse_replace_all(rc, std.bytes.of_str("Reasoning effort"), std.bytes.of_str("Reasoning strength")),
+                        std.bytes.of_str("Reasoning Effort"), std.bytes.of_str("Reasoning Strength")),
+                    std.bytes.of_str("reasoning effort"), std.bytes.of_str("reasoning strength")),
+                std.bytes.of_str("REASONING EFFORT"), std.bytes.of_str("REASONING STRENGTH"));
+            start = 1u64;
+        }
+    }
+    let strength = if reasoning_effort == "low" { "8" } else if reasoning_effort == "medium" { "32" } else if reasoning_effort == "high" { "256" } else { "512" };
+    muse_push(mut out, "<|start|>system<|message|>");
+    muse_push(mut out, "You are an open source large language model trained by Meta Superintelligence Labs");
+    muse_push(mut out, "\n\n");
+    muse_push(mut out, "Knowledge cutoff: 2026-02-28.");
+    if current_date != "" {
+        muse_push(mut out, "\n\nCurrent date: $current_date.");
+    }
+    if instructions.len() > 0u64 {
+        muse_push(mut out, "\n\n");
+        for x in instructions { out.push(x); }
+    }
+    let instr_lower = muse_to_lower(std.text.from_utf8_lossy(instructions.view_of()));
+    if !instr_lower.contains("reasoning strength:") {
+        muse_push(mut out, "\n\nReasoning strength: $strength.");
+    }
+    muse_push(mut out, "\n\n");
+    muse_push(mut out, muse_recipients());
+    muse_push(mut out, "<|eot|>");
+    let i = start;
+    while i < n {
+        let m = messages.at_view(i) ?? std.json.Value.Null;
+        let role = "";
+        if m.get_view("role") is .Some(rv) { role = rv.as_str() ?? ""; }
+        let is_last = (i + 1u64 >= n);
+        let next_role = "";
+        if !is_last {
+            let mn = messages.at_view(i + 1u64) ?? std.json.Value.Null;
+            if mn.get_view("role") is .Some(rv) { next_role = rv.as_str() ?? ""; }
+        }
+        let end_token = if !is_last && next_role == role { MUSE_EOM } else { MUSE_EOT };
+        let content = m.get_view("content") ?? std.json.Value.Null;
+        if role == "system" || role == "developer" {
+            muse_push(mut out, "<|start|>$role<|message|>");
+            let rc = muse_render_content(content);
+            for x in rc { out.push(x); }
+            muse_push(mut out, "<|eot|>");
+        } else if role == "user" {
+            muse_push(mut out, "<|start|>user<|message|>");
+            let rc = muse_render_content(content);
+            for x in rc { out.push(x); }
+            muse_push(mut out, "<|eot|>");
+        } else if role == "tool" {
+            let tname = "tool";
+            if m.get_view("name") is .Some(nv) {
+                let nn = nv.as_str() ?? "";
+                if nn != "" { tname = nn; }
+            }
+            muse_push(mut out, "<|start|>tool ");
+            let nb = muse_esc_header(std.bytes.of_str(tname));
+            for x in nb { out.push(x); }
+            muse_push(mut out, "<|message|><tool_output name=\"");
+            let ab = muse_esc_attr(std.bytes.of_str(tname));
+            for x in ab { out.push(x); }
+            muse_push(mut out, "\">\n");
+            let rc = muse_render_content(content);
+            for x in rc { out.push(x); }
+            muse_push(mut out, "\n</tool_output><|eot|>");
+        } else if role == "assistant" {
+            let reasoning = "";
+            if m.get_view("reasoning_content") is .Some(rv) { reasoning = rv.as_str() ?? ""; }
+            if reasoning == "" && m.get_view("reasoning") is .Some(rv) { reasoning = rv.as_str() ?? ""; }
+            if reasoning != "" {
+                muse_push(mut out, "<|start|>assistant to=self<|message|>");
+                let rb = muse_esc(std.bytes.of_str(reasoning));
+                for x in rb { out.push(x); }
+                muse_push(mut out, "<|eom|>");
+            }
+            let body = muse_render_content(content);
+            let has_calls = m.get_view("tool_calls") is .Some(_) && (m.get_view("tool_calls") ?? std.json.Value.Null).is_array();
+            if has_calls {
+                if body.len() > 0u64 {
+                    muse_push(mut out, "<|start|>assistant to=commentary<|message|>");
+                    for x in body { out.push(x); }
+                    muse_push(mut out, "<|eom|>");
+                }
+                let calls = m.get_view("tool_calls") ?? std.json.Value.Null;
+                let nc = calls.len();
+                let ci = 0u64;
+                while ci < nc {
+                    let tc = calls.at_view(ci) ?? std.json.Value.Null;
+                    let fnm = "";
+                    let args = std.json.Value.Null;
+                    if tc.get_view("function") is .Some(fv) {
+                        let f = fv;
+                        if f.get_view("name") is .Some(nmv) { fnm = nmv.as_str() ?? ""; }
+                        if f.get_view("arguments") is .Some(av) { args = av.to_owned(); }
+                    }
+                    muse_push(mut out, "<|start|>assistant to=");
+                    let nb = muse_esc_header(std.bytes.of_str(fnm));
+                    for x in nb { out.push(x); }
+                    muse_push(mut out, "<|message|>");
+                    muse_render_atem(mut out, fnm, args);
+                    if ci + 1u64 >= nc { muse_push(mut out, end_token); } else { muse_push(mut out, "<|eom|>"); }
+                    ci += 1u64;
+                }
+            } else if body.len() > 0u64 || reasoning == "" {
+                let recipient = "user";
+                if m.get_view("recipient") is .Some(rv) {
+                    let rr = rv.as_str() ?? "";
+                    if rr != "" { recipient = rr; }
+                }
+                let end_turn = recipient == "user";
+                muse_push(mut out, "<|start|>assistant to=");
+                let rb = muse_esc_header(std.bytes.of_str(recipient));
+                for x in rb { out.push(x); }
+                muse_push(mut out, "<|message|>");
+                for x in body { out.push(x); }
+                muse_push(mut out, if end_turn { "<|eot|>" } else { "<|eom|>" });
+            }
+        }
+        i += 1u64;
+    }
+    muse_push(mut out, "<|start|>assistant");
+    out
+}
+
+// ---- the request parse ----
+
+struct MuseRequest {
+    messages: std.json.Value,
+    reasoning_effort: str,
+    current_date: str,
+    max_new: u64,
+    stream: bool,
+}
+
+fn muse_parse_request(raw: str, max_new_cap: u64) -> Option<MuseRequest> {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return .None; }
+    let .Some(messages) = body.get_view("messages") else { return .None; };
+    if !messages.is_array() || messages.len() == 0u64 || messages.len() > MUSE_MAX_MESSAGES { return .None; }
+    if body.get_view("tools") is .Some(tv) && !tv.is_null() { return .None; }
+    if body.get_view("response_format") is .Some(rv) && !rv.is_null() { return .None; }
+    // messages is the only required key; every other accepted key adds one to the strict count
+    let expected = 1u64;
+    if body.get_view("model") is .Some(mv) {
+        let m = mv.as_str() ?? "";
+        if m != MUSE_CHAT_MODEL { return .None; }
+        expected += 1u64;
+    }
+    let mut_stream = false;
+    if body.get_view("stream") is .Some(value) {
+        let .Some(enabled) = value.as_bool() else { return .None; };
+        mut_stream = enabled;
+        expected += 1u64;
+    }
+    let mut_max = MUSE_MAX_NEW;
+    let has_max_tokens = false;
+    let has_max_completion = false;
+    if body.get_view("max_tokens") is .Some(value) {
+        mut_max = value.as_u64() ?? 0u64;
+        expected += 1u64;
+        has_max_tokens = true;
+    }
+    if body.get_view("max_completion_tokens") is .Some(value) {
+        mut_max = value.as_u64() ?? 0u64;
+        expected += 1u64;
+        has_max_completion = true;
+    }
+    if has_max_tokens && has_max_completion { return .None; }
+    if body.get_view("temperature") is .Some(value) {
+        if (value.as_f64() ?? -1.0f64) != 0.0f64 { return .None; }
+        expected += 1u64;
+    }
+    let mut_effort = "xhigh";
+    if body.get_view("enable_thinking") is .Some(value) {
+        let .Some(th) = value.as_bool() else { return .None; };
+        expected += 1u64;
+        if !th { mut_effort = "low"; }
+    }
+    if body.get_view("reasoning_effort") is .Some(value) {
+        let e = value.as_str() ?? "";
+        expected += 1u64;
+        if e == "low" || e == "medium" || e == "high" || e == "xhigh" { mut_effort = e; }
+        else { return .None; }
+    }
+    let mut_date = "";
+    if body.get_view("chat_template_kwargs") is .Some(ckv) {
+        expected += 1u64;
+        if ckv.get_view("current_date") is .Some(dv) {
+            let d = dv.as_str() ?? "";
+            if d != "" && d.len() == 10u64 { mut_date = d; }
+            else if d != "" { return .None; }
+        }
+        if ckv.get_view("reasoning_effort") is .Some(ev) {
+            let e = ev.as_str() ?? "";
+            if e == "low" || e == "medium" || e == "high" || e == "xhigh" { mut_effort = e; }
+            else if e != "" { return .None; }
+        }
+    }
+    if body.len() != expected { return .None; }
+    if mut_max == 0u64 || mut_max > max_new_cap { return .None; }
+    .Some(MuseRequest { messages: messages.to_owned(), reasoning_effort: mut_effort, current_date: mut_date, max_new: mut_max, stream: mut_stream })
+}
+
+// ---- the Glimmer reply parser (incremental over the decoded token bytes) ----
+// state: 0 header, 1 content, 2 reasoning, 3 call (a tool message - unsupported, flagged)
+
+fn muse_parse_recipient(head: Vec<u8>) -> str {
+    // the stock _header strips the head (b[:at].strip()) BEFORE the marker/role/to= checks; the first
+    // generated header of a chat is " to=self" (leading space - the prompt already ended in
+    // <|start|>assistant), so the trim is what keeps it from reading as an unknown tool recipient
+    let mut_r = std.text.from_utf8_lossy(head.view_of()).trim().clone();
+    // then a leading "<|start|>" (the Blood buffer keeps the literal; the stock strips M_START at the
+    // buffer level), then the ROLE ("assistant"), then the recipient after "to="
+    if mut_r.starts_with("<|start|>") { mut_r = mut_r[9u64..].trim().clone(); }
+    if mut_r.starts_with("assistant") { mut_r = mut_r[9u64..].trim().clone(); }
+    if mut_r.starts_with("to=") {
+        let after = mut_r[3u64..].clone();
+        // the stock splits at " constrain=" and takes the identifier before it
+        let parts = after.split(" constrain=");
+        mut_r = parts[0].trim().clone();
+    }
+    mut_r
+}
+
+// the longest suffix of buf that is a proper prefix of a framing literal (held back while streaming)
+fn muse_holdback(buf: Vec<u8>) -> u64 {
+    let mut_hold = 0u64;
+    let lits: Vec<str> = Vec.with_capacity(5u64);
+    lits.push(MUSE_START.clone()); lits.push(MUSE_MESSAGE.clone()); lits.push(MUSE_EOM.clone()); lits.push(MUSE_EOT.clone()); lits.push(MUSE_ENDTXT.clone());
+    for lit in lits {
+        let lb = std.bytes.of_str(lit);
+        let p = 1u64;
+        while p < lb.len() {
+            if buf.len() >= p {
+                let start = buf.len() - p;
+                let k = 0u64;
+                let mut_ok = true;
+                while k < p {
+                    if buf[start + k] != lb[k] { mut_ok = false; break; }
+                    k += 1u64;
+                }
+                if mut_ok && p > mut_hold { mut_hold = p; }
+            }
+            p += 1u64;
+        }
+    }
+    mut_hold
+}
+
+// M105: the Muse SSE chunk - the same wire format as m85_sse_chunk, but the model is the parameter
+// (m85_sse_chunk hardcodes the Qwen CHAT_MODEL; the Qwen path keeps it verbatim). Every Muse frame
+// carries muse-glimmer-blood-chat, role chunk and deltas alike.
+fn muse_sse_chunk(client: u64, tag: u64, created: u64, delta: str, model: str) -> bool needs { ChatHttp } {
+    let line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$model\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}\n\n";
+    ChatHttp.send(client, std.bytes.of_str(line)) == 1
+}
+
+// One parsed body chunk -> an SSE delta on the right channel (content / reasoning_content), with the
+// pending-buffer UTF-8 coalescing the Qwen path uses (a multi-byte char split across tokens is held).
+fn muse_emit_chunk(client: u64, tag: u64, created: u64, chunk: Vec<u8>, reasoning: bool, mut pending: std.bytes.Bytes) -> bool
+    needs { ChatHttp } {
+    for b in chunk { pending.push_byte(b); }
+    let fname = if reasoning { "reasoning_content" } else { "content" };
+    if pending.len() > 24u64 {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+        let ok = muse_sse_chunk(client, tag, created, "{\"$fname\":$lossy}", MUSE_CHAT_MODEL);
+        pending.clear();
+        return ok;
+    }
+    if !pending.is_empty() {
+        let complete = std.text.from_utf8_slice(pending.view_of()) ?? "";
+        if !complete.is_empty() {
+            let tj = std.json.encode(complete);
+            let ok = muse_sse_chunk(client, tag, created, "{\"$fname\":$tj}", MUSE_CHAT_MODEL);
+            pending.clear();
+            return ok;
+        }
+    }
+    true
+}
+
+// The full reply text (literal Glimmer framing) -> (content, reasoning, tool, done): the same state
+// machine the generate loop runs incrementally, applied to a whole buffer at once. The /muse/parse
+// test hook and the CPU oracle compare it against the stock GlimmerParser on identical text.
+fn muse_parse_full(text: Vec<u8>) -> (Vec<u8>, Vec<u8>, bool, bool) {
+    let pbuf: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    for x in text { pbuf.push(x); }
+    let pstate = 0u64;
+    let mut_done = false;
+    let mut_tool = false;
+    let content_acc: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    let reasoning_acc: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    let start_lit = std.bytes.of_str(MUSE_START);
+    let msg_lit = std.bytes.of_str(MUSE_MESSAGE);
+    let eom_lit = std.bytes.of_str(MUSE_EOM);
+    let eot_lit = std.bytes.of_str(MUSE_EOT);
+    let mut_progress = true;
+    while mut_progress && !mut_done {
+        mut_progress = false;
+        if pstate == 0u64 {
+            let at = muse_find(pbuf, msg_lit, 0u64);
+            if at >= 0 {
+                let head: Vec<u8> = Vec.with_capacity(at.to_u64());
+                for k in 0u64..at.to_u64() { head.push(pbuf[k]); }
+                let recip = muse_parse_recipient(head);
+                pbuf = muse_drop_front(pbuf, at.to_u64() + msg_lit.len());
+                if recip == "self" { pstate = 2u64; }
+                else if recip == "user" || recip == "commentary" || recip == "" { pstate = 1u64; }
+                else { pstate = 3u64; mut_tool = true; }
+                mut_progress = true;
+            } else {
+                let has_eom = muse_find(pbuf, eom_lit, 0u64) >= 0;
+                let has_eot = muse_find(pbuf, eot_lit, 0u64) >= 0;
+                if has_eom || has_eot || pbuf.len() > 512u64 { pstate = 1u64; mut_progress = true; }
+            }
+        }
+        if (pstate == 1u64 || pstate == 2u64) && !mut_done {
+            let ie = muse_find(pbuf, eom_lit, 0u64);
+            let it = muse_find(pbuf, eot_lit, 0u64);
+            let is = muse_find(pbuf, start_lit, 0u64);
+            let mut_best = -1i64;
+            let mut_which = 0u64;
+            if ie >= 0 && (mut_best < 0 || ie < mut_best) { mut_best = ie; mut_which = 0u64; }
+            if it >= 0 && (mut_best < 0 || it < mut_best) { mut_best = it; mut_which = 1u64; }
+            if is >= 0 && (mut_best < 0 || is < mut_best) { mut_best = is; mut_which = 2u64; }
+            if mut_best >= 0 {
+                let bi = mut_best.to_u64();
+                let body: Vec<u8> = Vec.with_capacity(bi);
+                for k in 0u64..bi { body.push(pbuf[k]); }
+                let mlen = if mut_which == 0u64 { eom_lit.len() } else if mut_which == 1u64 { eot_lit.len() } else { start_lit.len() };
+                pbuf = muse_drop_front(pbuf, bi + mlen);
+                if pstate == 2u64 { for x in body { reasoning_acc.push(x); } }
+                else { for x in body { content_acc.push(x); } }
+                if mut_which == 1u64 { mut_done = true; } else { pstate = 0u64; }
+                mut_progress = true;
+            } else if pbuf.len() > 0u64 {
+                // no end marker: the rest is the last message's body (the budget ended mid-message)
+                if pstate == 2u64 { for x in pbuf { reasoning_acc.push(x); } }
+                else { for x in pbuf { content_acc.push(x); } }
+                pbuf = muse_drop_front(pbuf, pbuf.len());
+            }
+        }
+        if pstate == 3u64 && !mut_done { mut_done = true; }
+    }
+    // stock finish(): the header residue (no <|message|> ever seen) is the answer's text, unless it
+    // reads as a header in progress ("to=" / "assistant") or is blank
+    if !mut_done && pstate == 0u64 && pbuf.len() > 0u64 {
+        let res_s = std.text.from_utf8_lossy(pbuf.view_of());
+        let mut_res = res_s.clone();
+        if mut_res.starts_with("<|start|>") { mut_res = mut_res[9u64..].trim().clone(); }
+        let trimmed = mut_res.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("to=") && !trimmed.starts_with("assistant") {
+            for x in pbuf { content_acc.push(x); }
+        }
+    }
+    return (content_acc, reasoning_acc, mut_tool, mut_done);
+}
+
+// One chat turn's Muse generation: render -> encode -> enqueue -> drain, parsing the Glimmer framing
+// out of the decoded stream. Returns (prompt_len, gen_count, finish).
+fn m89_muse_generate(h: u64, prompt: Vec<u64>, ngen: u64, muse_tok: u64, client: u64, tag: u64,
+                     created: u64, stream: bool, load_ms: u64) -> (u64, u64, str)
+    needs { MuseTok, ChatHttp, BB88Bridge } fails { Invalid } {
+    if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "muse_prompt_context" }; }
+    if ngen == 0u64 || ngen > MUSE_MAX_NEW { fail Invalid { reason: "muse_ngen" }; }
+    if stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client, std.bytes.of_str(hdr)) != 1 { fail Invalid { reason: "client_gone" }; }
+        if !muse_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", MUSE_CHAT_MODEL) {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    let t_req = ChatHttp.monotonic_ms();
+    let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
+    for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
+    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
+    if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
+    let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
+    let pbuf: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let pstate = 0u64;
+    let mut_done = false;
+    let mut_tool = false;
+    let content_acc: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let reasoning_acc: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let pending_c = std.bytes.Bytes.new();
+    let pending_r = std.bytes.Bytes.new();
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    let settled = false;
+    let start_lit = std.bytes.of_str(MUSE_START);
+    let msg_lit = std.bytes.of_str(MUSE_MESSAGE);
+    let eom_lit = std.bytes.of_str(MUSE_EOM);
+    let eot_lit = std.bytes.of_str(MUSE_EOT);
+    while !settled {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
+        let packed_u = packed.to_u64();
+        let state = packed_u / 1000000u64;
+        let n = packed_u - state * 1000000u64;
+        let i = 0u64;
+        while i < n {
+            let tid = tokbuf[i].to_u64();
+            gen_ids.push(tid);
+            let piece = muse_token_bytes(muse_tok, tid)?;
+            for x in piece { pbuf.push(x); }
+            // the framing parse loop over pbuf
+            let mut_progress = true;
+            while mut_progress && !mut_done {
+                mut_progress = false;
+                if pstate == 0u64 {
+                    let at = muse_find(pbuf, msg_lit, 0u64);
+                    if at >= 0 {
+                        let head: Vec<u8> = Vec.with_capacity(at.to_u64());
+                        for k in 0u64..at.to_u64() { head.push(pbuf[k]); }
+                        let recip = muse_parse_recipient(head);
+                        pbuf = muse_drop_front(pbuf, at.to_u64() + msg_lit.len());
+                        if recip == "self" { pstate = 2u64; }
+                        else if recip == "user" || recip == "commentary" || recip == "" { pstate = 1u64; }
+                        else { pstate = 3u64; mut_tool = true; }
+                        mut_progress = true;
+                    } else {
+                        let has_eom = muse_find(pbuf, eom_lit, 0u64) >= 0;
+                        let has_eot = muse_find(pbuf, eot_lit, 0u64) >= 0;
+                        if has_eom || has_eot || pbuf.len() > 512u64 {
+                            pstate = 1u64;
+                            mut_progress = true;
+                        }
+                    }
+                }
+                if (pstate == 1u64 || pstate == 2u64) && !mut_done {
+                    let ie = muse_find(pbuf, eom_lit, 0u64);
+                    let it = muse_find(pbuf, eot_lit, 0u64);
+                    let is = muse_find(pbuf, start_lit, 0u64);
+                    let mut_best = -1i64;
+                    let mut_which = 0u64;
+                    if ie >= 0 && (mut_best < 0 || ie < mut_best) { mut_best = ie; mut_which = 0u64; }
+                    if it >= 0 && (mut_best < 0 || it < mut_best) { mut_best = it; mut_which = 1u64; }
+                    if is >= 0 && (mut_best < 0 || is < mut_best) { mut_best = is; mut_which = 2u64; }
+                    if mut_best >= 0 {
+                        let bi = mut_best.to_u64();
+                        let body: Vec<u8> = Vec.with_capacity(bi);
+                        for k in 0u64..bi { body.push(pbuf[k]); }
+                        let mlen = if mut_which == 0u64 { eom_lit.len() } else if mut_which == 1u64 { eot_lit.len() } else { start_lit.len() };
+                        pbuf = muse_drop_front(pbuf, bi + mlen);
+                        if pstate == 2u64 {
+                            for x in body { reasoning_acc.push(x); }
+                            if stream { let _e = muse_emit_chunk(client, tag, created, body, true, mut pending_r); }
+                        } else {
+                            for x in body { content_acc.push(x); }
+                            if stream { let _e = muse_emit_chunk(client, tag, created, body, false, mut pending_c); }
+                        }
+                        if mut_which == 1u64 { mut_done = true; }
+                        else { pstate = 0u64; }
+                        mut_progress = true;
+                    } else {
+                        let hold = muse_holdback(pbuf);
+                        if pbuf.len() > hold {
+                            let cut = pbuf.len() - hold;
+                            let chunk: Vec<u8> = Vec.with_capacity(cut);
+                            for k in 0u64..cut { chunk.push(pbuf[k]); }
+                            if pstate == 2u64 {
+                                for x in chunk { reasoning_acc.push(x); }
+                                if stream { let _e = muse_emit_chunk(client, tag, created, chunk, true, mut pending_r); }
+                            } else {
+                                for x in chunk { content_acc.push(x); }
+                                if stream { let _e = muse_emit_chunk(client, tag, created, chunk, false, mut pending_c); }
+                            }
+                            pbuf = muse_drop_front(pbuf, cut);
+                        }
+                    }
+                }
+                if pstate == 3u64 && !mut_done { mut_done = true; }
+            }
+            i += 1u64;
+        }
+        if state == 3u64 { settled = true; }
+        else if state == 4u64 { settled = true; }
+        else if state == 5u64 {
+            let ebuf = Vec.filled<u8>(512, 0u8);
+            let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+            let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            fail Invalid { reason: "m89_bridge_failed: $reason" };
+        } else if stream && ChatHttp.connected(client) != 1 {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    // flush an uncapped tail (the model ran out of budget mid-message)
+    if !mut_done && (pstate == 1u64 || pstate == 2u64) && pbuf.len() > 0u64 {
+        if pstate == 2u64 {
+            for x in pbuf { reasoning_acc.push(x); }
+            if stream { let _e = muse_emit_chunk(client, tag, created, pbuf, true, mut pending_r); }
+        } else {
+            for x in pbuf { content_acc.push(x); }
+            if stream { let _e = muse_emit_chunk(client, tag, created, pbuf, false, mut pending_c); }
+        }
+    }
+    // stock finish(): the header residue is the answer's text (the mock's synthetic tokens carry no
+    // framing, so a framing-less reply is exactly this residue)
+    if !mut_done && pstate == 0u64 && pbuf.len() > 0u64 {
+        let res_s = std.text.from_utf8_lossy(pbuf.view_of());
+        let mut_res = res_s.clone();
+        if mut_res.starts_with("<|start|>") { mut_res = mut_res[9u64..].trim().clone(); }
+        let trimmed = mut_res.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("to=") && !trimmed.starts_with("assistant") {
+            let res_chunk: Vec<u8> = Vec.with_capacity(pbuf.len());
+            for x in pbuf { res_chunk.push(x); content_acc.push(x); }
+            if stream { let _e = muse_emit_chunk(client, tag, created, res_chunk, false, mut pending_c); }
+        }
+    }
+    // flush the held incomplete UTF-8 of each channel
+    if stream && !pending_c.is_empty() {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending_c.view_of()));
+        let _f = muse_sse_chunk(client, tag, created, "{\"content\":$lossy}", MUSE_CHAT_MODEL);
+        pending_c.clear();
+    }
+    if stream && !pending_r.is_empty() {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending_r.view_of()));
+        let _f = muse_sse_chunk(client, tag, created, "{\"reasoning_content\":$lossy}", MUSE_CHAT_MODEL);
+        pending_r.clear();
+    }
+    if mut_tool {
+        fail Invalid { reason: "muse_tool_call: the reply opened a tool call (to=NAME); the Muse tool mode is not supported in the Blood native chat first pass" };
+    }
+    let gen_count = gen_ids.len();
+    let finish = if mut_done { "\"stop\"" } else { "\"length\"" };
+    let request_ms = ChatHttp.monotonic_ms() - t_req;
+    let prompt_len = prompt.len();
+    let total = prompt_len + gen_count;
+    if stream {
+        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$MUSE_CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line));
+        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"));
+        return (prompt_len, gen_count, finish);
+    }
+    let content_s = std.text.from_utf8_lossy(content_acc.view_of());
+    let reasoning_s = std.text.from_utf8_lossy(reasoning_acc.view_of());
+    let cj = std.json.encode(content_s);
+    let rj = std.json.encode(reasoning_s);
+    let prompt_ids_j = std.json.encode(prompt);
+    let gen_ids_j = std.json.encode(gen_ids);
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":\"$MUSE_CHAT_MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj,\"reasoning_content\":$rj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"arch\":\"museglimmer\",\"load_ms\":$load_ms,\"request_ms\":$request_ms}}";
+    m85_json_response(client, "200 OK", body);
+    return (prompt_len, gen_count, finish);
+}
+
+// One Muse chat turn: parse -> render -> encode -> generate. Returns (handle, alive).
+fn m89_muse_chat_turn(h: u64, client: u64, body: str, path: str, real: bool, muse_tok: u64, tag: u64,
+                      load_ms: u64) -> (u64, bool) needs { MuseTok, ChatHttp, BB88Bridge } {
+    let parsed = muse_parse_request(body, MUSE_MAX_NEW);
+    if parsed is .None {
+        m85_error(client, "400 Bad Request", "Muse chat needs {model, messages:[{role, content[, reasoning_content]}], max_tokens 1..256, stream, temperature 0, enable_thinking/reasoning_effort low|medium|high|xhigh, chat_template_kwargs.current_date; tools/response_format unsupported}");
+        return (h, true);
+    }
+    let .Some(req) = parsed else { return (h, true); };
+    let date_final = if req.current_date != "" { req.current_date } else {
+        let dbuf = Vec.filled<u8>(16u64, 0u8);
+        let _d = BB88Bridge.today(mut dbuf.items.slice_mut(0u64, 16u64));
+        std.text.from_utf8_slice(dbuf.view_of()[0u64..10u64]) ?? ""
+    };
+    let rendered = muse_render_prompt(req.messages, req.reasoning_effort, date_final);
+    let prompt = muse_encode(muse_tok, rendered.view_of()) catch {
+        Invalid { reason } => {
+            m85_error(client, "500 Internal Server Error", "muse encode failed: $reason");
+            return (h, true);
+        }
+    };
+    let created = ChatHttp.epoch();
+    let r = m89_muse_generate(h, prompt, req.max_new, muse_tok, client, tag, created, req.stream, load_ms) catch {
+        Invalid { reason } => {
+            if reason == "client_gone" { return (h, true); }
+            if !req.stream {
+                m85_error(client, "500 Internal Server Error", "Muse generation failed: $reason");
+            }
+            let _rel = BB88Bridge.release(h);
+            let (new_h, _l) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
+                Invalid { reason: _r2 } => { return (0u64, false); }
+            };
+            return (new_h, true);
+        }
+    };
+    let (_pt, _ct, _fin) = r;
+    return (h, true);
+}
+
+// The Muse chat serve loop: /v1/models + /v1/chat/completions (the harmony arm). Serial over the one bridge.
+fn m89_muse_serve_loop(listener: u64, h_in: u64, path: str, real: bool, muse_tok: u64, load_ms: u64) -> u8
+    needs { MuseTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid } {
+    let h = h_in;
+    let tag = 0u64;
+    let bridge_dead = false;
+    let status = 0u8;
+    while true {
+        let client = ChatHttp.accept(listener);
+        if client == 18446744073709551615u64 { status = 0u8; break; }
+        if client == 0u64 { status = 4u8; break; }
+        tag += 1u64;
+        let buffer = Vec.filled<u8>(CHAT_HTTP_BUFFER, 0u8);
+        let n = ChatHttp.read(client, mut buffer.items.slice_mut(0u64, CHAT_HTTP_BUFFER));
+        if n <= 0 {
+            let status_code = match n {
+                -403 => "403 Forbidden", -408 => "408 Request Timeout", -413 => "413 Content Too Large",
+                -415 => "415 Unsupported Media Type", -417 => "417 Expectation Failed",
+                -431 => "431 Request Header Fields Too Large", _ => "400 Bad Request",
+            };
+            if n != 0 { m85_error(client, status_code, "request framing refused"); }
+            ChatHttp.close(client);
+        } else {
+            let raw = std.text.from_utf8_slice(buffer.view_of()[0u64..n.to_u64()]) ?? "";
+            let head = raw.find("\r\n\r\n") ?? 0u64;
+            let first = raw.find("\r\n") ?? 0u64;
+            if first == 0u64 || head < first {
+                m85_error(client, "400 Bad Request", "invalid request");
+                ChatHttp.close(client);
+            } else {
+                let line = raw[0u64..first];
+                let body = raw[head + 4u64..raw.len()];
+                if line == "GET /v1/models HTTP/1.1" && body.is_empty() {
+                    m85_json_response(client, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"$MUSE_CHAT_MODEL\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\"}]}");
+                    ChatHttp.close(client);
+                } else if line == "POST /muse/parse HTTP/1.1" {
+                    // M105 test hook: the Glimmer reply parser on a raw text (literal framing), so the
+                    // CPU oracle compares it against the stock GlimmerParser on identical text.
+                    let bj = std.json.Value.parse(body) ?? std.json.Value.Null;
+                    let text = "";
+                    if bj.get_view("text") is .Some(tv) { text = tv.as_str() ?? ""; }
+                    let tb = std.bytes.of_str(text);
+                    let (ca, ra, tool, done) = muse_parse_full(tb);
+                    let cs = std.text.from_utf8_lossy(ca.view_of());
+                    let rs = std.text.from_utf8_lossy(ra.view_of());
+                    let cj = std.json.encode(cs);
+                    let rj = std.json.encode(rs);
+                    let tool_s = if tool { "true" } else { "false" };
+                    let done_s = if done { "true" } else { "false" };
+                    let resp = "{\"content\":$cj,\"reasoning_content\":$rj,\"tool\":$tool_s,\"done\":$done_s}";
+                    m85_json_response(client, "200 OK", resp);
+                    ChatHttp.close(client);
+                } else if line == "POST /v1/chat/completions HTTP/1.1" {
+                    if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_muse_chat_turn(h, client, body, path, real, muse_tok, tag, load_ms);
+                        let (new_h, alive) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        ChatHttp.close(client);
+                    }
+                } else {
+                    m85_error(client, "404 Not Found", "route unavailable");
+                    ChatHttp.close(client);
+                }
+            }
+        }
+    }
+    return status;
+}
+
+// The Muse chat role (m89chat/m89real over a museglimmer pack): open the pack's o200k tokenizer,
+// open the bridge, serve the harmony chat.
+fn m89_muse_serve_local(path: str, real: bool) -> u8
+    needs { PackIO, MuseTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let id = PackIO.open(std.bytes.of_str(path));
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { let _file = PackIO.close(id); }
+    let pack = inspect(id)?;
+    let muse_tok = muse_tokenizer_for(id, pack)?;
+    defer { MuseTok.close(muse_tok); }
+    let (h, load_ms) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP)?;
+    let listener = ChatHttp.listen();
+    if listener == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    defer { ChatHttp.close(listener); }
+    let banner = if real {
+        "M105 Muse Glimmer native chat (bb88_bridge.dll generic route, REAL configured GPU, o200k harmony) listening on http://127.0.0.1:18770\n"
+    } else {
+        "M105 Muse Glimmer native chat (bb88_bridge.dll generic route, MOCK pure host - synthetic tokens, o200k harmony) listening on http://127.0.0.1:18770\n"
+    };
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed {
+        let _rel = BB88Bridge.release(h);
+        return 4u8;
+    }
+    let status = m89_muse_serve_loop(listener, h, path, real, muse_tok, load_ms)?;
+    let _rel = BB88Bridge.release(h);
+    return status;
+}

@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm5a.main"
     ffi: Ffi {
-        symbols: ["bb_pack_open", "bb_pack_size", "bb_pack_read", "bb_pack_close", "bb_qwen_tok_*", "bb_m85_*", "bb_m89_*"]
+        symbols: ["bb_pack_open", "bb_pack_size", "bb_pack_read", "bb_pack_close", "bb_qwen_tok_*", "bb_muse_tok_*", "bb_m85_*", "bb_m89_*"]
         windows: Link {
             libs: ["bb_qwen_tokenizer", "Ws2_32"],
             lib_dirs: ["native"],

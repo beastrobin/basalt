@@ -14,3 +14,5 @@ EXPORTS
     bb88_spec_reply
     bb88_prefill_plan
     bb88_prefill_stats_of
+    bb88_adapter_names
+    bb88_generic_probe
