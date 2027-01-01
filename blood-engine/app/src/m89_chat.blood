@@ -288,7 +288,7 @@ fn m89_is_stop(stop: (u64, u64), tid: u64) -> bool {
 // recovers by releasing and reopening).
 fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
                      created: u64, stream: bool, include_usage: bool, eos: u64, load_ms: u64, tools_present: bool,
-                     tool_names: Vec<str>, alias: str, embed_blob: Vec<u8>, move metrics: NmMetrics) -> (u64, u64, str, NmMetrics, u64)
+                     tool_names: Vec<str>, alias: str, embed_blob: Vec<u8>, embed_pad:u64, move metrics: NmMetrics) -> (u64, u64, str, NmMetrics, u64)
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     let chat_context = m126_chat_context();
     if prompt.len() == 0u64 || prompt.len() + ngen > chat_context { fail Invalid { reason: "m89_prompt_context" }; }
@@ -325,7 +325,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     // arm's records in prompt order); a bare text request rides the untouched enqueue.
     if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
     let erc = if embed_blob.len() > 0u64 {
-        BB88Bridge.enqueue_embeds(h, idbuf.view_of()[0u64..prompt.len()], ngen, 248056u64,
+        BB88Bridge.enqueue_embeds(h, idbuf.view_of()[0u64..prompt.len()], ngen, embed_pad,
                                   embed_blob.view_of()[0u64..embed_blob.len()], embed_blob.len())
     } else {
         BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen)
@@ -876,7 +876,7 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
     // sampling via m303_sample_frames -> m299v_sample_frames_c + the real m161 image-pipeline encode
     // of the selected frames + the two-frame groups with their timestamps). A body with a video part
     // takes this arm before the image arm; a body without one falls through to it untouched.
-    let (vishas, viscode, _viframes, _vifps_bits, _visrcfps_bits, _vismaxf, _vistemp, vireason) = m303_scan_video(body);
+    let (vishas, viscode, _viframes, _vifps_bits, _visrcfps_bits, _vismaxf, _vistemp, vireason) = m303_qwen4_scan_video(body);
     if viscode != 0 {
         m85_error(client, "400 Bad Request", vireason);
         let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
@@ -942,7 +942,7 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
     }
     let created = ChatHttp.epoch();
     let metrics_in = metrics.clone();
-    let r = m89_bb88_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, req.include_usage, eos, load_ms, req.has_tools, req.tool_names.clone(), alias, Vec.new(), metrics_in) catch {
+    let r = m89_bb88_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, req.include_usage, eos, load_ms, req.has_tools, req.tool_names.clone(), alias, Vec.new(), M161_IMAGE_PAD, metrics_in) catch {
         Invalid { reason } => {
             let now_ns = ChatHttp.monotonic_ms() * 1_000_000u64;
             if reason == "client_gone" {

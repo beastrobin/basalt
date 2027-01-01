@@ -9,13 +9,17 @@ namespace bbm5a
 // the pack's own mmproj weights, CPU) -> the two-frame groups with their timestamps (the group's time
 // is its first frame's: indices[2g]/src_fps) -> the video prompt (each group's <|video_pad|> 248057
 // run between its "Time: X.Xs" timestamp text, Qwen3-VL's M-RoPE video rule) -> bb88_enqueue_embeds.
-// The video decode (the stb/media decoder) + the per-frame encode stay stock; the frame sampling is
-// the real m299 sample_frames. CPU-only: no CUDA decode, no stb/media decoder rewrite.
+// Corrected Qwen4 route only: predecoded PNG/JPEG frame data URLs, temporal=2,
+// source up to 256 frames, selected at most 64, bounded pixels/bytes. Legacy
+// Muse/Qwen35 owners below retain their existing family gate and grouping. No video-file decoder, remote URL,
+// audio, arbitrary codec or verified real-model video claim. Existing per-frame
+// image owner and native encoder are reused; actual host sampling is M299.
 //
 // The qwen4 pack's video ids (verified from the pack's own tokenizer vocab.json): <|vision_start|>
 // 248053, <|vision_end|> 248054, <|image_pad|> 248056, <|video_pad|> 248057.
 extern service M303Video {
     fn m303_sample_frames(total: i64, src_fps_bits: u64, fps_bits: u64, max_frames: i64, temporal: i64) -> i64 = "m303_sample_frames";
+    fn m303_qwen4_sample_frames(total:i64,src_fps_bits:u64,fps_bits:u64,max_frames:i64,temporal:i64)->i64 = "m303_qwen4_sample_frames";
     fn m303_idx_n() -> i64 = "m303_idx_n";
     fn m303_idx_get(i: i64) -> i64 = "m303_idx_get";
     fn m303_f64_bits(v: f64) -> u64 = "m303_f64_bits";
@@ -24,22 +28,63 @@ extern service M303Video {
 
 const M303_VIDEO_PAD: u64 = 248057u64
 const M303_MAX_VIDEO_FRAMES: u64 = 256
-const M303_MAX_FRAMES_PARAM: i64 = 512
+const M303_MAX_FRAMES_PARAM: i64 = 64
+const M303_MAX_TOTAL_PIXELS: u64 = 16777216
+const M303_MAX_TOTAL_BYTES: u64 = 67108864
+const M303_MAX_GENI_BYTES: u64 = 67108864
+const M303_MAX_TOTAL_ROWS: u64 = 32768
 const M303_DEFAULT_SRC_FPS_BITS: u64 = 0x4038000000000000u64   // 24.0 f64
 
 // M311: the REAL model/token capability gate. The M307 gate was only "248057 < n_vocab" (a vocab
 // LENGTH check - it never proved the model actually carries the <|video_pad|> special token, nor
 // that the family has a video encoder). This gate reads the pack's OWN tokenizer tables and proves
 // the video token end to end:
-//   1. tokenizer/tokenizer.json's "pre" names the family. Only qwen4/qwen35 (Qwen3-VL lineage) and
-//      museglimmer have a verified video route; any other family is refused by NAME (fail-closed).
-//   2. tokenizer/vocab.json ({"literal": id}) must map the family's video literal to its id:
-//      Qwen4 "<|video_pad|>" -> 248057, Muse "<|video|>" -> 200091. A large vocab missing the
-//      literal, or the literal at a different id, fails.
-//   3. tokenizer/token_type.json[video_id] must be 3 (a special-token literal), proving the token
-//      is a real framing special the encoder consumes - not a coincidental vocab entry.
+//   1. tokenizer profile and pack architecture must match Qwen4.
+//   2. All three Qwen vision framing specials must map to the exact IDs.
+//   3. All three literals must be designated special (token_type=3).
+// No claim of real family video-model parity is made by this host gate.
 // Pure host: the pack is read through the same PackIO/m175 reader the serve lane uses (no CUDA, no
 // session, no model load). Returns (supported, named_reason); the reason is the 400 body's message.
+fn m303_qwen4_model_supports_video(path: str) -> (bool, str) needs { PackIO, M175Pack, std.sys.Env } fails { Invalid } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0 { return (false, "the pack could not be opened"); }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = try { if use_m175 { m175_inspect(id)? } else { inspect(id)? } } catch { Invalid { reason } => return (false, "the pack header is invalid: $reason") };
+    // M318 defect 1: the pack's meta architecture (gguf_kv.general.architecture) selects the serving
+    // lane (and therefore its video encoder). Read it up front so the tokenizer-profile cross-check
+    // below can refuse a pack whose meta architecture and tokenizer profile belong to different families.
+    let meta_arch = "";
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(a) { meta_arch = a.as_str() ?? ""; }
+    }
+    let tj_raw = try { tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536)? } catch { Invalid { reason } => return (false, "the pack has no tokenizer profile: $reason") };
+    let tj = std.json.Value.parse(utf8(tj_raw.view_of())?) ?? std.json.Value.Null;
+    let pre = (tj.get_view("pre") ?? std.json.Value.Null).as_str() ?? "";
+    // This bounded host route emits Qwen video runs only. Do not admit
+    // Muse or a mismatched Qwen family on a coincidental vocabulary length.
+    if pre!="qwen4"||(meta_arch!="qwen4"&&meta_arch!="qwen4exp") {
+        return (false,"only Qwen4 predecoded-frame video is supported by this host route");
+    }
+    let video_lit="<|video_pad|>";
+    let video_id=M303_VIDEO_PAD;
+    let vocab_raw = try { tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216)? } catch { Invalid { reason } => return (false, "the pack has no vocab: $reason") };
+    let vocab = std.json.Value.parse(utf8(vocab_raw.view_of())?) ?? std.json.Value.Null;
+    let tt_raw = try { tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152)? } catch { Invalid { reason } => return (false, "the pack has no token_type: $reason") };
+    let tt=std.json.Value.parse(utf8(tt_raw.view_of())?)??std.json.Value.Null;
+    if !tt.is_array()||tt.len()<=video_id { return (false,"the token_type is missing Qwen vision specials"); }
+    let specials:Vec<(str,u64)>=Vec.new();
+    specials.push((video_lit,video_id));specials.push(("<|vision_start|>",M161_VISION_START));specials.push(("<|vision_end|>",M161_VISION_END));
+    for i in 0u64..specials.len(){
+        let pair=specials[i];let lit=pair.0;let want=pair.1;
+        let .Some(v)=vocab.get_view(lit) else { return (false,"the model lacks $lit"); };
+        let .Some(t)=tt.at_view(want) else { return (false,"the model lacks $lit token type"); };
+        if (v.as_u64()??0u64)!=want||(t.as_u64()??0u64)!=3u64 { return (false,"the model has invalid Qwen vision special $lit"); }
+    }
+    (true, "")
+}
+
+// Legacy family-specific gate retained for Muse/Qwen35 owners.
 fn m303_model_supports_video(path: str) -> (bool, str) needs { PackIO, M175Pack, std.sys.Env } fails { Invalid } {
     let use_m175 = m175_native_packread();
     let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
@@ -104,9 +149,9 @@ fn m303_resolve_frame(url: str) -> (i32, Vec<u8>, u64, u64, str) {
     if rc != 0 { return (rc, Vec.new(), 0u64, 0u64, reason); }
     if raw.len() == 0u64 { return (2, Vec.new(), 0u64, 0u64, "a video frame's payload is empty"); }
     if raw.len() > M161_MAX_IMAGE_BYTES { return (3, Vec.new(), 0u64, 0u64, "a video frame exceeds the 8 MiB decoded limit"); }
-    let px = w_i * h_i;
-    if px > M165_MAX_IMAGE_PIXELS {
-        return (4, Vec.new(), 0u64, 0u64, "a video frame exceeds the pixel cap (w*h <= 1048576)");
+    let (pc,w,h,why)=m171_preflight(raw.view_of());
+    if pc!=0||w.to_u64()!=w_i||h.to_u64()!=h_i {
+        return (4,Vec.new(),0u64,0u64,"video frame geometry invalid: $why");
     }
     return (0, raw, w_i, h_i, "");
 }
@@ -114,11 +159,46 @@ fn m303_resolve_frame(url: str) -> (i32, Vec<u8>, u64, u64, str) {
 // Scan the request body's messages for a video part: (has_video, code, frames, fps_bits,
 // src_fps_bits, max_frames, temporal, reason). One video per request (the first video part).
 fn m303_scan_video(body: str) -> (bool, i32, Vec<Vec<u8>>, u64, u64, i64, i64, str) needs { M303Video } {
+    m303_scan_video_mode(body,false)
+}
+fn m303_qwen4_scan_video(body:str)->(bool,i32,Vec<Vec<u8>>,u64,u64,i64,i64,str) needs { M303Video } {
+    m303_scan_video_mode(body,true)
+}
+fn m303_scan_video_mode(body:str,strict:bool)->(bool,i32,Vec<Vec<u8>>,u64,u64,i64,i64,str) needs { M303Video } {
     let vbody = std.json.Value.parse(body) ?? std.json.Value.Null;
     if !vbody.is_object() { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "the request body is not a JSON object"); }
     let .Some(messages) = vbody.get_view("messages") else { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "the request has no messages"); };
     if !messages.is_array() || messages.len() == 0u64 || messages.len() > M161_MAX_MESSAGES {
         return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "messages must be a non-empty array (at most 64)");
+    }
+    // Inventory before resolving any compressed frame. One user video only,
+    // no ignored second video or separately mixed image/media blocks.
+    if strict{
+    let videos=0u64;let mixed=false;let invalid=false;
+    for mi0 in 0u64..messages.len(){
+        let .Some(m0)=messages.at_view(mi0) else { invalid=true;continue; };
+        let role=(m0.get_view("role")??std.json.Value.Null).as_str()??"";
+        let c=m0.get_view("content")??std.json.Value.Null;
+        if role!="system"&&role!="user"&&role!="assistant"{invalid=true;}
+        if c.is_array(){
+            if role!="user"||c.len()>M161_MAX_PARTS_PER_MSG{invalid=true;}
+            for pi0 in 0u64..c.len(){
+                let part=c.at_view(pi0)??std.json.Value.Null;
+                let ty=(part.get_view("type")??std.json.Value.Null).as_str()??"";
+                if ty=="video"{
+                    videos+=1u64;
+                    if role!="user"{invalid=true;}
+                }else if ty=="video_url"||ty=="input_video"{
+                    return (false,1,Vec.new(),0u64,0u64,0i64,0i64,"only predecoded data-URL video frames are supported");
+                }else if ty=="text"{
+                    if (part.get_view("text")??std.json.Value.Null).as_str() is .None{invalid=true;}
+                }else{mixed=true;}
+            }
+        }else if c.as_str() is .None{invalid=true;}
+    }
+    if videos>0u64&&(videos!=1u64||mixed||invalid){
+        return (false,1,Vec.new(),0u64,0u64,0i64,0i64,"one user video with text only; mixed media or invalid messages are unsupported");
+    }
     }
     let mi = 0u64;
     while mi < messages.len() {
@@ -135,30 +215,30 @@ fn m303_scan_video(body: str) -> (bool, i32, Vec<Vec<u8>>, u64, u64, i64, i64, s
             let ty = tyv.as_str() ?? "";
             if ty == "video" {
                 let .Some(frv) = part.get_view("frames") else { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video part has no frames"); };
-                if !frv.is_array() || frv.len() == 0u64 { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video's frames must be a non-empty array"); }
+                if !frv.is_array() || frv.len() == 0u64 || (strict&&frv.len()<2u64) { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video's frames must contain at least two predecoded images"); }
                 if frv.len() > M303_MAX_VIDEO_FRAMES { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video has more than 256 frames"); }
                 // fps (the target sampling fps), required
                 let .Some(fv) = part.get_view("fps") else { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video part has no fps"); };
                 let fps = fv.as_f64() ?? 0.0f64;
-                if fps <= 0.0f64 { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video's fps must be positive"); }
+                if !(fps >= 0.001f64 && fps <= 1000.0f64) { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video's fps must be finite in 0.001..1000"); }
                 // src_fps (the source fps), optional (default 24)
                 let src_fps_bits = M303_DEFAULT_SRC_FPS_BITS;
                 if part.get_view("src_fps") is .Some(sv) {
                     let sf = sv.as_f64() ?? 0.0f64;
-                    if sf <= 0.0f64 { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video's src_fps must be positive"); }
+                    if !(sf >= 0.001f64 && sf <= 1000.0f64) { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video's src_fps must be finite in 0.001..1000"); }
                     src_fps_bits = M303Video.m303_f64_bits(sf);
                 }
                 // max_frames, required
                 let .Some(mfv) = part.get_view("max_frames") else { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video part has no max_frames"); };
                 let max_frames = mfv.as_u64() ?? 0u64;
-                if max_frames == 0u64 || max_frames > M303_MAX_FRAMES_PARAM.to_u64() { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video's max_frames must be in (0, 512]"); }
+                if max_frames==0u64||max_frames>512u64||(strict&&(max_frames<2u64||max_frames>M303_MAX_FRAMES_PARAM.to_u64())) { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "invalid video max_frames (Qwen4: 2..64; legacy: 1..512)"); }
                 // temporal, required
                 let .Some(ttv) = part.get_view("temporal") else { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video part has no temporal"); };
                 let temporal = ttv.as_u64() ?? 0u64;
-                if temporal == 0u64 { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video's temporal must be positive"); }
+                if temporal==0u64||temporal>max_frames||(strict&&temporal!=2u64) { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "invalid video temporal (Qwen4 requires 2)"); }
                 // resolve the frames (each an OpenAI image_url part)
                 let frames: Vec<Vec<u8>> = Vec.new();
-                let total_pixels = 0u64;
+                let total_pixels = 0u64;let total_bytes=0u64;
                 let fi = 0u64;
                 while fi < frv.len() {
                     let .Some(fpart) = frv.at_view(fi) else { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "a video frame is not readable"); };
@@ -174,10 +254,11 @@ fn m303_scan_video(body: str) -> (bool, i32, Vec<Vec<u8>>, u64, u64, i64, i64, s
                     };
                     let (rc, raw, w_i, h_i, reason) = m303_resolve_frame(url);
                     if rc != 0 { return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, reason); }
-                    total_pixels += w_i * h_i;
-                    if total_pixels > M165_MAX_TOTAL_PIXELS * frv.len() {
+                    let px=w_i*h_i;
+                    if strict&&(px>M303_MAX_TOTAL_PIXELS-total_pixels||raw.len()>M303_MAX_TOTAL_BYTES-total_bytes) {
                         return (false, 1, Vec.new(), 0u64, 0u64, 0i64, 0i64, "the video's frames exceed the total pixel budget");
                     }
+                    total_pixels+=px;total_bytes+=raw.len();
                     frames.push(raw);
                     fi += 1u64;
                 }
@@ -194,40 +275,111 @@ fn m303_scan_video(body: str) -> (bool, i32, Vec<Vec<u8>>, u64, u64, i64, i64, s
 // The frame sampling: the REAL m299 sample_frames (m303_sample_frames -> m299v_sample_frames_c).
 // Returns the selected frame indices (into the input frames). total = the input frame count.
 fn m303_video_sample(total: i64, src_fps_bits: u64, fps_bits: u64, max_frames: i64, temporal: i64) -> (i32, Vec<i64>, str) needs { M303Video } {
-    let n = M303Video.m303_sample_frames(total, src_fps_bits, fps_bits, max_frames, temporal);
-    if n < 0i64 { return (1, Vec.new(), "the video frame sampling failed (total/src_fps/fps/max_frames/temporal)"); }
-    let idx: Vec<i64> = Vec.with_capacity(n.to_u64());
-    let i = 0i64;
-    while i < n {
-        idx.push(M303Video.m303_idx_get(i));
-        i += 1i64;
+    m303_video_sample_mode(total,src_fps_bits,fps_bits,max_frames,temporal,false)
+}
+fn m303_qwen4_video_sample(total:i64,src_fps_bits:u64,fps_bits:u64,max_frames:i64,temporal:i64)->(i32,Vec<i64>,str) needs { M303Video } {
+    m303_video_sample_mode(total,src_fps_bits,fps_bits,max_frames,temporal,true)
+}
+fn m303_video_sample_mode(total:i64,src_fps_bits:u64,fps_bits:u64,max_frames:i64,temporal:i64,strict:bool)->(i32,Vec<i64>,str) needs { M303Video } {
+    let n=if strict{M303Video.m303_qwen4_sample_frames(total,src_fps_bits,fps_bits,max_frames,temporal)}
+          else{M303Video.m303_sample_frames(total,src_fps_bits,fps_bits,max_frames,temporal)};
+    if n<1i64||n>total||n>max_frames||n>256i64||(strict&&(n<2i64||n>M303_MAX_FRAMES_PARAM||n%2i64!=0i64))||M303Video.m303_idx_n()!=n {
+        return (1,Vec.new(),if strict{"the video frame sampling failed (bounded temporal=2)"}else{"the legacy video frame sampling failed"});
     }
-    return (0, idx, "");
+    let idx:Vec<i64>=Vec.with_capacity(n.to_u64());
+    let prev=-1i64;
+    for i in 0u64..n.to_u64(){
+        let f=M303Video.m303_idx_get(i.to_i64());
+        if f<0i64||f>=total||f<=prev{return (1,Vec.new(),"invalid sampled frame index");}
+        idx.push(f);prev=f;
+    }
+    (0,idx,"")
 }
 
 // Encode the selected frames through the real m161 image pipeline (the pack's own mmproj weights,
 // CPU): the ordered GENI records (one per selected frame, in sampling order) as one blob + the rows
 // per frame. Reuses m161_encode_images on the selected frames.
 fn m303_video_encode(pack: str, frames: Vec<Vec<u8>>, idx: Vec<i64>) -> (i32, Vec<u8>, Vec<u64>, str) needs { M161Pipeline, M171Vision, M169Stb, std.sys.Env } {
-    let selected: Vec<Vec<u8>> = Vec.with_capacity(idx.len());
-    let i = 0u64;
-    while i < idx.len() {
-        let fi = idx[i].to_u64();
-        if fi >= frames.len() { return (1, Vec.new(), Vec.new(), "a sampled frame index is out of range"); }
-        selected.push(frames[fi].clone());
-        i += 1u64;
+    m303_video_encode_mode(pack,frames,idx,false)
+}
+fn m303_qwen4_video_encode(pack:str,frames:Vec<Vec<u8>>,idx:Vec<i64>)->(i32,Vec<u8>,Vec<u64>,str) needs { M161Pipeline,M171Vision,M169Stb,std.sys.Env } {
+    m303_video_encode_mode(pack,frames,idx,true)
+}
+fn m303_video_encode_mode(pack:str,frames:Vec<Vec<u8>>,idx:Vec<i64>,strict:bool)->(i32,Vec<u8>,Vec<u64>,str) needs { M161Pipeline,M171Vision,M169Stb,std.sys.Env } {
+    if idx.len()==0u64||idx.len()>M303_MAX_VIDEO_FRAMES||frames.len()>M303_MAX_VIDEO_FRAMES||
+       (strict&&(idx.len()<2u64||idx.len()>M303_MAX_FRAMES_PARAM.to_u64()||idx.len()%2u64!=0u64)){
+        return (1,Vec.new(),Vec.new(),"invalid selected video extent");
     }
-    let (ecode, blob, rows, _embd, ereason) = m161_encode_images(pack, selected);
-    if ecode != 0 { return (ecode, Vec.new(), Vec.new(), ereason); }
-    return (0, blob, rows, "");
+    let selected:Vec<Vec<u8>>=Vec.with_capacity(idx.len());let prev=-1i64;
+    let pixels=0u64;let bytes=0u64;
+    for i in 0u64..idx.len(){
+        let f=idx[i];
+        if f<0i64||f<=prev||f.to_u64()>=frames.len(){return (1,Vec.new(),Vec.new(),"invalid sampled frame index");}
+        let raw=frames[f.to_u64()];
+        let (rc,w,h,why)=m171_preflight(raw.view_of());
+        if rc!=0{return (1,Vec.new(),Vec.new(),why);}
+        let px=(w*h).to_u64();
+        if strict&&(px>M303_MAX_TOTAL_PIXELS-pixels||raw.len()>M303_MAX_TOTAL_BYTES-bytes){
+            return (1,Vec.new(),Vec.new(),"selected video exceeds pixel/byte budget");
+        }
+        pixels+=px;bytes+=raw.len();prev=f;selected.push(raw.clone());
+    }
+    if !strict{
+        let (rc,blob,rows,_embd,why)=m161_encode_images(pack,selected);
+        return (rc,blob,rows,why);
+    }
+    let (ecode,blob,rows,embd,reason)=m161_encode_images_bounded(pack,selected,M303_MAX_GENI_BYTES);
+    if ecode!=0{return (ecode,Vec.new(),Vec.new(),reason);}
+    if rows.len()!=idx.len()||embd==0u64||embd>2147483647u64||blob.len()>M303_MAX_GENI_BYTES{
+        return (1,Vec.new(),Vec.new(),"video GENI record count/extent mismatch");
+    }
+    let at=0u64;let total_rows=0u64;
+    for r in rows{
+        if r==0u64||r>4096u64||r>M303_MAX_TOTAL_ROWS-total_rows||at>blob.len()||blob.len()-at<20u64{
+            return (1,Vec.new(),Vec.new(),"video GENI row/record extent mismatch");
+        }
+        let w=m171_u32(blob.view_of(),at+8u64);let h=m171_u32(blob.view_of(),at+12u64);
+        let extent=20u64+r*embd*4u64;
+        if w==0u64||h==0u64||w>4096u64||h>4096u64||w*h!=r||extent>blob.len()-at||
+           m171_u32(blob.view_of(),at)!=M169_GENI_MAGIC.to_u64()||m171_u32(blob.view_of(),at+4u64)!=r||
+           m171_u32(blob.view_of(),at+16u64)!=embd{
+            return (1,Vec.new(),Vec.new(),"invalid video GENI record geometry");
+        }
+        at+=extent;total_rows+=r;
+    }
+    if at!=blob.len(){return (1,Vec.new(),Vec.new(),"unexpected video GENI trailing bytes");}
+    (0,blob,rows,"")
 }
 
 // The video prompt: the effort turn + the messages with the video structure at the video positions
 // (each two-frame group's <|video_pad|> run between its "Time: X.Xs" timestamp text) + the assistant
 // generation tail. rows = the GENI records' rows (one per selected frame); a group spans two frames'
 // rows. Mirrors m161_vision_prompt's segment forms exactly.
-fn m303_video_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Vec<u64>, idx_n: i64,
-                     src_fps_bits: u64, enable_thinking: bool) -> (i32, Vec<u64>, str) needs { TextTok, M135Reg, M303Video, std.sys.Env } {
+fn m303_video_prompt(reg:[M180Slot],tok:u64,vbody:std.json.Value,rows:Vec<u64>,idx_n:i64,
+                     src_fps_bits:u64,enable_thinking:bool)->(i32,Vec<u64>,str) needs { TextTok,M135Reg,M303Video,std.sys.Env } {
+    if idx_n<1i64||idx_n>256i64{return (1,Vec.new(),"invalid legacy video prompt extent");}
+    let ordinal:Vec<i64>=Vec.with_capacity(idx_n.to_u64());
+    for i in 0u64..idx_n.to_u64(){ordinal.push(i.to_i64());}
+    m303_video_prompt_mode(reg,tok,vbody,rows,ordinal.view_of(),src_fps_bits,enable_thinking,false)
+}
+fn m303_qwen4_video_prompt(reg:[M180Slot],tok:u64,vbody:std.json.Value,rows:Vec<u64>,idx:[i64],
+                          src_fps_bits:u64,enable_thinking:bool)->(i32,Vec<u64>,str) needs { TextTok,M135Reg,M303Video,std.sys.Env } {
+    m303_video_prompt_mode(reg,tok,vbody,rows,idx,src_fps_bits,enable_thinking,true)
+}
+fn m303_video_prompt_mode(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Vec<u64>, idx: [i64],
+                     src_fps_bits: u64, enable_thinking: bool,strict:bool) -> (i32, Vec<u64>, str) needs { TextTok, M135Reg, M303Video, std.sys.Env } {
+    let idx_n=idx.len().to_i64();
+    let sf=m303_bits_to_f64(src_fps_bits);
+    if idx_n<1i64||idx_n>256i64||rows.len()!=idx.len()||!(sf>=0.001f64&&sf<=1000.0f64)||
+       (strict&&(idx_n<2i64||idx_n>M303_MAX_FRAMES_PARAM||idx_n%2i64!=0i64)){return (1,Vec.new(),"invalid video prompt geometry");}
+    let prev=-1i64;let total_rows=0u64;
+    for i in 0u64..idx.len(){
+        let f=idx[i];let r=rows[i];
+        if f<=prev||f>=M303_MAX_VIDEO_FRAMES.to_i64()||r==0u64||r>4096u64||(strict&&r>M303_MAX_TOTAL_ROWS-total_rows){
+            return (1,Vec.new(),"invalid video prompt index/rows");
+        }
+        prev=f;total_rows+=r;
+    }
     let prompt: Vec<u64> = Vec.new();
     let effort_text = if enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
     let effort_turn: Vec<(str, bool)> = Vec.new();
@@ -286,10 +438,12 @@ fn m303_video_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Vec
                             let f0 = g * 2i64;
                             // the timestamp text: "Time: {first frame's time:.1f}s" (the C snprintf
                             // form, the Muse Glimmer group_label shape)
-                            let t_secs = m303_group_time(f0, src_fps_bits);
+                            let t_secs = m303_group_time(idx[f0.to_u64()], src_fps_bits);
                             let tbuf = Vec.filled<u8>(64, 0u8);
                             let tn = M303Video.m303_time_label_c(t_secs, mut tbuf.items.slice_mut(0u64, 64u64), 64i64);
-                            let tlabel = std.text.from_utf8_slice(tbuf.view_of()[0u64..tn.to_u64()]) ?? "Time: 0.0s";
+                            if tn<=0i64||tn>=64i64{return (1,Vec.new(),"invalid video timestamp label");}
+                            let tlabel=std.text.from_utf8_slice(tbuf.view_of()[0u64..tn.to_u64()])??"";
+                            if tlabel.is_empty(){return (1,Vec.new(),"invalid video timestamp UTF-8");}
                             let segs_t: Vec<(str, bool)> = Vec.new();
                             segs_t.push((tlabel, false));
                             let (ids_t, e_t) = m85_try_encode_segments(reg, tok, segs_t);
@@ -356,7 +510,6 @@ fn m303_video_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Vec
 // f64 bits of the source fps.
 fn m303_group_time(first_idx: i64, src_fps_bits: u64) -> f64 {
     let src_fps = m303_bits_to_f64(src_fps_bits);
-    if src_fps <= 0.0f64 { return (first_idx.to_f64()) / 24.0f64; }
     return (first_idx.to_f64()) / src_fps;
 }
 
@@ -394,7 +547,7 @@ fn m303_video_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, r
         return (h, true, metrics);
     }
     // the video scan (the strict video part validation)
-    let (has_video, vcode, frames, fps_bits, src_fps_bits, max_frames, temporal, vreason) = m303_scan_video(body);
+    let (has_video, vcode, frames, fps_bits, src_fps_bits, max_frames, temporal, vreason) = m303_qwen4_scan_video(body);
     if !has_video {
         if vcode != 0 { m85_error(client, "400 Bad Request", vreason); }
         else { m85_error(client, "400 Bad Request", "the request has no video part"); }
@@ -403,29 +556,35 @@ fn m303_video_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, r
     // M311: the real model/token capability gate - refuse video (with a NAMED reason) for a model
     // whose pack does not actually carry its family's video special token, BEFORE the frame sampling
     // / the encode / the enqueue.
-    let (vgok, vgwhy) = m303_model_supports_video(path)?;
+    let (vgok, vgwhy) = m303_qwen4_model_supports_video(path)?;
     if !vgok {
         m85_error(client, "400 Bad Request", vgwhy);
         return (h, true, metrics);
     }
     // the real frame sampling (the m299 sample_frames)
-    let (scode, idx, sreason) = m303_video_sample(frames.len().to_i64(), src_fps_bits, fps_bits, max_frames, temporal);
+    let (scode, idx, sreason) = m303_qwen4_video_sample(frames.len().to_i64(), src_fps_bits, fps_bits, max_frames, temporal);
     if scode != 0 { m85_error(client, "400 Bad Request", sreason); return (h, true, metrics); }
     if idx.len() == 0u64 { m85_error(client, "400 Bad Request", "the video frame sampling selected no frames"); return (h, true, metrics); }
     // the real m161 image-pipeline encode of the selected frames
-    let (ecode, blob, rows, ereason) = m303_video_encode(path, frames, idx);
+    let (ecode, blob, rows, ereason) = m303_qwen4_video_encode(path, frames, idx);
     if ecode != 0 { m85_error(client, "500 Internal Server Error", ereason); return (h, true, metrics); }
     // the video prompt (the two-frame groups with their timestamps)
-    let (pcode, prompt_ids, preason) = m303_video_prompt(reg, tok, vbody, rows, idx.len().to_i64(), src_fps_bits, enable_thinking);
+    let (pcode, prompt_ids, preason) = m303_qwen4_video_prompt(reg, tok, vbody, rows, idx.view_of(), src_fps_bits, enable_thinking);
     if pcode != 0 { m85_error(client, "400 Bad Request", preason); return (h, true, metrics); }
     if prompt_ids.len() == 0u64 || prompt_ids.len() + max_new > chat_context {
         m85_error(client, "400 Bad Request", "prompt plus max_tokens exceeds the M126 chat context ($chat_context)");
         return (h, true, metrics);
     }
+    let validated=m185_geni_validate(prompt_ids.view_of(),prompt_ids.len(),M303_VIDEO_PAD.to_i64(),248320i64,
+        blob.view_of(),blob.len(),M303_MAX_FRAMES_PARAM.to_u64(),4096u64,M303_MAX_GENI_BYTES);
+    if !validated.ok{m85_error(client,"400 Bad Request","invalid video prompt/GENI layout");return (h,true,metrics);}
     let created = ChatHttp.epoch();
-    let (_pl, _gc, _fin, gm, _end) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, false, eos, load_ms, false, Vec.new(), alias, blob, metrics.clone()) catch {
+    let (_pl, _gc, _fin, gm, _end) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, false, eos, load_ms, false, Vec.new(), alias, blob, M303_VIDEO_PAD, metrics.clone()) catch {
         Invalid { reason } => {
-            if reason == "client_gone" { return (h, true, metrics); }
+            if reason == "client_gone" {
+                let (next_h,alive)=m89_serial_after_client_gone(h,path,real,chat_context,M126_CHAT_MAX_NEW_CAP);
+                return (next_h,alive,metrics);
+            }
             if !stream { m85_error(client, "500 Internal Server Error", "candidate inference failed: $reason"); }
             let _rel = BB88Bridge.release(h);
             let (new_h, _new_load) = m89_open_bridge(path, real, chat_context, M126_CHAT_MAX_NEW_CAP) catch {

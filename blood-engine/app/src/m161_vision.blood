@@ -283,12 +283,16 @@ fn m161_scan_images(body: str) -> (bool, i32, Vec<Vec<u8>>, str) {
 // handle opens per request (the mmproj map + the encoder init; stage 1 - the optimization is
 // noted, not done).
 fn m161_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32, Vec<u8>, Vec<u64>, u64, str) needs { M161Pipeline, M171Vision, M169Stb, std.sys.Env } {
+    m161_encode_images_bounded(pack,images,0u64)
+}
+fn m161_encode_images_bounded(pack: str, images: Vec<Vec<u8>>, max_blob:u64) -> (i32, Vec<u8>, Vec<u64>, u64, str) needs { M161Pipeline, M171Vision, M169Stb, std.sys.Env } {
     if images.len() == 0u64 { return (0, Vec.new(), Vec.new(), 0u64, ""); }
     // M171: the opt-in blood preprocess (the M169 chain in pure Blood + the m171 encode_patches
     // entry); the default (the stock C++ preprocess via m161_vision_encode) stays until the
     // real-GPU verification.
     let m171_flag = std.sys.Env.var("BLOOD_M171_BLOOD_PREPROCESS").unwrap_or("");
     if m171_flag == "1" {
+        if max_blob!=0u64{return m171_blood_encode_images_bounded(pack,images,max_blob);}
         return m171_blood_encode_images(pack, images);
     }
     let packb = std.bytes.of_str(pack);
@@ -300,14 +304,19 @@ fn m161_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32, Vec<u8>, Vec<u64
     let budget_rc = M161Pipeline.set_budget(h, images.len(), 8388608u64);
     if budget_rc != 0 { M161Pipeline.close(h); return (1, Vec.new(), Vec.new(), 0u64, "the vision pipeline refused the slot budget (rc $budget_rc)"); }
     let embd_out = Vec.filled<u64>(1, 0u64);
-    let _irc = M161Pipeline.info(h, mut embd_out.items.slice_mut(0u64, 1u64));
+    let irc = M161Pipeline.info(h, mut embd_out.items.slice_mut(0u64, 1u64));
     let embd = embd_out[0];
+    if max_blob!=0u64&&(irc!=0||embd==0u64||embd>2147483647u64){M161Pipeline.close(h);return (1,Vec.new(),Vec.new(),0u64,"invalid bounded vision embedding geometry");}
     let blob: Vec<u8> = Vec.new();
     let rows: Vec<u64> = Vec.new();
     let ii = 0u64;
     while ii < images.len() {
         let img = images[ii];
         let cap = 20u64 + 16384u64 * 2048u64 * 4u64;   // one record's worst case
+        if max_blob!=0u64{
+            if blob.len()>max_blob||max_blob-blob.len()<20u64{M161Pipeline.close(h);return (2,Vec.new(),Vec.new(),0u64,"bounded vision record budget exhausted");}
+            if max_blob-blob.len()<cap{cap=max_blob-blob.len();}
+        }
         let out = Vec.filled<u8>(cap, 0u8);
         let got = Vec.filled<u64>(1, 0u64);
         let erc = M161Pipeline.encode(h, img.view_of()[0u64..img.len()], img.len(), mut out.items.slice_mut(0u64, cap), cap, mut got.items.slice_mut(0u64, 1u64));
@@ -316,6 +325,9 @@ fn m161_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32, Vec<u8>, Vec<u64
             return (2, Vec.new(), Vec.new(), 0u64, "image $ii failed to encode (rc $erc: decode/preprocess/encode)");
         }
         let n = got[0];
+        if max_blob!=0u64&&(n<20u64||n>cap){
+            M161Pipeline.close(h);return (2,Vec.new(),Vec.new(),0u64,"invalid bounded vision record length");
+        }
         // the record's rows: the int32 hdr[1] at offset 4 (little-endian)
         let rows_v = out[4].to_u64() | (out[5].to_u64() << 8u64) | (out[6].to_u64() << 16u64) | (out[7].to_u64() << 24u64);
         let bi = 0u64;
@@ -483,7 +495,7 @@ fn m161_vision_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, 
     let created = ChatHttp.epoch();
     // the mainline generate returns (prompt_len, gen_count, finish, metrics, end_ns) - the first
     // element is NOT the handle; the serve loop's h stays the one passed in.
-    let (_pl, _gc, _fin, gm, _end) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, false, eos, load_ms, false, Vec.new(), alias, blob, metrics.clone()) catch {
+    let (_pl, _gc, _fin, gm, _end) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, false, eos, load_ms, false, Vec.new(), alias, blob, M161_IMAGE_PAD, metrics.clone()) catch {
         Invalid { reason } => {
             if reason == "client_gone" { return (h, true, metrics); }
             if !stream { m85_error(client, "500 Internal Server Error", "candidate inference failed: $reason"); }

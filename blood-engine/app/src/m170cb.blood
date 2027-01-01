@@ -579,9 +579,9 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 // explicitly refused and all other text/history fields checked.
                 let tool_parts = tool_candidate && m170_tools_has_parts(tool_body);
                 let (vishas, viscode, viframes, vifps_bits, visrcfps_bits, vismaxf, vistemp, vireason) =
-                    if tool_candidate {(false,0i32,Vec.with_capacity<Vec<u8>>(0u64),0u64,0u64,0i64,0i64,"")} else {m303_scan_video(body)};
+                    if tool_candidate {(false,0i32,Vec.with_capacity<Vec<u8>>(0u64),0u64,0u64,0i64,0i64,"")} else {m303_qwen4_scan_video(body)};
                 let (vhas, vcode, vimages, vreason) =
-                    if tool_candidate {(false,0i32,Vec.with_capacity<Vec<u8>>(0u64),"")} else {m161_scan_images(body)};
+                    if tool_candidate||vishas||viscode!=0 {(false,0i32,Vec.with_capacity<Vec<u8>>(0u64),"")} else {m161_scan_images(body)};
                 if viscode != 0 || vcode != 0 {
                     let vscan_err = if viscode != 0 { vireason } else { vreason };
                     m85_error(ac, "400 Bad Request", vscan_err);
@@ -622,24 +622,28 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             // reason) for a model whose pack does not actually carry its family's video
                             // special token, BEFORE the frame sampling / the encode / the prompt. A named
                             // 400 (not the 500 encode lane).
-                            let (vgok, vgwhy) = m303_model_supports_video(path)?;
+                            if !enc_err.is_empty()||qmax_new==0u64||qmax_new>M126_CHAT_MAX_NEW {
+                                m85_error(ac,"400 Bad Request","invalid video request options");
+                                ChatHttp.close(ac);continue;
+                            }
+                            let (vgok, vgwhy) = m303_qwen4_model_supports_video(path)?;
                             if !vgok {
                                 video_gate_bad = true;
                                 video_gate_reason = vgwhy;
                             } else {
                                 // the real frame sampling (the m299 sample_frames)
-                                let (scode, sidx, sreason) = m303_video_sample(viframes.len().to_i64(), visrcfps_bits, vifps_bits, vismaxf, vistemp);
+                                let (scode, sidx, sreason) = m303_qwen4_video_sample(viframes.len().to_i64(), visrcfps_bits, vifps_bits, vismaxf, vistemp);
                                 if scode != 0 { enc_err = sreason; }
                                 else if sidx.len() == 0u64 { enc_err = "the video frame sampling selected no frames"; }
                                 else {
                                     // the real m161 image-pipeline encode of the selected frames
-                                    let (vec_, vblob2, vrows2, ereason2) = m303_video_encode(path, viframes.clone(), sidx);
+                                    let (vec_, vblob2, vrows2, ereason2) = m303_qwen4_video_encode(path, viframes.clone(), sidx);
                                     if vec_ != 0 { enc_err = ereason2; }
                                     else {
                                         vis_blob_m = vblob2;
                                         vis_pad_id = 248057u64;   // video_pad
                                         // the video prompt (the two-frame groups with their timestamps)
-                                        let (vpc, vpids2, vpreason) = m303_video_prompt(reg, tok, vbody_val, vrows2, sidx.len().to_i64(), visrcfps_bits, qenable);
+                                        let (vpc, vpids2, vpreason) = m303_qwen4_video_prompt(reg, tok, vbody_val, vrows2, sidx.view_of(), visrcfps_bits, qenable);
                                         if vpc != 0 { enc_err = vpreason; }
                                         else { prompt_ids_m = vpids2; }
                                     }

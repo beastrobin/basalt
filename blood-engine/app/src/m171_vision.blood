@@ -427,6 +427,10 @@ fn m171_blood_encode_image(h: u64, img: Vec<u8>, iw: i64, ih: i64, embd: u64, re
 // Each request owns one native handle. Preflight all compressed inputs before open,
 // bound exact record allocations before encode, and discard the whole result on failure.
 fn m171_blood_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32,Vec<u8>,Vec<u64>,u64,str) needs { M171Vision,M169Stb } {
+    m171_blood_encode_images_bounded(pack,images,M171_MAX_REQUEST_RECORD_BYTES)
+}
+fn m171_blood_encode_images_bounded(pack:str,images:Vec<Vec<u8>>,max_blob:u64)->(i32,Vec<u8>,Vec<u64>,u64,str) needs { M171Vision,M169Stb } {
+    if max_blob==0u64||max_blob>M171_MAX_REQUEST_RECORD_BYTES{return (1,Vec.new(),Vec.new(),0u64,"invalid bounded record budget");}
     if images.len()==0u64 { return (0,Vec.new(),Vec.new(),0u64,""); }
     if images.len()>M171_MAX_IMAGES { return (2,Vec.new(),Vec.new(),0u64,"too many M171 images"); }
     let widths: Vec<i64>=Vec.new();let heights: Vec<i64>=Vec.new();
@@ -452,7 +456,7 @@ fn m171_blood_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32,Vec<u8>,Vec
     let blob: Vec<u8>=Vec.new();let rows: Vec<u64>=Vec.new();
     ii=0u64;
     while ii<images.len() {
-        let (erc,rec,r,reason)=m171_blood_encode_image(h,images[ii],widths[ii],heights[ii],embd,M171_MAX_REQUEST_RECORD_BYTES-blob.len());
+        let (erc,rec,r,reason)=m171_blood_encode_image(h,images[ii],widths[ii],heights[ii],embd,max_blob-blob.len());
         if erc!=0 { M171Vision.close(h);return (2,Vec.new(),Vec.new(),0u64,"image $ii failed (rc $erc: $reason)"); }
         let bi=0u64;while bi<rec.len() { blob.push(rec[bi]);bi+=1u64; }
         rows.push(r);ii+=1u64;
