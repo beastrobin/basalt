@@ -368,7 +368,7 @@ fn m161_vision_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Ve
     effort_turn.push(("<|im_start|>system\n", true));
     effort_turn.push((effort_text, false));
     effort_turn.push(("<|im_end|>\n", true));
-    let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+    let (pids, perr) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, effort_turn);
     if perr != "" { return (1, Vec.new(), perr); }
     for id in pids { prompt.push(id); }
     let .Some(messages) = vbody.get_view("messages") else { return (1, Vec.new(), "the request has no messages"); };
@@ -384,13 +384,13 @@ fn m161_vision_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Ve
             segs.push(("<|im_start|>system\n", true));
             segs.push((content.as_str() ?? "", false));
             segs.push(("<|im_end|>\n", true));
-            let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+            let (ids, e) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs);
             if e != "" { return (1, Vec.new(), e); }
             for id in ids { prompt.push(id); }
         } else if role == "user" {
             let segs0: Vec<(str, bool)> = Vec.new();
             segs0.push(("<|im_start|>user\n", true));
-            let (ids0, e0) = m85_try_encode_segments(reg, tok, segs0);
+            let (ids0, e0) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs0);
             if e0 != "" { return (1, Vec.new(), e0); }
             for id in ids0 { prompt.push(id); }
             if content.is_array() {
@@ -403,7 +403,7 @@ fn m161_vision_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Ve
                         let .Some(tv2) = part.get_view("text") else { return (1, Vec.new(), "a text part has no text"); };
                         let segs: Vec<(str, bool)> = Vec.new();
                         segs.push((tv2.as_str() ?? "", false));
-                        let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+                        let (ids, e) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs);
                         if e != "" { return (1, Vec.new(), e); }
                         for id in ids { prompt.push(id); }
                     } else if ty == "image_url" || ty == "image" {
@@ -419,13 +419,13 @@ fn m161_vision_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Ve
             } else {
                 let segs: Vec<(str, bool)> = Vec.new();
                 segs.push((content.as_str() ?? "", false));
-                let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+                let (ids, e) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs);
                 if e != "" { return (1, Vec.new(), e); }
                 for id in ids { prompt.push(id); }
             }
             let segs1: Vec<(str, bool)> = Vec.new();
             segs1.push(("<|im_end|>\n", true));
-            let (ids1, e1) = m85_try_encode_segments(reg, tok, segs1);
+            let (ids1, e1) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs1);
             if e1 != "" { return (1, Vec.new(), e1); }
             for id in ids1 { prompt.push(id); }
         } else if role == "assistant" {
@@ -436,7 +436,7 @@ fn m161_vision_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Ve
             segs.push((content.as_str() ?? "", false));
             segs.push(("<|im_end|>", true));
             segs.push(("\n", true));
-            let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+            let (ids, e) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs);
             if e != "" { return (1, Vec.new(), e); }
             for id in ids { prompt.push(id); }
         } else {
@@ -448,7 +448,7 @@ fn m161_vision_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Ve
     tail.push(("<|im_start|>assistant\n", true));
     tail.push(("<think>", true));
     if !enable_thinking { tail.push(("</think>", true)); }
-    let (tids, terr) = m85_try_encode_segments(reg, tok, tail);
+    let (tids, terr) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, tail);
     if terr != "" { return (1, Vec.new(), terr); }
     for id in tids { prompt.push(id); }
     if img_i != rows.len() { return (1, Vec.new(), "the encoded blob has more records than the prompt's images"); }

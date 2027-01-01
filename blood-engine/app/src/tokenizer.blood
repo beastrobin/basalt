@@ -94,7 +94,7 @@ fn tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { Pac
     let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
     let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
     let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
-    if m180_blood_reg() {
+    if m180_blood_reg(M180_FAM_QWEN4) {
         let (tok, terr) = m180_tok_open(mut reg, M180_FAM_QWEN4, vocab.view_of(), merges.view_of(), types.view_of());
         if !terr.is_empty() { fail Invalid { reason: terr }; }
         return tok;
@@ -109,14 +109,14 @@ fn tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { Pac
     tok
 }
 
-fn encode_prompt(reg: [M180Slot], tok: u64, text: str) -> Vec<u64> needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+fn encode_prompt(fam: u64, reg: [M180Slot], tok: u64, text: str) -> Vec<u64> needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
     if text.len() == 0u64 || text.len() > 262144u64 || text.contains("\0") {
         fail Invalid { reason: "text_prompt_size_or_character" };
     }
-    if m180_native() {
+    if m180_native(fam) {
         // M135: the Blood encode returns the ids directly (no fixed scratch); the M126 per-segment
         // bound still applies - BPE never emits more tokens than characters.
-        let (ids, err) = m180_encode(reg, tok, std.bytes.of_str(text), false);
+        let (ids, err) = m180_encode(fam, reg, tok, std.bytes.of_str(text), false);
         if !err.is_empty() { fail Invalid { reason: "tokenizer_encode" }; }
         return ids;
     }
@@ -150,7 +150,7 @@ fn qwen35_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 need
     let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
     let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
     let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
-    if m180_blood_reg() {
+    if m180_blood_reg(M180_FAM_QWEN35) {
         let (tok, terr) = m180_tok_open(mut reg, M180_FAM_QWEN35, vocab.view_of(), merges.view_of(), types.view_of());
         if !terr.is_empty() { fail Invalid { reason: terr }; }
         return tok;
@@ -165,13 +165,13 @@ fn qwen35_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 need
     tok
 }
 
-fn decoded_text(reg: [M180Slot], tok: u64, ids: [u64], preserve: i32) -> str needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+fn decoded_text(fam: u64, reg: [M180Slot], tok: u64, ids: [u64], preserve: i32) -> str needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
     let codes: Vec<u32> = Vec.with_capacity(ids.len());
     for id in ids { codes.push(id.to_u32()); }
-    if m180_native() {
+    if m180_native(fam) {
         // M135: the Blood decode grows its own output; the M126 count cap (65536) still applies inside,
         // so a full 8192-token generation decodes in ONE call.
-        let (bytes, err) = m180_decode(reg, tok, codes.view_of(), preserve);
+        let (bytes, err) = m180_decode(fam, reg, tok, codes.view_of(), preserve);
         if !err.is_empty() { fail Invalid { reason: "tokenizer_decode" }; }
         return std.text.from_utf8_lossy(bytes.view_of());
     }
@@ -188,30 +188,33 @@ fn decoded_text(reg: [M180Slot], tok: u64, ids: [u64], preserve: i32) -> str nee
 fn tokenize_request(reg: [M180Slot], id: u64, pack: Pack, text: str) -> str
     needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env } fails { Invalid } {
     let r = m180_make_reg();
+    // ONE decision for this request's whole lifecycle: tokenizer_for opens on the Qwen4 gate, and
+    // encode/decode/close below read the SAME captured value - never a second, divergent reading.
+    let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let tok = tokenizer_for(mut r, id, pack)?;
     let result = try {
-        let ids = encode_prompt(r.view_of(), tok, text)?;
-        let decoded = decoded_text(r.view_of(), tok, ids.view_of(), 0i32)?;
+        let ids = encode_prompt(M180_FAM_QWEN4, r.view_of(), tok, text)?;
+        let decoded = decoded_text(M180_FAM_QWEN4, r.view_of(), tok, ids.view_of(), 0i32)?;
         let numbers = std.json.encode(ids);
         let plain = std.json.encode(decoded);
         "{\"mode\":\"tokenize\",\"ids\":$numbers,\"text\":$plain}\n"
     } catch {
         Invalid { reason } => {
-            if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); }
+            if use_blood_reg { m180_tok_close(mut r, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); }
             fail Invalid { reason };
         }
     };
-    if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); }
+    if use_blood_reg { m180_tok_close(mut r, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); }
     result
 }
 
-// M135: the app-side tokenizer fixture - same JSON shape as adapter_harness.exe and the M131 driver
-// ({"ids":[...],"chat":[...],"decode_hex":"...","decode_chat_hex":"...","n":N,"chat_n":M}), fed via
-// stdin {"text": "..."} like m89tok. Profile-flexible: a qwen4 pack goes through tokenizer_for, a
-// qwen35 pack through qwen35_tokenizer_for - both load via the pure Blood M131 core.
-fn m135_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+// M180 close-out dispatch probe (CPU, no engine): run the REAL open facade for the pack's profile
+// and report (1) the pure gate decision for every family under this process's env, (2) which
+// backend actually took the handle, (3) an encode/decode round-trip through the shared M135
+// helpers with the SAME family tag, and (4) the close going to the registry that owns the handle.
+// One JSON line. This is the reviewable record of the unset/empty/0/1/typo decision table.
+fn m180_gate_probe(path: str) -> u8 needs { PackIO, M175Pack, TextTok, MuseTok, GemmaTok, MistralTok, M135Reg, std.sys.Env, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
     let use_m175 = m175_native_packread();
-    let use_blood_reg = m180_blood_reg();
     let reg = m180_make_reg();
     let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
@@ -220,12 +223,66 @@ fn m135_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg,
     let raw = m135_fixture_table(id, pack, "tokenizer/tokenizer.json", 65536u64, use_m175)?;
     let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
     let pre = (meta.get_view("pre") ?? std.json.Value.Null).as_str() ?? "";
-    // m135tok is the native experiment entry: ALWAYS the Blood backend (bypass the dual dispatch),
-    // profile gate kept - qwen4/qwen35 on the M131 core, museglimmer on the M155 Muse core.
+    let pre_j = std.json.encode(pre);
+    let envv = std.sys.Env.var("BLOOD_M180_BLOOD_REG");
+    let env_j = if envv is .None { "\"unset\"" } else { std.json.encode(envv.unwrap_or("")) };
+    let sq4 = if m180_blood_reg(M180_FAM_QWEN4) { "true" } else { "false" };
+    let sq35 = if m180_blood_reg(M180_FAM_QWEN35) { "true" } else { "false" };
+    let smuse = if m180_blood_reg(M180_FAM_MUSE) { "true" } else { "false" };
+    let smist = if m180_blood_reg(M180_FAM_MISTRAL) { "true" } else { "false" };
+    let sgemma = if m180_blood_reg(M180_FAM_GEMMA) { "true" } else { "false" };
+    // open through the real facade for this pack's profile
+    let tok = if pre == "qwen4" { tokenizer_for(mut reg, id, pack)? }
+        else if pre == "qwen35" { qwen35_tokenizer_for(mut reg, id, pack)? }
+        else if pre == "mistral5" { mistral_tokenizer_for(mut reg, id, pack)? }
+        else if pre == "museglimmer" { muse_tokenizer_for(mut reg, id, pack)? }
+        else if pre == "gemma4" { gemma_tokenizer_for(mut reg, id, pack)? }
+        else { fail Invalid { reason: "tokenizer_profile" }; };
+    let fam = if pre == "qwen4" { M180_FAM_QWEN4 } else if pre == "qwen35" { M180_FAM_QWEN35 } else if pre == "mistral5" { M180_FAM_MISTRAL } else if pre == "museglimmer" { M180_FAM_MUSE } else { M180_FAM_GEMMA };
+    // which backend took the handle: an inline blob in this lane's reg = Blood; else the C reg
+    // (process-static, invisible here) under BLOOD_M135_NATIVE; else the C++ adapter.
+    let backend = if m180_reg_len(reg, tok) > 0u64 { "blood_reg" } else if m135_native_backend() { "c_m135reg" } else { "cpp_adapter" };
+    // qwen4/qwen35 (the M135 family): full shared-helper round-trip + close to the owning registry
+    let (nids, dec_j, post_close_reg_len) = if pre == "qwen4" || pre == "qwen35" {
+        let use_blood_reg = m180_blood_reg(fam);
+        let ids = encode_prompt(fam, reg.view_of(), tok, "Hello M180 gate probe. 血与玄武岩")?;
+        let dec = decoded_text(fam, reg.view_of(), tok, ids.view_of(), 0i32)?;
+        let dec_enc = std.json.encode(dec);
+        if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); };
+        (ids.len(), dec_enc, m180_reg_len(reg, tok))
+    } else {
+        (0u64, "\"\"", 0u64)
+    };
+    output("{\"pack_pre\":$pre_j,\"env\":$env_j,\"gate\":{\"qwen4\":$sq4,\"qwen35\":$sq35,\"muse\":$smuse,\"mistral\":$smist,\"gemma\":$sgemma},\"backend\":\"$backend\",\"n_ids\":$nids,\"decoded\":$dec_j,\"post_close_reg_len\":$post_close_reg_len}\n")?;
+    0u8
+}
+
+// M135: the app-side tokenizer fixture - same JSON shape as adapter_harness.exe and the M131 driver
+// ({"ids":[...],"chat":[...],"decode_hex":"...","decode_chat_hex":"...","n":N,"chat_n":M}), fed via
+// stdin {"text": "..."} like m89tok. Profile-flexible: a qwen4 pack goes through tokenizer_for, a
+// qwen35 pack through qwen35_tokenizer_for - both load via the pure Blood M131 core.
+fn m135_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let reg = m180_make_reg();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    let raw = m135_fixture_table(id, pack, "tokenizer/tokenizer.json", 65536u64, use_m175)?;
+    let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    let pre = (meta.get_view("pre") ?? std.json.Value.Null).as_str() ?? "";
+    // m135tok is the native experiment entry: the pure-Blood tokenizer cores (bypass the C++
+    // adapter dual dispatch), profile gate kept - qwen4/qwen35 on the M131 core, museglimmer on
+    // the M155 Muse core; WHICH slot registry (owner-scoped Blood vs C M135Reg twin) is the gate.
     let is_muse = pre == "museglimmer";
     let is_mistral = pre == "mistral5";
     let is_gemma = pre == "gemma4";
     if !is_muse && !is_mistral && !is_gemma && pre != "qwen4" && pre != "qwen35" { fail Invalid { reason: "tokenizer_profile" }; }
+    // M180 close-out: the gate decision follows the pack's detected family - unset defaults the
+    // verified Qwen4 owner to the Blood registry; the other families keep the B.27 default (the
+    // C reg twin here, the C++ adapter on the serve lanes). ONE captured value drives this run's
+    // open/encode/decode/close branches below.
+    let use_blood_reg = if is_muse { m180_blood_reg(M180_FAM_MUSE) } else if is_mistral { m180_blood_reg(M180_FAM_MISTRAL) } else if is_gemma { m180_blood_reg(M180_FAM_GEMMA) } else if pre == "qwen35" { m180_blood_reg(M180_FAM_QWEN35) } else { m180_blood_reg(M180_FAM_QWEN4) };
     let vocab = m135_fixture_table(id, pack, "tokenizer/vocab.json", 67108864u64, use_m175)?;
     let merges = m135_fixture_table(id, pack, "tokenizer/merges.txt", 16777216u64, use_m175)?;
     let types = m135_fixture_table(id, pack, "tokenizer/token_type.json", 2097152u64, use_m175)?;
@@ -296,7 +353,7 @@ fn muse_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs 
     let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
     let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
     let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
-    if m180_blood_reg() {
+    if m180_blood_reg(M180_FAM_MUSE) {
         let (tok, terr) = m180_muse_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
         if !terr.is_empty() { fail Invalid { reason: terr }; }
         return tok;
@@ -314,7 +371,7 @@ fn muse_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs 
 // One encode of the whole rendered prompt (parse_special=True inside): the framing specials become
 // their single ids. The prompt is built as bytes (muse_render_prompt) and passed straight through.
 fn muse_encode(reg: [M180Slot], tok: u64, text: [u8]) -> Vec<u64> needs { MuseTok, M135Reg, std.sys.Env } fails { Invalid } {
-    if m180_blood_reg() {
+    if m180_blood_reg(M180_FAM_MUSE) {
         let (ids, err) = m180_muse_encode(reg, tok, text);
         if !err.is_empty() || ids.len() == 0u64 || ids.len() > 65536u64 { fail Invalid { reason: "muse_tokenizer_encode" }; }
         return ids;
@@ -382,7 +439,7 @@ fn gemma_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs
     let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
     let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
     let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
-    if m180_blood_reg() {
+    if m180_blood_reg(M180_FAM_GEMMA) {
         let (tok, terr) = m180_gemma_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
         if !terr.is_empty() { fail Invalid { reason: terr }; }
         return tok;
@@ -400,7 +457,7 @@ fn gemma_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs
 // One encode of the whole rendered prompt (parse_special=True inside): the framing specials become
 // their single ids. The prompt is built as bytes (gemma_render_prompt) and passed straight through.
 fn gemma_encode(reg: [M180Slot], tok: u64, text: [u8]) -> Vec<u64> needs { GemmaTok, M135Reg, std.sys.Env } fails { Invalid } {
-    if m180_blood_reg() {
+    if m180_blood_reg(M180_FAM_GEMMA) {
         let (ids, err) = m180_gemma_encode(reg, tok, text);
         if !err.is_empty() || ids.len() == 0u64 || ids.len() > 65536u64 { fail Invalid { reason: "gemma_tokenizer_encode" }; }
         return ids;
@@ -485,7 +542,7 @@ fn mistral_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 nee
     let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
     let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
     let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
-    if m180_blood_reg() {
+    if m180_blood_reg(M180_FAM_MISTRAL) {
         let (tok, terr) = m180_mistral_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
         if !terr.is_empty() { fail Invalid { reason: terr }; }
         return tok;
@@ -507,9 +564,11 @@ fn mistral_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 nee
 fn mistral_try_encode_segments(reg: [M180Slot], tok: u64, segments: Vec<(str, bool)>) -> (Vec<u64>, str) needs { MistralTok, M135Reg, std.sys.Env } {
     let ids: Vec<u64> = Vec.with_capacity(256u64);
     // M160: native backend - ONE blob rebuild per request; each segment encodes from a resident
-    // clone, the control/data split kept (special -> parse_special, data -> plain).
-    if m180_blood_reg() || m135_native_mistral_backend() {
-        let (nt, ne) = if m180_blood_reg() { m180_mistral_get(reg, tok) } else { m135_tok_get(tok) };
+    // clone, the control/data split kept (special -> parse_special, data -> plain). ONE gate
+    // capture for the whole segment loop (open/encode/close consistency).
+    let use_blood_reg = m180_blood_reg(M180_FAM_MISTRAL);
+    if use_blood_reg || m135_native_mistral_backend() {
+        let (nt, ne) = if use_blood_reg { m180_mistral_get(reg, tok) } else { m135_tok_get(tok) };
         if !ne.is_empty() {
             return (Vec.with_capacity<u64>(0u64), ne);
         }

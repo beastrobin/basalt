@@ -275,8 +275,8 @@ fn m89_serial_after_client_gone(h: u64, path: str, real: bool, context: u64, max
 // M135: the stop ids are resolved once per request (m89_stop_ids) - the decode loop then compares
 // plain u64s, so the per-token path never touches the tokenizer handle.
 fn m89_stop_ids(reg: [M180Slot], tok: u64) -> (u64, u64) needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
-    let endtext = encode_chat_special(reg, tok, "<|endoftext|>")?;
-    let imend = encode_chat_special(reg, tok, "<|im_end|>")?;
+    let endtext = encode_chat_special(M180_FAM_QWEN4, reg, tok, "<|endoftext|>")?;
+    let imend = encode_chat_special(M180_FAM_QWEN4, reg, tok, "<|im_end|>")?;
     let end_id = if endtext.len() == 1u64 { endtext[0] } else { 0xFFFFFFFFFFFFFFFFu64 };
     let imend_id = if imend.len() == 1u64 { imend[0] } else { 0xFFFFFFFFFFFFFFFFu64 };
     (end_id, imend_id)
@@ -358,8 +358,8 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     // per-token path decodes from the resident arrays via zero-copy slices (no per-token
     // serialization/deserialization, no heap churn across a long generation). The C++ backend
     // keeps an empty placeholder (unused).
-    let ntok_m148 = if m180_native() {
-        let (t, e) = m180_get(reg, tok);
+    let ntok_m148 = if m180_native(M180_FAM_QWEN4) {
+        let (t, e) = m180_get(M180_FAM_QWEN4, reg, tok);
         if !e.is_empty() { fail Invalid { reason: e }; }
         t
     } else {
@@ -391,12 +391,12 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
             gen_ids.push(tid);
             gen_count += 1u64;
             if gen_count == 1u64 { t_first_ms = ChatHttp.monotonic_ms(); }
-            let piece = if m180_native() {
+            let piece = if m180_native(M180_FAM_QWEN4) {
                 let (p, pe) = m135_decode_one(ntok_m148.arena.view_of(), ntok_m148.starts.view_of(), ntok_m148.lens.view_of(), ntok_m148.types.view_of(), tid, 0i32);
                 if !pe.is_empty() { fail Invalid { reason: pe }; }
                 p
             } else {
-                m85_token_bytes(reg, tok, tid)?
+                m85_token_bytes(M180_FAM_QWEN4, reg, tok, tid)?
             };
             if piece.len() == 0u64 { hidden_count += 1u64; } else { visible_count += 1u64; }
             // M125: a tools+stream request buffers the whole reply (no incremental content deltas)
@@ -467,7 +467,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
             // (no tool_calls, no deceptive finish); plain text on a tools request is buffered too
             // (its latency is the full generation - documented). The call ids carry the request tag
             // so they are unique across responses, matching the non-stream emission.
-            let content = decoded_text(reg, tok, gen_ids.view_of(), 1i32)?;
+            let content = decoded_text(M180_FAM_QWEN4, reg, tok, gen_ids.view_of(), 1i32)?;
             let (pre_call, calls, malformed) = m85_parse_tool_calls(content, tool_names.clone());
             if malformed {
                 let err_line = "data: {\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}\n\n";
@@ -521,7 +521,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     // M124: a tool request decodes with the tool-call boundary specials preserved (the model wrote
     // <tool_call> as a special token); a plain request decodes exactly as before (they stay hidden).
     let preserve_delims = if tools_present { 1i32 } else { 0i32 };
-    let content = decoded_text(reg, tok, gen_ids.view_of(), preserve_delims)?;
+    let content = decoded_text(M180_FAM_QWEN4, reg, tok, gen_ids.view_of(), preserve_delims)?;
     let prompt_ids_j = std.json.encode(prompt);
     let gen_ids_j = std.json.encode(gen_ids);
     let content_j = std.json.encode(content);
@@ -608,7 +608,7 @@ fn m89_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, 
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
     defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
     let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();
     let tok = tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
@@ -627,15 +627,15 @@ fn m89_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, 
             di += 1u64;
         }
     }
-    let ids = encode_chat_special(reg, tok, text)?;
+    let ids = encode_chat_special(M180_FAM_QWEN4, reg, tok, text)?;
     let ids_j = std.json.encode(ids);
     let preserve_u = (body.get_view("preserve") ?? std.json.Value.Null).as_u64() ?? 1u64;
     let preserve = if preserve_u == 0u64 { 0i32 } else { 1i32 };
     let codes: Vec<u32> = Vec.with_capacity(ids.len());
     for x in ids { codes.push(x.to_u32()); }
     let decoded = "";
-    if m180_native() {
-        let (dbytes, derr) = m180_decode(reg, tok, codes.view_of(), preserve);
+    if m180_native(M180_FAM_QWEN4) {
+        let (dbytes, derr) = m180_decode(M180_FAM_QWEN4, reg, tok, codes.view_of(), preserve);
         if !derr.is_empty() { fail Invalid { reason: "tokenizer_decode" }; }
         decoded = std.text.from_utf8_lossy(dbytes.view_of());
     } else {
@@ -672,7 +672,7 @@ fn m89_stream_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Re
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
     defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
     let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();
     let tok = tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
@@ -691,12 +691,12 @@ fn m89_stream_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Re
             di += 1u64;
         }
     }
-    let ids = encode_chat_special(reg, tok, text)?;
+    let ids = encode_chat_special(M180_FAM_QWEN4, reg, tok, text)?;
     let codes: Vec<u32> = Vec.with_capacity(ids.len());
     for x in ids { codes.push(x.to_u32()); }
     let content = "";
-    if m180_native() {
-        let (dbytes, derr) = m180_decode(reg, tok, codes.view_of(), 1i32);
+    if m180_native(M180_FAM_QWEN4) {
+        let (dbytes, derr) = m180_decode(M180_FAM_QWEN4, reg, tok, codes.view_of(), 1i32);
         if !derr.is_empty() { fail Invalid { reason: "tokenizer_decode" }; }
         content = std.text.from_utf8_lossy(dbytes.view_of());
     } else {
@@ -943,11 +943,11 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
         effort_turn.push(("<|im_start|>system\n", true));
         effort_turn.push((effort_text, false));
         effort_turn.push(("<|im_end|>\n", true));
-        let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+        let (pids, perr) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, effort_turn);
         for id in pids { prompt_ids.push(id); }
         prefix_err = perr;
     }
-    let (content_ids, enc_err) = m85_try_encode_segments(reg, tok, req.segments);
+    let (content_ids, enc_err) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, req.segments);
     for id in content_ids { prompt_ids.push(id); }
     if prefix_err != "" || enc_err != "" {
         m85_error(client, "500 Internal Server Error", "tokenizer encode failed");
@@ -1739,7 +1739,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
         segs.push(("<think>", true));
         if !req.enable_thinking { segs.push(("</think>", true)); }
     }
-    m85_try_encode_segments(reg, tok, segs)
+    m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs)
     };
     if enc_err != "" { m85_error(client, "500 Internal Server Error", "tokenizer encode failed"); return (h, true, metrics); }
     if prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > chat_context {
@@ -1821,7 +1821,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
             let tid = tokbuf[i].to_u64();
             gen_ids.push(tid);
             if stream && !req.has_tools {
-                let piece = m85_token_bytes(reg, tok, tid) catch { Invalid { .. } => {
+                let piece = m85_token_bytes(M180_FAM_QWEN4, reg, tok, tid) catch { Invalid { .. } => {
                     gen_error = "tokenizer decode failed";
                     Vec.with_capacity(0u64)
                 } };
@@ -1872,7 +1872,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     // decode the generated content (tool-call boundary specials preserved when tools are present)
     let preserve_delims = if req.has_tools { 1i32 } else { 0i32 };
     let content = if stream && !req.has_tools { m85_bytes(emitted) } else {
-        decoded_text(reg, tok, gen_ids.view_of(), preserve_delims) catch { Invalid { .. } => {
+        decoded_text(M180_FAM_QWEN4, reg, tok, gen_ids.view_of(), preserve_delims) catch { Invalid { .. } => {
             let _err = m89_responses_failed(client, seq, tag, created_at, model_j.clone(), req, stream, "", false, "tokenizer decode failed");
             fail Invalid { reason: "m89_responses_decode_failed" };
         } }
@@ -2422,7 +2422,7 @@ fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
     if chat_arch != "qwen4exp" {
         fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp, museglimmer, gemma4, qwen35, mistral5, inkling2, deepseek41 or glm5next (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
     }
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();
     let tok = tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
@@ -2753,7 +2753,7 @@ fn m89_bench_serve_local(path: str, real: bool) -> u8
     // declare pre=qwen4 / vocab_size=248320 - it is Qwen-specific. The raw /bench/generate arm is RAW ids
     // (no text encode/decode) and its stop IDs come from the probe, so a non-Qwen architecture needs NO
     // text tokenizer: tok=0 (unused; the probe resolved eos), and m135_tok_close(0) = registry free(0) (safe no-op).
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();
     let tok = if arch == "qwen4exp" { tokenizer_for(mut reg, id, pack)? } else { 0u64 };
     defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }

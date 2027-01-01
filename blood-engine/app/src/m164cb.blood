@@ -38,11 +38,11 @@ fn m164_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>
         effort_turn.push(("<|im_start|>system\n", true));
         effort_turn.push((effort_text, false));
         effort_turn.push(("<|im_end|>\n", true));
-        let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+        let (pids, perr) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, effort_turn);
         for id in pids { prompt_ids.push(id); }
         prefix_err = perr;
     }
-    let (content_ids, enc_err) = m85_try_encode_segments(reg, tok, qreq.segments);
+    let (content_ids, enc_err) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, qreq.segments);
     for id in content_ids { prompt_ids.push(id); }
     (prompt_ids, if prefix_err != "" { prefix_err } else { enc_err })
 }
@@ -212,7 +212,7 @@ fn m164_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                 while j < n && !gone {
                     let tid = tokbuf.items[j].to_u64();
                     cl.gen.push(tid);
-                    let piece = m85_token_bytes(reg, tok, tid)?;
+                    let piece = m85_token_bytes(M180_FAM_QWEN4, reg, tok, tid)?;
                     if cl_stream {
                         let (eok, _edn) = m85_emit_token_piece(cl_sock, cl_tag, cl_created, piece, mut cl.pending, alias);
                         if !eok { gone = true; }
@@ -257,7 +257,7 @@ fn m164_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                         let _s = ChatHttp.send(cl_sock, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
                         let _d = ChatHttp.send(cl_sock, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
                     } else {
-                        let content = decoded_text(reg, tok, gen64.view_of(), 0i32)?;
+                        let content = decoded_text(M180_FAM_QWEN4, reg, tok, gen64.view_of(), 0i32)?;
                         let content_j = std.json.encode(content);
                         let prompt_ids_j = std.json.encode(cl.prompt_ids);
                         let gen_ids_j = std.json.encode(gen64);
@@ -312,7 +312,7 @@ fn m164_serve_local(path: str, real: bool, alias: str) -> u8
     if chat_arch != "qwen4exp" {
         fail Invalid { reason: "m164cb: the continuous-batching lane serves qwen4exp (this pack names '$chat_arch')" };
     }
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();
     let tok = tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }

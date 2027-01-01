@@ -301,7 +301,7 @@ fn m170_multi_prepare(reg:[M180Slot],tok:u64,tr:M170ResponseMultiReq)->(Vec<u64>
     needs {TextTok,M135Reg,std.sys.Env}{
     let empty=Vec.with_capacity<u64>(0u64);
     let .Some(marks)=m170_tools_markers(reg,tok) else{return (empty,.None,"model tokenizer lacks distinct Qwen tool controls");};
-    let (ids,err)=m85_try_encode_segments(reg,tok,tr.segments);
+    let (ids,err)=m85_try_encode_segments(M180_FAM_QWEN4, reg,tok,tr.segments);
     if !err.is_empty()||ids.len()==0u64{return (empty,.None,"native multi-tool tokenizer refused");}
     let prefix=Vec.with_capacity<u64>(16u64);
     if m170_tool_forced(tr.mode)&&!tr.reason.enabled{
@@ -338,7 +338,7 @@ fn m170_multi_output(reg:[M180Slot],tok:u64,ctx:M170ResponseMultiCtx,ids:[u64],s
     }
     let thought=Vec.with_capacity<u8>(256u64);let reason_tokens=0u64;let reason_closed=!ctx.reason.enabled;
     if ctx.reason.enabled{
-        let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
+        let resident=if m180_native(M180_FAM_QWEN4){let (t,e)=m180_get(M180_FAM_QWEN4, reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
         let rest=Vec.with_capacity<u32>(data.len());
         for tid in data{
             let id=tid.to_u64();
@@ -357,7 +357,7 @@ fn m170_multi_output(reg:[M180Slot],tok:u64,ctx:M170ResponseMultiCtx,ids:[u64],s
         let .Some(o)=m170_tools_none_output(reg,tok,m,data.view_of(),false) else{return .None;};
         return .Some(M170ResponseMultiOut{content:o.content,calls,thought:thought_text,reason_tokens,reason_closed});
     }
-    let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
+    let resident=if m180_native(M180_FAM_QWEN4){let (t,e)=m180_get(M180_FAM_QWEN4, reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
     let text=Vec.with_capacity<u8>(256u64);let xml=Vec.with_capacity<u8>(256u64);
     let phase=0u64;let total=0u64;let max_calls=if ctx.parallel{M170_MULTI_MAX}else{1u64};
     for tid in data{

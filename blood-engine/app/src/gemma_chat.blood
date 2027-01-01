@@ -494,7 +494,7 @@ fn gemma_drain_token(reg: [M180Slot], resident: M167Gemma, gemma_tok: u64, tid: 
     let cd2: Vec<u8> = Vec.with_capacity(0u64);
     let rd2: Vec<u8> = Vec.with_capacity(0u64);
     if !is_stop {
-        let piece = if m180_blood_reg() || m135_native_gemma_backend() {
+        let piece = if m180_blood_reg(M180_FAM_GEMMA) || m135_native_gemma_backend() {
             let (p, pe) = m180_gspell_one(resident, tid);
             if !pe.is_empty() { Vec.with_capacity(0u64) } else { p }
         } else {
@@ -580,7 +580,7 @@ fn m89_gemma_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, gemm
     needs { GemmaTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "gemma_prompt_context" }; }
     if ngen == 0u64 || ngen > GEMMA_MAX_NEW { fail Invalid { reason: "gemma_ngen" }; }
-    let resident = if m180_blood_reg() {
+    let resident = if m180_blood_reg(M180_FAM_GEMMA) {
         let (t, e) = m180_gemma_get(reg, gemma_tok);
         if !e.is_empty() { fail Invalid { reason: e }; }
         t
@@ -766,7 +766,7 @@ fn m89_gemma_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: st
 fn m89_gemma_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, gemma_tok: u64, load_ms: u64,
                         eos_ids: Vec<u64>, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
     needs { GemmaTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid } {
-    let resident = if m180_blood_reg() {
+    let resident = if m180_blood_reg(M180_FAM_GEMMA) {
         let (t, e) = m180_gemma_get(reg, gemma_tok);
         if !e.is_empty() { fail Invalid { reason: e }; }
         t
@@ -961,7 +961,7 @@ fn m89_gemma_serve_local(path: str, real: bool, alias: str) -> u8
     }
     let rid = mr_identify(pack.meta, layout_text);
     let eff_alias = if alias.len() > 0u64 { alias.clone() } else { GEMMA_CHAT_MODEL };
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_GEMMA);
     let reg = m180_make_reg();
     let gemma_tok = gemma_tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_gemma_close(mut reg, gemma_tok); } else if m135_native_gemma_backend() { m167_gemma_close(gemma_tok); } else { GemmaTok.close(gemma_tok); } }

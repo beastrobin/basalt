@@ -14,8 +14,8 @@ fn q35_util_encode(reg: [M180Slot], tok: u64, text: str, special: bool) -> (Vec<
     if text.len() > Q35_UTIL_CAP { return (empty, "content_too_large"); }
     if text.len() == 0u64 { return (empty, ""); }
     let bytes = std.bytes.of_str(text);
-    if m180_native() {
-        let (ids, err) = m180_encode(reg, tok, bytes, special);
+    if m180_native(M180_FAM_QWEN35) {
+        let (ids, err) = m180_encode(M180_FAM_QWEN35, reg, tok, bytes, special);
         if !err.is_empty() || ids.len() > Q35_UTIL_CAP { return (empty, "tokenizer_encode"); }
         return (ids, "");
     }
@@ -39,8 +39,8 @@ fn q35_util_decode(reg: [M180Slot], tok: u64, ids: [u32]) -> (Vec<u8>, str)
     if ids.len() > Q35_UTIL_CAP { return (empty, "tokens_too_many"); }
     if ids.len() == 0u64 { return (empty, ""); }
     let cap = 1048576u64;
-    if m180_native() {
-        let (table, err) = m180_get(reg, tok);
+    if m180_native(M180_FAM_QWEN35) {
+        let (table, err) = m180_get(M180_FAM_QWEN35, reg, tok);
         if !err.is_empty() { return (empty, "tokenizer_decode"); }
         let bytes = Vec.with_capacity<u8>(1024u64);
         for id in ids {

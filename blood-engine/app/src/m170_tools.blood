@@ -252,7 +252,7 @@ fn m170_tools_prepare(reg:[M180Slot],tok:u64,tr:M170ToolRequest)->(Vec<u64>,Opti
 // never return an actionable call under mode none.
 fn m170_tools_none_output(reg:[M180Slot],tok:u64,marks:Q35ToolMarkers,ids:[u32],thinking:bool)->Option<Q35ToolOutput>
     needs {TextTok,M135Reg,std.sys.Env}{
-    let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
+    let resident=if m180_native(M180_FAM_QWEN4){let (t,e)=m180_get(M180_FAM_QWEN4, reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
     let reason=Vec.with_capacity<u8>(256u64);let text=Vec.with_capacity<u8>(256u64);
     let in_think=thinking;
     for tid in ids{
@@ -344,7 +344,7 @@ fn m170_think_continue_owner(reg:[M180Slot],tok:u64,name:str,marks:Q35ToolMarker
     }
     // Stock at_text_boundary requires a complete decoded character. Do not
     // continue a malformed UTF-8 prefix or reinterpret literal text as tags.
-    let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return (none32,none64,0u64,"forced thinking tokenizer unavailable");};t}else{m131_empty_tok()};
+    let resident=if m180_native(M180_FAM_QWEN4){let (t,e)=m180_get(M180_FAM_QWEN4, reg,tok);if !e.is_empty(){return (none32,none64,0u64,"forced thinking tokenizer unavailable");};t}else{m131_empty_tok()};
     let text=Vec.with_capacity<u8>(256u64);
     for i in 0u64..logical.len(){
         if !natural||i+1u64!=logical.len(){

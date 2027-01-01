@@ -133,7 +133,7 @@ fn q35_raw_token(resident: M131Tok, tok: u64, tid: u32) -> (Vec<u8>,str)
     let empty=Vec.with_capacity<u8>(0u64);
     let id=tid.to_u64();
     if id>=EMBED_VOCAB {return (empty,"id_out_of_range");}
-    if m180_native() {
+    if m180_native(M180_FAM_QWEN35) {
         if id>=resident.starts.len() || id>=resident.lens.len() {return (empty,"id_out_of_range");}
         let a=resident.starts[id];let n=resident.lens[id];
         if a>resident.arena.len() || n>resident.arena.len()-a || n>1048576u64 {
@@ -161,8 +161,8 @@ fn q35_raw_chunk(client:u64,mid:str,created:u64,mj:str,text:str,finish:str,usage
 fn q35_raw_generate(reg:[M180Slot],h:u64,ids:Vec<u64>,req:Q35RawRequest,tok:u64,client:u64,tag:u64,eos:u64,alias:str)
     needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env} fails {Invalid} {
     let stops=m89_stop_ids(reg,tok) catch {Invalid{..}=>{fail Invalid{reason:"raw_before_start"};}};
-    let resident=if m180_native() {
-        let (t,e)=m180_get(reg,tok);
+    let resident=if m180_native(M180_FAM_QWEN35) {
+        let (t,e)=m180_get(M180_FAM_QWEN35, reg,tok);
         if !e.is_empty() {fail Invalid{reason:"raw_before_start"};}
         t
     } else {m131_empty_tok()};

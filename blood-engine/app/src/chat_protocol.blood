@@ -528,15 +528,16 @@ fn m85_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Chat
     .Some(ChatRequest { segments: segs, max_new, stream, enable_thinking, has_tools, tool_names: tool_names.clone(), include_usage: include_usage && stream })
 }
 
-// The chat-protocol encode: the same native tokenizer, parse_special=true.
-fn encode_chat_special(reg: [M180Slot], tok: u64, text: str) -> Vec<u64> needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+// The chat-protocol encode: the same native tokenizer, parse_special=true. The fam tag is the
+// lane's own (the handle was opened with it) - the gate reading below can never diverge from open.
+fn encode_chat_special(fam: u64, reg: [M180Slot], tok: u64, text: str) -> Vec<u64> needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
     if text.len() == 0u64 || text.len() > 262144u64 || text.contains("\0") {
         fail Invalid { reason: "text_prompt_size_or_character" };
     }
-    if m180_native() {
+    if m180_native(fam) {
         // M135: the Blood encode returns the ids directly (no fixed scratch); the M126 per-segment
         // bound still applies - BPE never emits more tokens than characters.
-        let (ids, err) = m180_encode(reg, tok, std.bytes.of_str(text), true);
+        let (ids, err) = m180_encode(fam, reg, tok, std.bytes.of_str(text), true);
         if !err.is_empty() { fail Invalid { reason: "tokenizer_encode" }; }
         return ids;
     }
@@ -559,13 +560,13 @@ fn encode_chat_special(reg: [M180Slot], tok: u64, text: str) -> Vec<u64> needs {
 // The ids concatenate across segment boundaries; the qwen35 pre-tokenizer splits at
 // the scaffolding edges anyway, so boundary merges are the only deviation from a
 // single-string encode (documented).
-fn m85_try_encode_segments(reg: [M180Slot], tok: u64, segments: Vec<(str, bool)>) -> (Vec<u64>, str) needs { TextTok, M135Reg, std.sys.Env } {
+fn m85_try_encode_segments(fam: u64, reg: [M180Slot], tok: u64, segments: Vec<(str, bool)>) -> (Vec<u64>, str) needs { TextTok, M135Reg, std.sys.Env } {
     let ids: Vec<u64> = Vec.with_capacity(256u64);
     let si = 0u64;
     // M148: native backend - ONE blob rebuild per request; each segment encodes from a resident
     // clone (memcpy of the built arrays) instead of a full per-segment deserialization.
-    if m180_native() {
-        let (nt, ne) = m180_get(reg, tok);
+    if m180_native(fam) {
+        let (nt, ne) = m180_get(fam, reg, tok);
         if !ne.is_empty() {
             return (Vec.with_capacity<u64>(0u64), ne);
         }
@@ -588,14 +589,14 @@ fn m85_try_encode_segments(reg: [M180Slot], tok: u64, segments: Vec<(str, bool)>
         let (text, special) = segments[si];
         if !text.is_empty() {
             if special {
-                let part = encode_chat_special(reg, tok, text) catch {
+                let part = encode_chat_special(fam, reg, tok, text) catch {
                     Invalid { reason } => {
                         return (Vec.with_capacity<u64>(0u64), reason);
                     }
                 };
                 for t in part { ids.push(t); }
             } else {
-                let part = encode_prompt(reg, tok, text) catch {
+                let part = encode_prompt(fam, reg, tok, text) catch {
                     Invalid { reason } => {
                         return (Vec.with_capacity<u64>(0u64), reason);
                     }
@@ -636,11 +637,11 @@ fn m85_sse_line(tag: u64, created: u64, delta: str) -> str {
 // complete-character run is sent as one SSE delta and cleared; an incomplete trailing
 // multi-byte sequence is held for the next token (byte-level BPE can split a character
 // across tokens), so no delta ever breaks a character.
-fn m85_token_bytes(reg: [M180Slot], tok: u64, tid: u64) -> Vec<u8> needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+fn m85_token_bytes(fam: u64, reg: [M180Slot], tok: u64, tid: u64) -> Vec<u8> needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
     let codes: Vec<u32> = Vec.with_capacity(1u64);
     codes.push(tid.to_u32());
-    if m180_native() {
-        let (out, err) = m180_decode(reg, tok, codes.view_of(), 0i32);
+    if m180_native(fam) {
+        let (out, err) = m180_decode(fam, reg, tok, codes.view_of(), 0i32);
         if !err.is_empty() || out.len() > 256u64 { fail Invalid { reason: "tokenizer_decode" }; }
         return out;
     }
@@ -688,8 +689,8 @@ fn m85_emit_token_piece(client: u64, tag: u64, created: u64, piece: Vec<u8>, mut
     (true, 0u64)
 }
 
-fn m85_emit_token(reg: [M180Slot], client: u64, tag: u64, created: u64, tok: u64, tid: u64, mut pending: std.bytes.Bytes, model: str) -> (bool, u64)
+fn m85_emit_token(fam: u64, reg: [M180Slot], client: u64, tag: u64, created: u64, tok: u64, tid: u64, mut pending: std.bytes.Bytes, model: str) -> (bool, u64)
     needs { ChatHttp, TextTok, M135Reg, std.sys.Env } fails { Invalid } {
-    let piece = m85_token_bytes(reg, tok, tid)?;
+    let piece = m85_token_bytes(fam, reg, tok, tid)?;
     m85_emit_token_piece(client, tag, created, piece, mut pending, model)
 }

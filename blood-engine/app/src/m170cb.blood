@@ -92,11 +92,11 @@ fn m170_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>
         effort_turn.push(("<|im_start|>system\n", true));
         effort_turn.push((effort_text, false));
         effort_turn.push(("<|im_end|>\n", true));
-        let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+        let (pids, perr) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, effort_turn);
         for id in pids { prompt_ids.push(id); }
         prefix_err = perr;
     }
-    let (content_ids, enc_err) = m85_try_encode_segments(reg, tok, qreq.segments);
+    let (content_ids, enc_err) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, qreq.segments);
     for id in content_ids { prompt_ids.push(id); }
     (prompt_ids, if prefix_err != "" { prefix_err } else { enc_err })
 }
@@ -212,7 +212,7 @@ fn m170_responses_prompt(reg: [M180Slot], tok: u64, rr: ResponsesRequest) -> (Ve
     prefix.push(("Reasoning effort is set to off.", false));
     prefix.push(("<|im_end|>\n", true));
     for seg in segs { prefix.push(seg.clone()); }
-    m85_try_encode_segments(reg, tok, prefix)
+    m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, prefix)
 }
 
 fn m170_responses_begin(client: u64, tag: u64, created: u64, alias: str, rr: ResponsesRequest) -> bool
@@ -248,7 +248,7 @@ fn m170_responses_finish(reg: [M180Slot], tok: u64, mut cl: M170Client, alias: s
     }
     let model_j = std.json.encode(alias);
     let content = if cl.stream { m85_bytes(cl.response_text) } else {
-        decoded_text(reg, tok, cl.gen.view_of(), 0i32) catch { Invalid { .. } => {
+        decoded_text(M180_FAM_QWEN4, reg, tok, cl.gen.view_of(), 0i32) catch { Invalid { .. } => {
             let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, model_j, cl.response_req, false, "", false, "tokenizer decode failed");
             return false;
         } }
@@ -634,7 +634,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     if parsed is .Some(rr){
                         let (ids,err)=q4_an_ids(reg,tok,rr,false,chat_context);
                         if !an_ready&&err.is_empty(){
-                            if m180_native(){let (resident,re)=m180_get(reg,tok);if re.is_empty(){an_resident=resident;an_ready=true;}}
+                            if m180_native(M180_FAM_QWEN4){let (resident,re)=m180_get(M180_FAM_QWEN4, reg,tok);if re.is_empty(){an_resident=resident;an_ready=true;}}
                             else{an_ready=true;}
                         }
                         if !err.is_empty()||!an_ready{
@@ -670,8 +670,8 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 if q4_raw_parse(raw,alias) is .Some(rr){
                     let (ids,err)=q4_raw_ids(reg,tok,rr,chat_context);
                     if !raw_ready&&err.is_empty(){
-                        if m180_native(){
-                            let (resident,re)=m180_get(reg,tok);
+                        if m180_native(M180_FAM_QWEN4){
+                            let (resident,re)=m180_get(M180_FAM_QWEN4, reg,tok);
                             if re.is_empty(){raw_resident=resident;raw_ready=true;}
                         }else{raw_ready=true;}
                     }
@@ -1165,7 +1165,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         cl.an_ctx=.Some(an);
                     }
                     if cl.sock != 0u64 && cl_stream && !gone && !decode_failed && cl.an_ctx is .None && cl.raw_ctx is .None && cl.tool_ctx is .None && cl.response_multi is .None {
-                        let piece = m85_token_bytes(reg, tok, tid) catch { Invalid { .. } => {
+                        let piece = m85_token_bytes(M180_FAM_QWEN4, reg, tok, tid) catch { Invalid { .. } => {
                             decode_failed = true; Vec.with_capacity(0u64)
                         } };
                         if !decode_failed && cl.response_mode {
@@ -1400,7 +1400,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         let _s = ChatHttp.send(cl_sock, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
                         let _d = ChatHttp.send(cl_sock, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
                     } else {
-                        let content = decoded_text(reg, tok, gen64.view_of(), 0i32) catch { Invalid { .. } => {
+                        let content = decoded_text(M180_FAM_QWEN4, reg, tok, gen64.view_of(), 0i32) catch { Invalid { .. } => {
                             m85_error(cl_sock, "500 Internal Server Error", "tokenizer decode failed");
                             ChatHttp.close(cl_sock);
                             slot_busy[cl_slot] = false;
@@ -1490,7 +1490,7 @@ fn m170_serve_local(path: str, real: bool, alias: str) -> u8
     if chat_arch != "qwen4exp" {
         fail Invalid { reason: "m170cb: the continuous-batching lane serves qwen4exp (this pack names '$chat_arch')" };
     }
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();
     let tok = tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }

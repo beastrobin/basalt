@@ -189,7 +189,7 @@ fn q4_an_parse(raw:str,alias:str,count_only:bool)->(Option<Q4AnReq>,str){
 }
 fn q4_an_ids(reg:[M180Slot],tok:u64,req:Q4AnReq,count_only:bool,ctx:u64)->(Vec<u64>,str)
     needs {TextTok,M135Reg,std.sys.Env}{
-    let (ids,e)=m85_try_encode_segments(reg,tok,req.segments);
+    let (ids,e)=m85_try_encode_segments(M180_FAM_QWEN4, reg,tok,req.segments);
     if !e.is_empty()||ids.len()==0u64||ids.len()>65536u64||(!count_only&&(ctx<8u64||ids.len()+req.max_new>ctx-8u64)){
         return(Vec.new(),"Anthropic prompt encode failed or context limit exceeded");
     }
@@ -274,8 +274,8 @@ fn q4_an_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:bool
     let (ids,e)=q4_an_ids(reg,tok,req,false,ctx);
     if !e.is_empty(){q35_an_error(client,"400 Bad Request","invalid_request_error",e);return(h,true,metrics);}
     let stops=m89_stop_ids(reg,tok) catch{Invalid{..}=>{q35_an_error(client,"500 Internal Server Error","api_error","Anthropic tokenizer unavailable");return(h,true,metrics);}};
-    let resident=if m180_native(){
-        let (t,why)=m180_get(reg,tok);
+    let resident=if m180_native(M180_FAM_QWEN4){
+        let (t,why)=m180_get(M180_FAM_QWEN4, reg,tok);
         if !why.is_empty(){q35_an_error(client,"500 Internal Server Error","api_error","Anthropic tokenizer unavailable");return(h,true,metrics);}
         t
     }else{m131_empty_tok()};

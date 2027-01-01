@@ -237,8 +237,8 @@ fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:boo
     let (ids,err)=q4_raw_ids(reg,tok,req,ctx);
     if !err.is_empty(){m85_error(client,"400 Bad Request",err);return(h,true,metrics);}
     let stop_ids=m89_stop_ids(reg,tok) catch{Invalid{..}=>{m85_error(client,"500 Internal Server Error","raw stop tokenizer unavailable");return(h,true,metrics);}};
-    let resident=if m180_native(){
-        let (r,e)=m180_get(reg,tok);
+    let resident=if m180_native(M180_FAM_QWEN4){
+        let (r,e)=m180_get(M180_FAM_QWEN4, reg,tok);
         if !e.is_empty(){m85_error(client,"500 Internal Server Error","raw tokenizer unavailable");return(h,true,metrics);}
         r
     }else{m131_empty_tok()};

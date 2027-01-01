@@ -117,7 +117,7 @@ fn q4_ri_plan(reg:[M180Slot],tok:u64,chat:str,ctx:u64,max_new:u64)->(Vec<Vec<u8>
     // Known Qwen4 marker IDs are checked against this exact tokenizer.
     let marks:Vec<(str,bool)>=Vec.new();
     marks.push(("<|vision_start|>",true));marks.push(("<|image_pad|>",true));marks.push(("<|vision_end|>",true));
-    let (mid,me)=m85_try_encode_segments(reg,tok,marks);
+    let (mid,me)=m85_try_encode_segments(M180_FAM_QWEN4, reg,tok,marks);
     if !me.is_empty()||mid.len()!=3u64||mid[0]!=M161_VISION_START||mid[1]!=M161_IMAGE_PAD||mid[2]!=M161_VISION_END{
         return(Vec.new(),0u64,0u64,"image marker profile mismatch");
     }

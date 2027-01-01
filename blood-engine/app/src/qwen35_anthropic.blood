@@ -185,11 +185,11 @@ fn q35_an_piece(client: u64, stream: bool, kind: u64, piece: Vec<u8>, mut st: Q3
 fn q35_an_generate(reg: [M180Slot],h: u64,prompt: Vec<u64>,req: Q35AnthropicRequest,tok: u64,client: u64,tag: u64,eos: u64,alias: str)
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     let stop_ids=m89_stop_ids(reg,tok) catch { Invalid { .. } => { fail Invalid { reason:"an_before_start" }; } };
-    let op=encode_chat_special(reg,tok,"<think>") catch { Invalid { .. } => { fail Invalid { reason:"an_before_start" }; } };
-    let cl=encode_chat_special(reg,tok,"</think>") catch { Invalid { .. } => { fail Invalid { reason:"an_before_start" }; } };
+    let op=encode_chat_special(M180_FAM_QWEN35, reg,tok,"<think>") catch { Invalid { .. } => { fail Invalid { reason:"an_before_start" }; } };
+    let cl=encode_chat_special(M180_FAM_QWEN35, reg,tok,"</think>") catch { Invalid { .. } => { fail Invalid { reason:"an_before_start" }; } };
     if op.len()!=1u64 || cl.len()!=1u64 { fail Invalid { reason:"an_before_start" }; }
-    let resident=if m180_native() {
-        let (t,e)=m180_get(reg,tok);
+    let resident=if m180_native(M180_FAM_QWEN35) {
+        let (t,e)=m180_get(M180_FAM_QWEN35, reg,tok);
         if !e.is_empty() { fail Invalid { reason:"an_before_start" }; }
         t
     } else { m131_empty_tok() };
@@ -227,11 +227,11 @@ fn q35_an_generate(reg: [M180Slot],h: u64,prompt: Vec<u64>,req: Q35AnthropicRequ
             if tid==op[0] { channel=2u64; }
             else if tid==cl[0] { channel=1u64; }
             else if tid!=eos && !m89_is_stop(stop_ids,tid) {
-                let piece=if m180_native() {
+                let piece=if m180_native(M180_FAM_QWEN35) {
                     let (p,pe)=m135_decode_one(resident.arena.view_of(),resident.starts.view_of(),resident.lens.view_of(),resident.types.view_of(),tid,0i32);
                     if !pe.is_empty() { fail Invalid { reason:"an_generation_failed" }; }
                     p
-                } else { m85_token_bytes(reg,tok,tid) catch { Invalid { .. } => { fail Invalid { reason:"an_generation_failed" }; } } };
+                } else { m85_token_bytes(M180_FAM_QWEN35, reg,tok,tid) catch { Invalid { .. } => { fail Invalid { reason:"an_generation_failed" }; } } };
                 if !q35_an_piece(client,req.stream,channel,piece,mut blocks) { fail Invalid { reason:"client_gone" }; }
             }
         }

@@ -135,6 +135,10 @@ fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, PackIO, M1
     if args.len() == 3u64 && args[1] == "0" && args[2] == "m135tok" {
         return m135_tok_fixture(args[0])?;
     }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m180gate" {
+        // M180 close-out: the gate/dispatch probe - real open facade + gate table + backend record.
+        return m180_gate_probe(args[0])?;
+    }
     if args.len() == 3u64 && args[1] == "0" && args[2] == "m89stream" {
         return m89_stream_fixture(args[0])?;
     }
@@ -148,7 +152,7 @@ fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, PackIO, M1
         // run the Blood m194 tier plan (stock tier_policy.cpp mirror), print the result as one JSON line.
         return m194tier_run(args[0])?;
     }
-    output("usage: blood-basalt.exe PACK 0 m89chat|m89real|m151mock|m157shared|m164cb|m170cb|m174cb|m89bench|m89benchreal|m89parse|m89tok|m135tok|m89stream|m191preflight | blood-basalt.exe --config CONFIG.json\n")?;
+    output("usage: blood-basalt.exe PACK 0 m89chat|m89real|m151mock|m157shared|m164cb|m170cb|m174cb|m89bench|m89benchreal|m89parse|m89tok|m135tok|m180gate|m89stream|m191preflight | blood-basalt.exe --config CONFIG.json\n")?;
     2u8
 }
 

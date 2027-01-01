@@ -202,8 +202,8 @@ fn qwen35_encode_prompt(reg: [M180Slot], tok: u64, bytes: [u8]) -> (Vec<u64>, st
     if bytes.len() == 0u64 || bytes.len() > 8192u64 {
         return (Vec.with_capacity<u64>(0u64), "text_prompt_size_or_character");
     }
-    if m180_native() {
-        let (ids, err) = m180_encode(reg, tok, bytes, true);
+    if m180_native(M180_FAM_QWEN35) {
+        let (ids, err) = m180_encode(M180_FAM_QWEN35, reg, tok, bytes, true);
         if !err.is_empty() {
             return (Vec.with_capacity<u64>(0u64), "tokenizer_encode");
         }
@@ -289,8 +289,8 @@ fn m89_qwen35_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok
     let delta_count = 0u64;
     let finish = "\"length\"";
     // M148: resident decode state - one blob rebuild per request, zero-copy slice decode per token.
-    let ntok_m148 = if m180_native() {
-        let (t, e) = m180_get(reg, tok);
+    let ntok_m148 = if m180_native(M180_FAM_QWEN35) {
+        let (t, e) = m180_get(M180_FAM_QWEN35, reg, tok);
         if !e.is_empty() { fail Invalid { reason: e }; }
         t
     } else {
@@ -311,12 +311,12 @@ fn m89_qwen35_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok
             let tid = tokbuf[i].to_u64();
             gen_ids.push(tid);
             gen_count += 1u64;
-            let piece = if m180_native() {
+            let piece = if m180_native(M180_FAM_QWEN35) {
                 let (p, pe) = m135_decode_one(ntok_m148.arena.view_of(), ntok_m148.starts.view_of(), ntok_m148.lens.view_of(), ntok_m148.types.view_of(), tid, 0i32);
                 if !pe.is_empty() { fail Invalid { reason: pe }; }
                 p
             } else {
-                m85_token_bytes(reg, tok, tid)?
+                m85_token_bytes(M180_FAM_QWEN35, reg, tok, tid)?
             };
             if piece.len() == 0u64 { hidden_count += 1u64; } else { visible_count += 1u64; }
             if stream {
@@ -366,7 +366,7 @@ fn m89_qwen35_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok
         if ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
         return (prompt_len, gen_count, finish);
     }
-    let content = decoded_text(reg, tok, gen_ids.view_of(), 0i32)?;
+    let content = decoded_text(M180_FAM_QWEN35, reg, tok, gen_ids.view_of(), 0i32)?;
     let cj = std.json.encode(content);
     let prompt_ids_j = std.json.encode(prompt);
     let gen_ids_j = std.json.encode(gen_ids);
@@ -598,7 +598,7 @@ fn m89_qwen35_serve_local(path: str, real: bool, alias: str) -> u8
     }
     let rid = mr_identify(pack.meta, layout_text);
     let eff_alias = if alias.len() > 0u64 { alias.clone() } else { QWEN35_CHAT_MODEL };
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_QWEN35);
     let reg = m180_make_reg();
     let tok = qwen35_tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }

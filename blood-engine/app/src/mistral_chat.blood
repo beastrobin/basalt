@@ -427,7 +427,7 @@ fn mistral_drain_token(reg: [M180Slot], resident: M131Tok, mistral_tok: u64, tid
     let cd2: Vec<u8> = Vec.with_capacity(0u64);
     let rd2: Vec<u8> = Vec.with_capacity(0u64);
     if !is_stop {
-        let piece = if m180_blood_reg() || m135_native_mistral_backend() {
+        let piece = if m180_blood_reg(M180_FAM_MISTRAL) || m135_native_mistral_backend() {
             let (p, pe) = m180_spell_one(resident, tid);
             if !pe.is_empty() { Vec.with_capacity(0u64) } else { p }
         } else {
@@ -496,7 +496,7 @@ fn m89_mistral_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, mi
     needs { MistralTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "mistral_prompt_context" }; }
     if ngen == 0u64 || ngen > MISTRAL_MAX_NEW { fail Invalid { reason: "mistral_ngen" }; }
-    let resident = if m180_blood_reg() {
+    let resident = if m180_blood_reg(M180_FAM_MISTRAL) {
         let (t, e) = m180_mistral_get(reg, mistral_tok);
         if !e.is_empty() { fail Invalid { reason: e }; }
         t
@@ -663,7 +663,7 @@ fn m89_mistral_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: 
 fn mistral_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, mistral_tok: u64, load_ms: u64,
                       eos_ids: Vec<u64>, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
     needs { MistralTok, M135Reg, ChatHttp, BB88Bridge, PackIO, M175Pack, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid } {
-    let resident = if m180_blood_reg() {
+    let resident = if m180_blood_reg(M180_FAM_MISTRAL) {
         let (t, e) = m180_mistral_get(reg, mistral_tok);
         if !e.is_empty() { fail Invalid { reason: e }; }
         t
@@ -864,7 +864,7 @@ fn m89_mistral_serve_local(path: str, real: bool, alias: str) -> u8
     }
     let rid = mr_identify(pack.meta, layout_text);
     let eff_alias = if alias.len() > 0u64 { alias.clone() } else { MISTRAL_CHAT_MODEL };
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_MISTRAL);
     let reg = m180_make_reg();
     let mistral_tok = mistral_tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_mistral_close(mut reg, mistral_tok); } else if m135_native_mistral_backend() { m160_mistral_close(mistral_tok); } else { MistralTok.close(mistral_tok); } }

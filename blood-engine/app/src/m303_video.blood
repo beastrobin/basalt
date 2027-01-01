@@ -386,7 +386,7 @@ fn m303_video_prompt_mode(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows
     effort_turn.push(("<|im_start|>system\n", true));
     effort_turn.push((effort_text, false));
     effort_turn.push(("<|im_end|>\n", true));
-    let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+    let (pids, perr) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, effort_turn);
     if perr != "" { return (1, Vec.new(), perr); }
     for id in pids { prompt.push(id); }
     // the group timestamps: the group's time is its first frame's (indices[2g]/src_fps); the
@@ -404,13 +404,13 @@ fn m303_video_prompt_mode(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows
             segs.push(("<|im_start|>system\n", true));
             segs.push((content.as_str() ?? "", false));
             segs.push(("<|im_end|>\n", true));
-            let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+            let (ids, e) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs);
             if e != "" { return (1, Vec.new(), e); }
             for id in ids { prompt.push(id); }
         } else if role == "user" {
             let segs0: Vec<(str, bool)> = Vec.new();
             segs0.push(("<|im_start|>user\n", true));
-            let (ids0, e0) = m85_try_encode_segments(reg, tok, segs0);
+            let (ids0, e0) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs0);
             if e0 != "" { return (1, Vec.new(), e0); }
             for id in ids0 { prompt.push(id); }
             if content.is_array() {
@@ -423,7 +423,7 @@ fn m303_video_prompt_mode(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows
                         let .Some(tv2) = part.get_view("text") else { return (1, Vec.new(), "a text part has no text"); };
                         let segs: Vec<(str, bool)> = Vec.new();
                         segs.push((tv2.as_str() ?? "", false));
-                        let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+                        let (ids, e) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs);
                         if e != "" { return (1, Vec.new(), e); }
                         for id in ids { prompt.push(id); }
                     } else if ty == "video" {
@@ -446,7 +446,7 @@ fn m303_video_prompt_mode(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows
                             if tlabel.is_empty(){return (1,Vec.new(),"invalid video timestamp UTF-8");}
                             let segs_t: Vec<(str, bool)> = Vec.new();
                             segs_t.push((tlabel, false));
-                            let (ids_t, e_t) = m85_try_encode_segments(reg, tok, segs_t);
+                            let (ids_t, e_t) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs_t);
                             if e_t != "" { return (1, Vec.new(), e_t); }
                             for id in ids_t { prompt.push(id); }
                             // each frame in the group is its own video_pad run (one GENI record each)
@@ -470,13 +470,13 @@ fn m303_video_prompt_mode(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows
             } else {
                 let segs: Vec<(str, bool)> = Vec.new();
                 segs.push((content.as_str() ?? "", false));
-                let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+                let (ids, e) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs);
                 if e != "" { return (1, Vec.new(), e); }
                 for id in ids { prompt.push(id); }
             }
             let segs1: Vec<(str, bool)> = Vec.new();
             segs1.push(("<|im_end|>\n", true));
-            let (ids1, e1) = m85_try_encode_segments(reg, tok, segs1);
+            let (ids1, e1) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs1);
             if e1 != "" { return (1, Vec.new(), e1); }
             for id in ids1 { prompt.push(id); }
         } else if role == "assistant" {
@@ -487,7 +487,7 @@ fn m303_video_prompt_mode(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows
             segs.push((content.as_str() ?? "", false));
             segs.push(("<|im_end|>", true));
             segs.push(("\n", true));
-            let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+            let (ids, e) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs);
             if e != "" { return (1, Vec.new(), e); }
             for id in ids { prompt.push(id); }
         } else {
@@ -499,7 +499,7 @@ fn m303_video_prompt_mode(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows
     tail.push(("<|im_start|>assistant\n", true));
     tail.push(("<think>", true));
     if !enable_thinking { tail.push(("</think>", true)); }
-    let (tids, terr) = m85_try_encode_segments(reg, tok, tail);
+    let (tids, terr) = m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, tail);
     if terr != "" { return (1, Vec.new(), terr); }
     for id in tids { prompt.push(id); }
     if rec_i != rows.len() { return (1, Vec.new(), "the encoded blob has more records than the prompt's video groups"); }

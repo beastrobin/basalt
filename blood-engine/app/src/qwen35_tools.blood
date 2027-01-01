@@ -323,7 +323,7 @@ fn q35_tool_output(reg:[M180Slot],tok:u64,spec:Q35ToolSpec,marks:Q35ToolMarkers,
 }
 fn q35_tool_output_mode(reg:[M180Slot],tok:u64,spec:Q35ToolSpec,marks:Q35ToolMarkers,ids:[u32],thinking:bool,allow_text_call:bool)->Option<Q35ToolOutput>
     needs {TextTok,M135Reg,std.sys.Env}{
-    let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
+    let resident=if m180_native(M180_FAM_QWEN35){let (t,e)=m180_get(M180_FAM_QWEN35, reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
     let reason=Vec.with_capacity<u8>(256u64);let text=Vec.with_capacity<u8>(256u64);let xml=Vec.with_capacity<u8>(256u64);
     let phase=if thinking{0u64}else{1u64}; // reasoning, visible, call, closed
     for tid in ids{

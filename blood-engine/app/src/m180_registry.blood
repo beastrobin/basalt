@@ -10,6 +10,14 @@ namespace bbm5a
 
 const M180_SLOTS: u64 = 128
 
+// ---- family tags: mixed into the registry key so two families with identical tables still land
+// in distinct slots (M186). Declared up top: the M180 gate below reads the Qwen4 tag.
+const M180_FAM_QWEN4: u64 = 0x01
+const M180_FAM_QWEN35: u64 = 0x02
+const M180_FAM_MUSE: u64 = 0x03
+const M180_FAM_MISTRAL: u64 = 0x04
+const M180_FAM_GEMMA: u64 = 0x05
+
 struct M180Slot {
     blob: Vec<u8>,
     len: u64,
@@ -110,9 +118,20 @@ fn m180_reg_close(mut reg: Vec<M180Slot>, h: u64) {
     }
 }
 
-fn m180_blood_reg() -> bool needs { std.sys.Env } {
-    let v = std.sys.Env.var("BLOOD_M180_BLOOD_REG").unwrap_or("");
-    v == "1"
+// M180 gate (B27 close-out): ONE decision for a whole lane, read by every dispatch point
+// (open/get/encode/decode/close) with the lane's family tag - a handle is never explained by a
+// DIFFERENT family's gate reading.
+// Explicit BLOOD_M180_BLOOD_REG values keep the historical semantics: only "1" opts into the
+// owner-scoped Blood registry; "0" and any other value (including empty) keep the old path.
+// UNSET: the verified Qwen4 text owner defaults to the Blood registry; the families without a
+// lane-level regression run (qwen35/muse/mistral/gemma) keep the B.27 default - C M135Reg under
+// BLOOD_M135_NATIVE=1, else the C++ adapter.
+fn m180_blood_reg(fam: u64) -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M180_BLOOD_REG");
+    if v is .None {
+        return fam == M180_FAM_QWEN4;
+    }
+    v.unwrap_or("") == "1"
 }
 
 // ---- the M135 (qwen4) facade on the owner-scoped Blood registry: identical semantics to
@@ -148,7 +167,7 @@ fn m180_tok_open(mut reg: Vec<M180Slot>, fam: u64, vocab: [u8], merges: [u8], ty
     let blob = m135_serialize(tok);
     let h = m180_reg_install(mut reg, key, blob);
     if h == 0u64 {
-        return (0u64, "m180_registry_full");
+        return (0u64, "m135_registry_full");
     }
     (h, "")
 }
@@ -216,23 +235,25 @@ fn m180_tok_close(mut reg: Vec<M180Slot>, h: u64) {
     m180_reg_close(mut reg, h);
 }
 
-// ---- dispatch helpers: the Blood registry when BLOOD_M180_BLOOD_REG=1, the C M135Reg otherwise.
-// m180_native() is the "native Blood tokenizer" gate (C-reg native OR owner-scoped Blood reg); the
-// C++ TextTok path stays the fallback when neither is set.
-fn m180_native() -> bool needs { std.sys.Env } {
-    m135_native_backend() || m180_blood_reg()
+// ---- dispatch helpers: the Blood registry when the lane's M180 gate reads on, the C M135Reg
+// otherwise. m180_native(fam) is the "native Blood tokenizer" gate (C-reg native OR the owner-scoped
+// Blood reg for this family); the C++ TextTok path stays the fallback when neither is set. The fam
+// tag is the SAME one the lane opened with, so get/encode/decode/close never explain a handle with
+// another family's gate reading.
+fn m180_native(fam: u64) -> bool needs { std.sys.Env } {
+    m135_native_backend() || m180_blood_reg(fam)
 }
 
-fn m180_get(reg: [M180Slot], tok: u64) -> (M131Tok, str) needs { M135Reg, std.sys.Env } {
-    if m180_blood_reg() { m180_tok_get(reg, tok) } else { m135_tok_get(tok) }
+fn m180_get(fam: u64, reg: [M180Slot], tok: u64) -> (M131Tok, str) needs { M135Reg, std.sys.Env } {
+    if m180_blood_reg(fam) { m180_tok_get(reg, tok) } else { m135_tok_get(tok) }
 }
 
-fn m180_encode(reg: [M180Slot], tok: u64, text: [u8], parse_special: bool) -> (Vec<u64>, str) needs { M135Reg, std.sys.Env } {
-    if m180_blood_reg() { m180_tok_encode(reg, tok, text, parse_special) } else { m135_tok_encode(tok, text, parse_special) }
+fn m180_encode(fam: u64, reg: [M180Slot], tok: u64, text: [u8], parse_special: bool) -> (Vec<u64>, str) needs { M135Reg, std.sys.Env } {
+    if m180_blood_reg(fam) { m180_tok_encode(reg, tok, text, parse_special) } else { m135_tok_encode(tok, text, parse_special) }
 }
 
-fn m180_decode(reg: [M180Slot], tok: u64, ids: [u32], preserve: i32) -> (Vec<u8>, str) needs { M135Reg, std.sys.Env } {
-    if m180_blood_reg() { m180_tok_decode(reg, tok, ids, preserve) } else { m135_tok_decode(tok, ids, preserve) }
+fn m180_decode(fam: u64, reg: [M180Slot], tok: u64, ids: [u32], preserve: i32) -> (Vec<u8>, str) needs { M135Reg, std.sys.Env } {
+    if m180_blood_reg(fam) { m180_tok_decode(reg, tok, ids, preserve) } else { m135_tok_decode(tok, ids, preserve) }
 }
 
 // ---- M186: the family-tagged registry key and the Muse/Mistral/Gemma reg-threaded facades.
@@ -240,12 +261,7 @@ fn m180_decode(reg: [M180Slot], tok: u64, ids: [u32], preserve: i32) -> (Vec<u8>
 // happen to be identical still land in distinct slots (no cross-model collision). Each facade
 // mirrors its C M135Reg twin (m155/m160/m167) exactly - same pretok, same encode/decode semantics -
 // but the blob lives inline in the owner-scoped slot and the registry is the threaded `mut reg`.
-
-const M180_FAM_QWEN4: u64 = 0x01
-const M180_FAM_QWEN35: u64 = 0x02
-const M180_FAM_MUSE: u64 = 0x03
-const M180_FAM_MISTRAL: u64 = 0x04
-const M180_FAM_GEMMA: u64 = 0x05
+// (The M180_FAM_* constants are declared at the top of this file, next to M180_SLOTS.)
 
 fn m180_key(fam: u64, vocab: [u8], merges: [u8], types_raw: [u8]) -> u64 {
     m135_mix(m135_table_key(vocab, merges, types_raw), fam)
@@ -310,7 +326,7 @@ fn m180_muse_open(mut reg: Vec<M180Slot>, vocab: [u8], merges: [u8], types_raw: 
     let blob = m135_serialize(tok);
     let h = m180_reg_install(mut reg, key, blob);
     if h == 0u64 {
-        return (0u64, "m180_registry_full");
+        return (0u64, "m135_registry_full");
     }
     (h, "")
 }
@@ -397,7 +413,7 @@ fn m180_mistral_open(mut reg: Vec<M180Slot>, vocab: [u8], merges: [u8], types_ra
     let blob = m135_serialize(tok);
     let h = m180_reg_install(mut reg, key, blob);
     if h == 0u64 {
-        return (0u64, "m180_registry_full");
+        return (0u64, "m135_registry_full");
     }
     (h, "")
 }
@@ -483,7 +499,7 @@ fn m180_gemma_open(mut reg: Vec<M180Slot>, vocab: [u8], merges: [u8], types_raw:
     let blob = m167_serialize(g);
     let h = m180_reg_install(mut reg, key, blob);
     if h == 0u64 {
-        return (0u64, "m180_registry_full");
+        return (0u64, "m135_registry_full");
     }
     (h, "")
 }

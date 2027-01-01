@@ -623,7 +623,7 @@ fn m89_muse_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, muse_
     needs { MuseTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "muse_prompt_context" }; }
     if ngen == 0u64 || ngen > MUSE_MAX_NEW { fail Invalid { reason: "muse_ngen" }; }
-    let resident = if m180_blood_reg() {
+    let resident = if m180_blood_reg(M180_FAM_MUSE) {
         let (t, e) = m180_muse_get(reg, muse_tok);
         if !e.is_empty() { fail Invalid { reason: e }; }
         t
@@ -691,7 +691,7 @@ fn m89_muse_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, muse_
         while i < n {
             let tid = tokbuf[i].to_u64();
             gen_ids.push(tid);
-            let piece = if m180_blood_reg() || m135_native_muse_backend() {
+            let piece = if m180_blood_reg(M180_FAM_MUSE) || m135_native_muse_backend() {
                 let (p, pe) = m180_spell_one(resident, tid);
                 if !pe.is_empty() { fail Invalid { reason: pe }; }
                 p
@@ -1031,7 +1031,7 @@ fn m89_muse_serve_local(path: str, real: bool, alias: str) -> u8
     }
     let rid = mr_identify(pack.meta, layout_text);
     let eff_alias = if alias.len() > 0u64 { alias.clone() } else { MUSE_CHAT_MODEL };
-    let use_blood_reg = m180_blood_reg();
+    let use_blood_reg = m180_blood_reg(M180_FAM_MUSE);
     let reg = m180_make_reg();
     let muse_tok = muse_tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_muse_close(mut reg, muse_tok); } else if m135_native_muse_backend() { m155_muse_close(muse_tok); } else { MuseTok.close(muse_tok); } }
