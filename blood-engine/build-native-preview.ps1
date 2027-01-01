@@ -6,6 +6,8 @@ param(
     [string]$CMakeExe='cmake', [string]$NinjaExe='ninja', [string]$PythonExe='python',
     [string]$BloodExe, [string]$BloodStdStore, [string]$LLVMRoot,
     [ValidateRange(1,32)][int]$Jobs=4,
+    [ValidateRange(0,10000)][int]$ExpectedCompileCommands=0,
+    [switch]$RequireAvxNeConvert,
     [switch]$BuildCpuArtifacts,
     [switch]$BuildBridge
 )
@@ -36,6 +38,10 @@ $py=(Get-Command $PythonExe -ErrorAction Stop).Source
 $git=(Get-Command git -ErrorAction Stop).Source
 $cl=(Get-Command cl.exe -ErrorAction Stop).Source
 $lib=(Get-Command lib.exe -ErrorAction Stop).Source
+$nvcc=(Get-Command nvcc.exe -ErrorAction Stop).Source
+$cudaVersion=(& $nvcc --version)
+if($LASTEXITCODE -ne 0 -or (($cudaVersion -join " ") -notmatch 'release 13\.3(?:,|\s|$)')){throw 'Expected CUDA Toolkit 13.3.'}
+$developerPath=$env:Path
 $head=(& $git -C $repo rev-parse HEAD).Trim()
 if($LASTEXITCODE -ne 0 -or !$head -or (& $git -C $repo status --porcelain --untracked-files=no)){
     throw 'Build requires a clean committed source checkout.'
@@ -56,8 +62,6 @@ if($BuildCpuArtifacts){
     }
     if(@($llvmCandidates).Count -ne 1){throw 'LLVMRoot must identify exactly one bin directory containing clang, lld-link, llvm-nm and llvm-readobj.'}
     $llvm=@($llvmCandidates)[0]
-    $env:BLOOD_CC=Join-Path $llvm 'clang.exe'
-    $env:Path="$llvm;$env:Path"
     $nm=Join-Path $llvm 'llvm-nm.exe'
     $bloodVersion=(& $blood --version)
     if($LASTEXITCODE -ne 0 -or $bloodVersion -notmatch '^blood 0\.0\.21\b'){throw 'Expected Blood 0.0.21.'}
@@ -73,18 +77,33 @@ NewBuildDirectory $app
 New-Item -ItemType File -Path (Join-Path $native '.cmake/api/v1/query/codemodel-v2') | Out-Null
 $cfg=@('-S',$repo,'-B',$native,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$ninja",
   '-DCMAKE_BUILD_TYPE=Release','-DCMAKE_CUDA_ARCHITECTURES=120','-DBLOOD_NATIVE_CANDIDATE=ON',
+  "-DCMAKE_C_COMPILER=$cl","-DCMAKE_CXX_COMPILER=$cl","-DCMAKE_CUDA_COMPILER=$nvcc","-DCMAKE_CUDA_HOST_COMPILER=$cl",
   "-DBLOOD_NATIVE_SIDECAR_DIR=$sidecars",'-DBASALT_PYTHON_ENV=OFF',
   '-DBUILD_TESTING=OFF','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
 foreach($g in 'ADAPTER_PLAN','COMMON_SPEC','CONV_RESTORE','GGUF_PARSE','HOST_PLAN','MODEL_CONFIG','PLATFORM_MEMORY'){
     $cfg+="-DBLOOD_SOL_$g=ON"
 }
 Checked $cmake $cfg
+# Fail before compilation if discovery ignored the requested native toolchain.
+$cache=Get-Content -LiteralPath (Join-Path $native 'CMakeCache.txt')
+foreach($pair in @(@('CMAKE_C_COMPILER',$cl),@('CMAKE_CXX_COMPILER',$cl),@('CMAKE_CUDA_COMPILER',$nvcc),@('CMAKE_CUDA_HOST_COMPILER',$cl))){
+    $rows=@($cache|Where-Object {$_ -match ('^'+[Regex]::Escape($pair[0])+':[^=]+=')})
+    if($rows.Count -ne 1){throw "Missing unique compiler cache entry: $($pair[0])"}
+    $configured=($rows[0] -split '=',2)[1]
+    if([IO.Path]::GetFullPath($configured) -ine [IO.Path]::GetFullPath($pair[1])){throw "Configured compiler differs: $($pair[0])"}
+}
+$commands=Get-Content -LiteralPath (Join-Path $native 'compile_commands.json') -Raw|ConvertFrom-Json
+if($ExpectedCompileCommands -gt 0 -and @($commands).Count -ne $ExpectedCompileCommands){throw 'Native compile-command count differs from required graph.'}
+if($RequireAvxNeConvert -and @($commands|Where-Object {($_.file -replace '\\','/') -like '*/src/kernels/cpu/q2_avx2_ne.cpp'}).Count -ne 1){throw 'Required AVXNECONVERT native CPU translation unit missing.'}
 $verify=Join-Path $PSScriptRoot 'm139-shared-engine/verify-native-candidate.py'
 Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--out',(Join-Path $root 'source-provenance.json'))
 if(!$BuildCpuArtifacts){
     Write-Output "Configure-only source graph: $native"
     return
 }
+# LLVM is for Blood C ABI and sidecar compilation only, never CMake discovery.
+$env:BLOOD_CC=Join-Path $llvm 'clang.exe'
+$env:Path="$llvm;$developerPath"
 $components=Join-Path $root 'components'
 NewBuildDirectory $components
 function BuildSidecar([string]$name,[string]$package,[string]$entry,[string[]]$files,[string]$abi,[bool]$import){
@@ -174,6 +193,7 @@ try {
 Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--before',$frontendPre,'--llvm-readobj',(Join-Path $llvm 'llvm-readobj.exe'),'--out',(Join-Path $root 'frontend-source-post.json'))
 Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--require-sidecars','--out',(Join-Path $root 'source-provenance-with-sidecars.json'))
 if($BuildBridge){
+    $env:Path=$developerPath
     Checked $cmake @('--build',$native,'--target','bb88_bridge','--parallel',"$Jobs")
     CopyBuildFile (Join-Path $native 'blood-bin/bb88_bridge.dll') (Join-Path $app 'bb88_bridge.dll')
 }

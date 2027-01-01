@@ -22,7 +22,7 @@ relative to upstream. The 95% upstream performance target is not yet claimed.
 
 Requirements: Windows x64, NVIDIA CUDA Toolkit 13.3 / Blackwell SM120, a Visual
 Studio 2022 x64 developer shell, CMake/Ninja, Git, Python, LLVM clang/lld-link,
-Blood 0.0.21 and its matching standard store. Supply installed tool locations (LLVMRoot may be the installation root or its bin directory);
+Blood 0.0.21 and its matching standard store. Native C/C++ and CUDA host compilation are explicitly pinned to the Visual Studio developer-shell MSVC compiler and CUDA Toolkit 13.3. LLVM is used for Blood C ABI compilation only. Supply installed tool locations (LLVMRoot may be the installation root or its bin directory);
 no model download and no GPU inference occurs during compilation. The pinned upstream commit must be present in the local Git history (do not use a shallow checkout missing it).
 
 From the repository root:
