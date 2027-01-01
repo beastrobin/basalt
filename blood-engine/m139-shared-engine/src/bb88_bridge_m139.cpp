@@ -53,6 +53,7 @@ namespace basalt::core::m312 { uint64_t calls(); }
 #include "basalt/core/m323_blood_loader_task_dispatch.hpp"
 #include "basalt/core/m324_blood_merges_parse.hpp"
 #include "basalt/core/m325_blood_staged_batch.hpp"
+#include "basalt/core/sol_filereads_buffered.hpp"
 
 #include "models/qwen4exp/adapter.hpp"               // run_engine (src/models/qwen4exp/adapter.hpp:13)
 #include "models/qwen4exp/load/context.hpp"          // generate::Context (the load phase's view)
@@ -1816,7 +1817,7 @@ static int bb88_cb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
 static void bb88_b2_loader_trace(const char* phase) {
     using namespace basalt::core;
     std::fprintf(stderr,
-        "b2 loader phase=%s m315=%llu m316=%llu m317=%llu m318=%llu m319=%llu m320=%llu m321=%llu m322=%llu m323=%llu m324=%llu m325=%llu\n",
+        "b2 loader phase=%s m315=%llu m316=%llu m317=%llu m318=%llu m319=%llu m320=%llu m321=%llu m322=%llu m323=%llu m324=%llu m325=%llu buffered_plan=%llu buffered_finish=%llu\n",
         phase,
         (unsigned long long)m315::m315_calls(),
         (unsigned long long)m316::m316_calls(),
@@ -1828,7 +1829,9 @@ static void bb88_b2_loader_trace(const char* phase) {
         (unsigned long long)m322::m322_calls(),
         (unsigned long long)m323::m323_calls(),
         (unsigned long long)m324::m324_calls(),
-        (unsigned long long)m325::calls());
+        (unsigned long long)m325::calls(),
+        (unsigned long long)sol_buffered::plan_calls(),
+        (unsigned long long)sol_buffered::finish_calls());
     std::fflush(stderr);
 }
 
