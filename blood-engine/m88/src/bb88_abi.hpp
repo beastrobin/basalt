@@ -147,6 +147,9 @@ typedef struct bb88_prefill_stats {
 } bb88_prefill_stats;   /* 2 x int64 = 16 bytes */
 
 typedef struct bb88_bridge bb88_bridge;
+/* Optional Qwen4 device-worker dynamic image encode, ABI v1; synchronous, idle-only. */
+int bb88_encode_image_v1(bb88_bridge*,uint64_t version,const uint8_t* input,uint64_t n,uint8_t* out,uint64_t cap,uint64_t* got);
+
 
 /* The boundary's identity. */
 int bb88_abi_info(char* out, int cap);

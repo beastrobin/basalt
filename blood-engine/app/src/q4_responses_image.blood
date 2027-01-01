@@ -106,8 +106,8 @@ fn q4_ri_parse(raw:str,alias:str)->(ResponsesRequest,str,str){
     (rr,m85_bytes(chat),"")
 }
 
-fn q4_ri_prepare(reg:[M180Slot],tok:u64,pack:str,chat:str,ctx:u64,max_new:u64)->(Vec<u64>,Vec<u8>,str)
-    needs {TextTok,M135Reg,M161Pipeline,M171Vision,M169Stb,std.sys.Env}{
+fn q4_ri_prepare(reg:[M180Slot],tok:u64,h:u64,pack:str,chat:str,ctx:u64,max_new:u64)->(Vec<u64>,Vec<u8>,str)
+    needs {TextTok,M135Reg,M161Pipeline,M171Vision,M169Stb,BB88Bridge,std.sys.Env}{
     let b=std.json.Value.parse(chat)??std.json.Value.Null;
     let(has,code,images,reason)=m161_scan_images(chat);
     if !has||code!=0||images.len()!=1u64{return(Vec.new(),Vec.new(),"image validation failed: $reason");}
@@ -134,8 +134,24 @@ fn q4_ri_prepare(reg:[M180Slot],tok:u64,pack:str,chat:str,ctx:u64,max_new:u64)->
     // 2048 is the verified Qwen4 embedding width; cap allocation by actual
     // context and the fixed per-record extent before encoder allocation.
     let blob_cap=20u64+max_rows*2048u64*4u64;
-    let(ec,blob,rows,embd,_er)=m161_encode_images_bounded(pack,images,blob_cap);
-    if ec!=0||rows.len()!=1u64||rows[0]==0u64||rows[0]>max_rows||embd!=2048u64{return(Vec.new(),Vec.new(),"image encoder refused or returned invalid geometry");}
+    // Default uses the exact stock dynamic encoder on the native device worker.
+    // CPU sidecar behavior is explicitly selected; never silently substitute it.
+    let (blob,rows,encode_err)=if std.sys.Env.var("BLOOD_Q4_RESPONSES_IMAGE_CPU").unwrap_or("")=="1"{
+        let(ec,bb,rr,embd,_er)=m161_encode_images_bounded(pack,images,blob_cap);
+        (bb,rr,if ec!=0||embd!=2048u64{"image encoder refused or returned invalid geometry"}else{""})
+    }else{
+        let out=Vec.filled<u8>(blob_cap,0u8);let got=Vec.filled<u64>(1u64,0u64);
+        let rc=BB88Bridge.encode_image_v1(h,images[0].view_of(),mut out.items.slice_mut(0u64,blob_cap),mut got.items.slice_mut(0u64,1u64));
+        if rc!=0{(Vec.new<u8>(),Vec.new<u64>(),if rc==5{"image encoder refused or returned invalid geometry"}else{"dynamic image encoder unavailable or busy"})}
+        else if got[0]<20u64||got[0]>blob_cap{(Vec.new<u8>(),Vec.new<u64>(),"image encoder refused or returned invalid geometry")}
+        else{
+            let bb=Vec.with_capacity<u8>(got[0]);for i in 0u64..got[0]{bb.push(out[i]);}
+            let rr=Vec.filled<u64>(1u64,m171_u32(bb.view_of(),4u64));
+            (bb,rr,"")
+        }
+    };
+    if !encode_err.is_empty(){return(Vec.new(),Vec.new(),encode_err);}
+    if rows.len()!=1u64||rows[0]==0u64||rows[0]>max_rows{return(Vec.new(),Vec.new(),"image encoder refused or returned invalid geometry");}
     let (pc,ids,pe)=m161_vision_prompt(reg,tok,b,rows,false);
     if pc!=0||ids.len()!=base.len()-1u64+rows[0]||ids.len()>ctx-8u64-max_new{return(Vec.new(),Vec.new(),"image prompt exceeds context or encode failed");}
     let v=m185_geni_validate(ids.view_of(),ids.len(),M161_IMAGE_PAD.to_i64(),248320i64,blob.view_of(),blob.len(),1u64,max_rows,blob_cap);

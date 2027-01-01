@@ -94,6 +94,7 @@ extern service BB88Bridge {
     fn adapter_names(mut out: [u8]) -> i32 = "bb_m89_adapter_names";   // M104
     fn release(h: u64) -> i32 = "bb_m89_release";
     fn today(mut out: [u8]) -> i32 = "bb_m89_today";   // M105: the stock serve's session_date
+    fn encode_image_v1(h:u64,img:[u8],mut out:[u8],mut got:[u64])->i32 = "bb_m89_encode_image_v1";
     fn enqueue_embeds(h: u64, tokens: [u32], max_new: u64, pad_id: u64, blob: [u8], blob_len: u64) -> i32 = "bb_m89_enqueue_embeds";   // M173/M161: the GENI embeddings enqueue
     fn embeds_of(h: u64, mut out: [u8], cap: u64, mut got: [u64]) -> i32 = "bb_m89_embeds_of";   // M173/M161: the owned-blob readback
     fn geni_layout(h: u64, mut out: [u64], cap: u64, mut n: [u64]) -> i32 = "bb_m89_geni_layout";   // M173/M161: the injection layout
@@ -2095,9 +2096,9 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                         } else {
                             if is_image&&ChatHttp.connected(client)!=1{NatTransport.abort(client);continue;}
                             let (image_ids,image_blob,image_err)=if is_image{
-                                q4_ri_prepare(reg,tok,path,image_chat,m126_chat_context(),rreq.max_new)
+                                q4_ri_prepare(reg,tok,h,path,image_chat,m126_chat_context(),rreq.max_new)
                             }else{(Vec.with_capacity<u64>(0u64),Vec.with_capacity<u8>(0u64),"")};
-                            if !image_err.is_empty(){m85_error(client,"400 Bad Request",image_err);ChatHttp.close(client);continue;}
+                            if !image_err.is_empty(){m85_error(client,if image_err=="dynamic image encoder unavailable or busy"{"503 Service Unavailable"}else{"400 Bad Request"},image_err);ChatHttp.close(client);continue;}
                             if is_image&&ChatHttp.connected(client)!=1{NatTransport.abort(client);continue;}
                             let turn_result = m89_responses_turn(reg, h, client, rreq, path, real, tok, tag, eos, load_ms, alias,image_ids,image_blob) catch {
                                 Invalid { reason } => {

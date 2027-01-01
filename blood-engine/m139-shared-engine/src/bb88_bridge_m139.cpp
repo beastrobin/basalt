@@ -36,6 +36,7 @@ namespace basalt::core::b3conv { uint64_t calls(); }
 namespace basalt::core::m312 { uint64_t calls(); }
 #endif
 #include "tb_text_prefill.hpp"
+#include "bb88_dynamic_image.hpp"
 #include "generic_draft_pack.hpp"
 #include "glm_chat_limits.hpp"
 // The native candidate requires model_glm5next; match its unconditional private
@@ -261,6 +262,10 @@ struct bb88_bridge {
     std::atomic<bool> hook_reached{false};   // dispatch reached the hook (the load chain got through)
     bb88_request pending;
     bool pending_ready = false;
+    bb88_dynamic_image::Box vision_box;
+    int dynamic_host_calls=0; // accepted synchronous caller lifetime, under m
+    std::atomic<bool> dynamic_image_ready{false}; // published by the actual Qwen4 device worker only
+    int64_t dynamic_serial_hold=0; // conservative prior committed prompt/decode positions
     // M173/M158: the GENI embeddings inbox - the current (last accepted embeds) request's owned blob and
     // its parsed records/runs. bb88_enqueue_embeds replaces it per request (the serial mailbox holds
     // one request); a bare bb88_enqueue leaves the last embeds request's inbox in place (the
@@ -836,10 +841,30 @@ struct Bb88HostGateDiag {
     }
 };
 
+// Called under the same admission lock, ONLY by the existing device worker.
+template<class Session>
+static bool bb88_dynamic_image_run(bb88_bridge* b, Session& session,
+    std::unique_lock<std::mutex>& lock,
+    const std::vector<basalt::model::ModelSession::ImageKvHold>& holds) {
+    using namespace bb88_dynamic_image;
+    auto& box=b->vision_box;
+    if(box.phase!=Phase::Queued)return true;
+    const auto cap=box.cap;auto input=box.take();
+    lock.unlock();
+    Result result;
+    try{result=encode(session,holds,input,cap);}catch(...){result.fatal=true;}
+    lock.lock();
+    if(result.fatal){b->state.store(BB88_STATE_FAILED);b->err="dynamic image encoder cleanup or execution failed";}
+    box.complete(std::move(result.blob),result.rc,b->quit.load());
+    b->cv.notify_all();
+    return !result.fatal;
+}
+
 static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& session,
                              const std::function<void()>& reset_hook,
                              const std::function<void(const int32_t*, int)>& note_prompt_fn,
                              const char* hostdiag_family=nullptr) {
+    b->dynamic_image_ready=hostdiag_family==nullptr && b->mode==BB88_MODE_REAL && b->shared_role==0;
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     while (true) {
@@ -847,8 +872,13 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         bb88_request req;
         {
             std::unique_lock<std::mutex> g(b->m);
-            b->cv.wait(g, [&] { return b->pending_ready || b->quit.load(std::memory_order_acquire); });
+            bb88_tb_text::wait_for_progress(b->cv,g,[&]{return b->pending_ready || b->vision_box.phase==bb88_dynamic_image::Phase::Queued || b->quit.load();});
             if (b->quit.load(std::memory_order_acquire)) return 0;
+            if(b->vision_box.phase==bb88_dynamic_image::Phase::Queued){
+                if(!bb88_dynamic_image_run(b,session,g,{{b->dynamic_serial_hold,false}}))return 1;
+                continue;
+            }
+            if(!b->pending_ready)continue;
             req = std::move(b->pending);
             b->pending_ready = false;
             b->pending = bb88_request();
@@ -862,6 +892,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         // M93: bounded phase diagnostics (g_m93_phase_lines). The first request's trace pinpoints
         // which phase wedges - M92's hang is inside the first decode window.
         const long long req_no = b->stats.requests;
+        int64_t dynamic_hold=0;
         const Bb88HostGateDiag host_diag(hostdiag_family);
         using M93Clock = std::chrono::steady_clock;
         const auto req_t0 = M93Clock::now();
@@ -1589,6 +1620,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             // Correct: H = prompt + m120_gen[0:G-1], m120_P = n+G-1 == p (enforced below). Valid only on a
             // clean completion (decode ran, no fail, no cancel); otherwise invalidated. Single slot: only
             // the last request's history is kept. Rejected speculative rows are rolled back and absent.
+            dynamic_hold=std::max(dynamic_hold,p);
             if (m120) {
                 const int64_t G = (int64_t) b->m120_gen.size();
                 if (fail.empty() && !cancelled && m120_decoded && G >= 1) {
@@ -1617,6 +1649,8 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                 }
             }
         }
+        dynamic_hold=std::max(dynamic_hold,pos);
+        b->dynamic_serial_hold=cancelled?std::max(b->dynamic_serial_hold,dynamic_hold):dynamic_hold;
         // M121: invalidation must fire even when the decode block was SKIPPED (a prefill fail / cancel /
         // quit before decode), or the slot state is uncertain (zero_slot may not have run, or the read was
         // partial). bb88_ring_push waits for room rather than dropping (ring_drops stays 0), so m120_gen is
@@ -1865,6 +1899,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
 #else
     constexpr bool b3_trace = false;
 #endif
+    b->dynamic_image_ready=b->mode==BB88_MODE_REAL && b->shared_role==0 && !b->tb_blood;
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     const int N = b->tb_n;
@@ -1877,6 +1912,14 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
             b->tb_handoff.before_pass(b->cv, g, [&] {
                 return b->quit.load(std::memory_order_acquire);
             });
+            if(b->vision_box.phase==bb88_dynamic_image::Phase::Queued){
+                if(b->quit.load()){b->vision_box.clear();b->cv.notify_all();return 0;}
+                std::vector<basalt::model::ModelSession::ImageKvHold> holds;
+                for(int i=0;i<N;++i){const auto& sl=*b->slots[i];
+                    holds.push_back({std::max({(int64_t)sl.req.tokens.size(),sl.pos,sl.p}),false});}
+                if(!bb88_dynamic_image_run(b,*sessions[0],g,holds))return 1;
+                continue;
+            }
             std::vector<basalt::model::ModelSession*> ss;
             std::vector<basalt::model::DecodeRequest> rq;
             std::vector<int> slot_of;
@@ -2149,6 +2192,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
             std::unique_lock<std::mutex> g(b->m);
             bb88_tb_text::wait_for_progress(b->cv, g, [&] {
                 return b->cb_active.load(std::memory_order_acquire) > 0 ||
+                       b->vision_box.phase==bb88_dynamic_image::Phase::Queued ||
                        b->quit.load(std::memory_order_acquire);
             });
             if (b->quit.load(std::memory_order_acquire)) {
@@ -3931,6 +3975,7 @@ extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int ma
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
     std::lock_guard<std::mutex> g(b->m);
+    if(b->vision_box.reserved())return BB88_RC_BUSY;
     const int s = b->state.load();
     if (s == BB88_STATE_LOADING || s == BB88_STATE_RUNNING) return BB88_RC_BUSY;
     if (s == BB88_STATE_FAILED) return BB88_RC_ERR;
@@ -3949,6 +3994,43 @@ extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int ma
     b->state.store(BB88_STATE_RUNNING);
     b->cv.notify_all();
     return BB88_RC_OK;
+}
+
+// Bounded synchronous host call. The worker owns copied bytes; the HTTP thread
+// never invokes a Session or retains an output pointer beyond this call.
+extern "C" int bb88_encode_image_v1(bb88_bridge* b,uint64_t version,const uint8_t* input,uint64_t n,
+    uint8_t* out,uint64_t cap,uint64_t* got) {
+    using namespace bb88_dynamic_image;
+    if(!got)return BB88_RC_ERR;*got=0;
+    if(!b||!out||version!=bb88_dynamic_image::version)return BB88_RC_LIMIT;
+    struct Call {
+        bb88_bridge* b;bool active=false;
+        ~Call(){if(active){std::lock_guard<std::mutex> lock(b->m);--b->dynamic_host_calls;b->cv.notify_all();}}
+    } call{b};
+    try {
+        if(!bounded_input(input,n,cap))return BB88_RC_LIMIT;
+        {
+            auto lock=bb88_tb_host_lock(b);
+            auto& box=b->vision_box;
+            if(b->mode!=BB88_MODE_REAL||!b->dynamic_image_ready||b->shared_role!=0||b->quit.load()||b->state.load()==BB88_STATE_FAILED)return BB88_RC_ERR;
+            if(box.reserved()||b->pending_ready||b->ring_count!=0||b->state.load()==BB88_STATE_RUNNING||b->cb_active.load()!=0)return BB88_RC_BUSY;
+            if(b->state.load()!=BB88_STATE_IDLE&&b->state.load()!=BB88_STATE_DONE&&b->state.load()!=BB88_STATE_CANCELLED)return BB88_RC_BUSY;
+            if(!idle_slots(b->slots)||!box.submit(input,n,cap))return BB88_RC_BUSY;
+            ++b->dynamic_host_calls;call.active=true;
+            b->cv.notify_all();
+        }
+        std::unique_lock<std::mutex> lock(b->m);auto& box=b->vision_box;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(120);
+        auto done=[&]{return box.phase==Phase::Ready||b->quit.load()||b->state.load()==BB88_STATE_FAILED;};
+        while(!done()&&std::chrono::steady_clock::now()<deadline)bb88_tb_text::wait_for_progress(b->cv,lock,done);
+        const bool ready=done();
+        if(!ready||box.phase!=Phase::Ready){
+            box.abandon();
+            b->cv.notify_all();return BB88_RC_ERR;
+        }
+        const int rc=box.consume(out,cap,*got,b->quit.load()||b->state.load()==BB88_STATE_FAILED);
+        b->cv.notify_all();return rc;
+    }catch(...){if(call.active){std::lock_guard<std::mutex> lock(b->m);b->vision_box.abandon();b->cv.notify_all();}return BB88_RC_ERR;}
 }
 
 // ---- M158: the GENI embeddings inbox ----
@@ -4075,6 +4157,7 @@ extern "C" int bb88_enqueue_embeds(bb88_bridge* b, const int32_t* tokens, int n,
         return BB88_RC_LIMIT;
     }
     std::lock_guard<std::mutex> g(b->m);
+    if(b->vision_box.reserved())return BB88_RC_BUSY;
     const int s = b->state.load();
     if (s == BB88_STATE_LOADING || s == BB88_STATE_RUNNING) return BB88_RC_BUSY;
     if (s == BB88_STATE_FAILED) return BB88_RC_ERR;
@@ -4252,6 +4335,7 @@ extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, 
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
     auto g = bb88_tb_host_lock(b);
     if (b->state.load() != BB88_STATE_IDLE || b->quit.load(std::memory_order_acquire)) return BB88_RC_ERR;
+    if(b->vision_box.reserved())return BB88_RC_BUSY;
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     if (sl.state == 1) return BB88_RC_BUSY;                       // the slot still runs its request
     if (sl.ring_count > 0) return BB88_RC_BUSY;  // drain the finished ring first
@@ -4304,6 +4388,7 @@ extern "C" int bb88_tb_enqueue_embeds(bb88_bridge* b, int slot, const int32_t* t
     }
     auto g = bb88_tb_host_lock(b);
     if (b->state.load() != BB88_STATE_IDLE || b->quit.load(std::memory_order_acquire)) return BB88_RC_ERR;
+    if(b->vision_box.reserved())return BB88_RC_BUSY;
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     if (sl.state == 1) return BB88_RC_BUSY;
     if (sl.ring_count > 0) return BB88_RC_BUSY;
@@ -4603,6 +4688,10 @@ extern "C" int bb88_release(bb88_bridge* b) {
         b->cv.notify_all();
         if (b->worker.joinable()) b->worker.join();   // the load chain unwinds; the Engine/Session die
     }
+    // A dynamic image synchronous host call may still be returning on quit.
+    // Join the device worker first, then wait for the accepted call to release
+    // its bridge reference (as for other APIs, callers must not start after release).
+    {std::unique_lock<std::mutex> lock(b->m);b->cv.wait(lock,[&]{return b->dynamic_host_calls==0;});}
     if (g_bridge == b) g_bridge = nullptr;
     // M138: give the mock count back; the REAL arm keeps its single-bridge gate exactly as before.
     if (b->mode == BB88_MODE_CPU_MOCK) g_mock_open.fetch_sub(1);

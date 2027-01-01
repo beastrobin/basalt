@@ -633,7 +633,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     if is_image&&ChatHttp.connected(ac)!=1{NatTransport.abort(ac);continue;}
                     let empty_image=Vec.with_capacity<u8>(0u64);
                     let (ids,tool_ctx,multi_ctx,image_blob,enc_err)=if is_image{
-                        let (p,blob,e)=q4_ri_prepare(reg,tok,path,image_chat,chat_context,rr.max_new);(p,no_tc,no_mc,blob,e)
+                        let (p,blob,e)=q4_ri_prepare(reg,tok,h,path,image_chat,chat_context,rr.max_new);(p,no_tc,no_mc,blob,e)
                     }else if multi_req is .Some(mr){
                         let (p,c,e)=m170_multi_prepare(reg,tok,mr);(p,no_tc,c,empty_image,e)
                     }else if tool_req is .Some(tr){
@@ -642,7 +642,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         let (p,e)=m170_responses_prompt(reg,tok,rr);(p,no_tc,no_mc,empty_image,e)
                     };
                     if !enc_err.is_empty() {
-                        m85_error(ac, "400 Bad Request", enc_err);
+                        m85_error(ac, if is_image&&enc_err=="dynamic image encoder unavailable or busy"{"503 Service Unavailable"}else{"400 Bad Request"}, enc_err);
                         ChatHttp.close(ac);
                     } else if ids.len() == 0u64 || ids.len() + rr.max_new > chat_context {
                         metrics = nm_kv_refused_admit(metrics);
