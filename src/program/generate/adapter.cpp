@@ -391,7 +391,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.diag_tier_vram = o.diag_tier_vram;
     lreq.gpus = o.gpus;
     lreq.max_context = o.max_context;
-    lreq.sessions = std::max(o.batch, 1);
+    lreq.sessions = (std::max)(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
     if (o.serve && !o.expert_profile_save.empty()) {
