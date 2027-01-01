@@ -11,8 +11,10 @@ struct SlotZeroSide {
 // Exactly the established prompt-loan handoff when the required first
 // backing sees a loan. The caller still owns settlement/release and flags.
 template<class Finish, class ReadBack, class Ensure>
-basalt::model::Result back_zero_state(bool lent,int64_t first,Finish&& finish,ReadBack&& read_back,Ensure&& ensure) {
-    if (!lent) return ensure(first);
+basalt::model::Result back_zero_state(bool lent,bool prompt_read,int64_t first,Finish&& finish,ReadBack&& read_back,Ensure&& ensure) {
+    // Decode/vision/solo must not take another prompt owner's loan. Only
+    // the prompt callers whose stock path already returns it may do so.
+    if (!lent || !prompt_read) return ensure(first);
     if (const auto r=finish(); !r.ok()) return r;
     return read_back(first);
 }

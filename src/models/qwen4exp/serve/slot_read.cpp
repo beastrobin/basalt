@@ -496,7 +496,7 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
             return true;
         };
         // a slot that gives up shared prefix pages backs cells again for the whole prompt: its later chunks back none
-        if (r.pos == 0 && refused(zero_slot(b, last + 1))) return;
+        if (r.pos == 0 && refused(zero_slot(b, last + 1, true))) return;
         // the pictures this read replaces (read_beside_ok let none before it through): the slot's text rotates as without them
         if (!mrope_host.empty() && !vis_slot[(size_t) b].imgs.empty() && !vis_set(b, {}, false, e)) { ok = false; return; }
         if (first_part && !drive.d.usage.empty()) sp.route_hist_reset();

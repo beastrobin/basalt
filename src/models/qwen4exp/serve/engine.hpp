@@ -764,7 +764,7 @@ private:
     basalt::model::Result ensure_slot_backed(int b, int64_t end_pos);
     basalt::model::Result privatize_slot(int b, int64_t pos, bool trim_tail = false);
     bool drop_shared_slot(int b, std::string& e);
-    basalt::model::Result zero_slot(int b, int64_t keep_cells = -1);
+    basalt::model::Result zero_slot(int b, int64_t keep_cells = -1, bool prompt_read = false);
     basalt::model::Result slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells);
     /// The slot's GDN state current before another path reads (`writes` false) or writes it (the GDN fold): its pending
     /// rows replayed; refused while the state is indeterminate or being restored.

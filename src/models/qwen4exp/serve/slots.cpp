@@ -205,7 +205,7 @@ bool Engine::drop_shared_slot(int b, std::string& e) {
 }
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
-Result Engine::zero_slot(int b, int64_t keep_cells) {
+Result Engine::zero_slot(int b, int64_t keep_cells, bool prompt_read) {
     std::string e;
     kv_short = false;
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
@@ -264,7 +264,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             if (before != cudaSuccess) return {Status::Error,std::string("before backing slot state: ")+cudaGetErrorString(before)};
             bool lent = false;
             for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
-            const Result backed = back_zero_state(lent,first,
+            const Result backed = back_zero_state(lent,prompt_read,first,
                 [&]() -> Result {
                     std::string re;
                     if (!finish_loan_return(true,re)) return {Status::Error,re};

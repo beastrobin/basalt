@@ -15,6 +15,7 @@ struct Case {
     bool map=true;
     int fail_clear=-1;
     bool lent=false;
+    bool prompt_read=true;
     Result finish_result{};
     Result run(int64_t keep) {
         return zero_backed_sides((int)sides.size(),keep,
@@ -24,7 +25,7 @@ struct Case {
                     if(!backing.ok())return backing;
                     if(map)for(auto& s:sides)if(s.fixed_cells==0){s.fixed_cells=8192;s.mapped=1;}
                     return Result{};};
-                return back_zero_state(lent,first,
+                return back_zero_state(lent,prompt_read,first,
                     [&]{events.push_back("finish-loan");return finish_result;},
                     [&](int64_t n){return do_back(n,"read-back1");},
                     [&](int64_t n){return do_back(n,"back1");});},
@@ -64,6 +65,8 @@ int main(){
     {Case c{{{8192,8},{0,0}}};c.lent=true;c.backing={Status::Refused,"no room"};auto r=c.run(1);ck(r.status==Status::Refused&&r.message=="no room");ck(c.events==std::vector<std::string>{"finish-loan","read-back1"});}
     {Case c{{{8192,8}}};c.lent=true;ck(c.run(4).ok());ck(c.events==std::vector<std::string>{"clear0"});}
     {Case c{{{0,0}}};c.lent=true;c.events.push_back("cow-unmapped");ck(c.run(4).ok());ck(c.events==std::vector<std::string>{"cow-unmapped","finish-loan","read-back1","clear0"});}
+    {Case c{{{0,0}}};c.lent=true;c.prompt_read=false;c.backing={Status::Error,"another prompt owns loan"};auto r=c.run(1);ck(r.status==Status::Error&&r.message=="another prompt owns loan");ck(c.events==std::vector<std::string>{"back1"});}
+    {Case c{{{8192,8}}};c.lent=true;c.prompt_read=false;ck(c.run(4).ok());ck(c.events==std::vector<std::string>{"clear0"});}
     // Exhaustive small side-state combinations and positive/default/pure clear.
     for(const SlotZeroSide a:std::vector<SlotZeroSide>{{-1,0},{0,0},{0,64},{8192,64}})
     for(const SlotZeroSide b:std::vector<SlotZeroSide>{{-1,0},{0,0},{0,64},{8192,64}})
