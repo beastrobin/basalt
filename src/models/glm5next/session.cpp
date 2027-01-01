@@ -3,6 +3,7 @@
 //
 // The session owns the caches and the logits; the per-window scratch belongs to the forward pass it builds on first
 // use, so a pack the pass cannot run still loads and says so when a request arrives.
+#include "basalt/core/mf67_69_glm_host.hpp"
 #include "models/glm5next/kernels/cell_expand.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
 #include "models/glm5next/session.hpp"
@@ -38,6 +39,8 @@
 #include <vector>
 
 namespace basalt::models::glm5next {
+namespace gh = basalt::core::mf67_69;
+
 
 GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err)
     : model_(model), device_(model.device()), dims_(dims), context_(context), n_seq_(n_seq), n_vocab_(model.desc().n_vocab) {
@@ -256,9 +259,12 @@ model::Result GlmSession::check_fits(int n_tokens) {
 /// The request's per-token biases. Null turns them off, which is what a request without `logit_bias` asks for - and
 /// the engine asks on every request, so this has to answer rather than refuse. A bias of -inf bans its token.
 model::Result GlmSession::set_logit_bias(const float* bias) {
+    uint64_t checked=0;
+    if (bias && !gh::scalar(gh::Op::VocabBytes,checked,uint64_t(n_vocab_)))
+        return {model::Status::Error,"glm5next: invalid vocabulary size"};
     bias_on_ = bias != nullptr;
     if (!bias_on_) return {};
-    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+    const size_t bytes=size_t(checked);
     if (!d_bias_) {
         void* v = nullptr;
         if (cudaMalloc(&v, bytes) != cudaSuccess)
@@ -285,9 +291,12 @@ model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, cons
     if (row < 0 || row >= rows)
         return {model::Status::Error, "glm5next: row " + std::to_string(row) +
                                           " is outside the last window's " + std::to_string(rows) + " rows of logits"};
+    if (n_vocab_<=0) return {model::Status::Error,"glm5next: invalid vocabulary size"};
     const float* src = rows == 1 ? logits_ : f->row_logits() + (size_t) row * n_vocab_;
     if (allow_mask) {
-        const size_t bytes = (((size_t) n_vocab_ + 31u) / 32u) * sizeof(uint32_t);
+        uint64_t checked=0;if(!gh::scalar(gh::Op::MaskBytes,checked,uint64_t(n_vocab_)))
+            return {model::Status::Error,"glm5next: invalid vocabulary size"};
+        const size_t bytes=size_t(checked);
         if (!d_mask_) {
             void* v = nullptr;
             if (cudaMalloc(&v, bytes) != cudaSuccess)
@@ -299,7 +308,9 @@ model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, cons
             return {model::Status::Error, "glm5next: the grammar mask upload failed"};
     }
     if (bias) {
-        const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+        uint64_t checked=0;if(!gh::scalar(gh::Op::VocabBytes,checked,uint64_t(n_vocab_)))
+            return {model::Status::Error,"glm5next: invalid vocabulary size"};
+        const size_t bytes=size_t(checked);
         if (!d_resample_bias_) {
             void* v = nullptr;
             if (cudaMalloc(&v, bytes) != cudaSuccess)
@@ -719,7 +730,7 @@ model::Result GlmSession::copy_cells_from(model::ModelSession& from, int64_t pos
 
 model::Result GlmSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     const CacheDims& d = caches_.dims();
-    if (positions < 0 || (uint64_t) positions > context_ || positions > cells_valid_)
+    if (!gh::predicate(gh::Op::Save,uint64_t(positions),context_,uint64_t(cells_valid_)))
         return {model::Status::Error, "glm5next: positions past valid cache cells"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a save failed"};
     kv.clear();
@@ -764,8 +775,8 @@ model::Result GlmSession::save_cells(std::vector<core::ConversationKv>& kv, int6
 
 model::Result GlmSession::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     const CacheDims& d = caches_.dims();
-    if (positions < 0 || (uint64_t) positions > context_) return {model::Status::Error, "glm5next: positions past the context"};
-    if (kv.size() != (size_t) (d.n_mla + d.n_mla_draft))
+    if (!gh::predicate(gh::Op::Restore,uint64_t(positions),context_)) return {model::Status::Error, "glm5next: positions past the context"};
+    if (!gh::predicate(gh::Op::KvCount,kv.size(),uint64_t(d.n_mla),uint64_t(d.n_mla_draft)))
         return {model::Status::Error, "glm5next: a parked conversation has other caches"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a restore failed"};
     const size_t rb = (size_t) d.kv_lora * sizeof(float), pb = (size_t) d.idx_dim * sizeof(float);
@@ -801,13 +812,15 @@ model::Result GlmSession::restore_cells(const std::vector<core::ConversationKv>&
 /// what does fit rather than refused, which is what `prefillp::max_chunk` exists to say. `more` and `rows_after` ask
 /// for nothing here for the same reason the caches keep: the next window starts where this one stopped.
 model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
-    if (r.n_tokens <= 0) return {model::Status::Refused, "glm5next: an empty prompt chunk"};
+    if (!gh::predicate(gh::Op::Positive,uint64_t(r.n_tokens),1)) return {model::Status::Refused, "glm5next: an empty prompt chunk"};
+    if (r.pos<0 || uint64_t(r.pos)>context_ || uint64_t(r.n_tokens)>context_-uint64_t(r.pos))
+        return {model::Status::Refused,"glm5next: prompt chunk past the context"};
     std::string err;
     GlmForward* f = forward(err);
     if (!f) return {model::Status::Error, err};
     open_ring(f, std::max(r.total_tokens, r.n_tokens));
     const int cap = window_cap();
-    if (cap <= 0)
+    if (!gh::predicate(gh::Op::Positive,1,uint64_t(cap)))
         return {model::Status::Refused,
                 "glm5next: the free device memory does not carry even one prompt token's window; the glm5next session "
                 "log says what the card has left and what the pass needs of it"};
@@ -823,7 +836,7 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
         // a new conversation may change the topic: the counts that pick the card's victims start again
         if (core::ExpertTier* t = model_.tier()) t->forget_use();
     }
-    for (int done = 0; done < r.n_tokens; done += cap) {
+    for (int done = 0; done < r.n_tokens;) {
         const int piece = std::min(cap, r.n_tokens - done);
         cells_valid_ = std::min(cells_valid_, r.pos + done);
         if (!f->run(0, r.tokens + done, piece, r.pos + done, err)) return {model::Status::Error, err};
@@ -831,6 +844,7 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
         if (r.progress) r.progress(done + piece);
         // The read ends here and cannot be continued, which is all `stop` asks of a model that finishes a window.
         if (r.stop && r.stop()) return {model::Status::Ok, ""};
+        done += piece;
     }
     return {model::Status::Ok, ""};
 }

@@ -1,3 +1,4 @@
+#include "basalt/core/mf60_61_host_checks.hpp"
 // src/models/ernie55/model.cpp - loads an ERNIE-5.5-Flash .basalt pack: dense/attention/mHC weights to GPU 0,
 // BF16 token embeddings to host RAM, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
 #include "models/ernie55/model.hpp"
@@ -275,16 +276,20 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     for (const auto& [name, t] : pack_.tensors)
         if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight")   // the embeddings ride in host RAM
             head_side += tensor_dev_bytes(name, t);
-    if (req_ && req_->spec >= 2 && pack_.dspark.present)   // the drafter rides with the head: count it before plan_load
-                                                          // (plan_load's own gate: --spec-oracle keeps draft off and loads it)
-        head_side += ErnieDsparkDrafter::device_weight_bytes(pack_, std::max(0, req_->draft_experts));   // auto: as if none
-    s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
+    if(req_&&req_->spec>=2&&pack_.dspark.present){
+        uint64_t draft_bytes=0;
+        if(!ErnieDsparkDrafter::device_weight_bytes(pack_,std::max(0,req_->draft_experts),draft_bytes)||
+           !core::mf6061::add(head_side,draft_bytes,head_side))return {}; // split_cut refuses empty layer plan.
+    }
+    uint64_t head_fixed=0;
+    if(!core::mf6061::add(kSplitPromptFloor,head_side,head_fixed))return {};
+    s.fixed={kSplitPromptFloor,head_fixed};
     if (has_stq_layers()) {
         // Per-card STQ prompt scratch: FP16 dequant ring (2x gate/up + 2x down), gate/up FP32 buffer, FP16 x staging & fused scratch.
         const uint64_t stq_room =
             6ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull +
             2048ull * (uint64_t) g.n_latent * 4ull + (64ull << 20);
-        for (uint64_t& f : s.fixed) f += stq_room;
+        for (uint64_t& f : s.fixed) if(!core::mf6061::add(f,stq_room,f))return {};
     }
     split_room_.clear();
     uint64_t room_total = 0;
@@ -300,10 +305,11 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     // Distribute both cards' leftover expert VRAM across MoE layers with a smooth early-layer weight (1.30 down to
     // 0.70, mean 1.0): early MoE layers route wider and need more LRU slots per layer to equalize miss rates across
     // both cards, while keeping the cut hardware-independent across any GPU VRAM pairing and context size.
-    uint64_t base_total = s.fixed[0] + s.fixed[1];
+    uint64_t base_total=0;
+    if(!core::mf6061::add(s.fixed[0],s.fixed[1],base_total))return {};
     int n_moe = 0;
     for (int l = 0; l < g.n_layers; ++l) {
-        base_total += s.layer[(size_t) l];
+        if(!core::mf6061::add(base_total,s.layer[(size_t)l],base_total))return {};
         if (l >= g.n_dense && (size_t) l < pack_.experts.size() && pack_.experts[(size_t) l].present &&
             pack_.experts[(size_t) l].blob_bytes > 0)
             ++n_moe;

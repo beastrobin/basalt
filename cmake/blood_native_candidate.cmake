@@ -28,7 +28,13 @@ set(_blood_candidate_sources
   src/core/mf42_inkling2_cpu_experts_adapter_lifecycle.cpp
   src/core/mf43_qwen35_block_drafter_meta.cpp
   src/core/mf44_ernie55_session_ring_lifecycle.cpp
-  src/core/mf45_inkling2_dflash2_dspark_host_planning.cpp)
+  src/core/mf45_inkling2_dflash2_dspark_host_planning.cpp
+  src/core/mf57_glm5next_pack_host.cpp
+  src/core/mf58_glm5next_adapter_host.cpp
+  src/core/mf59_glm5next_prompt_moe_host.cpp
+  src/core/mf60_ernie55_session_host.cpp
+  src/core/mf61_ernie55_dspark_host.cpp
+  src/core/mf65_ernie55_session_init_card_host.cpp)
 get_target_property(_blood_prior core_host SOURCES)
 foreach(_src IN LISTS _blood_candidate_sources)
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" OR _src IN_LIST _blood_prior)
@@ -46,7 +52,14 @@ set_property(SOURCE blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp APP
 target_compile_definitions(core_host PRIVATE BLOOD_B3_CONVERSATION_POLICY=1 BLOOD_M311_FETCH_SCRATCH=1
   BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1 BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING=1
   BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META=1 BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
-target_compile_definitions(core_host PRIVATE BLOOD_M312_EXPERT_CACHE_ADMIT=1)
+target_compile_definitions(core_host PRIVATE BLOOD_M312_EXPERT_CACHE_ADMIT=1
+  BLOOD_MF67_69_GLM_HOST=1
+  BLOOD_MF57_GLM5NEXT_PACK_HOST=1
+  BLOOD_MF58_GLM5NEXT_ADAPTER_HOST=1
+  BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST=1
+  BLOOD_MF60_ERNIE55_SESSION_HOST=1
+  BLOOD_MF61_ERNIE55_DSPARK_HOST=1
+  BLOOD_MF65_ERNIE55_SESSION_INIT_CARD_HOST=1)
 target_compile_definitions(tiers PRIVATE BLOOD_M309_EXPERT_CACHE=1 BLOOD_M312_EXPERT_CACHE_ADMIT=1)
 target_compile_definitions(expert_tier PRIVATE BLOOD_M310_TIER_RECLAIM=1 BLOOD_M311_FETCH_SCRATCH=1 BLOOD_M315_DIRECT_LOAD=1)
 # These five wrappers have exactly one owner in the ordinary target graph.
@@ -80,9 +93,12 @@ target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF35_DEEPSEEK41_SESSIO
 target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE=1 BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1)
 # session_internal.hpp has inline decisions; enable consistently across all Gemma model TUs.
 target_compile_definitions(model_gemma4 PRIVATE BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING=1)
-target_compile_definitions(model_glm5next PRIVATE BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA=1)
+target_compile_definitions(model_glm5next PRIVATE BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA=1
+  BLOOD_MF67_69_GLM_HOST=1
+  BLOOD_MF57_GLM5NEXT_PACK_HOST=1 BLOOD_MF58_GLM5NEXT_ADAPTER_HOST=1 BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST=1)
 target_compile_definitions(model_ernie55 PRIVATE BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA=1
-  BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
+  BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1
+  BLOOD_MF60_ERNIE55_SESSION_HOST=1 BLOOD_MF61_ERNIE55_DSPARK_HOST=1 BLOOD_MF65_ERNIE55_SESSION_INIT_CARD_HOST=1)
 target_compile_definitions(model_inkling2 PRIVATE BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE=1
   BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING=1)
 target_compile_definitions(model_qwen35 PRIVATE BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META=1)

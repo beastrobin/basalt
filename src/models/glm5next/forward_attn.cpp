@@ -1,4 +1,5 @@
 // src/models/glm5next/forward_attn.cpp - the forward pass's attention: KDA, DSA cell selection, MLA and the MTP drafter.
+#include "basalt/core/mf67_69_glm_host.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/forward_scratch.hpp"
 
@@ -41,6 +42,8 @@
 #include <vector>
 
 namespace basalt::models::glm5next {
+namespace gh = basalt::core::mf67_69;
+
 
 namespace {
 
@@ -156,6 +159,12 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
 /// short context and nothing in a long one. Checked against the reference in §5.6.
 bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_sel, std::string& err) {
     const int IDD = geo_.idx_dim, KP = geo_.kpool;
+    gh::Output pools{};
+    if (IDD<=0 || !gh::plan(gh::Op::Dsa,pools,uint64_t(pos),uint64_t(T),uint64_t(KP),uint64_t(geo_.idx_top_k))) {
+        err="glm5next: invalid indexer pool geometry or position";
+        return false;
+    }
+    const int n_new=int(pools[2]), n_pool=int(pools[3]), n_top=int(pools[4]);
     Scratch* s = s_;
     float* pend = session_.caches().idx_pending(0, idx_layer);
     float* pooled = session_.caches().idx_pooled(0, idx_layer);
@@ -165,8 +174,6 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     // The pools this window completes, gathered from the pending slots and the window's rows, and the pending slots
     // moved on to the window's last tokens: two launches whatever the window's length.
     kpool_stage(s->ik, s->ig, pend, pend_rows, s->stage_k, s->stage_g, pos, T, KP, IDD, session_.stream());
-    const int n_new = (int) ((pos + T) / KP - pos / KP);
-    const int n_pool = (int) ((pos + T) / KP);
     if (n_new > 0) {
         const float* ape = weight(layer, "indexer_compressor_ape.weight", err);
         if (!ape) return false;
@@ -191,9 +198,7 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
         tail_T_ = T;
     }
 
-    int n_top = 0;
     if (n_pool > 0) {
-        n_top = std::max(1, std::min(n_pool, geo_.idx_top_k / KP));
         const float w_scale = 1.0f / std::sqrt((float) (IDD * geo_.idx_heads));
         idx_score(s->iq, s->iw, pooled, s->pos_i32, s->scores, T, n_pool, geo_.idx_heads, IDD, KP, w_scale,
                   session_.stream());

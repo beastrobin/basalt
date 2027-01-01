@@ -1,10 +1,12 @@
 // src/models/ernie55/pack.cpp - reads an ERNIE-5.5-Flash .basalt pack's meta and experts.layout sections.
 #include "models/ernie55/pack.hpp"
+#include "models/ernie55/dspark_preflight.hpp"
 
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/core/mf60_61_host_checks.hpp"
 #include "basalt/core/mf41_ernie55_pack_loader_metadata.hpp"  // MF41: the ERNIE55 host-side loader / metadata operations in pure Blood
 
 #include <algorithm>
@@ -490,11 +492,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": malformed meta.dspark";
             return false;
         }
-        for (int tl : dp.target_layers) {
-            if (tl < 0 || tl >= g.n_layers) {
-                err = path + ": meta.dspark target_layer out of range";
-                return false;
-            }
+        if (!dspark_target_layers_valid(g, dp, err)) {
+            err = path + ": " + err;
+            return false;
         }
         for (const auto& [name, val] : dtj->members) {
             if (!val.is_object()) continue;
@@ -506,7 +506,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 !req_u64(val, "offset", rel, dctx + " tensor " + name, err) ||
                 !req_u64(val, "bytes", tr.bytes, dctx + " tensor " + name, err))
                 return false;
-            if (tr.type < 0 || tr.bytes == 0 || rel + tr.bytes > dsec->bytes) {
+            if (tr.type < 0 || tr.bytes == 0 || rel > dsec->bytes || tr.bytes > dsec->bytes-rel || dsec->offset > UINT64_MAX-rel) {
                 err = path + ": malformed dspark tensor " + name;
                 return false;
             }
@@ -524,13 +524,19 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             !req_int(*dej, "gu_type", gu, dectx, err) ||
             !req_int(*dej, "d_type", dn, dectx, err))
             return false;
-        if (gu != GGML_TYPE_MXFP4 || dn != GGML_TYPE_MXFP4 || dp.n_expert != g.n_expert || dp.blob_bytes == 0 ||
-            dp.stage_stride != (uint64_t) dp.n_expert * dp.blob_bytes ||
-            dp.experts_bytes != (uint64_t) dp.n_stages * dp.stage_stride || erel + dp.experts_bytes > dsec->bytes) {
+        uint64_t stride=0,expert_bytes=0;
+        if (gu != GGML_TYPE_MXFP4 || dn != GGML_TYPE_MXFP4 || dp.n_expert<=0 || dp.n_expert != g.n_expert || dp.blob_bytes == 0 ||
+            !core::mf6061::mul(uint64_t(dp.n_expert),dp.blob_bytes,stride)||dp.stage_stride!=stride||
+            !core::mf6061::mul(uint64_t(dp.n_stages),dp.stage_stride,expert_bytes)||dp.experts_bytes!=expert_bytes||
+            erel>dsec->bytes||dp.experts_bytes>dsec->bytes-erel||dsec->offset>UINT64_MAX-erel) {
             err = path + ": malformed meta.dspark.experts";
             return false;
         }
         dp.experts_offset = dsec->offset + erel;
+        if (!dspark_markov_valid(g, dp, err)) {
+            err = path + ": " + err;
+            return false;
+        }
         dp.present = true;
     }
     return true;

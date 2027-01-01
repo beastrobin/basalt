@@ -131,6 +131,7 @@ struct ErnieDsparkDrafter::Impl {
 
     std::map<std::string, DevTensor> dev;
     uint64_t dev_bytes = 0;
+    uint64_t host_accounted = 0; // established by checked plan_load before host allocation
     std::vector<uint16_t> markov_w1;    ///< BF16 [n_vocab, markov_rank] in host RAM
     uint8_t* experts_pinned = nullptr;       ///< MXFP4 [n_stages, n_expert, blob_bytes] in page-locked host RAM
     std::vector<uint8_t> experts_fallback;   ///< the same bytes in pageable RAM when cudaHostAlloc declines

@@ -13,6 +13,7 @@
 #include "models/ernie55/dspark.hpp"
 #include "models/ernie55/meta.hpp"
 #include "models/ernie55/model.hpp"
+#include "basalt/core/mf66_ernie55_adapter_checks.hpp"
 
 #include <cstdlib>
 
@@ -101,7 +102,10 @@ public:
         if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {
             const core::Json* kv = opened && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
             const core::Json* used = kv ? kv->get("ernie55.expert_used_count") : nullptr;
-            top_k = used ? (int) used->num() : 0;
+            if (!core::mf66::route_top_k(used,top_k)) {
+                basalt::log::error("basalt ernie55","invalid ernie55.expert_used_count for routing flags");
+                return 2;
+            }
         }
         return model::finish_route_flags(o, top_k, kRoutePriorBare, "basalt ernie55");
     }

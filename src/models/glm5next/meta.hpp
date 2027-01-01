@@ -13,6 +13,7 @@
 // from the tensors, which the session reads.
 #pragma once
 
+#include "basalt/core/mf67_69_glm_host.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/model/adapter.hpp"
 
@@ -20,6 +21,8 @@
 #include <vector>
 
 namespace basalt::models::glm5next {
+namespace gh = basalt::core::mf67_69;
+
 
 inline constexpr const char* kArch = "glm5next";        ///< the Basalt name, `meta.arch` of the pack
 inline constexpr const char* kGgufArch = "glm5-next";   ///< the GGUF's own architecture, which the pack's gguf_kv keeps
@@ -44,11 +47,9 @@ inline std::vector<uint64_t> layer_kinds(const GgufFile& g) {
 
 /// The drafter's blocks: the `nextn_predict_layers` blocks that close the model.
 inline std::vector<int> drafter_layers(const GgufFile& g) {
-    const int64_t n = (int64_t) key_u(g, "block_count");
-    const int64_t k = (int64_t) key_u(g, "nextn_predict_layers");
-    std::vector<int> out;
-    for (int64_t l = n - k; k > 0 && l < n; ++l) out.push_back((int) l);
-    return out;
+    const uint64_t n=key_u(g,"block_count"),k=key_u(g,"nextn_predict_layers");
+    if(!n||n>gh::imax||k!=1)return {};
+    return {int(n-1)};
 }
 
 inline std::string validate_meta(const GgufFile& g) {
@@ -61,26 +62,26 @@ inline std::string validate_meta(const GgufFile& g) {
                           "expert_feed_forward_length", "kda.head_dim", "ssm.conv_kernel", "attention.indexer.kpool",
                           "hyper_connection.count"})
         if (key_u(g, k) == 0) return std::string("missing or zero glm5-next.") + k;
+        else if(key_u(g,k)>gh::imax) return std::string("glm5-next dimension exceeds host range: ")+k;
     const uint64_t n = key_u(g, "block_count");
     const std::vector<uint64_t> kinds = layer_kinds(g);
-    if (kinds.size() != n)
+    if (!gh::predicate(gh::Op::Equal,kinds.size(),n))
         return "attention.head_count_kv lists " + std::to_string(kinds.size()) + " layers, the model has " +
                std::to_string(n);
     for (const uint64_t k : kinds)
-        if (k > 1) return "attention.head_count_kv holds " + std::to_string(k) + "; a layer is linear-attention (0) "
+        if (!gh::predicate(gh::Op::Kind,k)) return "attention.head_count_kv holds " + std::to_string(k) + "; a layer is linear-attention (0) "
                           "or sparse MLA (1)";
     const uint64_t dense = key_u(g, "leading_dense_block_count");
-    if (dense >= n) return "leading_dense_block_count is " + std::to_string(dense) + " of " + std::to_string(n) + " layers";
-    if (key_u(g, "expert_used_count") > key_u(g, "expert_count"))
+    if (!gh::predicate(gh::Op::Less,dense,n)) return "leading_dense_block_count is " + std::to_string(dense) + " of " + std::to_string(n) + " layers";
+    if (!gh::predicate(gh::Op::AtMost,key_u(g, "expert_used_count"),key_u(g, "expert_count")))
         return "the router keeps " + std::to_string(key_u(g, "expert_used_count")) + " of " +
                std::to_string(key_u(g, "expert_count")) + " experts";
     // The drafter is the last block, and there is exactly one: the pack's mtp sections hold it, so a source whose next-n
     // layer sits elsewhere would be packed against the wrong tensors.
-    const std::vector<int> mtp = drafter_layers(g);
-    if (mtp.empty()) return "the file has no next-n block (the drafter)";
-    if (mtp.size() != 1 || mtp[0] != (int) n - 1)
-        return "the drafter is block " + std::to_string(mtp.front()) + "; expected the last block, " +
-               std::to_string(n - 1);
+    const uint64_t k=key_u(g,"nextn_predict_layers");
+    if(k>n)return "the file has more next-n blocks than layers";
+    if(!k)return "the file has no next-n block (the drafter)";
+    if(k!=1)return "the drafter is block "+std::to_string(n-k)+"; expected the last block, "+std::to_string(n-1);
     return {};
 }
 

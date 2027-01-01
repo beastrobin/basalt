@@ -6,6 +6,8 @@
 // before it multiplies - and the products of each set run over all of its rows. The rows land in one block, the main
 // card's first and the second card's after them, and one kernel sums each token's picks in k order.
 #include "models/glm5next/prompt_moe.hpp"
+#include "basalt/core/mf59_glm5next_prompt_moe_host.hpp"
+#include "basalt/core/mf59_checked_math.hpp"   // MF59: the GLM5Next prompt_moe.cpp host lifecycle/scheduling/dispatch in pure Blood
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
@@ -27,6 +29,7 @@ namespace basalt::models::glm5next {
 namespace {
 
 namespace mmq = basalt::prefill::mmq;
+namespace math = basalt::core::mf59::checked;
 
 // The bytes the products read past the last staged expert: a matrix whose rows are not whole 256-value tiles is read on
 // to the next tile (zeros there, as a stray scale could be a NaN).
@@ -48,32 +51,69 @@ uint64_t prompt_stage_stride(const Pack& p) {
     uint64_t unit = 16, blob = 0;
     for (const ExpertLayer& e : p.experts) {
         if (!e.blob_bytes) continue;
-        for (int t : {e.gu_type, e.d_type}) unit = std::lcm<uint64_t>(unit, ggml_type_size((ggml_type) t));
+        for (int t : {e.gu_type, e.d_type}) {
+            if (t < 0 || t >= GGML_TYPE_COUNT) return 0;
+            uint64_t block=ggml_type_size((ggml_type)t);
+            if (!block || !math::mul(unit/std::gcd(unit,block),block,unit)) return 0;
+        }
         blob = std::max<uint64_t>(blob, e.blob_bytes);
     }
-    return blob ? (blob + unit - 1) / unit * unit : 0;
+    uint64_t stride_stock=0;
+    if (!math::stride(unit,blob,stride_stock)) return 0;
+#if defined(BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST) && BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST
+    if (basalt::core::mf59::blood_mf59_enabled()) {
+        auto stride = basalt::core::mf59::blood_prompt_stage_stride_validate(unit, blob);
+        if (basalt::core::mf59::last_status() == basalt::core::mf59::Mf59Status::Ok) stride_stock = stride;
+    }
+#endif
+    return stride_stock;
 }
 
 bool prompt_moe_usable(const Pack& p) {
     if (!mmq::built()) return false;
     bool any = false;
+    bool fits_all = true, up_type_match_all = true, up_off_match_all = true;
     for (const ExpertLayer& e : p.experts) {
         if (!e.blob_bytes) continue;
-        if (!mmq::fits(e.gu_type, 2 * (int64_t) p.geo.n_ff_exp) || !mmq::fits(e.d_type, p.geo.n_embd)) return false;
+        if (!mmq::fits(e.gu_type, 2 * (int64_t) p.geo.n_ff_exp) || !mmq::fits(e.d_type, p.geo.n_embd)) { fits_all = false; break; }
         const kernels::NativeExpertLayout L =
             kernels::native_expert_layout(e.gu_type, e.d_type, p.geo.n_embd, p.geo.n_ff_exp);
         // the gate/up product reads the gate rows and the up rows as one [2 n_ff, n_embd] matrix
-        if (L.up_type != L.gu_type || L.up_off != (size_t) p.geo.n_ff_exp * L.gu_row) return false;
+        if (L.up_type != L.gu_type || L.up_off != (size_t) p.geo.n_ff_exp * L.gu_row) { up_type_match_all = false; up_off_match_all = false; break; }
         any = true;
     }
-    return any && p.geo.n_used <= kMaxExpertsPerToken;
+    bool stock = any && fits_all && up_type_match_all && up_off_match_all && p.geo.n_used <= kMaxExpertsPerToken;
+#if defined(BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST) && BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST
+    if (basalt::core::mf59::blood_mf59_enabled()) {
+        auto u = basalt::core::mf59::blood_prompt_moe_usable_validate(1, any ? 1 : 0, fits_all ? 1 : 0,
+                                                                      up_type_match_all ? 1 : 0, up_off_match_all ? 1 : 0,
+                                                                      p.geo.n_used <= kMaxExpertsPerToken ? 1 : 0);
+        if (basalt::core::mf59::last_status() == basalt::core::mf59::Mf59Status::Ok) stock = (u == 1);
+    }
+#endif
+    if (!stock) return false;
+    const auto stride=prompt_stage_stride(p);
+    uint64_t stage,total;
+    const uint64_t ptrs=2ull*((uint64_t)kPromptStageExperts*sizeof(void*)+256);
+    return stride && math::mul(kPromptStageExperts,stride,stage) && math::add(stage,read_past(p),stage) &&
+           math::fixed(stage,ptrs,kPromptStages,kPromptStageExperts,total);
 }
 
 uint64_t prompt_moe_fixed_bytes(const Pack& p) {
     if (!prompt_moe_usable(p)) return 0;
-    const uint64_t stage = (uint64_t) kPromptStageExperts * prompt_stage_stride(p) + read_past(p);
+    uint64_t stage=0;
+    if (!math::mul(kPromptStageExperts,prompt_stage_stride(p),stage) || !math::add(stage,read_past(p),stage)) return 0;
     const uint64_t ptrs = 2ull * ((uint64_t) kPromptStageExperts * sizeof(void*) + 256);
-    return (uint64_t) kPromptStages * (stage + 256 + (kPromptStageExperts + 1) * 4 + 256 + ptrs);
+    uint64_t bytes_stock=0;
+    if (!math::fixed(stage,ptrs,kPromptStages,kPromptStageExperts,bytes_stock)) return 0;
+#if defined(BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST) && BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST
+    if (basalt::core::mf59::blood_mf59_enabled()) {
+        auto bytes = basalt::core::mf59::blood_prompt_moe_fixed_bytes_validate(1, stage, ptrs, kPromptStages,
+                                                                               kPromptStageExperts);
+        if (basalt::core::mf59::last_status() == basalt::core::mf59::Mf59Status::Ok) bytes_stock = bytes;
+    }
+#endif
+    return bytes_stock;
 }
 
 PromptMoe::~PromptMoe() {
@@ -105,6 +145,10 @@ bool PromptMoe::init(std::string& err) {
     const Geometry& g = m_.geo();
     stride_ = prompt_stage_stride(p);
     const size_t past = read_past(p);
+    uint64_t stage_bytes=0;
+    if (!stride_ || !math::mul(kPromptStageExperts,stride_,stage_bytes) || !math::add(stage_bytes,past,stage_bytes)) {
+        err="glm5next: invalid prompt expert staging size"; return false;
+    }
     const size_t pairs = (size_t) prefillp::kMaxChunk * g.n_used;
     const size_t ptr_bytes = (size_t) kPromptStageExperts * sizeof(void*);
     bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
@@ -116,7 +160,7 @@ bool PromptMoe::init(std::string& err) {
               cudaHostAlloc((void**) &map_pin_, pairs * 4, cudaHostAllocDefault) == cudaSuccess;
     if (ok) cudaEventRecord(host_done_, stream_);
     for (Stage& b : stage_) {
-        ok = ok && cudaMalloc((void**) &b.blobs, kPromptStageExperts * stride_ + past) == cudaSuccess &&
+        ok = ok && cudaMalloc((void**) &b.blobs, stage_bytes) == cudaSuccess &&
              cudaMemset(b.blobs + kPromptStageExperts * stride_, 0, past) == cudaSuccess &&
              cudaMalloc((void**) &b.bounds, (kPromptStageExperts + 1) * 4) == cudaSuccess &&
              cudaHostAlloc((void**) &b.host, (kPromptStageExperts + 1) * 4, cudaHostAllocDefault) == cudaSuccess &&
@@ -152,9 +196,11 @@ bool PromptMoe::init(std::string& err) {
 
 PromptMoe::Need PromptMoe::rows_for(int tokens) const {
     const Geometry& g = m_.geo();
-    const uint64_t T = (uint64_t) tokens, P = T * (uint64_t) g.n_used;
-    Need n;
-    n.rows = P * (uint64_t) g.n_embd;
+    Need n{};
+    if (tokens <= 0 || tokens > prefillp::kMaxChunk || g.n_used <= 0 || g.n_used > kMaxExpertsPerToken ||
+        g.n_embd <= 0 || g.n_ff_exp <= 0) return n;
+    const uint64_t T=(uint64_t)tokens; uint64_t P;
+    if (!math::mul(T,g.n_used,P) || !math::rows(T,g.n_used,g.n_embd,n.rows)) return n;
     n.map = P;
     n.ident = P + prefillp::kPromptTile;
     n.tok = P;
@@ -163,6 +209,13 @@ PromptMoe::Need PromptMoe::rows_for(int tokens) const {
     n.xq_tok = (mmq::q8_bytes((int64_t) T, g.n_embd) + 3) / 4;
     n.xq1 = (mmq::q8_bytes((int64_t) T, g.n_embd) + 3) / 4;
     n.xq2 = (mmq::q8_bytes((int64_t) T, g.n_ff_exp) + 3) / 4;
+#if defined(BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST) && BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST
+    if (basalt::core::mf59::blood_mf59_enabled()) {
+        auto rows = basalt::core::mf59::blood_prompt_moe_rows_validate(T, (uint64_t) g.n_used, (uint64_t) g.n_embd);
+        if (basalt::core::mf59::last_status() == basalt::core::mf59::Mf59Status::Ok) n.rows = rows;
+    }
+#endif
+    n.valid=true;
     return n;
 }
 
@@ -620,7 +673,14 @@ void PromptMoe::ring_begin(int T) {
 }
 
 void PromptMoe::ring_start(int il, int T) {
-    const int slot = il & 1;
+    int slot_stock = il & 1;
+#if defined(BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST) && BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST
+    if (basalt::core::mf59::blood_mf59_enabled()) {
+        auto slot = basalt::core::mf59::blood_ring_slot_validate((uint64_t) il);
+        if (basalt::core::mf59::last_status() == basalt::core::mf59::Mf59Status::Ok) slot_stock = (int) slot;
+    }
+#endif
+    const int slot = slot_stock;
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];

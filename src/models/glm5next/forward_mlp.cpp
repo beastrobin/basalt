@@ -1,4 +1,5 @@
 // src/models/glm5next/forward_mlp.cpp - the forward pass's MLP: dense and routed experts, the peer share and the shared rows.
+#include "basalt/core/mf67_69_glm_host.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/forward_scratch.hpp"
 
@@ -41,6 +42,8 @@
 #include <vector>
 
 namespace basalt::models::glm5next {
+namespace gh = basalt::core::mf67_69;
+
 
 // A second-card share armed for a block that never reached its plan still has to be released: its kernels wait on the
 // card for the plan word, and the next `arm` waits for that share to leave the stream. Releasing a share that was
@@ -60,9 +63,13 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     const int E = geo_.n_embd;
     // A pack states the SwiGLU clamp per block (swiglu_clamp_exp / swiglu_clamp_shexp); one that states none, or 0 for a
     // layer, wants the unclamped gate.
+    gh::Output dispatch{};
+    if (layer>=geo_.n_layers || !gh::plan(gh::Op::Dispatch,dispatch,uint64_t(layer),uint64_t(geo_.leading_dense),uint64_t(mtp_layer()))) {
+        err="glm5next: invalid MLP layer";return false;
+    }
     auto clamp_of = [](const std::vector<float>& v, int l) { return l < (int) v.size() ? v[(size_t) l] : 0.f; };
     const float clamp_exp = clamp_of(geo_.clamp_exp, layer), clamp_shexp = clamp_of(geo_.clamp_shexp, layer);
-    if (layer < geo_.leading_dense) {
+    if (dispatch[2]) {
         const bool q8 = T <= kMmvqCols;   // the gate and the up projection read the same row
         if (q8 && !quantize_act(normed, T, E, err)) return false;
         if (!proj(model_.tensor(layer, "ffn_gate.weight"), normed, s->g_d, T, geo_.n_ff, E, err, q8)) return false;
@@ -76,7 +83,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     core::ExpertTier* tier = layer == mtp_layer() ? model_.draft_tier() : model_.tier();
     // The drafter's block has a tier of its own because its experts are a section of their own, in formats of their
     // own: that tier covers one layer, so it knows its block as layer 0.
-    const int tlayer = layer == mtp_layer() ? 0 : layer;
+    const int tlayer = int(dispatch[3]);
     if (!tier || (layer != mtp_layer() && !model_.has_experts(layer))) {
         err = "glm5next forward: layer " + std::to_string(layer) +
               " routes to experts and the model opened no expert tier for them";
@@ -277,7 +284,11 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
 bool GlmForward::shared_rows(int layer, const float* normed, int T, float clamp_shexp, std::string& err) {
     Scratch* s = s_;
     const int E = geo_.n_embd;
-    const int sh = geo_.shared_ffn() * geo_.n_shared;
+    uint64_t sh_checked=0;
+    if(!gh::scalar(gh::Op::SharedWidth,sh_checked,uint64_t(geo_.shared_ffn()),uint64_t(geo_.n_shared))){
+        err="glm5next: invalid shared expert width";return false;
+    }
+    const int sh=int(sh_checked);
     if (sh > 0) {
         const bool q8 = T <= kMmvqCols;   // the shared gate and up projection read the same row
         if (q8 && !quantize_act(normed, T, E, err)) return false;

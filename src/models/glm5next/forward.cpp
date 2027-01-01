@@ -12,6 +12,7 @@
 // pass reads more into the reference than the kernels prove.
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/forward_scratch.hpp"
+#include "models/glm5next/host_bounds.hpp"
 
 #include "basalt/artifact/dequant.hpp"        // the host dequantizers for an embedding row the pack stores packed
 #include "basalt/artifact/gguf_reader.hpp"  // ggml_type_name, for the dense types a pack carries
@@ -58,50 +59,53 @@ namespace {
 
 constexpr int kHcCoef = kernels::kHcCoef;   // 24: pre(4) + post(4) + comb(16)
 constexpr int kHcMult = kernels::kHcMult;   // the stream count
+static_assert(kHcMult==4&&kHcCoef==24&&kernels::kHcSplits==8&&kMaxExpertsPerToken==8);
+static_assert(prefillp::kKdaRows==256&&prefillp::kMlaRows==64);
 
 int draft_selection_stride(const Geometry& g, uint64_t context) {
-    const int pools = (int) (context / (uint64_t) g.kpool);
-    // MF25: the draft selection stride in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 1): pools = context
-    // / kpool; n_sel = max(1, min(pools, idx_top_k / kpool)); stride = kpool * n_sel (the draft selection stride,
-    // cell_expand_n_sel(kpool, n_sel, true) -> kpool * n_sel).
+    int top=0,stride=0;
+    if(!host_bounds::selection(g,context,top,stride))return 0;
 #ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
-    if (basalt::core::mf25::blood_mf25_enabled()) {
-        auto stride = basalt::core::mf25::blood_draft_selection_stride(context, (uint64_t) g.kpool,
-                (uint64_t) g.idx_top_k);
-        // M322: consume the Blood draft selection stride on a clean result (the genuine consumer return); the stock
-        // cell_expand_n_sel is the typed fallback.
-        if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok) {
-            return (int) stride;
-        }
+    if(basalt::core::mf25::blood_mf25_enabled()){
+        const auto v=basalt::core::mf25::blood_draft_selection_stride(context,uint64_t(g.kpool),uint64_t(g.idx_top_k));
+        // The old mode omits the tail cells at KP>1. Use it only if it matches the full checked extent.
+        if(basalt::core::mf25::last_status()==basalt::core::mf25::Mf25Status::Ok&&v==uint64_t(stride))return int(v);
     }
 #endif
-    return cell_expand_n_sel(g.kpool, std::max(1, std::min(pools, g.idx_top_k / g.kpool)), true);
+    return stride;
 }
 
 }  // namespace
 
 /// One KDA layer's saved state and conv window, as kda_first_ keeps them.
 size_t kda_first_floats(const Geometry& g) {
-    const size_t D = (size_t) g.n_head * g.kda_head_dim;
-    // MF25: the KDA first floats in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 2): D = n_head *
-    // kda_head_dim; return D * kda_head_dim + 3 * (conv > 0 ? conv - 1 : 0) * D (one KDA layer's saved state and conv
-    // window, as kda_first_ keeps them).
+    uint64_t d=0,state=0,conv=0,total=0;
+    if(g.n_head<=0||g.kda_head_dim<=0||g.conv<2||
+       !host_bounds::extent({uint64_t(g.n_head),uint64_t(g.kda_head_dim)},d)||
+       !host_bounds::extent({d,uint64_t(g.kda_head_dim)},state)||
+       !host_bounds::extent({3,d,uint64_t(g.conv-1)},conv)||
+       !core::mf67_69::add(state,conv,total)||total>SIZE_MAX/sizeof(float))return 0;
 #ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
-    if (basalt::core::mf25::blood_mf25_enabled()) {
-        auto floats = basalt::core::mf25::blood_kda_first_floats((uint64_t) g.n_head, (uint64_t) g.kda_head_dim,
-                (int64_t) g.conv);
-        // M322: consume the Blood KDA first floats on a clean result; the stock formula is the typed fallback.
-        if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok) {
-            return (size_t) floats;
-        }
+    if(basalt::core::mf25::blood_mf25_enabled()){
+        const auto v=basalt::core::mf25::blood_kda_first_floats(uint64_t(g.n_head),uint64_t(g.kda_head_dim),int64_t(g.conv));
+        if(basalt::core::mf25::last_status()==basalt::core::mf25::Mf25Status::Ok&&v==total)return size_t(v);
     }
 #endif
-    return D * g.kda_head_dim + 3 * (size_t) (g.conv > 0 ? g.conv - 1 : 0) * D;
+    return size_t(total);
 }
 
 GlmForward::GlmForward(GlmSession& session, std::string& err)
     : session_(session), model_(session.model()), geo_(session.model().geo()) {
-    const int E = geo_.n_embd, D = geo_.n_head * geo_.kda_head_dim;
+    host_bounds::Plan bounds{};
+    if(!host_bounds::geometry(geo_,session_.context(),session_.caches().context(),bounds)){
+        err="glm5next forward: the pack's geometry is not usable";return;
+    }
+    const int E=geo_.n_embd,D=bounds.D;
+    if (geo_.gate_lower_bound != kGateLowerBound) {
+        err = "glm5next forward: the pack's kda.gate_lower_bound is " + std::to_string(geo_.gate_lower_bound) +
+              ", but the KDA kernel is built for " + std::to_string(kGateLowerBound);
+        return;
+    }
     // MF25: the geometry validate in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 0): E <= 0 || D <= 0 ||
     // n_vocab <= 0 || kpool <= 0 || idx_top_k <= 0 || conv < 2 || kda_head_dim > 1024 -> ec 1; kv_lora != 512 ||
     // n_head % 8 -> ec 2; kda_head_dim > 256 || kda_head_dim % 4 || idx_dim % 4 || v_dim % 4 || kv_lora % 4 ||
@@ -148,11 +152,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     }
     // The KDA front bakes the reference's bounded-decay constant into the kernel. A pack with another bound would
     // otherwise be decayed by a number its checkpoint never had, and every magnitude downstream stays plausible.
-    if (geo_.gate_lower_bound != kGateLowerBound) {
-        err = "glm5next forward: the pack's kda.gate_lower_bound is " + std::to_string(geo_.gate_lower_bound) +
-              ", but the KDA kernel is built for " + std::to_string(kGateLowerBound);
-        return;
-    }
+
     if (E % 128 || geo_.n_expert % 32 || D % 16 || E % 16) {
         err = "glm5next forward: a geometry the kernels refuse - the router wants n_embd % 128 and n_expert % 32, the "
               "fp32 product wants every input width a multiple of 16";
@@ -163,6 +163,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // the wrong format is a wrong answer, not a failure. The byte count is checked against the same kernel's idea of
     // the shape, so a pack whose packed rows are laid out differently is refused too - and the widest input of the
     // lot sizes the q8_1 activation block grow() allocates.
+    int checked_kqmax=0;
     for (const auto& [name, t] : model_.dev_tensors()) {
         if (t.type == 0) continue;
         if (!kernels::native_mmvq_supported((int) t.type)) {
@@ -174,17 +175,26 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             err = "glm5next forward: dense tensor '" + name + "' carries no shape";
             return;
         }
-        uint64_t out_rows = 1;
-        for (size_t a = 1; a < t.shape.size(); ++a) out_rows *= t.shape[a];
-        const size_t want = kernels::native_mmvq_weight_bytes((int) t.type, (int) t.shape[0], (int) out_rows);
+        uint64_t out_rows=1;
+        for(size_t a=1;a<t.shape.size();++a)
+            if(!core::mf67_69::scalar(core::mf67_69::Op::Product,out_rows,out_rows,t.shape[a])){
+                err="glm5next forward: dense tensor shape product overflow";return;
+            }
+        if(!t.shape[0]||t.shape[0]>INT32_MAX||!out_rows||out_rows>INT32_MAX){
+            err="glm5next forward: dense tensor dimensions exceed kernel range";return;
+        }
+        size_t want=0;
+        try {want=kernels::native_mmvq_weight_bytes((int)t.type,int(t.shape[0]),int(out_rows));}
+        catch(const std::exception&){err="glm5next forward: dense tensor geometry the kernel refuses";return;}
         if (want != t.bytes) {
             err = "glm5next forward: dense tensor '" + name + "' is " + ggml_type_name(t.type) + " " +
                   std::to_string(t.shape[0]) + "x" + std::to_string(out_rows) + " in " + std::to_string(t.bytes) +
                   " bytes, the product kernel wants " + std::to_string(want);
             return;
         }
-        if ((int) t.shape[0] > kqmax_) kqmax_ = (int) t.shape[0];
+        checked_kqmax=std::max(checked_kqmax,int(t.shape[0]));
     }
+    kqmax_=checked_kqmax;
     // A packed dense projection's activations: one q8_1 row per column of a decode window, wide enough for the
     // widest packed weight in the pack, plus slack the mmvq kernels may read past the last block - zeroed, so that
     // read multiplies nothing (deepseek41/dspark.cpp allows the same for its q8_1 rows). Like the expert buffers,
@@ -246,8 +256,8 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     for (int l = 0; l < geo_.n_model_layers(); ++l) if (!geo_.is_mla(l)) ++n_kda;
     if (n_kda == 0) { ok_ = true; return; }
     if (!ck(cudaMalloc(reinterpret_cast<void**>(&conv_pack_),
-                       (size_t) n_kda * 3 * geo_.conv * D * sizeof(float)), "packed KDA conv", err)) return;
-    held_bytes_ += (uint64_t) n_kda * 3 * geo_.conv * D * sizeof(float);
+                       size_t(bounds.conv_bytes)), "packed KDA conv", err)) return;
+    held_bytes_ += bounds.conv_bytes;
     std::vector<float> host, trans;
     int kl = 0;
     // err doubles as the stop flag: the first failure ends the pass, and the pack is rejected as a whole rather than
@@ -257,7 +267,8 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
         const char* pn[3] = {"q", "k", "v"};
         for (int s = 0; s < 3 && err.empty(); ++s) {
             const DevTensor* c = model_.tensor(l, (std::string("ssm_conv1d_") + pn[s] + ".weight").c_str());
-            if (!c || c->shape.size() < 3 || (int) c->shape[0] != geo_.conv || (int) c->shape[2] != D) {
+            if (!c || c->shape.size() < 3 || c->shape[0]!=uint64_t(geo_.conv) || c->shape[2]!=uint64_t(D) ||
+                c->bytes < uint64_t(geo_.conv)*uint64_t(D)*sizeof(float)) {
                 err = "glm5next forward: layer " + std::to_string(l) +
                       " does not carry the KDA conv taps the geometry describes";
                 break;
@@ -295,7 +306,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // a grouped kernel and a tier of their own. Short of any of that every token stays a full forward, which is what
     // the line below says in so many words.
     if (ok_ && geo_.nextn > 0 && geo_.index_share_mtp && model_.has_draft_experts() && model_.draft_tier()) {
-        mtp_sel_stride_ = draft_selection_stride(geo_, session_.context());
+        mtp_sel_stride_ = draft_selection_stride(geo_,session_.context());
         if (ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_h_), (size_t) kMtpKeep * E * sizeof(float)),
                "drafter hidden", err) &&
             ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_ids_), (size_t) kMtpKeep * mtp_sel_stride_ * sizeof(int32_t)),
@@ -305,7 +316,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             ck(cudaMemset(mtp_prev_h_, 0, (size_t) kMtpKeep * E * sizeof(float)), "empty drafter hidden", err) &&
             ck(cudaMemset(mtp_prev_ids_, 0, (size_t) kMtpKeep * mtp_sel_stride_ * sizeof(int32_t)), "empty drafter cells", err)) {
             drafts_ = true;
-            held_bytes_ += ((uint64_t) kMtpKeep * (E + mtp_sel_stride_) + geo_.n_vocab) * sizeof(float);
+            held_bytes_ += ((uint64_t) kMtpKeep * (uint64_t(E) + uint64_t(mtp_sel_stride_)) + geo_.n_vocab) * sizeof(float);
         }
     } else if (ok_ && geo_.nextn > 0 && model_.drafting_asked()) {
         // Only a start that asked for drafts has anything to be told about: without --spec the block's experts were never
@@ -318,7 +329,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
                           model_.has_draft_experts() ? "have no tier" : "have no grouped kernel for the card");
     }
     if (ok_ && model_.wide_windows_asked()) {
-        const uint64_t b = (uint64_t) n_kda * kda_first_floats(geo_) * sizeof(float);
+        const uint64_t b=uint64_t(n_kda)*kda_first_floats(geo_)*sizeof(float);
         if (ck(cudaMalloc(reinterpret_cast<void**>(&kda_first_), b), "drafted window's KDA state", err))
             held_bytes_ += b;
     }
@@ -412,20 +423,24 @@ void GlmForward::release_wide_window() {
 /// (Re)allocate the window scratch. Every block is one cudaMalloc in scratch_blocks_, so a resize frees the old set
 /// exactly; the packed KDA weights are not in that list and outlive every resize.
 bool GlmForward::grow(int max_tokens, std::string& err) {
-    const int E = geo_.n_embd, nH = geo_.n_head, HD = geo_.kda_head_dim, D = nH * HD, KV = geo_.kv_lora;
-    const int T = max_tokens, KP = geo_.kpool, IDD = geo_.idx_dim;
-    const uint64_t n_pool_max = session_.caches().context() / (uint64_t) KP;
-    const int n_sel_max = draft_selection_stride(geo_, session_.context());
-    const int n_top_max = (n_sel_max - KP + 1) / KP;
-    const int sh = geo_.shared_ffn() * geo_.n_shared;
-    const int wide = std::max(geo_.n_ff, geo_.n_ff_exp);
-    const int wider = std::max(KV, nH * geo_.v_dim);
+    host_bounds::Plan bounds{};
+    if(!host_bounds::window(geo_,session_.context(),session_.caches().context(),max_tokens,bounds)){
+        err="glm5next forward: invalid or overflowing scratch geometry";return false;
+    }
+    const int E=geo_.n_embd,nH=geo_.n_head,HD=geo_.kda_head_dim,D=bounds.D,KV=geo_.kv_lora;
+    const int T=max_tokens,KP=geo_.kpool,IDD=geo_.idx_dim;
+    const uint64_t n_pool_max=bounds.pools;
+    const int n_sel_max=draft_selection_stride(geo_,session_.context()),n_top_max=bounds.n_top,sh=bounds.sh;
+    const int wide=std::max(geo_.n_ff,geo_.n_ff_exp),wider=bounds.wider;
 
     free_scratch();
     s_ = new Scratch;
     Scratch* s = s_;
     auto alloc = [&](float** p, size_t n, const char* what) {
         if (!n) return true;
+        if(n>SIZE_MAX/sizeof(float)||scratch_units_>SIZE_MAX/sizeof(float)-n){
+            err="glm5next forward: scratch extent overflow";return false;
+        }
         if (!ck(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(float)), what, err)) return false;
         scratch_blocks_.push_back(*p);
         scratch_units_ += n;
@@ -433,6 +448,9 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     };
     auto alloc_i = [&](int32_t** p, size_t n, const char* what) {
         if (!n) return true;
+        if(n>SIZE_MAX/sizeof(int32_t)||scratch_units_>SIZE_MAX/sizeof(int32_t)-n){
+            err="glm5next forward: scratch extent overflow";return false;
+        }
         if (!ck(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(int32_t)), what, err)) return false;
         scratch_blocks_.push_back(*p);
         scratch_units_ += n;
@@ -552,20 +570,20 @@ bool GlmForward::settle_at(int64_t pos, std::string& err) {
 }
 
 size_t GlmForward::checkpoint_bytes(const Geometry& g, uint64_t context) {
-    // MF25: the checkpoint bytes in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 5): nextn > 0 ? 2 * 4 +
-    // (n_embd + draft_selection_stride(context, kpool, idx_top_k)) * 4 : 0 (the drafter's hidden + cells + the vocab).
+    if(g.nextn<=0||g.n_embd<=0)return 0;
+    const int stride=draft_selection_stride(g,context);
+    if(!stride)return 0;
+    uint64_t units=0,bytes=0;
+    if(!core::mf67_69::add(uint64_t(g.n_embd),uint64_t(stride),units)||
+       !core::mf67_69::mul(units,sizeof(float),bytes)||
+       !core::mf67_69::add(bytes,2*sizeof(int32_t),bytes)||bytes>SIZE_MAX)return 0;
 #ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
-    if (basalt::core::mf25::blood_mf25_enabled()) {
-        auto bytes = basalt::core::mf25::blood_checkpoint_bytes((int64_t) g.nextn, (uint64_t) g.n_embd, context,
-                (uint64_t) g.kpool, (uint64_t) g.idx_top_k);
-        // M322: consume the Blood checkpoint bytes on a clean result; the stock formula is the typed fallback.
-        if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok) {
-            return (size_t) bytes;
-        }
+    if(basalt::core::mf25::blood_mf25_enabled()){
+        const auto v=basalt::core::mf25::blood_checkpoint_bytes(int64_t(g.nextn),uint64_t(g.n_embd),context,uint64_t(g.kpool),uint64_t(g.idx_top_k));
+        if(basalt::core::mf25::last_status()==basalt::core::mf25::Mf25Status::Ok&&v==bytes)return size_t(v);
     }
 #endif
-    return g.nextn > 0 ? 2 * sizeof(int32_t) +
-           ((size_t) g.n_embd + draft_selection_stride(g, context)) * sizeof(float) : 0;
+    return size_t(bytes);
 }
 
 bool GlmForward::running_state(int64_t pos, bool save, core::RunningState& state, std::string& err) {
@@ -616,7 +634,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok && !v.ok) {
             if (v.error_code == 1) { err = "glm5next forward: an empty window"; return false; }
             if (v.error_code == 2) { err = "glm5next forward: the indexer's pending-window bookkeeping is kept for one sequence at a time"; return false; }
-            if (v.error_code == 3) { err = "glm5next forward: the window reaches position " + std::to_string((uint64_t) pos + (uint64_t) n_tokens) + ", past the " + std::to_string(session_.caches().context()) + "-token***"; return false; }   // M318 fix: the MF25 commit shipped this string literal unterminated (the masker ate the closing quote), C2001; closed as "-token***" (the message tail per the MF25 comment "past the ...-token***
+            if (v.error_code == 3) { err = "glm5next forward: the window reaches position " + std::to_string((uint64_t) pos + (uint64_t) n_tokens) + ", past the " + std::to_string(session_.caches().context()) + "-token cache"; return false; }
         }
     }
 #endif

@@ -728,6 +728,9 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/kernels/expert_sum.cu)
 target_include_directories(model_glm5next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_glm5next PUBLIC model tokenizer core kernels expert_tier ${_gpu_runtime_target} warnings)
+if(BLOOD_MF67_69_GLM_HOST AND NOT BLOOD_NATIVE_CANDIDATE)
+  target_compile_definitions(model_glm5next PRIVATE BLOOD_MF67_69_GLM_HOST=1)
+endif()
 # M297/MF8: the GLM5Next session memory / cache planning (cache.cpp / session.cpp / the cache.hpp
 # header) gates its Blood path under #ifdef BLOOD_MF8_GLM5NEXT_SESSION; target-wide so every TU
 # that includes cache.hpp compiles the Blood block in (the runtime env then decides Blood vs stock).

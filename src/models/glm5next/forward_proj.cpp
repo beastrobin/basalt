@@ -1,4 +1,5 @@
 // src/models/glm5next/forward_proj.cpp - the forward pass's projections: fp32 and packed products, the mmq path, weights and the embedding.
+#include "basalt/core/mf67_69_glm_host.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/forward_scratch.hpp"
 
@@ -41,6 +42,8 @@
 #include <vector>
 
 namespace basalt::models::glm5next {
+namespace gh = basalt::core::mf67_69;
+
 
 namespace {
 
@@ -58,8 +61,12 @@ bool GlmForward::proj(const DevTensor* w, const float* x, float* y, int T, int N
     // one: the tensor is [K] followed by the N output rows. A 3-D weight (MLA's per-head projections) is the same
     // flat [N][K] with its outer axes split, so only the first axis and the total say anything here.
     uint64_t out_rows = 1;
-    for (size_t a = 1; a < w->shape.size(); ++a) out_rows *= w->shape[a];
-    if (w->shape.empty() || w->shape[0] != (uint64_t) K || out_rows != (uint64_t) N) {
+    for (size_t a = 1; a < w->shape.size(); ++a) {
+        if(!gh::scalar(gh::Op::Product,out_rows,out_rows,w->shape[a])){
+            err="glm5next forward: projection shape product overflow";return false;
+        }
+    }
+    if (K<=0 || N<=0 || w->shape.empty() || !gh::predicate(gh::Op::Projection,w->shape[0],uint64_t(K),out_rows,uint64_t(N))) {
         err = "glm5next forward: '" + w->name + "' is " + std::to_string(w->shape.empty() ? 0 : w->shape[0]) + "x" +
               std::to_string(out_rows) + " (" + std::to_string(w->shape.size()) + "-D), the geometry wants " +
               std::to_string(N) + " rows over " + std::to_string(K) + " inputs";
@@ -119,6 +126,7 @@ bool GlmForward::proj_heads(const DevTensor* w, const float* x, float* y, int T,
     }
     // A per-head weight comes as its three dimensions, or flattened to two: the pack lists the drafter's pool tensors
     // that way, and GGUF's order makes the two the same bytes - element (k, n, h) sits at k + K*(n + N*h) either way.
+    if (H<=0 || N<=0 || K<=0) {err="glm5next forward: invalid per-head geometry";return false;}
     const bool shaped = w->shape.size() == 3 && w->shape[0] == (uint64_t) K && w->shape[1] == (uint64_t) N &&
                         w->shape[2] == (uint64_t) H;
     const bool flat = w->shape.size() == 2 && w->shape[0] == (uint64_t) K && w->shape[1] == (uint64_t) N * (uint64_t) H;
@@ -140,7 +148,11 @@ bool GlmForward::proj_heads(const DevTensor* w, const float* x, float* y, int T,
               " outputs a head, wider than the " + std::to_string(head_wide_) + " the scratch stages for one";
         return false;
     }
-    const size_t head_bytes = w->bytes / (size_t) H;
+    uint64_t head_checked=0;
+    if (!gh::scalar(gh::Op::HeadBytes,head_checked,w->bytes,uint64_t(H)) || head_checked>SIZE_MAX){
+        err="glm5next forward: invalid per-head geometry";return false;
+    }
+    const size_t head_bytes=size_t(head_checked);
     if (!head_bytes || head_bytes * (size_t) H != w->bytes) {
         err = "glm5next forward: '" + w->name + "' is " + std::to_string(w->bytes) +
               " bytes, which does not divide into per-head matrices";
@@ -378,7 +390,7 @@ float* GlmForward::dequantized(const DevTensor& t, std::string& err, float* reus
 bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& err) {
     const int E = geo_.n_embd;
     const TensorRef* te = model_.pack().find("token_embd.weight");
-    if (!te || (int) te->shape[0] != E) {
+    if (!te || te->shape.size()<2 || E<=0 || te->shape[0] != uint64_t(E)) {
         err = "glm5next forward: token_embd.weight is not the geometry's width";
         return false;
     }
@@ -387,7 +399,7 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
     uint64_t row = 0;
     switch (te->type) {
         case kF32:  blck = 1;   row = 4ull * E; break;
-        case kQ8_0: blck = 32;  row = (uint64_t) E / 32 * 34; break;
+        case kQ8_0: blck = 32;  if(!gh::scalar(gh::Op::Q8Row,row,uint64_t(E))) row=0; break;
         case kQ4_K: blck = 256; row = (uint64_t) E / 256 * 144; break;
         case kQ5_K: blck = 256; row = (uint64_t) E / 256 * 176; break;
         case kQ6_K: blck = 256; row = (uint64_t) E / 256 * 210; break;
@@ -399,7 +411,7 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
               " floats; it reads fp32, q8_0, q4_k, q5_k and q6_k on the host";
         return false;
     }
-    if (te->bytes < row * te->shape[1]) {
+    if (te->shape[1] > te->bytes / row) {
         err = "glm5next forward: token_embd.weight holds " + std::to_string(te->bytes / row) +
               " rows of " + std::to_string(row) + " bytes, fewer than the " + std::to_string(te->shape[1]) +
               " its shape claims";

@@ -1,3 +1,4 @@
+#include "basalt/core/mf60_61_host_checks.hpp"
 // src/models/ernie55/memory_plan.cpp - the dry run of an ERNIE 5.5 start (memory_plan.hpp): plan()'s dense tensors from the
 // pack's table, the context check against what they leave, every session's startup caches and the expert tier's placement
 // (model::plan_tier) from the tier's own spec and reserve.
@@ -87,7 +88,10 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     if (m.pack_.dspark.present && req.spec >= 2) {
         const uint64_t taken = c.weights + one_start * (uint64_t) n_sess + floor_more + (1ull << 30);
         const int cache = req.draft_experts >= 0 ? std::clamp(req.draft_experts, 0, 128) : dspark_auto_cache(c.free > taken ? c.free - taken : 0);
-        c.weights += ErnieDsparkDrafter::device_weight_bytes(m.pack_, cache);
+        uint64_t draft_bytes=0;
+        if(!ErnieDsparkDrafter::device_weight_bytes(m.pack_,cache,draft_bytes)||!core::mf6061::add(c.weights,draft_bytes,c.weights)){
+            p.reason="ernie55: invalid or overflowing dspark weight plan";return;
+        }
     }
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w / (uint64_t) n_sess, g.num_hca_layers(), g.num_dsa_layers(),

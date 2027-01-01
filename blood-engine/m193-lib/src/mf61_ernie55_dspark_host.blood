@@ -1,0 +1,136 @@
+namespace bbm5a
+// src/mf61_ernie55_dspark_host.blood - the ERNIE55 dspark.cpp host lifecycle/ownership/scheduling in pure Blood
+// (MF61: the ERNIE55 dspark.cpp host lifecycle/ownership/scheduling, BEYOND MF60's session.cpp + MF53's model.cpp/
+// adapter.cpp + MF54's memory_plan.cpp + MF41's pack.cpp + MF44's session_ring.cpp + MF9's context_policy.hpp +
+// MF15's session_state.cpp + MF18's session_decode/forward/prompt.cpp). The ERNIE55 dspark.cpp (the ErnieDsparkDrafter
+// class: device_weight_bytes, feature_floats, host_bytes, open_window, feature_slot, forget_from, inject_device)
+// decides: the device weight bytes (tensors_bytes_sum + n_stages * cap * blob_bytes + kDsparkScratchBytes, checked
+// mul + add); the feature floats (target_layers * n_embd, checked mul); the host bytes (markov_w1_size * 2 +
+// experts_bytes, checked mul + add); the dspark window open (next_win >= windows_size ? -1 : next_win); the feature
+// slot (layer < target_layers_count ? layer : -1); the forget from (pos <= ctx_start ? pos : (pos < ctx_end ? pos :
+// ctx_end)); the inject device (ctx_end - ctx_start > kDsparkWinCap ? ctx_end - kDsparkWinCap : ctx_start). The stock
+// consumer is src/models/ernie55/dspark.cpp. Guarded versioned ABI (Mf57To59CheckedAbi from mf57_59_checked_abi.hpp
+// -- same header MF57/58/59/60 use), runtime default OFF (BLOOD_MF61_ERNIE55_DSPARK_HOST), macro ON/OFF/ZERO, thread
+// registration + both native/Blood traps, bounded error 512 bytes, per-mode output 8 bytes. No GPU/real model/
+// production/BF16/CUDA/download/push. ERNIE weights verified but do not load (synthetic metadata fixtures
+// only). Don't duplicate MF60/MF53/MF54/MF41/MF44/MF9/MF15/MF18. Pure Blood output actually consumed (the blood result
+// is used when Ok; else stock).
+
+@export("mf61_ernie55_dspark_host_abi")
+pub fn mf61_ernie55_dspark_host_abi() -> u32 { 2u32 }
+
+fn mf61_rd(inp: [u8], off: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (inp[off + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf61_wr(mut out: [u8], off: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        out[off + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("mf61_ernie55_dspark_host")
+pub fn mf61_ernie55_dspark_host(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf61: input too short"); return 1u64; }
+    if out.len() != 8u64 { m193_write_str(mut err, "mf61: output too short"); return 1u64; }
+    let mode = mf61_rd(inp, 0u64);
+
+    if mode == 0u64 {   // device_weight_bytes_validate(tensors_bytes_sum, n_stages, cap, blob_bytes, kDsparkScratchBytes).
+        if inp.len() != 48u64 { m193_write_str(mut err, "mf61: device_weight_bytes input too short"); return 1u64; }
+        let tensors_bytes_sum = mf61_rd(inp, 8u64);
+        let n_stages = mf61_rd(inp, 16u64);
+        let cap = mf61_rd(inp, 24u64);
+        let blob_bytes = mf61_rd(inp, 32u64);
+        let kDsparkScratchBytes = mf61_rd(inp, 40u64);
+        // bytes = tensors_bytes_sum + n_stages * cap * blob_bytes + kDsparkScratchBytes. Checked mul: n_stages * cap
+        // * blob_bytes; checked add: + kDsparkScratchBytes. Overflow -> typed rejection (rc=1 BloodErr).
+        let .Some(cache_bytes)=mf6061_mul(n_stages,cap) else{return 1u64;};
+        let .Some(cache_bytes2)=mf6061_mul(cache_bytes,blob_bytes) else{return 1u64;};
+        let .Some(total)=mf6061_add(tensors_bytes_sum,cache_bytes2) else{return 1u64;};
+        let .Some(final_bytes)=mf6061_add(total,kDsparkScratchBytes) else{return 1u64;};
+        mf61_wr(mut out, 0u64, final_bytes);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // feature_floats_validate(target_layers, n_embd).
+        if inp.len() != 24u64 { m193_write_str(mut err, "mf61: feature_floats input too short"); return 1u64; }
+        let target_layers = mf61_rd(inp, 8u64);
+        let n_embd = mf61_rd(inp, 16u64);
+        // feature_floats = target_layers * n_embd. Checked mul. Overflow -> typed rejection.
+        let .Some(floats)=mf6061_mul(target_layers,n_embd) else{return 1u64;};
+        if floats>2147483647u64 { m193_write_str(mut err, "mf61: feature_floats target_layers*n_embd overflow"); return 1u64; }
+        mf61_wr(mut out, 0u64, floats);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // host_bytes_validate(markov_w1_size, experts_bytes).
+        if inp.len() != 24u64 { m193_write_str(mut err, "mf61: host_bytes input too short"); return 1u64; }
+        let markov_w1_size = mf61_rd(inp, 8u64);
+        let experts_bytes = mf61_rd(inp, 16u64);
+        // host_bytes = markov_w1_size * 2 + experts_bytes. Checked mul + checked add. Overflow -> typed rejection.
+        let .Some(w1_bytes)=mf6061_mul(markov_w1_size,2u64) else{return 1u64;};
+        let .Some(total)=mf6061_add(w1_bytes,experts_bytes) else{return 1u64;};
+        mf61_wr(mut out, 0u64, total);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // open_window_validate(next_win, windows_size).
+        if inp.len() != 24u64 { m193_write_str(mut err, "mf61: open_window input too short"); return 1u64; }
+        let next_win = mf61_rd(inp, 8u64);
+        let windows_size = mf61_rd(inp, 16u64);
+        // next_win >= windows_size -> -1 (0xFFFFFFFFFFFFFFFF, no window); else next_win.
+        if next_win>2147483647u64||windows_size>2147483647u64{return 1u64;}
+        let code = if next_win >= windows_size { 0xFFFFFFFFFFFFFFFFu64 } else { next_win };
+        mf61_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 4u64 { // ABI v2: actual ordered target layer IDs (first exact match).
+        if inp.len()<24u64{return 1u64;}
+        let layer=mf61_rd(inp,8u64);let count=mf61_rd(inp,16u64);
+        if layer>2147483647u64||count>4096u64||inp.len()!=24u64+count*8u64{return 1u64;}
+        let slot=0xFFFFFFFFFFFFFFFFu64;
+        for i in 0u64..count {
+            let target=mf61_rd(inp,24u64+i*8u64);
+            if target>2147483647u64{return 1u64;}
+            if target==layer&&slot==0xFFFFFFFFFFFFFFFFu64{slot=i;}
+        }
+        mf61_wr(mut out,0u64,slot);return 0u64;
+    }
+
+    if mode == 5u64 {   // forget_from_validate(pos, ctx_start, ctx_end).
+        if inp.len() != 32u64 { m193_write_str(mut err, "mf61: forget_from input too short"); return 1u64; }
+        let pos = mf61_rd(inp, 8u64);
+        let ctx_start = mf61_rd(inp, 16u64);
+        let ctx_end = mf61_rd(inp, 24u64);
+        // pos <= ctx_start -> pos (new ctx_end = pos); else if pos < ctx_end -> pos (new ctx_end = pos); else ctx_end.
+        if pos>0x7FFFFFFFFFFFFFFFu64||ctx_start>0x7FFFFFFFFFFFFFFFu64||ctx_end>0x7FFFFFFFFFFFFFFFu64||ctx_start>ctx_end{return 1u64;}
+        let code = if pos <= ctx_start { pos } else if pos < ctx_end { pos } else { ctx_end };
+        mf61_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // inject_device_validate(ctx_end, ctx_start, kDsparkWinCap).
+        if inp.len() != 32u64 { m193_write_str(mut err, "mf61: inject_device input too short"); return 1u64; }
+        let ctx_end = mf61_rd(inp, 8u64);
+        let ctx_start = mf61_rd(inp, 16u64);
+        let kDsparkWinCap = mf61_rd(inp, 24u64);
+        // ctx_end - ctx_start > kDsparkWinCap -> ctx_end - kDsparkWinCap (new ctx_start); else ctx_start.
+        if ctx_end>0x7FFFFFFFFFFFFFFFu64||ctx_start>ctx_end||kDsparkWinCap==0u64||kDsparkWinCap>2147483647u64{return 1u64;}
+        let span = if ctx_end > ctx_start { ctx_end - ctx_start } else { 0u64 };
+        let code = if span > kDsparkWinCap { if ctx_end > kDsparkWinCap { ctx_end - kDsparkWinCap } else { 0u64 } } else { ctx_start };
+        mf61_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf61: unknown mode");
+    return 1u64;
+}

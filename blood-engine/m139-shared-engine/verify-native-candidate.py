@@ -70,6 +70,7 @@ units=[
 "mf39_mistral5_work_layout_batch_scratch_prompt_routing","mf40_gemma4_session_batch_adapter_planning",
 "mf41_ernie55_pack_loader_metadata","mf42_inkling2_cpu_experts_adapter_lifecycle",
 "mf43_qwen35_block_drafter_meta","mf44_ernie55_session_ring_lifecycle","mf45_inkling2_dflash2_dspark_host_planning",
+"mf67_69_glm_host","mf57_glm5next_pack_host","mf58_glm5next_adapter_host","mf59_glm5next_prompt_moe_host","mf60_ernie55_session_host","mf61_ernie55_dspark_host","mf65_ernie55_session_init_card_host",
 "m315_blood_direct_load","m316_blood_merge_table","m317_blood_vocab_unspell","m318_blood_direct_read","m319_blood_loader_read","m320_blood_loader_file_open","m321_blood_loader_staging","m322_blood_filedreads_consumer","m323_blood_loader_task_dispatch","m324_blood_merges_parse","m325_blood_staged_batch"]
 MF39="BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING"
 MF40="BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING"
@@ -86,7 +87,8 @@ NATIVE_LATE={
     "m324_blood_merges_parse":("tokenizer","BLOOD_M324_MERGES_PARSE"),
     "m325_blood_staged_batch":("core","BLOOD_M325_STAGED_BATCH"),
 }
-STRICT_FLAGS={MF39,MF40,"BLOOD_M312_EXPERT_CACHE_ADMIT","BLOOD_B3_CONVERSATION_POLICY","BLOOD_SOL_QWEN_SLOT_KV","BLOOD_B3_OWNER_TRACE"}|{v[1] for v in NATIVE_LATE.values()}
+FAMILY_FLAGS={'mf67_69_glm_host':'BLOOD_MF67_69_GLM_HOST','mf57_glm5next_pack_host': 'BLOOD_MF57_GLM5NEXT_PACK_HOST', 'mf58_glm5next_adapter_host': 'BLOOD_MF58_GLM5NEXT_ADAPTER_HOST', 'mf59_glm5next_prompt_moe_host': 'BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST', 'mf60_ernie55_session_host': 'BLOOD_MF60_ERNIE55_SESSION_HOST', 'mf61_ernie55_dspark_host': 'BLOOD_MF61_ERNIE55_DSPARK_HOST', 'mf65_ernie55_session_init_card_host': 'BLOOD_MF65_ERNIE55_SESSION_INIT_CARD_HOST'}
+STRICT_FLAGS=set(FAMILY_FLAGS.values())|{MF39,MF40,"BLOOD_M312_EXPERT_CACHE_ADMIT","BLOOD_B3_CONVERSATION_POLICY","BLOOD_SOL_QWEN_SLOT_KV","BLOOD_B3_OWNER_TRACE"}|{v[1] for v in NATIVE_LATE.values()}
 def command_ok(rel,target,flags=()):
     rows=commands.get(rel,[])
     if len(rows)!=1:errors.append(f"{rel} expected once, got {len(rows)}");return
@@ -116,11 +118,17 @@ for u in units:
     if u.startswith("mf43"):f=["BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META"]
     if u.startswith("mf44"):f=["BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE"]
     owner="core_host"
+    if u in FAMILY_FLAGS:f=[FAMILY_FLAGS[u]]
     if u in NATIVE_LATE:
         owner,flag=NATIVE_LATE[u]
         f=[flag]
     command_ok("src/core/"+u+".cpp",owner,f)
 consumers=[
+('models/glm5next/pack.cpp', 'model_glm5next', 'BLOOD_MF57_GLM5NEXT_PACK_HOST BLOOD_MF67_69_GLM_HOST'),
+('models/glm5next/adapter.cpp', 'model_glm5next', 'BLOOD_MF58_GLM5NEXT_ADAPTER_HOST BLOOD_MF67_69_GLM_HOST'),
+('models/glm5next/prompt_moe.cpp', 'model_glm5next', 'BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST'),
+('models/ernie55/session.cpp', 'model_ernie55', 'BLOOD_MF60_ERNIE55_SESSION_HOST BLOOD_MF65_ERNIE55_SESSION_INIT_CARD_HOST'),
+('models/ernie55/dspark.cpp', 'model_ernie55', 'BLOOD_MF61_ERNIE55_DSPARK_HOST'),
 ("core/conversation_cache.cpp","core_host","BLOOD_B3_CONVERSATION_POLICY"),
 ("core/conversation_memory.cpp","core_host","BLOOD_B3_CONVERSATION_POLICY"),
 ("models/qwen4exp/serve/slots.cpp","model_qwen4exp","BLOOD_SOL_QWEN_SLOT_KV"),
@@ -141,7 +149,11 @@ consumers=[
 ("models/gemma4/session_state.cpp","model_gemma4",MF40),
 ("models/deepseek41/session.cpp","model_deepseek41","BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION"),
 ("models/deepseek41/session_step.cpp","model_deepseek41","BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE"),
-("models/glm5next/session.cpp","model_glm5next","BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA"),
+("models/glm5next/session.cpp","model_glm5next","BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA BLOOD_MF67_69_GLM_HOST"),
+("models/glm5next/forward.cpp","model_glm5next","BLOOD_MF67_69_GLM_HOST"),
+("models/glm5next/forward_attn.cpp","model_glm5next","BLOOD_MF67_69_GLM_HOST"),
+("models/glm5next/forward_mlp.cpp","model_glm5next","BLOOD_MF67_69_GLM_HOST"),
+("models/glm5next/forward_proj.cpp","model_glm5next","BLOOD_MF67_69_GLM_HOST"),
 ("models/ernie55/pack.cpp","model_ernie55","BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA"),
 ("models/ernie55/session_ring.cpp","model_ernie55","BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE"),
 ("models/inkling2/adapter.cpp","model_inkling2","BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING"),

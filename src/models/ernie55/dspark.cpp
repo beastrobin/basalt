@@ -1,6 +1,9 @@
 // src/models/ernie55/dspark.cpp - ERNIE-5.5-Flash DSpark speculative drafter runtime.
 #include "models/ernie55/dspark.hpp"
+#include "basalt/core/mf60_61_host_checks.hpp"
+#include "basalt/core/mf61_ernie55_dspark_host.hpp"   // MF61: the ERNIE55 dspark.cpp host lifecycle/ownership/scheduling in pure Blood
 #include "models/ernie55/dspark_internal.hpp"
+#include "models/ernie55/dspark_preflight.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
@@ -41,6 +44,17 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         err = "ernie55 dspark: pack has no dspark section";
         return nullptr;
     }
+    // Validate before creating any device resources or host backing stores.
+    if (!dspark_target_layers_valid(pack.geo, pack.dspark, err) ||
+        !dspark_markov_valid(pack.geo, pack.dspark, err)) {
+        err = "ernie55 dspark: " + err;
+        return nullptr;
+    }
+    uint64_t estimated=0, feature_count=0;
+    if(!device_weight_bytes(pack,gpu_cache_per_stage,estimated)||pack.geo.n_embd<=0||
+       !core::mf6061::feature_floats(pack.dspark.target_layers.size(),uint64_t(pack.geo.n_embd),feature_count)||feature_count==0){
+        err="ernie55 dspark: invalid or overflowing weight/feature plan";return nullptr;
+    }
     auto p = std::make_unique<Impl>();
     p->main = &main;
     p->g = pack.geo;
@@ -72,10 +86,11 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
     for (int s = 0; s < p->dp.n_stages; ++s) {
         p->gpu_cache[(size_t) s].init(cache_cap, p->dp.n_expert, p->dp.blob_bytes);
         if (cache_cap > 0) {
-            const size_t pool_bytes = (size_t) cache_cap * p->dp.blob_bytes;
+            uint64_t pool_bytes=0,next_bytes=0;
+            if(!core::mf6061::mul(uint64_t(cache_cap),p->dp.blob_bytes,pool_bytes)||pool_bytes>SIZE_MAX||!core::mf6061::add(p->dev_bytes,pool_bytes,next_bytes)){err="ernie55 dspark: invalid cache allocation";return nullptr;}
             if (!ck(cudaMalloc(&p->gpu_cache[(size_t) s].dev_pool, pool_bytes), "dspark gpu cache", err))
                 return nullptr;
-            p->dev_bytes += pool_bytes;
+            p->dev_bytes = next_bytes;
         }
     }
 
@@ -110,6 +125,10 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
                 err = "ernie55 dspark: markov_w1.weight shape/type mismatch";
                 return nullptr;
             }
+            uint64_t host=0;
+            if(t.bytes%2||t.bytes/2>p->markov_w1.max_size()||!core::mf6061::host_bytes(t.bytes/2,p->dp.experts_bytes,host)){
+                err="ernie55 dspark: invalid markov/host allocation";return nullptr;
+            }
             p->markov_w1.resize(t.bytes / 2);
             core::LoadItem it;
             it.file = file_handle;
@@ -135,7 +154,11 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
             d.bytes = t.bytes / 2;
         }
         const uint64_t pad = (d.type == kTypeQ8_0) ? 256 : 0;
-        if (!ck(cudaMalloc(&d.ptr, d.bytes + pad), name.c_str(), err)) return nullptr;
+        uint64_t alloc_bytes=0,next_bytes=0;
+        if(!core::mf6061::add(d.bytes,pad,alloc_bytes)||alloc_bytes>SIZE_MAX||!core::mf6061::add(p->dev_bytes,alloc_bytes,next_bytes)){
+            err="ernie55 dspark: invalid tensor allocation";return nullptr;
+        }
+        if (!ck(cudaMalloc(&d.ptr, alloc_bytes), name.c_str(), err)) return nullptr;
         if (pad) cudaMemset((uint8_t*) d.ptr + d.bytes, 0, pad);
         core::LoadItem it;
         it.file = file_handle;
@@ -157,12 +180,17 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
             tail.host = reinterpret_cast<uint8_t*>(p->h_conf_w_tail.data());
             reads.add(tail);
         }
-        p->dev_bytes += d.bytes + pad;
+        p->dev_bytes = next_bytes;
         p->dev.emplace(name, std::move(d));
     }
 
     // Load all stage MXFP4 routed experts into host RAM; page-lock only when the GPU cache is enabled so promotions
     // transfer at full DMA bandwidth without locking 9.7 GiB of kernel RAM when gpu-cache=0.
+    uint64_t host_total=0;
+    if(p->dp.experts_bytes>SIZE_MAX||!core::mf6061::host_bytes(p->markov_w1.size(),p->dp.experts_bytes,host_total)){
+        err="ernie55 dspark: invalid expert host allocation";return nullptr;
+    }
+    p->host_accounted=host_total;
     p->experts_bytes = p->dp.experts_bytes;
     uint8_t* exp_base = nullptr;
     if (p->dp.experts_bytes == 0) {
@@ -289,53 +317,104 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
     return std::unique_ptr<ErnieDsparkDrafter>(new ErnieDsparkDrafter(std::move(p)));
 }
 
-uint64_t ErnieDsparkDrafter::device_weight_bytes(const Pack& pack, int gpu_cache_per_stage) {
-    uint64_t bytes = 0;
-    for (const auto& [name, t] : pack.dspark.tensors) {
-        if (name == "markov_w1.weight") continue;   // that one stays in host RAM, as plan_load reads it
-        // routers load as BF16 when every F32 element is exact (plan_load checks; the split counts it as it loads)
-        const std::string_view suffix = "ffn_gate_inp.weight";
-        const bool router = t.type == kTypeF32 && name.size() > suffix.size() &&
-                            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
-        bytes += router && t.bytes >= 2 ? t.bytes / 2 : t.bytes;
+bool ErnieDsparkDrafter::device_weight_bytes(const Pack& pack,int gpu_cache_per_stage,uint64_t& bytes) {
+    if(pack.dspark.n_expert<0||pack.dspark.n_stages<0)return false;
+    uint64_t dense=0;
+    for(const auto& [name,t]:pack.dspark.tensors){
+        if(name=="markov_w1.weight")continue;
+        const std::string_view suffix="ffn_gate_inp.weight";
+        const bool router=t.type==kTypeF32&&name.size()>suffix.size()&&name.compare(name.size()-suffix.size(),suffix.size(),suffix)==0;
+        if(!core::mf6061::add(dense,router&&t.bytes>=2?t.bytes/2:t.bytes,dense))return false;
     }
-    const int cap = std::clamp(gpu_cache_per_stage, 0, pack.dspark.n_expert);
-    if (cap > 0 && pack.dspark.n_stages > 0)
-        bytes += (uint64_t) pack.dspark.n_stages * (uint64_t) cap * pack.dspark.blob_bytes;
-    // its device scratch pool and per-window context rings (plan_load's d_* buffers and ctx_ring) ride beside the
-    // weights: count a fixed headroom for them, as deepseek41 prices its drafter's kDrafterScratch
-    constexpr uint64_t kDsparkScratchBytes = 256ull << 20;
-    return bytes + kDsparkScratchBytes;
+    const int cap=std::clamp(gpu_cache_per_stage,0,pack.dspark.n_expert);
+    constexpr uint64_t scratch=256ull<<20;
+    if(!core::mf6061::weight_bytes(dense,uint64_t(pack.dspark.n_stages),uint64_t(cap),pack.dspark.blob_bytes,scratch,bytes))return false;
+#if defined(BLOOD_MF61_ERNIE55_DSPARK_HOST) && BLOOD_MF61_ERNIE55_DSPARK_HOST
+    if(core::mf61::blood_mf61_enabled()){
+        const auto result=core::mf61::blood_device_weight_bytes_validate(dense,pack.dspark.n_stages,cap,pack.dspark.blob_bytes,scratch);
+        if(core::mf61::last_status()==core::mf61::Mf61Status::Ok)bytes=result;
+    }
+#endif
+    return true;
 }
 
 int ErnieDsparkDrafter::open_window() {
-    if (p_->next_win >= (int) p_->windows.size()) return -1;
-    return p_->next_win++;
+    // MF61 mode 3: open_window (blood decides the window when Ok: next_win >= windows_size -> -1; else next_win).
+    if(p_->next_win<0||p_->windows.size()>INT_MAX)return -1;
+    int64_t ow_stock = (p_->next_win >= (int) p_->windows.size()) ? -1 : (int64_t) p_->next_win;
+#if defined(BLOOD_MF61_ERNIE55_DSPARK_HOST) && BLOOD_MF61_ERNIE55_DSPARK_HOST
+    if (basalt::core::mf61::blood_mf61_enabled()) {
+        auto ow = basalt::core::mf61::blood_open_window_validate((uint64_t) p_->next_win,
+                                                                  (uint64_t) p_->windows.size());
+        if (basalt::core::mf61::last_status() == basalt::core::mf61::Mf61Status::Ok) ow_stock = ow;
+    }
+#endif
+    if (ow_stock < 0) return -1;
+    const int result=int(ow_stock);
+    p_->next_win=result+1;
+    return result;
 }
 
 int ErnieDsparkDrafter::feature_slot(int layer) const {
-    for (size_t i = 0; i < p_->dp.target_layers.size(); ++i)
-        if (p_->dp.target_layers[i] == layer) return (int) i;
-    return -1;
+    int slot=core::mf6061::feature_slot(p_->dp.target_layers,layer);
+#if defined(BLOOD_MF61_ERNIE55_DSPARK_HOST) && BLOOD_MF61_ERNIE55_DSPARK_HOST
+    if(layer>=0&&core::mf61::blood_mf61_enabled()){
+        const auto value=core::mf61::blood_feature_slot_validate(layer,p_->dp.target_layers);
+        if(core::mf61::last_status()==core::mf61::Mf61Status::Ok)slot=int(value);
+    }
+#endif
+    return slot;
 }
 
-int ErnieDsparkDrafter::feature_floats() const { return (int) p_->dp.target_layers.size() * p_->g.n_embd; }
+int ErnieDsparkDrafter::feature_floats() const {
+    uint64_t floats=0;
+    if(p_->g.n_embd<=0||!core::mf6061::feature_floats(p_->dp.target_layers.size(),uint64_t(p_->g.n_embd),floats))return -1;
+#if defined(BLOOD_MF61_ERNIE55_DSPARK_HOST) && BLOOD_MF61_ERNIE55_DSPARK_HOST
+    if(core::mf61::blood_mf61_enabled()){
+        const auto result=core::mf61::blood_feature_floats_validate(p_->dp.target_layers.size(),p_->g.n_embd);
+        if(core::mf61::last_status()==core::mf61::Mf61Status::Ok)floats=result;
+    }
+#endif
+    return int(floats);
+}
 int ErnieDsparkDrafter::block_size() const { return p_->dp.block_size; }
 int ErnieDsparkDrafter::n_stages() const { return p_->dp.n_stages; }
 uint64_t ErnieDsparkDrafter::device_bytes() const { return p_->dev_bytes; }
 uint64_t ErnieDsparkDrafter::host_bytes() const {
-    return (uint64_t) p_->markov_w1.size() * 2 + (size_t) p_->experts_bytes;
+    // MF61 mode 2: host_bytes (blood decides the host bytes when Ok).
+    uint64_t hb_stock=0;
+    // Invariant established before any host allocation in plan_load.
+    if(!core::mf6061::host_bytes(p_->markov_w1.size(),p_->experts_bytes,hb_stock))return UINT64_MAX;
+#if defined(BLOOD_MF61_ERNIE55_DSPARK_HOST) && BLOOD_MF61_ERNIE55_DSPARK_HOST
+    if (basalt::core::mf61::blood_mf61_enabled()) {
+        auto hb = basalt::core::mf61::blood_host_bytes_validate((uint64_t) p_->markov_w1.size(),
+                                                                 (uint64_t) p_->experts_bytes);
+        if (basalt::core::mf61::last_status() == basalt::core::mf61::Mf61Status::Ok) hb_stock = hb;
+    }
+#endif
+    return hb_stock;
 }
 
 void ErnieDsparkDrafter::forget_from(int w, int64_t pos) {
     if (w < 0 || w >= (int) p_->windows.size()) return;
     auto& win = p_->windows[(size_t) w];
+    const int64_t old_start=win.ctx_start,old_end=win.ctx_end;
+    int64_t new_ctx_end = old_end;
     if (pos <= win.ctx_start) {
         win.ctx_start = pos;
-        win.ctx_end = pos;
+        new_ctx_end = pos;
     } else if (pos < win.ctx_end) {
-        win.ctx_end = pos;
+        new_ctx_end = pos;
     }
+#if defined(BLOOD_MF61_ERNIE55_DSPARK_HOST) && BLOOD_MF61_ERNIE55_DSPARK_HOST
+    if (pos>=0&&old_start>=0&&old_end>=old_start&&basalt::core::mf61::blood_mf61_enabled()) {
+        // MF61 mode 5: forget_from (blood decides the new ctx_end when Ok).
+        auto ff = basalt::core::mf61::blood_forget_from_validate((uint64_t) pos, (uint64_t) old_start,
+                                                                  (uint64_t) old_end);
+        if (basalt::core::mf61::last_status() == basalt::core::mf61::Mf61Status::Ok) new_ctx_end = ff;
+    }
+#endif
+    win.ctx_end = new_ctx_end;
 }
 
 void ErnieDsparkDrafter::reset(int w) {
@@ -356,6 +435,14 @@ bool ErnieDsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const fl
         err = "ernie55 dspark: invalid window";
         return false;
     }
+    if(pos0<0||n_rows>kDsparkWindow||pos0>INT64_MAX-n_rows||!d_features){err="ernie55 dspark: invalid injection extent";return false;}
+    const int F=feature_floats();
+    uint64_t extent=0;
+    if(F<=0||!core::mf6061::mul(uint64_t(n_rows),uint64_t(F),extent)||extent>SIZE_MAX/sizeof(float)){
+        err="ernie55 dspark: invalid injection feature extent";return false;
+    }
+    auto& win=p_->windows[size_t(w)];
+    if(win.ctx_start<0||win.ctx_end<win.ctx_start||pos0+n_rows<win.ctx_start){err="ernie55 dspark: invalid window state";return false;}
     core::OnDevice here(p_->device);
     cudaStream_t st = (cudaStream_t) stream;
     const DevTensor *fproj = p_->req("feature_proj.weight", err),
@@ -363,8 +450,6 @@ bool ErnieDsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const fl
     if (!fproj || !fnorm) return false;
 
     const int H = p_->g.n_embd;
-    const int F = feature_floats();
-    auto& win = p_->windows[(size_t) w];
 
     for (int r0 = 0; r0 < n_rows; r0 += kMaxInjectBatch) {
         const int tw = std::min(kMaxInjectBatch, n_rows - r0);
@@ -384,7 +469,17 @@ bool ErnieDsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const fl
     if (win.ctx_end == 0 && pos0 > 0) win.ctx_start = pos0;
     else if (pos0 > win.ctx_end) win.ctx_start = pos0;
     win.ctx_end = pos0 + n_rows;
-    if (win.ctx_end - win.ctx_start > kDsparkWinCap) win.ctx_start = win.ctx_end - kDsparkWinCap;
+    int64_t new_ctx_start = win.ctx_start;
+    if (win.ctx_end - win.ctx_start > kDsparkWinCap) new_ctx_start = win.ctx_end - kDsparkWinCap;
+#if defined(BLOOD_MF61_ERNIE55_DSPARK_HOST) && BLOOD_MF61_ERNIE55_DSPARK_HOST
+    if (win.ctx_start>=0&&win.ctx_end>=win.ctx_start&&basalt::core::mf61::blood_mf61_enabled()) {
+        // MF61 mode 6: inject_device (blood decides the new ctx_start when Ok).
+        auto ns = basalt::core::mf61::blood_inject_device_validate((uint64_t) win.ctx_end, (uint64_t) win.ctx_start,
+                                                                    (uint64_t) kDsparkWinCap);
+        if (basalt::core::mf61::last_status() == basalt::core::mf61::Mf61Status::Ok) new_ctx_start = ns;
+    }
+#endif
+    win.ctx_start = new_ctx_start;
     return true;
 }
 

@@ -1,0 +1,160 @@
+namespace bbm5a
+// src/mf60_ernie55_session_host.blood - the ERNIE55 session.cpp host lifecycle/ownership/scheduling in pure Blood
+// (MF60: the ERNIE55 session.cpp host lifecycle/ownership/scheduling, BEYOND MF53's model.cpp/adapter.cpp + MF54's
+// memory_plan.cpp + MF41's pack.cpp + MF44's session_ring.cpp + MF9's context_policy.hpp + MF15's session_state.cpp
+// + MF18's session_decode/forward/prompt.cpp). The ERNIE55 session.cpp (the ErnieSession class: init, init_card,
+// set_card, hand_off, tier_reserve, prepare, max_window, window_limit, release, device_bias, device_mask, ensure_hist,
+// flush_features) decides: the card count (cards > 1 -> 2; else 1); the split (nc > 1); the max window (spec < 2 -> 1;
+// else clamp(spec, 1, kMaxDecodeWindow)); the window limit (max_window <= 1 -> 0; rem = ratio - pos % ratio; return
+// rem < kMaxDecodeWindow ? rem : 0); the history cap (elems <= d_hist_cap -> 0 (no realloc); cap = max(elems,
+// d_hist_cap * 2)); the feature flush q (!drafter || feat_n <= 0 -> 0 (true); q = clamp(upto - feat_pos0, 0, feat_n);
+// if q <= 0 -> 0 (true); return q); the hand-off bytes (T * kHcMult * n_embd * sizeof(float)). The stock consumer is
+// src/models/ernie55/session.cpp. Guarded versioned ABI (MfCheckedAbi from mf39_40_checked_abi.hpp -- same header
+// MF48/MF53/MF54/MF57/MF58/MF59 use), runtime default OFF (BLOOD_MF60_ERNIE55_SESSION_HOST), macro ON/OFF/ZERO, thread
+// registration + both native/Blood traps, bounded error 512 bytes, per-mode output 8 bytes. No GPU/real model/
+// production/BF16/CUDA/download/push. ERNIE weights verified but do not load (synthetic metadata fixtures
+// only). Don't duplicate MF53/MF54/MF41/MF44/MF9/MF15/MF18. Pure Blood output actually consumed (the blood result is
+// used when Ok; else stock).
+
+@export("mf60_ernie55_session_host_abi")
+pub fn mf60_ernie55_session_host_abi() -> u32 { 1u32 }
+
+fn mf60_rd(inp: [u8], off: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (inp[off + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf60_wr(mut out: [u8], off: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        out[off + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// Exact checked u64 multiply using bounded shift/add, no wrapped product.
+fn mf6061_mul(a:u64,b:u64)->Option<u64> {
+    let x=a;let y=b;let value=0u64;let limit=0xFFFFFFFFFFFFFFFFu64;
+    while y!=0u64 {
+        if (y&1u64)!=0u64 {if value>limit-x{return .None;}; value+=x;}
+        y=y>>1u64;
+        if y!=0u64 {if x>limit-x{return .None;}; x+=x;}
+    }
+    .Some(value)
+}
+fn mf6061_add(a:u64,b:u64)->Option<u64> {
+    if a>0xFFFFFFFFFFFFFFFFu64-b{return .None;}
+    .Some(a+b)
+}
+
+@export("mf60_ernie55_session_host")
+pub fn mf60_ernie55_session_host(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf60: input too short"); return 1u64; }
+    if out.len() != 8u64 { m193_write_str(mut err, "mf60: output too short"); return 1u64; }
+    let mode = mf60_rd(inp, 0u64);
+
+    if mode == 0u64 {   // init_card_count_validate(cards).
+        if inp.len() != 16u64 { m193_write_str(mut err, "mf60: init_card_count input too short"); return 1u64; }
+        let cards = mf60_rd(inp, 8u64);
+        // cards > 1 -> 2 (split); else 1 (single).
+        let code = if cards > 1u64 { 2u64 } else { 1u64 };
+        mf60_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // init_split_validate(nc).
+        if inp.len() != 16u64 { m193_write_str(mut err, "mf60: init_split input too short"); return 1u64; }
+        let nc = mf60_rd(inp, 8u64);
+        // nc > 1 -> 1 (split); else 0 (no split).
+        let code = if nc > 1u64 { 1u64 } else { 0u64 };
+        mf60_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // max_window_validate(spec, kMaxDecodeWindow).
+        if inp.len() != 24u64 { m193_write_str(mut err, "mf60: max_window input too short"); return 1u64; }
+        let spec = mf60_rd(inp, 8u64);
+        let kMaxDecodeWindow = mf60_rd(inp, 16u64);
+        // spec < 2 -> 1; else clamp(spec, 1, kMaxDecodeWindow).
+        if spec>2147483647u64||kMaxDecodeWindow==0u64||kMaxDecodeWindow>2147483647u64{return 1u64;}
+        let code = if spec < 2u64 { 1u64 } else if spec < 1u64 { 1u64 } else if spec > kMaxDecodeWindow { kMaxDecodeWindow } else { spec };
+        mf60_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // window_limit_validate(max_window_le_1, ratio, pos, kMaxDecodeWindow).
+        if inp.len() != 40u64 { m193_write_str(mut err, "mf60: window_limit input too short"); return 1u64; }
+        let max_window_le_1 = mf60_rd(inp, 8u64);
+        let ratio = mf60_rd(inp, 16u64);
+        let pos = mf60_rd(inp, 24u64);
+        let kMaxDecodeWindow = mf60_rd(inp, 32u64);
+        // max_window <= 1 -> 0; rem = ratio - pos % ratio; return rem < kMaxDecodeWindow ? rem : 0.
+        if max_window_le_1>1u64||ratio>2147483647u64||pos>0x7FFFFFFFFFFFFFFFu64||kMaxDecodeWindow==0u64||kMaxDecodeWindow>2147483647u64{return 1u64;}
+        let code = if max_window_le_1 != 0u64 { 0u64 } else if ratio == 0u64 { 0u64 } else {
+            let rem = ratio - (pos % ratio);
+            if rem < kMaxDecodeWindow { rem } else { 0u64 }
+        };
+        mf60_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // ensure_hist_validate(elems, d_hist_cap).
+        if inp.len() != 24u64 { m193_write_str(mut err, "mf60: ensure_hist input too short"); return 1u64; }
+        let elems = mf60_rd(inp, 8u64);
+        let d_hist_cap = mf60_rd(inp, 16u64);
+        // elems <= d_hist_cap -> 0 (no realloc); cap = max(elems, d_hist_cap * 2). Checked mul: d_hist_cap * 2
+        // overflow (d_hist_cap > UINT64_MAX/2) -> typed rejection (rc=1 BloodErr), not silent wrap. Deliberate
+        // malformed hardening: the consumer's cap * sizeof(int32_t) would allocate ~16 exabytes on UINT64_MAX.
+        if elems>0x3FFFFFFFFFFFFFFFu64||d_hist_cap>0x3FFFFFFFFFFFFFFFu64{return 1u64;}
+        let code = if elems <= d_hist_cap { 0u64 } else {
+            let .Some(double_cap)=mf6061_mul(d_hist_cap,2u64) else{return 1u64;};
+            if double_cap > 0x3FFFFFFFFFFFFFFFu64 { m193_write_str(mut err, "mf60: ensure_hist d_hist_cap*2 overflow"); return 1u64; }
+            if elems > double_cap { elems } else { double_cap }
+        };
+        mf60_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // flush_features_validate(drafter, feat_n_le_0, upto, feat_pos0, feat_n).
+        if inp.len() != 48u64 { m193_write_str(mut err, "mf60: flush_features input too short"); return 1u64; }
+        let drafter = mf60_rd(inp, 8u64);
+        let feat_n_le_0 = mf60_rd(inp, 16u64);
+        let upto = mf60_rd(inp, 24u64);
+        let feat_pos0 = mf60_rd(inp, 32u64);
+        let feat_n = mf60_rd(inp, 40u64);
+        // !drafter || feat_n <= 0 -> 0 (true, no flush); q = clamp(upto - feat_pos0, 0, feat_n); if q <= 0 -> 0 (true);
+        // return q.
+        if drafter>1u64||feat_n_le_0>1u64||upto>0x7FFFFFFFFFFFFFFFu64||feat_pos0>0x7FFFFFFFFFFFFFFFu64||feat_n>2147483647u64{return 1u64;}
+        let code = if drafter == 0u64 || feat_n_le_0 != 0u64 { 0u64 } else {
+            let diff = if upto > feat_pos0 { upto - feat_pos0 } else { 0u64 };
+            let q = if diff > feat_n { feat_n } else { diff };
+            if q == 0u64 { 0u64 } else { q }
+        };
+        mf60_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // hand_off_bytes_validate(T, kHcMult, n_embd).
+        if inp.len() != 32u64 { m193_write_str(mut err, "mf60: hand_off_bytes input too short"); return 1u64; }
+        let T = mf60_rd(inp, 8u64);
+        let kHcMult = mf60_rd(inp, 16u64);
+        let n_embd = mf60_rd(inp, 24u64);
+        // bytes = T * kHcMult * n_embd * sizeof(float) = T * kHcMult * n_embd * 4. Checked mul at each step:
+        // T * kHcMult, then * n_embd, then * 4 -- overflow at any step -> typed rejection (rc=1 BloodErr), not
+        // silent wrap. Legal stock parity: the consumer's bytes = T * kHcMult * n_embd * sizeof(float) would wrap
+        // on UINT64_MAX; the checked mul rejects before the multiplication.
+        let .Some(t_hc)=mf6061_mul(T,kHcMult) else{return 1u64;};
+        let .Some(t_hc_embd)=mf6061_mul(t_hc,n_embd) else{return 1u64;};
+        let .Some(bytes)=mf6061_mul(t_hc_embd,4u64) else{return 1u64;};
+        mf60_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf60: unknown mode");
+    return 1u64;
+}

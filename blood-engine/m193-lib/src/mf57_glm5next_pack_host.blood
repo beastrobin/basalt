@@ -1,0 +1,184 @@
+namespace bbm5a
+// src/mf57_glm5next_pack_host.blood - the GLM5Next pack.cpp host planning in pure Blood (MF57: the GLM5Next pack.cpp
+// host planning, BEYOND MF48's GLM5Next model.cpp host metadata). The GLM5Next pack.cpp (open_pack, clamp_array,
+// read_expert_layout, read_pool_index) decides: the SwiGLU clamp array validate (absent/null -> ok; !is_array || count
+// != n -> fail; else ok); the per-line expert layout validate (l < 0 || l >= n_layers -> fail; version >= 7 && up < 0 ->
+// fail; version >= 7 && up != gu -> fail; gu == 0 || d == 0 -> fail fp32; n_expert < 1 -> fail; else ok); the per-row
+// pool index validate (kind == 0 -> skip; kind != 2 -> fail not fp32; ne0 <= 0 || off + bytes > section_bytes -> fail;
+// else ok); the pool index header validate (version != 3 -> fail; declared != rows -> fail; pool_bytes != section_bytes
+// -> fail; else ok); the geometry validate (n_layers <= 0 || n_embd <= 0 || kinds_size != n_layers -> fail; else ok);
+// the expert_gating_func validate (!present || !is_number -> ok absent; num != 2 -> fail; else ok); the mtp experts/dense
+// pair validate (experts_empty != dense_empty -> fail; else ok). The stock consumer is src/models/glm5next/pack.cpp.
+// Guarded versioned ABI (MfCheckedAbi from mf39_40_checked_abi.hpp), runtime default OFF (BLOOD_MF57_GLM5NEXT_PACK_HOST),
+// macro ON/OFF/ZERO, thread registration + both native/Blood traps, bounded error 512 bytes, per-mode output 8 bytes.
+// No GPU/real model/production/BF16/CUDA/download/push. Don't duplicate MF48 (GLM5Next model.cpp host metadata).
+// Pure Blood output actually consumed (the blood result is used when Ok; else stock).
+
+@export("mf57_glm5next_pack_host_abi")
+pub fn mf57_glm5next_pack_host_abi() -> u32 { 1u32 }
+
+fn mf57_rd(inp: [u8], off: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (inp[off + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf57_wr(mut out: [u8], off: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        out[off + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("mf57_glm5next_pack_host")
+pub fn mf57_glm5next_pack_host(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf57: input too short"); return 1u64; }
+    if out.len() < 8u64 { m193_write_str(mut err, "mf57: output too short"); return 1u64; }
+    let mode = mf57_rd(inp, 0u64);
+
+    if mode == 0u64 {   // clamp_array_validate(j_present, j_null, j_is_array, j_count, n).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf57: clamp_array input too short"); return 1u64; }
+        let j_present = mf57_rd(inp, 8u64);
+        let j_null = mf57_rd(inp, 16u64);
+        let j_is_array = mf57_rd(inp, 24u64);
+        let j_count = mf57_rd(inp, 32u64);
+        let n = mf57_rd(inp, 40u64);
+        // !j_present || j_null -> 1 (ok, no clamp); !j_is_array || j_count != n -> 0 (fail); else 1 (ok).
+        let code = if j_present == 0u64 || j_null != 0u64 {
+            1u64
+        } else if j_is_array == 0u64 || j_count != n {
+            0u64
+        } else {
+            1u64
+        };
+        mf57_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // read_expert_layout_line_validate(l, n_layers, version, gu, d, up, n_expert).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf57: expert layout line input too short"); return 1u64; }
+        let l = mf57_rd(inp, 8u64).to_i64();
+        let n_layers = mf57_rd(inp, 16u64).to_i64();
+        let version = mf57_rd(inp, 24u64).to_i64();
+        let gu = mf57_rd(inp, 32u64);
+        let d = mf57_rd(inp, 40u64);
+        let up = mf57_rd(inp, 48u64);
+        let n_expert = mf57_rd(inp, 56u64).to_i64();
+        // l < 0 || l >= n_layers -> 0 (fail); version >= 7 && up not read (up == -1 sentinel) -> 0 (fail);
+        // version >= 7 && up != gu -> 0 (fail, gate and up differ); gu == 0 || d == 0 -> 0 (fail, fp32 experts);
+        // n_expert < 1 -> 0 (fail); else 1 (ok).
+        let code = if l < 0i64 || l >= n_layers {
+            0u64
+        } else if version >= 7i64 && up == 0xFFFFFFFFFFFFFFFFu64 {
+            0u64
+        } else if version >= 7i64 && up != gu {
+            0u64
+        } else if gu == 0u64 || d == 0u64 {
+            0u64
+        } else if n_expert < 1i64 {
+            0u64
+        } else {
+            1u64
+        };
+        mf57_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // read_pool_index_row_validate(kind, ne0, off, bytes, section_bytes).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf57: pool index row input too short"); return 1u64; }
+        let kind = mf57_rd(inp, 8u64);
+        let ne0 = mf57_rd(inp, 16u64).to_i64();
+        let off = mf57_rd(inp, 24u64);
+        let bytes = mf57_rd(inp, 32u64);
+        let section_bytes = mf57_rd(inp, 40u64);
+        // kind == 0 -> 0 (skip); kind != 2 -> 2 (fail not fp32); ne0 <= 0 || off + bytes > section_bytes -> 2 (fail); else 1 (ok).
+        let code = if kind == 0u64 {
+            0u64
+        } else if kind != 2u64 {
+            2u64
+        } else if ne0 <= 0i64 || off > section_bytes {
+            2u64
+        } else if bytes > section_bytes - off {
+            2u64
+        } else {
+            1u64
+        };
+        mf57_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // read_pool_index_header_validate(version, declared, rows, pool_bytes, section_bytes).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf57: pool index header input too short"); return 1u64; }
+        let version = mf57_rd(inp, 8u64).to_i64();
+        let declared = mf57_rd(inp, 16u64).to_i64();
+        let rows = mf57_rd(inp, 24u64).to_i64();
+        let pool_bytes = mf57_rd(inp, 32u64);
+        let section_bytes = mf57_rd(inp, 40u64);
+        // version != 3 -> 0 (fail); declared != rows -> 0 (fail); pool_bytes != section_bytes -> 0 (fail); else 1 (ok).
+        let code = if version != 3i64 {
+            0u64
+        } else if declared != rows {
+            0u64
+        } else if pool_bytes != section_bytes {
+            0u64
+        } else {
+            1u64
+        };
+        mf57_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // geometry_validate(n_layers, n_embd, kinds_size).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf57: geometry input too short"); return 1u64; }
+        let n_layers = mf57_rd(inp, 8u64).to_i64();
+        let n_embd = mf57_rd(inp, 16u64).to_i64();
+        let kinds_size = mf57_rd(inp, 24u64).to_i64();
+        // n_layers <= 0 || n_embd <= 0 || kinds_size != n_layers -> 0 (fail); else 1 (ok).
+        let code = if n_layers <= 0i64 || n_embd <= 0i64 || kinds_size != n_layers {
+            0u64
+        } else {
+            1u64
+        };
+        mf57_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // expert_gating_validate(present, is_number, num).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf57: expert gating input too short"); return 1u64; }
+        let present = mf57_rd(inp, 8u64);
+        let is_number = mf57_rd(inp, 16u64);
+        let num = mf57_rd(inp, 24u64).to_i64();
+        // !present || !is_number -> 1 (ok, absent); num != 2 -> 0 (fail); else 1 (ok).
+        let code = if present == 0u64 || is_number == 0u64 {
+            1u64
+        } else if num != 2i64 {
+            0u64
+        } else {
+            1u64
+        };
+        mf57_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // mtp_pair_validate(experts_empty, dense_empty).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf57: mtp pair input too short"); return 1u64; }
+        let experts_empty = mf57_rd(inp, 8u64);
+        let dense_empty = mf57_rd(inp, 16u64);
+        // experts_empty != dense_empty -> 0 (fail); else 1 (ok).
+        let code = if experts_empty != dense_empty {
+            0u64
+        } else {
+            1u64
+        };
+        mf57_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf57: unknown mode");
+    return 1u64;
+}

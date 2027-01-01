@@ -1,12 +1,53 @@
 // src/models/ernie55/session.cpp - ERNIE-5.5-Flash session: setup of the cards, card switching, the hand-off between them, release and the history buffer.
 #include "basalt/core/card_link.hpp"
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/core/mf60_61_host_checks.hpp"
+#include "basalt/core/mf65_ernie55_session_init_card_host.hpp"
+#include "basalt/core/mf60_ernie55_session_host.hpp"   // MF60: the ERNIE55 session.cpp host lifecycle/ownership/scheduling in pure Blood
 
 namespace basalt::models::ernie55 {
 
 bool ErnieSession::init(std::string& err) {
-    nc_ = m_.cards() > 1 ? 2 : 1;
-    split_ = nc_ > 1;
+    // All-card pure preflight precedes device selection or host/device allocation. Per-card plans below
+    // can use Blood; this shared validation is independent of the runtime gate and does not count calls.
+    if (g_.n_used<=0||g_.n_used>32||g_.n_vocab<=0||m_.context()<=0||
+        g_.n_layers<=0||size_t(g_.n_layers)!=g_.compress_ratios.size()||g_.n_embd<=0||g_.window<=0||
+        g_.hca_head_dim<=0||g_.idx_dim<=0||g_.mla_kv_lora<=0||g_.mla_qk_rope<=0||
+        g_.mla_kv_lora>INT_MAX-g_.mla_qk_rope) {
+        err="ernie55: invalid session cache/dispatch geometry";return false;
+    }
+    {
+        using namespace core::mf65;
+        Output expected;
+        const uint64_t ctx=uint64_t(m_.context()),win=uint64_t(std::max(g_.window,kHcaWinCap));
+        if (!stock(request(Mode::Decode,{kMaxDecodeWindow,uint64_t(g_.n_used)}),expected)||
+            !stock(request(Mode::Logits,{kMaxDecodeWindow,uint64_t(g_.n_vocab)}),expected)) {
+            err="ernie55: invalid grouped decode or head extent";return false;
+        }
+        for(int l=0;l<g_.n_layers;++l) {
+            const auto in=g_.is_dsa(l)?request(Mode::Dsa,{ctx,dsa_row_bytes(),idx_row_bytes()}):
+                request(Mode::Hca,{ctx,win,uint64_t(std::max(1,g_.compress_ratios[size_t(l)])),
+                                   hca_row_bytes(),uint64_t(g_.hca_head_dim)});
+            if(!stock(in,expected)){err="ernie55: invalid or overflowing cache extent";return false;}
+        }
+    }
+    // MF59 mode 0/1: init_card_count + init_split (blood decides the card count + split when Ok).
+    int64_t nc_stock = m_.cards() > 1 ? 2 : 1;
+#if defined(BLOOD_MF60_ERNIE55_SESSION_HOST) && BLOOD_MF60_ERNIE55_SESSION_HOST
+    if (basalt::core::mf60::blood_mf60_enabled()) {
+        auto nc = basalt::core::mf60::blood_init_card_count_validate((uint64_t) m_.cards());
+        if (basalt::core::mf60::last_status() == basalt::core::mf60::Mf60Status::Ok) nc_stock = nc;
+    }
+#endif
+    nc_ = (int) nc_stock;
+    int64_t split_stock = nc_ > 1;
+#if defined(BLOOD_MF60_ERNIE55_SESSION_HOST) && BLOOD_MF60_ERNIE55_SESSION_HOST
+    if (basalt::core::mf60::blood_mf60_enabled()) {
+        auto sp = basalt::core::mf60::blood_init_split_validate((uint64_t) nc_);
+        if (basalt::core::mf60::last_status() == basalt::core::mf60::Mf60Status::Ok) split_stock = sp;
+    }
+#endif
+    split_ = split_stock != 0;
     cut_ = m_.cut();
     dev_ = cs_[(size_t) 0].dev = m_.card_device(0);
     cudaSetDevice(dev_);
@@ -59,6 +100,29 @@ bool ErnieSession::init(std::string& err) {
 // One card's streams, cuBLAS and MMQ context, rope tables, KV caches, forward scratch and graphs, on its own
 // device (set_card made it current before the call).
 bool ErnieSession::init_card(int card, std::string& err) {
+    // Preflight every selected cache allocation and grouped/head extent before opening this card's resources.
+    // The owner below uses these exact checked plans even when the Blood gate is dark or unavailable.
+    const int64_t ctx=m_.context();
+    if (card<0||card>=nc_||ctx<=0||win_cap_<=0||g_.n_layers<=0||
+        size_t(g_.n_layers)!=hca_.size()||size_t(g_.n_layers)!=dsa_.size()||
+        size_t(g_.n_layers)!=g_.compress_ratios.size()||g_.hca_head_dim<=0||
+        g_.mla_kv_lora<=0||g_.mla_qk_rope<=0||g_.mla_kv_lora>INT_MAX-g_.mla_qk_rope||g_.idx_dim<=0) {
+        err="ernie55: invalid card cache geometry";return false;
+    }
+    const size_t hca_row=hca_row_bytes(),dsa_row=dsa_row_bytes(),idx_row=idx_row_bytes();
+    core::mf65::Plan decode_plan,head_plan;
+    if (!core::mf65::decode(kMaxDecodeWindow,g_.n_used,decode_plan)||
+        (card==m_.head_card()&&!core::mf65::logits(kMaxDecodeWindow,g_.n_vocab,head_plan))) {
+        err="ernie55: invalid grouped decode or head extent";return false;
+    }
+    std::vector<core::mf65::Plan> card_cache(size_t(g_.n_layers));
+    for(int l=0;l<g_.n_layers;++l) {
+        if(m_.card_of(l)!=card)continue;
+        auto& p=card_cache[size_t(l)];
+        const bool ok=g_.is_dsa(l)?core::mf65::dsa(ctx,dsa_row,idx_row,p):
+            core::mf65::hca(ctx,win_cap_,std::max(1,g_.compress_ratios[size_t(l)]),hca_row,g_.hca_head_dim,p);
+        if(!ok){err="ernie55: invalid or overflowing cache extent";return false;}
+    }
     if (!ck(cudaStreamCreate(&stream_), "stream", err) ||
         !ck(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking), "copy_stream", err) ||
         !ck(cudaStreamCreateWithFlags(&ra_stream_, cudaStreamNonBlocking), "read-ahead stream", err) ||
@@ -82,20 +146,15 @@ bool ErnieSession::init_card(int card, std::string& err) {
     dsa_rope_ = rope_table_plain(g_.rope_theta);
 
     // Allocate KV & compressor state caches for this conversation, each layer's on the card that runs it
-    const int64_t ctx = m_.context();
-    const size_t hca_row = hca_row_bytes();
-    const size_t dsa_row = dsa_row_bytes();
-    const size_t idx_row = idx_row_bytes();
-
     for (int l = 0; l < g_.n_layers; ++l) {
         if (m_.card_of(l) != card) continue;
         if (!g_.is_dsa(l)) {
-            const int ratio = std::max(1, g_.compress_ratios[(size_t) l]);
-            const size_t n_comp = (size_t) (ctx / ratio + 2);
             auto& s = hca_[(size_t) l];
-            s.win_bytes = (size_t) win_cap_ * hca_row;
-            s.comp_bytes = n_comp * hca_row;
-            s.state_bytes = (size_t) ratio * (size_t) g_.hca_head_dim * sizeof(float);
+            auto& p=card_cache[size_t(l)];
+            s.win_bytes = size_t(p.first);
+            s.comp_bytes = size_t(p.second);
+            s.state_bytes = size_t(p.third);
+            core::mf65::consume(p);
             if (!ck(cudaMalloc(&s.win_cache, s.win_bytes), "hca win_cache", err) ||
                 !ck(cudaMalloc(&s.comp_cache, s.comp_bytes), "hca comp_cache", err) ||
                 !ck(cudaMalloc(&s.state_kv, s.state_bytes), "hca state_kv", err) ||
@@ -107,8 +166,10 @@ bool ErnieSession::init_card(int card, std::string& err) {
             cudaMemsetAsync(s.state_score, 0, s.state_bytes, stream_);
         } else {
             auto& s = dsa_[(size_t) l];
-            s.kv_bytes = (size_t) ctx * dsa_row;
-            s.idx_bytes = (size_t) ctx * idx_row;
+            auto& p=card_cache[size_t(l)];
+            s.kv_bytes = size_t(p.first);
+            s.idx_bytes = size_t(p.second);
+            core::mf65::consume(p);
             s.kv_ea = std::make_unique<core::ElasticArray>();
             s.idx_ea = std::make_unique<core::ElasticArray>();
             if (!s.kv_ea->open(s.kv_bytes, err, /*step_granules=*/1) ||
@@ -185,7 +246,8 @@ bool ErnieSession::init_card(int card, std::string& err) {
     hca_attention_split_prepare(m_.cache_fp8());
 
     // Grouped GPU expert dispatch buffers for Decode (sized for kMaxDecodeWindow * n_used)
-    const int dec_entries = kMaxDecodeWindow * g_.n_used;
+    const int dec_entries = int(decode_plan.first);
+    core::mf65::consume(decode_plan);
     const size_t exp_scratch = std::max(
         kernels::native_expert_scratch_bytes(dec_entries, g_.n_ff_exp),
         m_.has_stq_layers() ? kernels::exl3_expert_scratch_bytes(dec_entries, g_.n_latent, g_.n_ff_exp) : (size_t) 0);
@@ -227,7 +289,8 @@ bool ErnieSession::init_card(int card, std::string& err) {
 
     // the head card's own: the output head's logits, the picks, the row logprobs and the sampler's scratch
     if (card == m_.head_card()) {
-        if (!dalloc(d_logits_, (size_t) kMaxDecodeWindow * g_.n_vocab, "d_logits", err) ||
+        core::mf65::consume(head_plan);
+        if (!dalloc(d_logits_, size_t(head_plan.first), "d_logits", err) ||
             !dalloc(d_picks_, kMaxDecodeWindow, "d_picks", err) ||
             !dalloc(d_lp_scratch_, kernels::row_logprobs_scratch_floats(kMaxDecodeWindow, g_.n_vocab),
                     "d_lp_scratch", err) ||
@@ -237,12 +300,15 @@ bool ErnieSession::init_card(int card, std::string& err) {
 
     if (m_.dspark() && card == m_.head_card()) {   // the drafter runs beside the output head
         drafter_ = m_.dspark();
+        const int ff=drafter_->feature_floats();
+        uint64_t feature_elems=0;
+        if(ff<=0||!core::mf6061::mul(kDsparkWindow,uint64_t(ff),feature_elems)||feature_elems>SIZE_MAX/sizeof(float)){err="ernie55: invalid dspark feature allocation";return false;}
         dwin_ = drafter_->open_window();
         if (dwin_ < 0) {
             err = "ernie55: more sessions than dspark windows";
             return false;
         }
-        if (!dalloc(d_feat_, (size_t) kDsparkWindow * (size_t) drafter_->feature_floats(), "d_feat", err))
+        if (!dalloc(d_feat_, (size_t) feature_elems, "d_feat", err))
             return false;
     }
 
@@ -320,7 +386,17 @@ void ErnieSession::set_card(int to) {
 // stream and ordered ahead of card 1's next launch by cut_ev_; as a plain copy where both stand on one device
 // (--diag-gpu-same); through pinned staging, slice by slice, where they do not reach each other at all.
 bool ErnieSession::hand_off(int T, std::string& err) {
-    const size_t bytes = (size_t) T * kHcMult * g_.n_embd * sizeof(float);
+    uint64_t bytes_stock=0;
+    if(T<0||g_.n_embd<=0||!core::mf6061::handoff_bytes(uint64_t(T),kHcMult,uint64_t(g_.n_embd),bytes_stock)){
+        err="ernie55: invalid or overflowing hand_off bytes";return false;
+    }
+#if defined(BLOOD_MF60_ERNIE55_SESSION_HOST) && BLOOD_MF60_ERNIE55_SESSION_HOST
+    if (core::mf60::blood_mf60_enabled()) {
+        const auto bytes=core::mf60::blood_hand_off_bytes_validate(uint64_t(T),kHcMult,uint64_t(g_.n_embd));
+        if(core::mf60::last_status()==core::mf60::Mf60Status::Ok)bytes_stock=bytes;
+    }
+#endif
+    const size_t bytes=size_t(bytes_stock);
     CardState& o = cs_[(size_t) m_.head_card()];
     // the rows stand in the prompt buffers when the chunk is wide on both cards (open_prompt opened them alike)
     const bool big = big_.ready && big_.own_row_bufs && T > kAttRows;
@@ -355,7 +431,13 @@ bool ErnieSession::hand_off(int T, std::string& err) {
         err = "ernie55: the cut's pinned staging is not there";
         return false;
     }
-    for (size_t off = 0; off < bytes; off += cut_slice_bytes_) {
+    core::mf65::Plan slice_plan;
+    if (!core::mf65::slices(bytes,cut_slice_bytes_,slice_plan)) {
+        err="ernie55: invalid cut staging slice";return false;
+    }
+    core::mf65::consume(slice_plan);
+    for (size_t i=0;i<size_t(slice_plan.first);++i) {
+        const size_t off=i*cut_slice_bytes_; // exact ceil plan guarantees off<bytes and no overflow
         const size_t n = std::min(cut_slice_bytes_, bytes - off);
         if (off) {   // the last slice's upload must have read the staging before this slice overwrites it
             const core::OnDevice there(o.dev);
@@ -439,15 +521,31 @@ model::Result ErnieSession::prepare() {
 }
 
 int ErnieSession::max_window() const {
-    if (m_.flags().spec < 2) return 1;
-    return std::clamp(m_.flags().spec, 1, kMaxDecodeWindow);
+    // MF60 mode 2: max_window (blood decides the max window when Ok).
+    int64_t mw_stock = (m_.flags().spec < 2) ? 1 : std::clamp(m_.flags().spec, 1, kMaxDecodeWindow);
+#if defined(BLOOD_MF60_ERNIE55_SESSION_HOST) && BLOOD_MF60_ERNIE55_SESSION_HOST
+    if (m_.flags().spec>=0 && basalt::core::mf60::blood_mf60_enabled()) {
+        auto mw = basalt::core::mf60::blood_max_window_validate((uint64_t) m_.flags().spec, (uint64_t) kMaxDecodeWindow);
+        if (basalt::core::mf60::last_status() == basalt::core::mf60::Mf60Status::Ok) mw_stock = mw;
+    }
+#endif
+    return (int) mw_stock;
 }
 
 int ErnieSession::window_limit(int64_t pos) const {
+    // MF60 mode 3: window_limit (blood decides the window limit when Ok).
     if (max_window() <= 1) return 0;
     const int ratio = hca_ratio();
-    const int rem = ratio - (int) (pos % ratio);
-    return rem < kMaxDecodeWindow ? rem : 0;
+    if(ratio<=0)return 0;
+    int64_t wl_stock = (ratio - (int64_t)(pos % ratio) < kMaxDecodeWindow) ? (ratio - (int64_t)(pos % ratio)) : 0;
+#if defined(BLOOD_MF60_ERNIE55_SESSION_HOST) && BLOOD_MF60_ERNIE55_SESSION_HOST
+    if (pos>=0 && basalt::core::mf60::blood_mf60_enabled()) {
+        auto wl = basalt::core::mf60::blood_window_limit_validate(0, (uint64_t) ratio, (uint64_t) pos,
+                                                                   (uint64_t) kMaxDecodeWindow);
+        if (basalt::core::mf60::last_status() == basalt::core::mf60::Mf60Status::Ok) wl_stock = wl;
+    }
+#endif
+    return (int) wl_stock;
 }
 
 void ErnieSession::release() {
@@ -542,20 +640,36 @@ void ErnieSession::release() {
 }
 
 bool ErnieSession::device_bias(float*& dev, const float* host, std::string& err) {
-    const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
+    core::mf65::Plan p;
+    if (!core::mf65::bias(g_.n_vocab,p)) {err="ernie55: invalid bias extent";return false;}
+    const size_t bytes=size_t(p.first);
+    core::mf65::consume(p);
     if (!dev && !ck(cudaMalloc(&dev, bytes), "logit bias", err)) return false;
     return ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_), "logit bias copy", err);
 }
 
 bool ErnieSession::device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
-    const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+    core::mf65::Plan p;
+    if (!core::mf65::mask(g_.n_vocab,p)) {err="ernie55: invalid mask extent";return false;}
+    const size_t bytes=size_t(p.first);
+    core::mf65::consume(p);
     if (!dev && !ck(cudaMalloc(&dev, bytes), "grammar mask", err)) return false;
     return ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_), "grammar mask copy", err);
 }
 
 bool ErnieSession::ensure_hist(size_t elems, std::string& err) {
-    if (elems <= d_hist_cap_) return true;
-    const size_t cap = std::max(elems, d_hist_cap_ * 2);
+    uint64_t cap_stock=0;
+    if(!core::mf6061::history_cap(elems,d_hist_cap_,cap_stock)){
+        err="ernie55: invalid or overflowing history allocation";return false;
+    }
+#if defined(BLOOD_MF60_ERNIE55_SESSION_HOST) && BLOOD_MF60_ERNIE55_SESSION_HOST
+    if(core::mf60::blood_mf60_enabled()){
+        const auto cap=core::mf60::blood_ensure_hist_validate(elems,d_hist_cap_);
+        if(core::mf60::last_status()==core::mf60::Mf60Status::Ok)cap_stock=uint64_t(cap);
+    }
+#endif
+    if(cap_stock==0)return true;
+    const size_t cap=size_t(cap_stock);
     int32_t* next = nullptr;
     if (!ck(cudaMalloc(&next, cap * sizeof(int32_t)), "history", err)) return false;
     dfree(d_hist_);
@@ -566,11 +680,20 @@ bool ErnieSession::ensure_hist(size_t elems, std::string& err) {
 
 bool ErnieSession::flush_features(int64_t upto, std::string& err) {
     if (!drafter_ || feat_n_ <= 0) return true;
+    if(feat_n_>kDsparkWindow){err="ernie55: feature staging extent invalid";return false;}
     const ToCard head{*this, m_.head_card()};   // the tap's rows and the drafter's stream stand on the head card
-    const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
+    // MF60 mode 5: flush_features (blood decides the feature flush q when Ok).
+    int64_t q_stock = core::mf6061::flush_count(upto,feat_pos0_,feat_n_);
+#if defined(BLOOD_MF60_ERNIE55_SESSION_HOST) && BLOOD_MF60_ERNIE55_SESSION_HOST
+    if (upto>=0 && feat_pos0_>=0 && basalt::core::mf60::blood_mf60_enabled()) {
+        auto q = basalt::core::mf60::blood_flush_features_validate(1, 0, (uint64_t) upto, (uint64_t) feat_pos0_,
+                                                                    (uint64_t) feat_n_);
+        if (basalt::core::mf60::last_status() == basalt::core::mf60::Mf60Status::Ok) q_stock = q;
+    }
+#endif
     feat_n_ = 0;
-    if (q <= 0) return true;
-    return drafter_->inject_device(dwin_, feat_pos0_, q, d_feat_, stream_, err);
+    if (q_stock <= 0) return true;
+    return drafter_->inject_device(dwin_, feat_pos0_, (int) q_stock, d_feat_, stream_, err);
 }
 
 std::unique_ptr<model::ModelSession> make_session(ErnieModel& model, std::string& err) {

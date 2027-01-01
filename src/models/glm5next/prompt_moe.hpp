@@ -56,6 +56,7 @@ public:
     bool size(int tokens, Alloc&& alloc) {
         const Need r = rows_for(tokens);
         cap_ = 0;
+        if (!r.valid) return false;
         if (!alloc((void**) &rows_, r.rows) || !alloc((void**) &map_, r.map) || !alloc((void**) &ident_, r.ident) ||
             !alloc((void**) &tok_, r.tok) || !alloc((void**) &gu_, r.gu) || !alloc((void**) &h_, r.h) ||
             !alloc(&xq_tok_, r.xq_tok) || !alloc(&xq1_, r.xq1) || !alloc(&xq2_, r.xq2))
@@ -93,6 +94,7 @@ private:
     /// The 4-byte units each per-token buffer takes for `tokens` tokens (prefill_plan.hpp bounds the same sum).
     struct Need {
         uint64_t rows, map, ident, tok, gu, h, xq_tok, xq1, xq2;
+        bool valid;
     };
     Need rows_for(int tokens) const;
     /// Which experts of layer `il` the second card takes in a chunk of `T` tokens before its routing is known: its own,

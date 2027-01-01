@@ -42,7 +42,7 @@ public:
     /// Bytes the drafter's device tensors and its per-stage hot-expert caches would take on the card that runs it
     /// (its markov_w1 and stage experts stay in host RAM): what the split's cut counts beside the head card before
     /// plan_load allocates anything.
-    static uint64_t device_weight_bytes(const Pack& pack, int gpu_cache_per_stage);
+    static bool device_weight_bytes(const Pack& pack, int gpu_cache_per_stage,uint64_t& bytes);
 
     int open_window();
     int feature_slot(int layer) const;

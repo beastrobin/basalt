@@ -1,0 +1,117 @@
+namespace bbm5a
+// src/mf58_glm5next_adapter_host.blood - the GLM5Next adapter.cpp host state in pure Blood (MF58: the GLM5Next
+// adapter.cpp host state, BEYOND MF48's model.cpp host metadata + MF8's cache.cpp + MF20's prefill_plan.hpp/cache_buf.cpp
+// + MF25/33/37's forward.cpp/session.cpp + MF57's pack.cpp). The GLM5Next adapter.cpp (the Adapter class: max_slots,
+// gpu_modes, finish_flags, arch, tokenizer_spec, pretokenizer, tool_form) decides: the max_slots (no batch window -> 1
+// slot; batch window -> more slots); the gpu_modes validate (card_count==2 && prompt_stages==0 && layer_splits==0 && peer
+// -> ok; else fail); the finish_flags (kv_floor != 0 -> log the floor + nullopt; else nullopt no log); the arch validate
+// (glm5-next -> ok; else fail); the tokenizer_spec validate (tokenizer.ggml.tokens + glm5next -> ok; else fail); the
+// pretokenizer validate (glm4 + case -> ok; else fail); the tool_form validate (call_open + param_open + param_close ->
+// ok; else fail). The stock consumer is src/models/glm5next/adapter.cpp. Guarded versioned ABI (MfCheckedAbi from
+// mf39_40_checked_abi.hpp -- same header MF48/MF53/MF54/MF57 use), runtime default OFF (BLOOD_MF58_GLM5NEXT_ADAPTER_HOST),
+// macro ON/OFF/ZERO, thread registration + both native/Blood traps, bounded error 512 bytes, per-mode output 8 bytes.
+// No GPU/real model/production/BF16/CUDA/download/push. GLM weights verified but do not load (synthetic
+// metadata fixtures only). Don't duplicate MF48/MF8/MF20/MF25/MF33/MF37/MF57. Pure Blood output actually consumed (the
+// blood result is used when Ok; else stock).
+
+@export("mf58_glm5next_adapter_host_abi")
+pub fn mf58_glm5next_adapter_host_abi() -> u32 { 1u32 }
+
+fn mf58_rd(inp: [u8], off: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (inp[off + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf58_wr(mut out: [u8], off: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        out[off + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("mf58_glm5next_adapter_host")
+pub fn mf58_glm5next_adapter_host(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf58: input too short"); return 1u64; }
+    if out.len() < 8u64 { m193_write_str(mut err, "mf58: output too short"); return 1u64; }
+    let mode = mf58_rd(inp, 0u64);
+
+    if mode == 0u64 {   // max_slots_validate(has_batch_window).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf58: max_slots input too short"); return 1u64; }
+        let has_batch_window = mf58_rd(inp, 8u64);
+        // !has_batch_window -> 1 (no batch window -> 1 slot); else 2 (batch window -> more slots).
+        let code = if has_batch_window == 0u64 { 1u64 } else { 2u64 };
+        mf58_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // gpu_modes_validate(card_count, prompt_stages, layer_splits, peer).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf58: gpu_modes input too short"); return 1u64; }
+        let card_count = mf58_rd(inp, 8u64);
+        let prompt_stages = mf58_rd(inp, 16u64);
+        let layer_splits = mf58_rd(inp, 24u64);
+        let peer = mf58_rd(inp, 32u64);
+        // card_count==2 && prompt_stages==0 && layer_splits==0 && peer -> 1 (ok); else 0 (fail).
+        let code = if card_count == 2u64 && prompt_stages == 0u64 && layer_splits == 0u64 && peer != 0u64 { 1u64 } else { 0u64 };
+        mf58_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // finish_flags_validate(kv_floor_nonzero).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf58: finish_flags input too short"); return 1u64; }
+        let kv_floor_nonzero = mf58_rd(inp, 8u64);
+        // kv_floor != 0 -> 1 (log the floor + nullopt); else 0 (nullopt no log). The flags are always nullopt; the
+        // kv_floor is held already (the caches of the whole --max-context are allocated at start and held).
+        let code = if kv_floor_nonzero != 0u64 { 1u64 } else { 0u64 };
+        mf58_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // arch_validate(arch_is_glm5next).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf58: arch input too short"); return 1u64; }
+        let arch_is_glm5next = mf58_rd(inp, 8u64);
+        // arch_is_glm5next -> 1 (ok); else 0 (fail).
+        let code = if arch_is_glm5next != 0u64 { 1u64 } else { 0u64 };
+        mf58_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // tokenizer_spec_validate(key_is_tokens, arch_is_glm5next).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf58: tokenizer_spec input too short"); return 1u64; }
+        let key_is_tokens = mf58_rd(inp, 8u64);
+        let arch_is_glm5next = mf58_rd(inp, 16u64);
+        // key_is_tokens && arch_is_glm5next -> 1 (ok); else 0 (fail).
+        let code = if key_is_tokens != 0u64 && arch_is_glm5next != 0u64 { 1u64 } else { 0u64 };
+        mf58_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // pretokenizer_validate(name_is_glm4, case_true).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf58: pretokenizer input too short"); return 1u64; }
+        let name_is_glm4 = mf58_rd(inp, 8u64);
+        let case_true = mf58_rd(inp, 16u64);
+        // name_is_glm4 && case_true -> 1 (ok); else 0 (fail).
+        let code = if name_is_glm4 != 0u64 && case_true != 0u64 { 1u64 } else { 0u64 };
+        mf58_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // tool_form_validate(call_open_ok, param_open_ok, param_close_ok).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf58: tool_form input too short"); return 1u64; }
+        let call_open_ok = mf58_rd(inp, 8u64);
+        let param_open_ok = mf58_rd(inp, 16u64);
+        let param_close_ok = mf58_rd(inp, 24u64);
+        // call_open_ok && param_open_ok && param_close_ok -> 1 (ok); else 0 (fail).
+        let code = if call_open_ok != 0u64 && param_open_ok != 0u64 && param_close_ok != 0u64 { 1u64 } else { 0u64 };
+        mf58_wr(mut out, 0u64, code);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf58: unknown mode");
+    return 1u64;
+}

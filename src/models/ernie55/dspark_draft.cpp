@@ -1,6 +1,7 @@
 // src/models/ernie55/dspark_draft.cpp - the DSpark drafter's draft passes: begin, end and the one-call draft.
 #include "models/ernie55/dspark.hpp"
 #include "models/ernie55/dspark_internal.hpp"
+#include "models/ernie55/dspark_preflight.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
@@ -282,6 +283,12 @@ bool ErnieDsparkDrafter::draft_end(DsparkDraft& out, const std::function<bool(co
 
     // ---- Autoregressive Markov chain + multimax: the confidences are the host's own ----
     const int rank = p_->dp.markov_rank;
+    uint64_t markov_elements = 0, markov_bytes = 0;
+    if (!dspark_markov_extent(rank, g.n_vocab, markov_elements, markov_bytes) ||
+        p_->markov_w1.size() != markov_elements) {
+        err = "ernie55 dspark: invalid markov_w1 backing extent";
+        return false;
+    }
     if (!ck(cudaEventSynchronize(p_->conf_h_ev), "conf_h sync", err)) return false;
     int32_t prev = p_->pending_anchor;
     for (int i = 0; i < n_gen; ++i) {
