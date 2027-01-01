@@ -2025,6 +2025,16 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                         h=new_h;bridge_dead=!alive;metrics=m;
                     }
                     ChatHttp.close(client);
+                } else if req.method=="POST"&&q4_an_path(req.path){
+                    if req.path.ends_with("/count_tokens"){
+                        q4_an_count(reg,tok,client,req.body.view_of(),alias);
+                    }else if paused||bridge_dead||h==0u64{
+                        q35_an_error(client,"503 Service Unavailable","api_error","Anthropic model unavailable or paused");
+                    }else{
+                        let (nh,alive,m)=q4_an_serial_turn(reg,h,client,req.body.view_of(),path,real,tok,tag,alias,metrics);
+                        h=nh;bridge_dead=!alive;metrics=m;
+                    }
+                    ChatHttp.close(client);
                 } else if req.method == "POST" && req.path == "/v1/chat/completions" {
                 let body = std.text.from_utf8_lossy(req.body.view_of());
                     if paused {

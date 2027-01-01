@@ -52,6 +52,7 @@ struct M170Client {
     tool_ctx: Option<M170ToolCtx>,
     think_flow: M170ThinkFlow,
     raw_ctx: Option<Q4RawState>,
+    an_ctx: Option<Q4AnState>,
 }
 
 // An already-started SSE connection gets one error event, no success finish
@@ -301,6 +302,7 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
     let stop_ids = m89_stop_ids(reg, tok)?;
     let clients: Vec<M170Client> = Vec.new();
     let raw_resident=m131_empty_tok();let raw_ready=false;
+    let an_resident=m131_empty_tok();let an_ready=false;
     let pending: Vec<NtIntake> = Vec.new();
     let slot_busy: Vec<bool> = Vec.with_capacity(batch_n);
     let bi = 0u64;
@@ -526,6 +528,45 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 let resp = "{\"object\":\"m170cb.debug\",\"m195_calls\":$m195_calls,\"m195_err\":$m195_err,\"m263_ln_calls\":$m263_ln_calls,\"m263_gelu_calls\":$m263_gelu_calls,\"m263_sm_calls\":$m263_sm_calls,\"m263_table_calls\":$m263_table_calls,\"m263_rot_calls\":$m263_rot_calls,\"m263_pos_calls\":$m263_pos_calls,\"m263_residual_calls\":$m263_residual_calls,\"m263_merge_calls\":$m263_merge_calls,\"m263_layout_calls\":$m263_layout_calls,\"m263_head_scatter_calls\":$m263_head_scatter_calls,\"m263_q_gather_calls\":$m263_q_gather_calls,\"m263_qkv_bias_calls\":$m263_qkv_bias_calls,\"m263_graph_entry_calls\":$m263_graph_entry_calls,\"m263_prep_patchify_calls\":$m263_prep_patchify_calls,\"m263_err\":$m263_err,\"bridge_err\":\"$bridge_err\",\"load_blood\":{\"m204\":$ls_m204,\"m203\":$ls_m203,\"m193\":$ls_m193,\"m197\":$ls_m197,\"m200\":$ls_m200,\"m210\":$ls_m210,\"m213_blood\":$ls_m213b,\"m213_stock\":$ls_m213s,\"m216\":$ls_m216,\"m218\":$ls_m218,\"m222\":$ls_m222,\"m220\":$ls_m220,\"m225\":$ls_m225,\"m228\":$ls_m228,\"m248\":$ls_m248,\"m230\":$ls_m230,\"m233\":$ls_m233,\"m236\":$ls_m236,\"m237\":$ls_m237,\"m241\":$ls_m241,\"m243\":$ls_m243,\"m245\":$ls_m245,\"m247\":$ls_m247,\"m249\":$ls_m249,\"m253\":$ls_m253,\"m258\":$ls_m258,\"m261\":$ls_m261,\"m264\":$ls_m264,\"m267\":$ls_m267,\"m272\":$ls_m272},\"slots\":[{\"slot\":0,\"nrec\":$s0n_v,\"blob_len\":$s0b_v,\"r0start\":$s0r0,\"r0len\":$s0r1},{\"slot\":1,\"nrec\":$s1n_v,\"blob_len\":$s1b_v,\"r0start\":$s1r0,\"r0len\":$s1r1},{\"slot\":2,\"nrec\":$s2n_v,\"blob_len\":$s2b_v,\"r0start\":$s2r0,\"r0len\":$s2r1},{\"slot\":3,\"nrec\":$s3n_v,\"blob_len\":$s3b_v,\"r0start\":$s3r0,\"r0len\":$s3r1}]}";
                 nt_json(ac, "200 OK", resp, req.keep_alive);
                 ChatHttp.close(ac);
+            } else if req.method=="POST"&&q4_an_path(req.path){
+                if req.path.ends_with("/count_tokens"){
+                    q4_an_count(reg,tok,ac,req.body.view_of(),alias);ChatHttp.close(ac);
+                }else if m170_bridge_state(h)!="loaded"{
+                    q35_an_error(ac,"503 Service Unavailable","api_error","Anthropic model not ready");ChatHttp.close(ac);
+                }else{
+                    let raw=std.text.from_utf8_slice(req.body.view_of())??"";
+                    let (parsed,er)=q4_an_parse(raw,alias,false);
+                    if parsed is .Some(rr){
+                        let (ids,err)=q4_an_ids(reg,tok,rr,false,chat_context);
+                        if !an_ready&&err.is_empty(){
+                            if m180_native(){let (resident,re)=m180_get(reg,tok);if re.is_empty(){an_resident=resident;an_ready=true;}}
+                            else{an_ready=true;}
+                        }
+                        if !err.is_empty()||!an_ready{
+                            q35_an_error(ac,"400 Bad Request","invalid_request_error","Anthropic prompt/tokenizer unavailable");ChatHttp.close(ac);
+                        }else{
+                            let created=ChatHttp.epoch();let t_req=ChatHttp.monotonic_ms()*1_000_000u64;
+                            let ids32=Vec.with_capacity<u32>(ids.len());for id in ids{ids32.push(id.to_u32());}
+                            if ChatHttp.connected(ac)!=1{NatTransport.abort(ac);continue;}
+                            let bound=18446744073709551615u64;let si=0u64;
+                            while si<batch_n&&bound==18446744073709551615u64{
+                                if !slot_busy[si]&&BB88Bridge.m170tb_enqueue(h,si,ids32.view_of(),rr.max_new)==0{slot_busy[si]=true;bound=si;}
+                                si+=1u64;
+                            }
+                            if bound==18446744073709551615u64{
+                                metrics=nm_queue_refused_full(metrics);q35_an_error(ac,"503 Service Unavailable","api_error","all tensor-batch slots are busy");ChatHttp.close(ac);
+                            }else{
+                                metrics=nm_submit(metrics,tag,t_req);let sock=ac;
+                                if rr.stream&&!q4_an_begin(ac,tag,created,alias,ids.len()){let _c=BB88Bridge.m170tb_cancel(h,bound);ChatHttp.close(ac);sock=0u64;}
+                                let state=q4_an_state(rr.stream,ChatHttp.monotonic_ms());
+                                clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,active:true,prompt_tokens:ids.len(),prompt_ids:ids,
+                                    gen:Vec.new(),pending:std.bytes.Bytes.new(),t_req_ns:t_req,t_first_ns:0u64,max_new:rr.max_new,response_mode:false,
+                                    response_req:m89_responses_empty(alias),response_multi:.None,response_seq:0u64,response_open:false,response_text:Vec.new(),
+                                    tool_ctx:.None,think_flow:m170_think_start(.None),an_ctx:.Some(state),raw_ctx:.None});
+                            }
+                        }
+                    }else{q35_an_error(ac,"400 Bad Request","invalid_request_error",er);ChatHttp.close(ac);}
+                }
             } else if req.method == "POST" && (req.path == "/v1/responses" || req.path == "/v1/chat/completions" || req.path == "/v1/completions") && m170_bridge_state(h) != "loaded" {
                 m85_error(ac, "503 Service Unavailable", "tensor-batch model not ready");
                 ChatHttp.close(ac);
@@ -564,7 +605,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,active:true,
                                 prompt_tokens:ids.len(),prompt_ids:ids,gen:Vec.new(),pending:std.bytes.Bytes.new(),t_req_ns:t_req,t_first_ns:0u64,
                                 max_new:rr.max_new,response_mode:false,response_req:m89_responses_empty(alias),response_multi:.None,
-                                response_seq:0u64,response_open:false,response_text:Vec.new(),tool_ctx:.None,think_flow:m170_think_start(.None),raw_ctx:.Some(raw_ctx)});
+                                response_seq:0u64,response_open:false,response_text:Vec.new(),tool_ctx:.None,think_flow:m170_think_start(.None),raw_ctx:.Some(raw_ctx),an_ctx:.None});
                         }
                     }
                 }else{
@@ -620,7 +661,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             }
                             let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, active: true,
                                 prompt_tokens: ids.len(), prompt_ids: ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req, t_first_ns: 0u64,
-                                max_new: rr.max_new, response_mode: true, response_req: rr, response_multi: multi_ctx, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_response_think_start(multi_ctx),raw_ctx:.None };
+                                max_new: rr.max_new, response_mode: true, response_req: rr, response_multi: multi_ctx, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_response_think_start(multi_ctx),raw_ctx:.None,an_ctx:.None };
                             clients.push(cl);
                         }
                     }
@@ -885,7 +926,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                     }
                                 }
                             }
-                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_multi: .None, response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx),raw_ctx:.None };
+                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_multi: .None, response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx),raw_ctx:.None,an_ctx:.None };
                             clients.push(cl);
                         }
                     }
@@ -936,6 +977,8 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, std.json.encode(alias), cl.response_req, cl.stream, m85_bytes(cl.response_text), cl.response_open, "tensor-batch poll failed");
                     } else if cl.raw_ctx is .Some(_) {
                         m170_tools_terminal_error(cl.sock,cl.stream,"500 Internal Server Error","raw poll failed");
+                    } else if cl.an_ctx is .Some(_) {
+                        q4_an_terminal_error(cl.sock,cl.stream,"500 Internal Server Error","Anthropic poll failed");
                     } else if cl.tool_ctx is .Some(_) {
                         m170_tools_terminal_error(cl.sock,cl.stream,"500 Internal Server Error","tensor-batch tool poll failed");
                     } else if !cl.stream { m85_error(cl.sock, "500 Internal Server Error", "tensor-batch poll failed"); }
@@ -954,12 +997,14 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 let gone = false;
                 let decode_failed = false;
                 let consumed=if cl.think_flow.first{cl.think_flow.native_count}else{cl.gen.len()};
-                if n > 256u64 || consumed>cl.max_new||n>cl.max_new-consumed || state > 5 || (cl.raw_ctx is .Some(_)&&state<1) {
+                if n > 256u64 || consumed>cl.max_new||n>cl.max_new-consumed || state > 5 || ((cl.raw_ctx is .Some(_)||cl.an_ctx is .Some(_))&&state<1) {
                     if cl.sock != 0u64 {
                         if cl.response_mode {
                             let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, std.json.encode(alias), cl.response_req, cl.stream, m85_bytes(cl.response_text), cl.response_open, "invalid tensor-batch poll result");
                         } else if cl.raw_ctx is .Some(_) {
                             m170_tools_terminal_error(cl.sock,cl.stream,"500 Internal Server Error","invalid raw poll result");
+                        } else if cl.an_ctx is .Some(_) {
+                            q4_an_terminal_error(cl.sock,cl.stream,"500 Internal Server Error","invalid Anthropic poll result");
                         } else if cl.tool_ctx is .Some(_) {
                             m170_tools_terminal_error(cl.sock,cl.stream,"500 Internal Server Error","invalid tensor-batch tool poll result");
                         } else if !cl.stream { m85_error(cl.sock, "500 Internal Server Error", "invalid tensor-batch poll result"); }
@@ -986,7 +1031,12 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         if !err.is_empty(){decode_failed=true;}
                         cl.raw_ctx=.Some(raw);
                     }
-                    if cl.sock != 0u64 && cl_stream && !gone && !decode_failed && cl.raw_ctx is .None && cl.tool_ctx is .None && cl.response_multi is .None {
+                    if cl.sock!=0u64&&!gone&&!decode_failed&&cl.an_ctx is .Some(saved_an){
+                        let an=saved_an.clone();
+                        if !q4_an_step(mut an,an_resident,tok,tid,stop_ids,cl.sock){decode_failed=true;}
+                        cl.an_ctx=.Some(an);
+                    }
+                    if cl.sock != 0u64 && cl_stream && !gone && !decode_failed && cl.an_ctx is .None && cl.raw_ctx is .None && cl.tool_ctx is .None && cl.response_multi is .None {
                         let piece = m85_token_bytes(reg, tok, tid) catch { Invalid { .. } => {
                             decode_failed = true; Vec.with_capacity(0u64)
                         } };
@@ -1010,6 +1060,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     if decode_failed&&cl.raw_ctx is .Some(_){
                         m170_tools_terminal_error(cl.sock,cl.stream,"502 Bad Gateway","raw token/output failed");
                     }
+                    if decode_failed&&cl.an_ctx is .Some(_){q4_an_terminal_error(cl.sock,cl.stream,"502 Bad Gateway","Anthropic token/output failed");}
                     if decode_failed && cl.response_mode {
                         let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, std.json.encode(alias), cl.response_req, cl.stream, m85_bytes(cl.response_text), cl.response_open, "tokenizer decode failed");
                     }
@@ -1038,6 +1089,18 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         }else{raw.last_send=ChatHttp.monotonic_ms();}
                     }
                     cl.raw_ctx=.Some(raw);
+                }
+                if cl.sock!=0u64&&cl.an_ctx is .Some(saved_an){
+                    let an=saved_an.clone();
+                    if state==1&&ChatHttp.monotonic_ms()-an.last_native>120000u64{
+                        let _c=BB88Bridge.m170tb_cancel(h,cl_slot);q4_an_terminal_error(cl.sock,cl.stream,"504 Gateway Timeout","Anthropic native progress timeout");
+                        ChatHttp.close(cl.sock);cl.sock=0u64;
+                    }
+                    if cl.sock!=0u64&&cl.stream&&!terminal&&ChatHttp.monotonic_ms()-an.last_send>=2000u64{
+                        if !q35_an_event(cl.sock,"ping","{\"type\":\"ping\"}"){let _c=BB88Bridge.m170tb_cancel(h,cl_slot);ChatHttp.close(cl.sock);cl.sock=0u64;}
+                        else{an.last_send=ChatHttp.monotonic_ms();}
+                    }
+                    cl.an_ctx=.Some(an);
                 }
                 if cl.think_flow.first&&cl.sock!=0u64&&cl.think_flow.boundary!=M170_BOUNDARY_NONE&&state==1&&!cl.think_flow.internal_stop{
                     // A service STOP is not a user cancellation. Keep the slot
@@ -1088,7 +1151,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     let now = ChatHttp.monotonic_ms() * 1_000_000u64;
                     metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
                     metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
-                    let count=if cl.raw_ctx is .Some(raw){raw.count}else{cl.gen.len()};
+                    let count=if cl.raw_ctx is .Some(raw){raw.count}else if cl.an_ctx is .Some(an){an.count}else{cl.gen.len()};
                     metrics = nm_finish(metrics, cl_tag, now, count, "cancel");
                     metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
                     slot_busy[cl_slot] = false;
@@ -1105,6 +1168,17 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     metrics=nm_read(metrics,cl_tag,cl.t_req_ns);metrics=nm_first_token(metrics,cl_tag,cl.t_first_ns);
                     metrics=nm_finish(metrics,cl_tag,ChatHttp.monotonic_ms()*1_000_000u64,raw.count,reason);
                     metrics=nm_add_prompt_tokens(metrics,cl_prompt_tokens);
+                    ChatHttp.close(cl.sock);slot_busy[cl_slot]=false;cl.active=false;
+                } else if terminal&&cl.an_ctx is .Some(an){
+                    let reason="error";
+                    if state==2&&(an.eos||cl.gen.len()==cl.max_new){
+                        let sent=q4_an_finish(an,cl.sock,cl_tag,cl_created,alias,cl_prompt_tokens);
+                        reason=if !sent{"cancel"}else if an.eos{"stop"}else{"length"};
+                    }else{
+                        q4_an_terminal_error(cl.sock,cl.stream,if state==4{"503 Service Unavailable"}else{"500 Internal Server Error"},"Anthropic native operation failed");
+                    }
+                    metrics=nm_read(metrics,cl_tag,cl.t_req_ns);metrics=nm_first_token(metrics,cl_tag,cl.t_first_ns);
+                    metrics=nm_finish(metrics,cl_tag,ChatHttp.monotonic_ms()*1_000_000u64,an.count,reason);metrics=nm_add_prompt_tokens(metrics,cl_prompt_tokens);
                     ChatHttp.close(cl.sock);slot_busy[cl_slot]=false;cl.active=false;
                 } else if terminal && cl.response_mode {
                     let now = ChatHttp.monotonic_ms() * 1_000_000u64;
