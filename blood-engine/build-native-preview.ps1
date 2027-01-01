@@ -42,6 +42,8 @@ $nvcc=(Get-Command nvcc.exe -ErrorAction Stop).Source
 $cudaVersion=(& $nvcc --version)
 if($LASTEXITCODE -ne 0 -or (($cudaVersion -join " ") -notmatch 'release 13\.3(?:,|\s|$)')){throw 'Expected CUDA Toolkit 13.3.'}
 $developerPath=$env:Path
+$clCmake=$cl.Replace('\','/')
+$nvccCmake=$nvcc.Replace('\','/')
 $head=(& $git -C $repo rev-parse HEAD).Trim()
 if($LASTEXITCODE -ne 0 -or !$head -or (& $git -C $repo status --porcelain --untracked-files=no)){
     throw 'Build requires a clean committed source checkout.'
@@ -77,16 +79,19 @@ NewBuildDirectory $app
 New-Item -ItemType File -Path (Join-Path $native '.cmake/api/v1/query/codemodel-v2') | Out-Null
 $cfg=@('-S',$repo,'-B',$native,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$ninja",
   '-DCMAKE_BUILD_TYPE=Release','-DCMAKE_CUDA_ARCHITECTURES=120','-DBLOOD_NATIVE_CANDIDATE=ON',
-  "-DCMAKE_C_COMPILER=$cl","-DCMAKE_CXX_COMPILER=$cl","-DCMAKE_CUDA_COMPILER=$nvcc","-DCMAKE_CUDA_HOST_COMPILER=$cl",
+  "-DCMAKE_C_COMPILER=$clCmake","-DCMAKE_CXX_COMPILER=$clCmake","-DCMAKE_CUDA_COMPILER=$nvccCmake",
   "-DBLOOD_NATIVE_SIDECAR_DIR=$sidecars",'-DBASALT_PYTHON_ENV=OFF',
   '-DBUILD_TESTING=OFF','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
 foreach($g in 'ADAPTER_PLAN','COMMON_SPEC','CONV_RESTORE','GGUF_PARSE','HOST_PLAN','MODEL_CONFIG','PLATFORM_MEMORY'){
     $cfg+="-DBLOOD_SOL_$g=ON"
 }
+# NVCC uses the validated Visual Studio developer PATH for its host compiler;
+# an explicit CMake -ccbin path with spaces is not portable across CMake versions.
+if((Get-Command cl.exe -ErrorAction Stop).Source -ine $cl){throw 'MSVC host compiler discovery changed.'}
 Checked $cmake $cfg
 # Fail before compilation if discovery ignored the requested native toolchain.
 $cache=Get-Content -LiteralPath (Join-Path $native 'CMakeCache.txt')
-foreach($pair in @(@('CMAKE_C_COMPILER',$cl),@('CMAKE_CXX_COMPILER',$cl),@('CMAKE_CUDA_COMPILER',$nvcc),@('CMAKE_CUDA_HOST_COMPILER',$cl))){
+foreach($pair in @(@('CMAKE_C_COMPILER',$cl),@('CMAKE_CXX_COMPILER',$cl),@('CMAKE_CUDA_COMPILER',$nvcc))){
     $rows=@($cache|Where-Object {$_ -match ('^'+[Regex]::Escape($pair[0])+':[^=]+=')})
     if($rows.Count -ne 1){throw "Missing unique compiler cache entry: $($pair[0])"}
     $configured=($rows[0] -split '=',2)[1]
@@ -194,6 +199,7 @@ Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',
 Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--require-sidecars','--out',(Join-Path $root 'source-provenance-with-sidecars.json'))
 if($BuildBridge){
     $env:Path=$developerPath
+    if((Get-Command cl.exe -ErrorAction Stop).Source -ine $cl){throw 'MSVC host compiler discovery changed before native build.'}
     Checked $cmake @('--build',$native,'--target','bb88_bridge','--parallel',"$Jobs")
     CopyBuildFile (Join-Path $native 'blood-bin/bb88_bridge.dll') (Join-Path $app 'bb88_bridge.dll')
 }
