@@ -1,3 +1,4 @@
+#line 1 "src/prefill/mmq/mmq.cuh"
 // SPDX-License-Identifier: MIT
 // The MMQ kernel: quantized weights times q8_1 activations on int8 tensor cores, grouped by expert (stream-k work
 // partitioning), for the formats Basalt uses.

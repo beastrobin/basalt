@@ -1,3 +1,4 @@
+#line 1 "include/basalt/kernels/fp8_tma/fp8_gemm.cuh"
 // include/basalt/kernels/fp8_tma/fp8_gemm.cuh - NInfer's row-scaled E4M3 x E4M3 tensor-core GEMM (Apache-2.0, see
 // THIRD_PARTY_LICENSES), ported verbatim: the schedules, the shared MMA stage and tile epilogue, the TMA-fed
 // producer/consumer kernel with its split-K tail, and the cp.async kernel.  Fused callers (the hyper-connection mix)

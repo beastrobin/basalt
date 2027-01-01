@@ -1,3 +1,4 @@
+#line 1 "src/prefill/mmq/mmq_host.cu"
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
