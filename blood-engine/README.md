@@ -1,6 +1,6 @@
 # Blood Basalt Engine (experimental, Windows / Blackwell)
 
-> **Current source preview:** [B.8 scope and validation](B8-PREVIEW.md), following [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
+> **Current source preview:** [B.9 scope and validation](B9-PREVIEW.md), following [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
 > [B.3](B3-PREVIEW.md), [B.2](B2-PREVIEW.md) and [B.1](B1-PREVIEW.md). See [all releases](https://github.com/beastrobin/basalt/releases).
 > The old serial build instructions below are historical; use the current-source
 > build procedure instead. This is a source-only experimental release.
@@ -12,9 +12,9 @@ Build from the current clean committed checkout in a Windows x64 Visual Studio
 13.3, LLVM, CMake, Ninja, Git, Python, Blood 0.0.21 and matching standard store.
 Use the [native + media build and strict portable assembly procedure](B1-PREVIEW.md#reproducible-native-build-and-assembly)
 with the current checkout for a complete fresh build, not the older `build.ps1`
-archive workflow. The measured B.8 package uses the ordinary strict assembly
+archive workflow. The measured B.9 package uses the ordinary strict assembly
 with matching native, frontend and media source identities; B.6 was a separate
-frontend-only historical assembly. See [B.8](B8-PREVIEW.md). The
+frontend-only historical assembly. See [B.9](B9-PREVIEW.md). The
 current native build verifies the actual committed tokenizer source closure
 ([B.2](B2-PREVIEW.md)); install the external runtime dependencies separately.
 Run the appropriate model-free CPU checks before any real inference. The
@@ -46,10 +46,12 @@ fresh assembled runtime directory, after filling in the above settings:
 Wait for native readiness and check `/health` and `/v1/models` before sending
 requests. Do not expose this loopback service to an untrusted network. Leave
 unverified policy gates off. Models and routes outside the documented scope,
-general tools, concurrent image requests, video/audio inference, long mixed
+general tools, concurrent media, video-file decoding/audio inference, long mixed
 requests and production readiness are not established. For the bounded serial
 Qwen4 image route, use `m89real` with the same device guard and auth, and see
 [B.5](B5-PREVIEW.md) for the two tested preprocessing modes and limits.
+The same serial route accepts the bounded predecoded PNG frame request in
+[B.9](B9-PREVIEW.md); it is not an MP4/URL decoder.
 
 ## Historical serial prototype (reference only)
 
