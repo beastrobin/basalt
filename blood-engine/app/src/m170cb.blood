@@ -65,7 +65,7 @@ fn m170_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>
 fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u64, eos: u64,
                    load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
                    h: u64, batch_n: u64, move metrics: NmMetrics) -> u8
-    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
     let chat_context = m126_chat_context();
     let stop_ids = m89_stop_ids(reg, tok)?;
     let clients: Vec<M170Client> = Vec.new();
@@ -293,7 +293,8 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     let qstream = false;
                     let qenable = true;
                     let vis_pad_id = 248056u64;   // image_pad; the video arm switches to 248057 (video_pad)
-                    let video_gate_bad = false;   // M307: the model capability gate failed (no <|video_pad|> in the vocab)
+                    let video_gate_bad = false;   // M311: the model capability gate failed (the pack does not actually carry its family's video special token)
+                    let video_gate_reason = "";
                     if vishas {
                         let vbody_val = std.json.Value.parse(body) ?? std.json.Value.Null;
                         let model_v = vbody_val.get_view("model");
@@ -309,11 +310,14 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             if vbody_val.get_view("enable_thinking") is .Some(ev) {
                                 if ev.as_bool() is .Some(th) { qenable = th; } else { enc_err = M85_BAD_REQUEST_HINT; }
                             }
-                            // M307: the model capability gate - refuse video for a model whose
-                            // vocabulary carries no <|video_pad|> token (248057), BEFORE the frame
-                            // sampling / the encode / the prompt. A named 400 (not the 500 encode lane).
-                            if !m303_model_supports_video(path) {
+                            // M311: the real model/token capability gate - refuse video (with a NAMED
+                            // reason) for a model whose pack does not actually carry its family's video
+                            // special token, BEFORE the frame sampling / the encode / the prompt. A named
+                            // 400 (not the 500 encode lane).
+                            let (vgok, vgwhy) = m303_model_supports_video(path)?;
+                            if !vgok {
                                 video_gate_bad = true;
+                                video_gate_reason = vgwhy;
                             } else {
                                 // the real frame sampling (the m299 sample_frames)
                                 let (scode, sidx, sreason) = m303_video_sample(viframes.len().to_i64(), visrcfps_bits, vifps_bits, vismaxf, vistemp);
@@ -424,11 +428,11 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         m85_error(ac, "400 Bad Request", "m185 pre-validation: $m185_reason");
                         ChatHttp.close(ac);
                     } else if video_gate_bad {
-                        // M307: the model capability gate failed - a named 400 (the model's vocabulary
-                        // carries no <|video_pad|> token), not the 500 encode lane.
+                        // M311: the model capability gate failed - a named 400 (the pack does not
+                        // actually carry its family's video special token), not the 500 encode lane.
                         let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
                         metrics = m;
-                        m85_error(ac, "400 Bad Request", "the model does not support video (its vocabulary has no <|video_pad|> token)");
+                        m85_error(ac, "400 Bad Request", video_gate_reason);
                         ChatHttp.close(ac);
                     } else if enc_err != "" {
                         let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");

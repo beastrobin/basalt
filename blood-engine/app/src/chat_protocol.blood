@@ -28,6 +28,7 @@ struct ChatRequest {
     enable_thinking: bool,
     has_tools: bool,
     tool_names: Vec<str>,
+    include_usage: bool,
 }
 
 // The vendored Qwen4 chat encoder form for plain text messages, as ordered segments
@@ -484,6 +485,24 @@ fn m85_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Chat
         enable_thinking = th;
         expected += 1u64;
     }
+    // M317: stream_options.include_usage - OpenAI's streaming usage shape (stock serve/api/openai.py
+    // checked_stream_options). stream_options is an optional object: a non-object is a 400, an
+    // include_usage that is present and not a boolean is a 400, other keys are ignored, and a JSON
+    // null is treated as absent. The flag only ends the stream with a usage-only chunk when the
+    // request also streams (stock returns `usage and bool(req.stream)`).
+    let include_usage = false;
+    if body.get_view("stream_options") is .Some(sovv) {
+        expected += 1u64;
+        if !sovv.is_null() {
+            if !sovv.is_object() { return .None; }
+            if sovv.get_view("include_usage") is .Some(iuv) {
+                if !iuv.is_null() {
+                    let .Some(iu) = iuv.as_bool() else { return .None; };
+                    include_usage = iu;
+                }
+            }
+        }
+    }
     if body.len() != expected { return .None; }
     if max_new == 0u64 || max_new > max_new_cap { return .None; }
     // M125: tools+stream is now served - m89_bb88_generate buffers the reply until parsed and emits
@@ -509,7 +528,7 @@ fn m85_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Chat
         segs.push(("<think>", true));
         if !enable_thinking { segs.push(("</think>", true)); }
     }
-    .Some(ChatRequest { segments: segs, max_new, stream, enable_thinking, has_tools, tool_names: tool_names.clone() })
+    .Some(ChatRequest { segments: segs, max_new, stream, enable_thinking, has_tools, tool_names: tool_names.clone(), include_usage: include_usage && stream })
 }
 
 // The chat-protocol encode: the same native tokenizer, parse_special=true.

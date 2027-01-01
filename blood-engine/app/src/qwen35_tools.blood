@@ -1,0 +1,418 @@
+namespace bbm5a
+
+// Bounded Qwen3.x native tool dialect: a single declared function, flat
+// primitive parameters, one outstanding call per historical assistant turn.
+// No tool is executed here. The service only returns validated OpenAI calls.
+struct Q35ToolSpec {
+    name: str,
+    names: Vec<str>,
+    kinds: Vec<str>,
+    required: Vec<str>,
+    definition: std.json.Value,
+}
+struct Q35ToolRequest {
+    spec: Q35ToolSpec,
+    prompt: Vec<u8>,
+    thinking: bool,
+    max_new: u64,
+}
+
+fn q35_tool_candidate(v: std.json.Value) -> bool {
+    v.get_view("tools") is .Some(_) || v.get_view("tool_choice") is .Some(_)
+}
+
+fn q35_tool_name(s:str)->bool {
+    if s.len()==0u64 || s.len()>64u64 {return false;}
+    for b in std.bytes.of_str(s) {
+        if !((b>=65u8 && b<=90u8)||(b>=97u8 && b<=122u8)||(b>=48u8 && b<=57u8)||b==95u8||b==45u8) {return false;}
+    }
+    true
+}
+
+fn q35_tool_data(s:str)->bool {
+    s.len()<=QWEN35_MAX_CONTENT && !s.contains("\0") && !s.contains("<|") &&
+    !s.contains("<think>") && !s.contains("</think>") && !s.contains("<tool_call") &&
+    !s.contains("</tool_call") && !s.contains("<tool_response") && !s.contains("</tool_response") &&
+    !s.contains("<function=") && !s.contains("</function") && !s.contains("<parameter=") &&
+    !s.contains("</parameter") && !s.contains("<tools>") && !s.contains("</tools>")
+}
+
+fn q35_tool_index(names:[str],name:str)->i64 {
+    for i in 0u64..names.len() {if names[i]==name {return i.to_i64();}}
+    -1i64
+}
+
+fn q35_tool_integer(s:str)->bool {
+    let b=std.bytes.of_str(s);let i=0u64;
+    if b.len()==0u64||b.len()>16u64{return false;}
+    if b[0]==45u8{i=1u64;}
+    if i==b.len()||b.len()-i>15u64{return false;}
+    if b[i]==48u8&&b.len()-i>1u64{return false;}
+    while i<b.len(){if b[i]<48u8||b[i]>57u8{return false;};i+=1u64;}
+    true
+}
+
+// The bundled Jinja's tojson uses Python separators ", " and ": ", and
+// ensure_ascii=False. Add spaces only outside already escaped JSON strings.
+fn q35_tool_json(v:std.json.Value)->str {
+    let raw=std.json.encode(v);let out=Vec.with_capacity<u8>(raw.len()+32u64);
+    let in_string=false;let escaped=false;
+    for b in std.bytes.of_str(raw) {
+        out.push(b);
+        if in_string {
+            if escaped{escaped=false;}
+            else if b==92u8{escaped=true;}
+            else if b==34u8{in_string=false;}
+        } else if b==34u8{in_string=true;}
+        else if b==44u8||b==58u8{out.push(32u8);}
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn q35_tool_spec(tools:std.json.Value)->Option<Q35ToolSpec> {
+    if !tools.is_array()||tools.len()!=1u64{return .None;}
+    let t=tools.at_view(0u64)??std.json.Value.Null;
+    if !t.is_object()||t.len()!=2u64||(t.get_view("type")??std.json.Value.Null).as_str().unwrap_or("")!="function"{return .None;}
+    let f=t.get_view("function")??std.json.Value.Null;
+    if !f.is_object(){return .None;}
+    let name=(f.get_view("name")??std.json.Value.Null).as_str()??"";
+    if !q35_tool_name(name){return .None;}
+    let nf=2u64;
+    if f.get_view("description") is .Some(d){nf+=1u64;let .Some(s)=d.as_str() else{return .None;};if !q35_tool_data(s){return .None;}}
+    if f.len()!=nf{return .None;}
+    let schema=f.get_view("parameters")??std.json.Value.Null;
+    if !schema.is_object()||(schema.get_view("type")??std.json.Value.Null).as_str().unwrap_or("")!="object"{return .None;}
+    let count=2u64;
+    if schema.get_view("additionalProperties") is .Some(ap){count+=1u64;if ap.as_bool().unwrap_or(true){return .None;}}
+    let props=schema.get_view("properties")??std.json.Value.Null;
+    let names=Vec.with_capacity<str>(8u64);let kinds=Vec.with_capacity<str>(8u64);
+    match props {
+        std.json.Value.Object{keys,values}=>{
+            if keys.len()>8u64||keys.len()!=values.len(){return .None;}
+            for i in 0u64..keys.len(){
+                let key=keys[i];let p=values[i];
+                if !q35_tool_name(key)||q35_tool_index(names.view_of(),key)>=0||!p.is_object(){return .None;}
+                let kind=(p.get_view("type")??std.json.Value.Null).as_str()??"";
+                if kind!="string"&&kind!="integer"&&kind!="boolean"{return .None;}
+                let pn=1u64;
+                if p.get_view("description") is .Some(d){pn+=1u64;let .Some(s)=d.as_str() else{return .None;};if !q35_tool_data(s){return .None;}}
+                if p.len()!=pn{return .None;}
+                names.push(key.clone());kinds.push(kind.clone());
+            }
+        },
+        _=>{return .None;}
+    }
+    let required=Vec.with_capacity<str>(8u64);
+    if schema.get_view("required") is .Some(r){
+        count+=1u64;
+        if !r.is_array()||r.len()>names.len(){return .None;}
+        for i in 0u64..r.len(){
+            let v=r.at_view(i)??std.json.Value.Null;let .Some(k)=v.as_str() else{return .None;};
+            if q35_tool_index(names.view_of(),k)<0||q35_tool_index(required.view_of(),k)>=0{return .None;}
+            required.push(k.clone());
+        }
+    }
+    if schema.len()!=count{return .None;}
+    .Some(Q35ToolSpec{name:name.clone(),names,kinds,required,definition:f.to_owned()})
+}
+
+fn q35_tool_value(kind:str,v:std.json.Value)->bool {
+    if kind=="string"{let .Some(s)=v.as_str() else{return false;};return q35_tool_data(s);}
+    if kind=="integer"{return q35_tool_integer(std.json.encode(v));}
+    if kind=="boolean"{return v.as_bool() is .Some(_);}
+    false
+}
+
+fn q35_tool_args(spec:Q35ToolSpec,args:std.json.Value)->bool {
+    let seen=Vec.with_capacity<str>(8u64);
+    match args {
+        std.json.Value.Object{keys,values}=>{
+            if keys.len()>spec.names.len()||keys.len()!=values.len(){return false;}
+            for i in 0u64..keys.len(){
+                let k=keys[i];let index=q35_tool_index(spec.names.view_of(),k);
+                if index<0||q35_tool_index(seen.view_of(),k)>=0||!q35_tool_value(spec.kinds[index.to_u64()],values[i]){return false;}
+                seen.push(k.clone());
+            }
+        },
+        _=>{return false;}
+    }
+    for k in spec.required{if q35_tool_index(seen.view_of(),k)<0{return false;}}
+    true
+}
+
+fn q35_tool_history_args(f:std.json.Value,spec:Q35ToolSpec)->Option<std.json.Value> {
+    if !f.is_object()||f.len()!=2u64||(f.get_view("name")??std.json.Value.Null).as_str().unwrap_or("")!=spec.name{return .None;}
+    let a=f.get_view("arguments")??std.json.Value.Null;
+    let args=if a.as_str() is .Some(s){if s.len()>Q35_UTIL_CAP{return .None;};std.json.Value.parse(s)??std.json.Value.Null}else{a.to_owned()};
+    if !q35_tool_args(spec,args){return .None;}
+    .Some(args)
+}
+
+fn q35_tool_render(messages:std.json.Value,spec:Q35ToolSpec,thinking:bool,effort:str)->Option<Vec<u8>> {
+    if !messages.is_array()||messages.len()==0u64||messages.len()>QWEN35_MAX_MESSAGES{return .None;}
+    let system="";
+    let num_sys=0u64;
+    let i=0u64;
+    while i<messages.len()&&i==0u64{
+        let m=messages.at_view(i)??std.json.Value.Null;
+        let role=(m.get_view("role")??std.json.Value.Null).as_str()??"";
+        if role!="system"&&role!="developer"{break;}
+        if !m.is_object()||m.len()!=2u64{return .None;}
+        let c=m.get_view("content")??std.json.Value.Null;let .Some(s)=c.as_str() else{return .None;};
+        if !q35_tool_data(s){return .None;}
+        let t=s.trim();if t.len()>0u64{system=if system.len()>0u64{"$system\n$t"}else{t.clone()};}
+        if system.len()>QWEN35_MAX_CONTENT{return .None;}
+        num_sys+=1u64;i+=1u64;
+    }
+    let out=Vec.with_capacity<u8>(2048u64);
+    qwen35_push(mut out,"<|im_start|>system\n");
+    let ri=qwen35_reasoning_instructions(thinking,effort);
+    if ri.len()>0u64{qwen35_push(mut out,"$ri\n\n");}
+    qwen35_push(mut out,M85_TOOLS_HEAD);
+    let fj=q35_tool_json(spec.definition);
+    qwen35_push(mut out,"\n{\"type\": \"function\", \"function\": $fj}");
+    qwen35_push(mut out,M85_TOOLS_TAIL);
+    if system.len()>0u64{qwen35_push(mut out,"\n\n$system");}
+    qwen35_push(mut out,"<|im_end|>\n");
+    let pending="";
+    let used=Vec.with_capacity<str>(8u64);
+    let have_user=false;let last_role="";
+    i=num_sys;
+    while i<messages.len(){
+        let m=messages.at_view(i)??std.json.Value.Null;
+        if !m.is_object(){return .None;}
+        let original_role=(m.get_view("role")??std.json.Value.Null).as_str()??"";
+        // Stock frontend.place_late_system maps all system/developer turns
+        // after the first to user in place, preserving the cached prefix.
+        let role=if i>0u64&&(original_role=="system"||original_role=="developer"){"user"}else{original_role};
+        if pending.len()>0u64&&role!="tool"{return .None;}
+        let cv=m.get_view("content")??std.json.Value.Null;
+        let content=if cv.is_null()&&role=="assistant"{""}else{cv.as_str().unwrap_or("\0")};
+        if !q35_tool_data(content){return .None;}
+        let text=content.trim();
+        if role=="user"{
+            if m.len()!=2u64||m.get_view("content") is .None||text.len()==0u64{return .None;}
+            have_user=true;qwen35_push(mut out,"<|im_start|>user\n$text<|im_end|>\n");
+        } else if role=="assistant"{
+            if !have_user{return .None;}
+            let fields=1u64;
+            if m.get_view("content") is .Some(_){fields+=1u64;}
+            let reasoning="";
+            if m.get_view("reasoning_content") is .Some(r){fields+=1u64;let .Some(t)=r.as_str() else{return .None;};if !q35_tool_data(t){return .None;};reasoning=t.trim().clone();}
+            qwen35_push(mut out,"<|im_start|>assistant\n<think>\n$reasoning\n</think>\n\n$text");
+            if m.get_view("tool_calls") is .Some(calls){
+                fields+=1u64;
+                if !calls.is_array()||calls.len()!=1u64{return .None;}
+                let c=calls.at_view(0u64)??std.json.Value.Null;
+                if !c.is_object()||c.len()!=3u64||(c.get_view("type")??std.json.Value.Null).as_str().unwrap_or("")!="function"{return .None;}
+                let id=(c.get_view("id")??std.json.Value.Null).as_str()??"";
+                if !q35_tool_name(id)||q35_tool_index(used.view_of(),id)>=0{return .None;}
+                let .Some(args)=q35_tool_history_args(c.get_view("function")??std.json.Value.Null,spec) else{return .None;};
+                used.push(id.clone());pending=id.clone();
+                if text.len()>0u64{qwen35_push(mut out,"\n\n");}
+                let name=spec.name;qwen35_push(mut out,"<tool_call>\n<function=$name>\n");
+                match args{
+                    std.json.Value.Object{keys,values}=>{
+                        for k in 0u64..keys.len(){
+                            let key=keys[k];let val=m85_json_value_str(values[k]);
+                            qwen35_push(mut out,"<parameter=$key>\n$val\n</parameter>\n");
+                        }
+                    },_=>{return .None;}
+                }
+                qwen35_push(mut out,"</function>\n</tool_call>");
+            } else if text.len()==0u64{return .None;}
+            if m.len()!=fields{return .None;}
+            qwen35_push(mut out,"<|im_end|>\n");
+        } else if role=="tool"{
+            let id=(m.get_view("tool_call_id")??std.json.Value.Null).as_str()??"";
+            if m.len()!=3u64||pending.len()==0u64||id!=pending||m.get_view("content") is .None{return .None;}
+            pending="";
+            qwen35_push(mut out,"<|im_start|>user\n<tool_response>\n$text\n</tool_response><|im_end|>\n");
+        } else{return .None;}
+        last_role=role;i+=1u64;
+        if out.len()>Q35_UTIL_CAP{return .None;}
+    }
+    if !have_user||pending.len()>0u64||(last_role!="user"&&last_role!="tool"){return .None;}
+    qwen35_push(mut out,"<|im_start|>assistant\n");
+    if thinking{qwen35_push(mut out,"<think>\n");}else{qwen35_push(mut out,"<think>\n\n</think>\n\n");}
+    if out.len()>Q35_UTIL_CAP{return .None;}
+    .Some(out)
+}
+
+fn q35_tool_request(body:std.json.Value,alias:str,render_only:bool)->Option<Q35ToolRequest>{
+    if !body.is_object(){return .None;}
+    let .Some(spec)=q35_tool_spec(body.get_view("tools")??std.json.Value.Null) else{return .None;};
+    let messages=body.get_view("messages")??std.json.Value.Null;
+    let fields=2u64;let thinking=true;let effort="xhigh";let max_new=16u64;
+    if body.get_view("model") is .Some(m){fields+=1u64;if m.as_str().unwrap_or("")!=alias{return .None;}}
+    else if !render_only{return .None;}
+    if body.get_view("tool_choice") is .Some(c){fields+=1u64;if c.as_str().unwrap_or("")!="auto"{return .None;}}
+    if body.get_view("parallel_tool_calls") is .Some(p){fields+=1u64;if p.as_bool().unwrap_or(true){return .None;}}
+    if body.get_view("enable_thinking") is .Some(t){fields+=1u64;let .Some(v)=t.as_bool() else{return .None;};thinking=v;}
+    if body.get_view("reasoning_effort") is .Some(e){fields+=1u64;let .Some(v)=e.as_str() else{return .None;};if v=="high"{effort="xhigh";}else if v=="xhigh"||v=="medium"||v=="low"{effort=v.clone();}else{return .None;}}
+    if !render_only{
+        if body.get_view("stream") is .Some(s){fields+=1u64;if s.as_bool().unwrap_or(true){return .None;}}
+        if body.get_view("temperature") is .Some(t){fields+=1u64;if t.as_f64().unwrap_or(-1.0f64)!=0.0f64{return .None;}}
+        if body.get_view("max_tokens") is .Some(m){fields+=1u64;max_new=m.as_u64().unwrap_or(0u64);if std.json.encode(m)!="$max_new"{return .None;}}
+        if body.get_view("max_completion_tokens") is .Some(m){fields+=1u64;if body.get_view("max_tokens") is .Some(_){return .None;};max_new=m.as_u64().unwrap_or(0u64);if std.json.encode(m)!="$max_new"{return .None;}}
+        if max_new==0u64||max_new>M89_MAX_NEW_CAP{return .None;}
+    }
+    if body.len()!=fields{return .None;}
+    let .Some(prompt)=q35_tool_render(messages,spec,thinking,effort) else{return .None;};
+    .Some(Q35ToolRequest{spec,prompt,thinking,max_new})
+}
+
+// Exact, bounded structural subset. Not a substring search for a call
+// concealed in ordinary text, and no duplicate/unknown/missing parameters.
+fn q35_tool_xml(spec:Q35ToolSpec,raw:str)->Option<str>{
+    let b=std.bytes.of_str(raw.trim());
+    let fn_open=std.bytes.of_str(M85_FN_OPEN);let fn_mid=std.bytes.of_str(M85_FN_MID);
+    let param=std.bytes.of_str(M85_PARAM_OPEN);let pc=std.bytes.of_str(M85_PARAM_CLOSE);
+    let end=std.bytes.of_str(M85_FN_CLOSE);
+    if b.len()>Q35_UTIL_CAP||m85_find(b,fn_open,0u64)!=0{return .None;}
+    let nmid=m85_find(b,fn_mid,fn_open.len());if nmid<0{return .None;}
+    let name=m85_bytes(m85_slice(b,fn_open.len(),nmid.to_u64()));if name!=spec.name{return .None;}
+    let at=nmid.to_u64()+fn_mid.len();
+    let seen=Vec.with_capacity<str>(8u64);let json=Vec.with_capacity<u8>(64u64);m85_push(mut json,"{");
+    while at<b.len()&&m85_find(b,param,at)==at.to_i64(){
+        let pmid=m85_find(b,fn_mid,at+param.len());if pmid<0{return .None;}
+        let key=m85_bytes(m85_slice(b,at+param.len(),pmid.to_u64()));
+        let ix=q35_tool_index(spec.names.view_of(),key);
+        if ix<0||q35_tool_index(seen.view_of(),key)>=0{return .None;}
+        let start=pmid.to_u64()+fn_mid.len();let close=m85_find(b,pc,start);if close<0{return .None;}
+        let value=m85_bytes(m85_slice(b,start,close.to_u64()));
+        if !q35_tool_data(value){return .None;}
+        let kind=spec.kinds[ix.to_u64()];
+        let vj=if kind=="string"{std.json.encode(value)}else{
+            let scalar=value.trim();
+            if kind=="integer"&&!q35_tool_integer(scalar){return .None;}
+            if kind=="boolean"&&scalar!="true"&&scalar!="false"{return .None;}
+            let v=std.json.Value.parse(scalar)??std.json.Value.Null;
+            if !q35_tool_value(kind,v){return .None;}
+            std.json.encode(v)
+        };
+        if seen.len()>0u64{m85_push(mut json,",");}
+        let kj=std.json.encode(key);m85_push(mut json,"$kj:$vj");seen.push(key.clone());
+        at=close.to_u64()+pc.len();
+    }
+    if m85_find(b,end,at)!=at.to_i64()||at+end.len()!=b.len(){return .None;}
+    for k in spec.required{if q35_tool_index(seen.view_of(),k)<0{return .None;}}
+    m85_push(mut json,"}");.Some(m85_bytes(json))
+}
+
+struct Q35ToolMarkers{op:u64,cl:u64,th:u64,te:u64}
+fn q35_tool_markers(reg:[M180Slot],tok:u64)->Option<Q35ToolMarkers> needs {TextTok,M135Reg,std.sys.Env}{
+    let marker_ids=Vec.with_capacity<u64>(4u64);
+    let literals=Vec.with_capacity<str>(4u64);literals.push("<tool_call>");literals.push("</tool_call>");literals.push("<think>");literals.push("</think>");
+    for literal in literals{
+        let (ids,e)=q35_util_encode(reg,tok,literal,true);let (plain,p)=q35_util_encode(reg,tok,literal,false);
+        if !e.is_empty()||!p.is_empty()||ids.len()!=1u64||ids[0]>=EMBED_VOCAB{return .None;}
+        if plain.len()==1u64&&plain[0]==ids[0]{return .None;}
+        for other in marker_ids{if other==ids[0]{return .None;}}
+        marker_ids.push(ids[0]);
+    }
+    .Some(Q35ToolMarkers{op:marker_ids[0],cl:marker_ids[1],th:marker_ids[2],te:marker_ids[3]})
+}
+
+struct Q35ToolOutput{reasoning:str,content:str,has_call:bool,arguments:str}
+// Actual output consumer: only actual tokenizer control token identities can
+// open/close a tool, never the same literal spelled via ordinary data tokens.
+fn q35_tool_output(reg:[M180Slot],tok:u64,spec:Q35ToolSpec,marks:Q35ToolMarkers,ids:[u32],thinking:bool)->Option<Q35ToolOutput>
+    needs {TextTok,M135Reg,std.sys.Env}{
+    let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
+    let reason=Vec.with_capacity<u8>(256u64);let text=Vec.with_capacity<u8>(256u64);let xml=Vec.with_capacity<u8>(256u64);
+    let phase=if thinking{0u64}else{1u64}; // reasoning, visible, call, closed
+    for tid in ids{
+        let id=tid.to_u64();
+        if id==marks.th{return .None;}
+        if id==marks.te{if phase!=0u64{return .None;};phase=1u64;continue;}
+        if id==marks.op{
+            if phase!=1u64||m85_bytes(text).trim().len()>0u64{return .None;}
+            phase=2u64;continue;
+        }
+        if id==marks.cl{if phase!=2u64{return .None;};phase=3u64;continue;}
+        let (piece,e)=q35_raw_token(resident,tok,tid);
+        if !e.is_empty()||piece.len()>Q35_UTIL_CAP-reason.len()-text.len()-xml.len(){return .None;}
+        if phase==0u64{for b in piece{reason.push(b);}}
+        else if phase==1u64||phase==3u64{
+            if phase==3u64&&m85_bytes(piece).trim().len()>0u64{return .None;}
+            if phase==1u64{for b in piece{text.push(b);}}
+        }else{for b in piece{xml.push(b);}}
+    }
+    if phase==2u64{return .None;} // incomplete call -> no actionable output
+    if phase==3u64{
+        let raw=std.text.from_utf8_slice(xml.view_of())??"";
+        let .Some(args)=q35_tool_xml(spec,raw) else{return .None;};
+        return .Some(Q35ToolOutput{reasoning:m85_bytes(reason),content:"",has_call:true,arguments:args});
+    }
+    .Some(Q35ToolOutput{reasoning:m85_bytes(reason),content:m85_bytes(text),has_call:false,arguments:""})
+}
+
+fn q35_tool_result_json(o:Q35ToolOutput,spec:Q35ToolSpec,tag:u64,created:u64,np:u64,count:u64,stop:bool,alias:str)->str{
+    let model=std.json.encode(alias);
+    let ct=if o.has_call{"null"}else{std.json.encode(o.content)};
+    let reasoning=if o.reasoning.len()>0u64{let j=std.json.encode(o.reasoning);",\"reasoning_content\":$j"}else{""};
+    let calls=if o.has_call{
+        let nm=std.json.encode(spec.name);let ar=std.json.encode(o.arguments);
+        ",\"tool_calls\":[{\"id\":\"call_blood_${created}_$tag\",\"type\":\"function\",\"function\":{\"name\":$nm,\"arguments\":$ar}}]"
+    }else{""};
+    let finish=if o.has_call{"tool_calls"}else if stop{"stop"}else{"length"};
+    let total=np+count;
+    "{\"id\":\"chatcmpl-blood-${created}-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$model,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$ct$reasoning$calls},\"finish_reason\":\"$finish\"}],\"usage\":{\"prompt_tokens\":$np,\"completion_tokens\":$count,\"total_tokens\":$total}}"
+}
+
+fn q35_tool_generate(reg:[M180Slot],h:u64,ids:Vec<u64>,req:Q35ToolRequest,marks:Q35ToolMarkers,tok:u64,client:u64,tag:u64,eos:u64,alias:str)
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env} fails {Invalid}{
+    let stops=m89_stop_ids(reg,tok)?;
+    let ib=Vec.filled<u32>(ids.len(),0u32);for i in 0u64..ids.len(){ib[i]=ids[i].to_u32();}
+    if BB88Bridge.enqueue(h,ib.view_of(),req.max_new)!=0{fail Invalid{reason:"tool_runtime"};}
+    let buf=Vec.filled<u32>(64u64,0u32);let gen=Vec.with_capacity<u32>(req.max_new);
+    let count=0u64;let stop=false;let done=false;let progress=ChatHttp.monotonic_ms();
+    while !done{
+        let rc=BB88Bridge.poll(h,mut buf.items.slice_mut(0u64,64u64));
+        if rc<0{fail Invalid{reason:"tool_runtime"};}
+        let v=rc.to_u64();let st=v/1000000u64;let n=v-st*1000000u64;
+        if n>64u64||count+n>req.max_new||st<2u64||st>=5u64{fail Invalid{reason:"tool_runtime"};}
+        if n>0u64{progress=ChatHttp.monotonic_ms();}
+        else if st==2u64&&ChatHttp.monotonic_ms()-progress>120000u64{fail Invalid{reason:"tool_runtime"};}
+        for j in 0u64..n{
+            let tid=buf[j];count+=1u64;
+            if stop{fail Invalid{reason:"tool_runtime"};}
+            if tid.to_u64()==eos||m89_is_stop(stops,tid.to_u64()){stop=true;}else{gen.push(tid);}
+        }
+        if st==3u64&&n==0u64{done=true;}
+        else if st==4u64{fail Invalid{reason:"tool_runtime"};}
+        else if ChatHttp.connected(client)!=1{fail Invalid{reason:"client_gone"};}
+    }
+    if !stop&&count!=req.max_new{fail Invalid{reason:"tool_runtime"};}
+    let .Some(o)=q35_tool_output(reg,tok,req.spec,marks,gen.view_of(),req.thinking) else{
+        m85_error(client,"502 Bad Gateway","candidate tool output refused");return;
+    };
+    let body=q35_tool_result_json(o,req.spec,tag,ChatHttp.epoch(),ids.len(),count,stop,alias);
+    m85_json_response(client,"200 OK",body);
+}
+
+fn q35_tool_turn(reg:[M180Slot],h:u64,client:u64,body:std.json.Value,path:str,real:bool,tok:u64,tag:u64,eos:u64,alias:str)->(u64,bool)
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env}{
+    let .Some(req)=q35_tool_request(body,alias,false) else{
+        m85_error(client,"400 Bad Request","bounded Qwen35 tool lane: one function, flat string/integer/boolean schema, matched history, nonstream auto only");return (h,true);
+    };
+    let .Some(marks)=q35_tool_markers(reg,tok) else{
+        m85_error(client,"400 Bad Request","model tokenizer lacks distinct Qwen tool controls");return (h,true);
+    };
+    let (ids,e)=qwen35_encode_prompt(reg,tok,req.prompt.view_of());
+    if !e.is_empty()||ids.len()==0u64||ids.len()+req.max_new>M89_MAX_CONTEXT{
+        m85_error(client,"400 Bad Request","tool prompt encode failed or context limit exceeded");return (h,true);
+    }
+    if ChatHttp.connected(client)!=1{return (h,true);}
+    q35_tool_generate(reg,h,ids,req,marks,tok,client,tag,eos,alias) catch{
+        Invalid{reason}=>{
+            if reason=="client_gone"{return m89_serial_after_client_gone(h,path,real,M89_MAX_CONTEXT,M89_MAX_NEW_CAP);}
+            m85_error(client,"500 Internal Server Error","candidate inference failed");
+            let _rel=BB88Bridge.release(h);
+            let (nh,_load)=m89_open_bridge(path,real,M89_MAX_CONTEXT,M89_MAX_NEW_CAP) catch{Invalid{..}=>{return (0u64,false);}};
+            return (nh,true);
+        }
+    };
+    (h,true)
+}

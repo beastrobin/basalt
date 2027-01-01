@@ -1,0 +1,172 @@
+namespace bbm5a
+
+// Stock utility routes, bounded Qwen35 text only. No bridge operations: the
+// already-owned tokenizer and the same native chat renderer serve them.
+const Q35_UTIL_CAP: u64 = 8192u64
+
+fn q35_util_route(path: str) -> bool {
+    path == "/tokenize" || path == "/detokenize" || path == "/apply-template"
+}
+
+fn q35_util_encode(reg: [M180Slot], tok: u64, text: str, special: bool) -> (Vec<u64>, str)
+    needs { TextTok, M135Reg, std.sys.Env } {
+    let empty = Vec.with_capacity<u64>(0u64);
+    if text.len() > Q35_UTIL_CAP { return (empty, "content_too_large"); }
+    if text.len() == 0u64 { return (empty, ""); }
+    let bytes = std.bytes.of_str(text);
+    if m180_native() {
+        let (ids, err) = m180_encode(reg, tok, bytes, special);
+        if !err.is_empty() || ids.len() > Q35_UTIL_CAP { return (empty, "tokenizer_encode"); }
+        return (ids, "");
+    }
+    let out = Vec.filled<u32>(Q35_UTIL_CAP, 0u32);
+    let n = if special {
+        TextTok.encode_chat(tok, bytes, mut out.items.slice_mut(0u64, Q35_UTIL_CAP))
+    } else {
+        TextTok.encode(tok, bytes, mut out.items.slice_mut(0u64, Q35_UTIL_CAP))
+    };
+    if n <= 0 || n.to_u64() > Q35_UTIL_CAP { return (empty, "tokenizer_encode"); }
+    let ids = Vec.with_capacity<u64>(n.to_u64());
+    for i in 0u64..n.to_u64() { ids.push(out[i].to_u64()); }
+    (ids, "")
+}
+
+// Raw /detokenize follows stock Tokenizer.decode, not chat's intentionally
+// suppressed control tokens. All bytes are decoded together (split UTF8).
+fn q35_util_decode(reg: [M180Slot], tok: u64, ids: [u32]) -> (Vec<u8>, str)
+    needs { TextTok, M135Reg, std.sys.Env } {
+    let empty = Vec.with_capacity<u8>(0u64);
+    if ids.len() > Q35_UTIL_CAP { return (empty, "tokens_too_many"); }
+    if ids.len() == 0u64 { return (empty, ""); }
+    let cap = 1048576u64;
+    if m180_native() {
+        let (table, err) = m180_get(reg, tok);
+        if !err.is_empty() { return (empty, "tokenizer_decode"); }
+        let bytes = Vec.with_capacity<u8>(1024u64);
+        for id in ids {
+            let i = id.to_u64();
+            if i >= table.starts.len() || i >= table.lens.len() { return (empty, "id_out_of_range"); }
+            let a = table.starts[i];
+            let n = table.lens[i];
+            if a > table.arena.len() || n > table.arena.len() - a || n > cap - bytes.len() {
+                return (empty, "tokenizer_decode");
+            }
+            for j in 0u64..n { bytes.push(table.arena[a + j]); }
+        }
+        return (bytes, "");
+    }
+    let out = Vec.filled<u8>(cap, 0u8);
+    let n = TextTok.decode_raw(tok, ids, mut out.items.slice_mut(0u64, cap));
+    if n < 0 || n.to_u64() > cap { return (empty, "tokenizer_decode"); }
+    let bytes = Vec.with_capacity<u8>(n.to_u64());
+    for j in 0u64..n.to_u64() { bytes.push(out[j]); }
+    (bytes, "")
+}
+
+fn q35_util_template(body: std.json.Value, alias: str) -> Option<Vec<u8>> {
+    let .Some(messages) = body.get_view("messages") else { return .None; };
+    if !messages.is_array() || messages.len() == 0u64 || messages.len() > QWEN35_MAX_MESSAGES { return .None; }
+    let n = 1u64;
+    let thinking = true;
+    let effort: str = "xhigh";
+    if body.get_view("model") is .Some(m) {
+        n += 1u64;
+        if (m.as_str() ?? "") != alias { return .None; }
+    }
+    if body.get_view("enable_thinking") is .Some(t) {
+        n += 1u64;
+        let .Some(v) = t.as_bool() else { return .None; };
+        thinking = v;
+    }
+    if body.get_view("reasoning_effort") is .Some(e) {
+        n += 1u64;
+        let .Some(v) = e.as_str() else { return .None; };
+        if v != "xhigh" && v != "medium" && v != "low" { return .None; }
+        effort = v.clone();
+    }
+    if body.len() != n { return .None; } // tools, media, schema, other options unsupported
+    for i in 0u64..messages.len() {
+        let m = messages.at_view(i) ?? std.json.Value.Null;
+        if !m.is_object() { return .None; }
+        let role = (m.get_view("role") ?? std.json.Value.Null).as_str() ?? "";
+        let c = m.get_view("content") ?? std.json.Value.Null;
+        let .Some(text) = c.as_str() else { return .None; };
+        if text.len() > QWEN35_MAX_CONTENT || text.contains("\0") { return .None; }
+        let fields = 2u64;
+        if m.get_view("reasoning_content") is .Some(r) {
+            fields += 1u64;
+            let .Some(value) = r.as_str() else { return .None; };
+            if role != "assistant" || value.len() > QWEN35_MAX_CONTENT || value.contains("\0") { return .None; }
+        }
+        if m.len() != fields { return .None; }
+    }
+    let .Some(prompt) = qwen35_render_prompt(messages, thinking, effort) else { return .None; };
+    if prompt.len() > Q35_UTIL_CAP { return .None; }
+    .Some(prompt)
+}
+
+fn q35_util_turn(reg: [M180Slot], tok: u64, client: u64, path: str, raw: [u8], alias: str)
+    needs { ChatHttp, TextTok, M135Reg, std.sys.Env } {
+    // Do not silently substitute malformed wire UTF8 before parsing JSON.
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { m85_error(client, "400 Bad Request", "invalid UTF-8"); return; }
+    };
+    let body = std.json.Value.parse(text) ?? std.json.Value.Null;
+    if !body.is_object() { m85_error(client, "400 Bad Request", "JSON object required"); return; }
+    if path == "/tokenize" {
+        let .Some(c) = body.get_view("content") else { m85_error(client, "400 Bad Request", "content: a string"); return; };
+        let .Some(content) = c.as_str() else { m85_error(client, "400 Bad Request", "content: a string"); return; };
+        let special = true;
+        let n = 1u64;
+        if body.get_view("parse_special") is .Some(p) {
+            n += 1u64;
+            let .Some(v) = p.as_bool() else { m85_error(client, "400 Bad Request", "parse_special: true or false"); return; };
+            special = v;
+        }
+        if body.len() != n || content.len() > Q35_UTIL_CAP || content.contains("\0") {
+            m85_error(client, "400 Bad Request", "unsupported or oversized tokenize request"); return;
+        }
+        let (ids, err) = q35_util_encode(reg, tok, content, special);
+        if !err.is_empty() { m85_error(client, "400 Bad Request", "tokenizer refused content"); return; }
+        let result = std.json.encode(ids);
+        m85_json_response(client, "200 OK", "{\"tokens\":$result}");
+    } else if path == "/detokenize" {
+        let v = body.get_view("tokens") ?? std.json.Value.Null;
+        if body.len() != 1u64 || !v.is_array() || v.len() > Q35_UTIL_CAP {
+            m85_error(client, "400 Bad Request", "tokens: a bounded list of token ids"); return;
+        }
+        let ids = Vec.with_capacity<u32>(v.len());
+        for i in 0u64..v.len() {
+            let x = v.at_view(i) ?? std.json.Value.Null;
+            let id = x.as_u64() ?? EMBED_VOCAB;
+            if id >= EMBED_VOCAB || x.as_bool() is .Some(_) {
+                m85_error(client, "400 Bad Request", "tokens: id outside vocabulary or noninteger"); return;
+            }
+            // as_u64 must be exact; also compare canonical JSON to rule out float coercion.
+            if std.json.encode(x) != "$id" {
+                m85_error(client, "400 Bad Request", "tokens: integer ids required"); return;
+            }
+            ids.push(id.to_u32());
+        }
+        let (bytes, err) = q35_util_decode(reg, tok, ids.view_of());
+        if !err.is_empty() { m85_error(client, "400 Bad Request", "tokenizer refused ids"); return; }
+        let result = std.json.encode(std.text.from_utf8_lossy(bytes.view_of()));
+        m85_json_response(client, "200 OK", "{\"content\":$result}");
+    } else {
+        if q35_tool_candidate(body) {
+            let .Some(req) = q35_tool_request(body, alias, true) else {
+                m85_error(client, "400 Bad Request", "unsupported bounded Qwen35 tool template"); return;
+            };
+            let .Some(_markers) = q35_tool_markers(reg,tok) else {
+                m85_error(client, "400 Bad Request", "model tokenizer lacks distinct Qwen tool controls"); return;
+            };
+            let result = std.json.encode(std.text.from_utf8_lossy(req.prompt.view_of()));
+            m85_json_response(client, "200 OK", "{\"prompt\":$result}"); return;
+        }
+        let .Some(prompt) = q35_util_template(body, alias) else {
+            m85_error(client, "400 Bad Request", "unsupported or oversized Qwen35 text template"); return;
+        };
+        let result = std.json.encode(std.text.from_utf8_lossy(prompt.view_of()));
+        m85_json_response(client, "200 OK", "{\"prompt\":$result}");
+    }
+}

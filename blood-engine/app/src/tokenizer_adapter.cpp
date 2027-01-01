@@ -311,3 +311,22 @@ extern "C" int32_t bb_mistral_tok_decode(uint64_t id, const uint32_t *tokens, si
 extern "C" void bb_mistral_tok_free(uint64_t id) {
     delete reinterpret_cast<Tokenizer *>(uintptr_t(id));
 }
+
+// Stock utility decode keeps every token byte, unlike generation decode above.
+// This compatibility shim is only used by the existing C++ tokenizer fallback.
+extern "C" int32_t bb_qwen_tok_decode_raw(uint64_t id, const uint32_t *tokens, size_t count,
+                                           char *out, size_t capacity) {
+    if (!id || !tokens || !out || !count || count > 8192 || !capacity || capacity > 1048576) return -1;
+    const auto *tok = reinterpret_cast<const Tokenizer *>(uintptr_t(id));
+    size_t at = 0;
+    try {
+        for (size_t i = 0; i < count; ++i) {
+            if (tokens[i] >= tok->vocab_size()) return -2;
+            const auto& piece = tok->token_bytes((int32_t)tokens[i]);
+            if (piece.size() > capacity - at) return -2;
+            if (!piece.empty()) memcpy(out + at, piece.data(), piece.size());
+            at += piece.size();
+        }
+        return (int32_t)at;
+    } catch (...) { return -3; }
+}

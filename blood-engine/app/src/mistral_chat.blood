@@ -652,7 +652,7 @@ fn m89_mistral_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: 
 // /v1/chat/completions. Serial over the one bridge.
 fn mistral_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, mistral_tok: u64, load_ms: u64,
                       eos_ids: Vec<u64>, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
-    needs { MistralTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid } {
+    needs { MistralTok, M135Reg, ChatHttp, BB88Bridge, PackIO, M175Pack, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid } {
     let resident = if m180_blood_reg() {
         let (t, e) = m180_mistral_get(reg, mistral_tok);
         if !e.is_empty() { fail Invalid { reason: e }; }
@@ -683,7 +683,7 @@ fn mistral_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real
                     let alias_j = std.json.encode(alias);
                     let rm_j = std.json.encode(reg_model);
                     let rq_j = std.json.encode(reg_quant);
-                    let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"}]}";
+                    let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"}}]}";
                     m85_json_response(client, "200 OK", models_body);
                     ChatHttp.close(client);
                 } else if req.method == "POST" && req.path == "/mistral/parse" {

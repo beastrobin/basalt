@@ -94,7 +94,7 @@ int32_t nt_send(uint64_t client, const uint8_t *data, uint64_t len, uint32_t tim
         struct timeval tv;
         long left = (long)(deadline - now);
         tv.tv_sec = left / 1000;
-        tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+        tv.tv_usec = (left % 1000) * 1000;
         if (select(0, NULL, &fds, NULL, &tv) <= 0) return 0;
         int chunk = len > 16384 ? 16384 : (int)len;
         int sent = send(s, (const char*)data, chunk, 0);

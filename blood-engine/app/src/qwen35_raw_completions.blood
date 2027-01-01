@@ -1,0 +1,267 @@
+namespace bbm5a
+
+// Actual stock legacy text completion contract over the existing Qwen35
+// serial mailbox. The separate NDJSON input-session endpoint is not an alias.
+struct Q35RawRequest {
+    prompt: str,
+    suffix: str,
+    max_new: u64,
+    stream: bool,
+    echo: bool,
+}
+
+fn q35_raw_parse(raw: str, alias: str) -> Option<Q35RawRequest> {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return .None; }
+    let v = body.get_view("prompt") ?? std.json.Value.Null;
+    let prompt: str = "";
+    if v.is_array() {
+        if v.len() != 1u64 { return .None; }
+        let item = v.at_view(0u64) ?? std.json.Value.Null;
+        let .Some(t) = item.as_str() else { return .None; };
+        prompt = t.clone();
+    } else {
+        let .Some(t) = v.as_str() else { return .None; };
+        prompt = t.clone();
+    }
+    let fields = 1u64;
+    let suffix: str = "";
+    let stream = false;
+    let echo = false;
+    let max_new = 0u64;
+    if body.get_view("model") is .Some(m) {
+        fields += 1u64;
+        if (m.as_str() ?? "") != alias { return .None; }
+    }
+    if body.get_view("suffix") is .Some(s) {
+        fields += 1u64;
+        if !s.is_null() {
+            let .Some(t) = s.as_str() else { return .None; };
+            suffix = t.clone();
+        }
+    }
+    if body.get_view("stream") is .Some(s) {
+        fields += 1u64;
+        let .Some(vv) = s.as_bool() else { return .None; };
+        stream = vv;
+    }
+    if body.get_view("echo") is .Some(s) {
+        fields += 1u64;
+        let .Some(vv) = s.as_bool() else { return .None; };
+        echo = vv;
+    }
+    if body.get_view("n") is .Some(n) {
+        fields += 1u64;
+        if (n.as_u64() ?? 0u64) != 1u64 || std.json.encode(n) != "1" { return .None; }
+    }
+    if body.get_view("temperature") is .Some(t) {
+        fields += 1u64;
+        if (t.as_f64() ?? -1.0f64) != 0.0f64 { return .None; }
+    }
+    if body.get_view("max_tokens") is .Some(m) {
+        fields += 1u64;
+        max_new = m.as_u64() ?? 0u64;
+        if std.json.encode(m) != "$max_new" { return .None; }
+    }
+    if body.get_view("max_completion_tokens") is .Some(m) {
+        fields += 1u64;
+        if body.get_view("max_tokens") is .Some(_) { return .None; }
+        max_new = m.as_u64() ?? 0u64;
+        if std.json.encode(m) != "$max_new" { return .None; }
+    }
+    // An absent/zero/negative stock cap means the remainder of context, not
+    // a chosen fixed fallback. The bounded lane therefore requires 1..256.
+    if max_new == 0u64 || max_new > M89_MAX_NEW_CAP || body.len() != fields { return .None; }
+    if prompt.len() == 0u64 || prompt.len() > Q35_UTIL_CAP || suffix.len() > Q35_UTIL_CAP-prompt.len()
+        || prompt.contains("\0") || suffix.contains("\0") { return .None; }
+    .Some(Q35RawRequest {prompt,suffix,max_new,stream,echo})
+}
+
+struct Q35RawUtf8 {
+    pending: Vec<u8>,
+    want: u64,
+}
+
+// Incremental UTF8 decoder matching stock errors=replace for complete
+// sequences, including malformed continuations. Never buffer >3 bytes.
+// A terminal partial sequence is left pending, like stock raw Detokenizer.
+fn q35_raw_utf8(mut state: Q35RawUtf8, piece: [u8]) -> Vec<u8> {
+    let out=Vec.with_capacity<u8>(piece.len()+4u64);
+    let at=0u64;
+    while at<piece.len() {
+        let b=piece[at].to_u64();
+        if state.pending.len()==0u64 {
+            if b<128u64 { out.push(piece[at]);at+=1u64; }
+            else if b>=194u64 && b<=244u64 {
+                state.want=if b<=223u64 {2u64} else if b<=239u64 {3u64} else {4u64};
+                state.pending.push(piece[at]);at+=1u64;
+            } else {
+                out.push(239u8);out.push(191u8);out.push(189u8);at+=1u64;
+            }
+        } else {
+            let lead=state.pending[0].to_u64();
+            // CPython's incremental decoder defers a two-byte surrogate
+            // prefix (ED A0..BF) until the next byte, then replaces each
+            // invalid byte and processes that next byte afresh.
+            if lead==237u64 && state.pending.len()==2u64 && state.pending[1]>=160u8 {
+                out.push(239u8);out.push(191u8);out.push(189u8);
+                out.push(239u8);out.push(191u8);out.push(189u8);
+                state.pending.clear();state.want=0u64;
+                continue;
+            }
+            let second=state.pending.len()==1u64;
+            let good=b>=128u64 && b<=191u64 &&
+                (!second || ((lead!=224u64 || b>=160u64)
+                && (lead!=240u64 || b>=144u64) && (lead!=244u64 || b<=143u64)));
+            if good {
+                state.pending.push(piece[at]);at+=1u64;
+                if state.pending.len()==state.want {
+                    for x in state.pending {out.push(x);}
+                    state.pending.clear();state.want=0u64;
+                }
+            } else {
+                out.push(239u8);out.push(191u8);out.push(189u8);
+                state.pending.clear();state.want=0u64; // retry current byte as a new sequence
+            }
+        }
+    }
+    out
+}
+
+fn q35_raw_token(resident: M131Tok, tok: u64, tid: u32) -> (Vec<u8>,str)
+    needs { TextTok, std.sys.Env } {
+    let empty=Vec.with_capacity<u8>(0u64);
+    let id=tid.to_u64();
+    if id>=EMBED_VOCAB {return (empty,"id_out_of_range");}
+    if m180_native() {
+        if id>=resident.starts.len() || id>=resident.lens.len() {return (empty,"id_out_of_range");}
+        let a=resident.starts[id];let n=resident.lens[id];
+        if a>resident.arena.len() || n>resident.arena.len()-a || n>1048576u64 {
+            return (empty,"token_decode");
+        }
+        let bytes=Vec.with_capacity<u8>(n);
+        for i in 0u64..n {bytes.push(resident.arena[a+i]);}
+        return (bytes,"");
+    }
+    let b=Vec.filled<u32>(1u64,tid);let buf=Vec.filled<u8>(1048576u64,0u8);
+    let nr=TextTok.decode_raw(tok,b.view_of(),mut buf.items.slice_mut(0u64,1048576u64));
+    if nr<0 || nr.to_u64()>1048576u64 {return (empty,"token_decode");}
+    let out=Vec.with_capacity<u8>(nr.to_u64());
+    for i in 0u64..nr.to_u64() {out.push(buf[i]);}
+    (out,"")
+}
+
+fn q35_raw_chunk(client:u64,mid:str,created:u64,mj:str,text:str,finish:str,usage:str) -> bool needs {ChatHttp} {
+    let tj=std.json.encode(text);
+    let stop_field=if finish=="null" {""} else {",\"stop_reason\":null"};
+    let line="data: {\"id\":\"$mid\",\"object\":\"text_completion.chunk\",\"created\":$created,\"model\":$mj,\"choices\":[{\"index\":0,\"text\":$tj,\"finish_reason\":$finish$stop_field}]$usage}\n\n";
+    ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)==1
+}
+
+fn q35_raw_generate(reg:[M180Slot],h:u64,ids:Vec<u64>,req:Q35RawRequest,tok:u64,client:u64,tag:u64,eos:u64,alias:str)
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env} fails {Invalid} {
+    let stops=m89_stop_ids(reg,tok) catch {Invalid{..}=>{fail Invalid{reason:"raw_before_start"};}};
+    let resident=if m180_native() {
+        let (t,e)=m180_get(reg,tok);
+        if !e.is_empty() {fail Invalid{reason:"raw_before_start"};}
+        t
+    } else {m131_empty_tok()};
+    let ib=Vec.filled<u32>(ids.len(),0u32);
+    for i in 0u64..ids.len() {ib[i]=ids[i].to_u32();}
+    if BB88Bridge.enqueue(h,ib.view_of(),req.max_new)!=0 {fail Invalid{reason:"raw_before_start"};}
+    let created=ChatHttp.epoch();let mid="cmpl-blood-${created}-$tag";let mj=std.json.encode(alias);
+    if req.stream {
+        let hdr="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client,std.bytes.of_str(hdr),M136_SEND_TIMEOUT_MS)!=1 {fail Invalid{reason:"client_gone"};}
+    }
+    let utf=Q35RawUtf8{pending:Vec.with_capacity<u8>(4u64),want:0u64};
+    let text=Vec.with_capacity<u8>(1024u64);
+    let head=if req.echo {req.prompt.clone()} else {""};
+    let n_native=0u64;let n_output=0u64;
+    let stopped=false;let done=false;
+    let progress=ChatHttp.monotonic_ms();let sent=progress;
+    let scratch=Vec.filled<u32>(64u64,0u32);
+    let output_cap=1048576u64;
+    while !done {
+        let rc=BB88Bridge.poll(h,mut scratch.items.slice_mut(0u64,64u64));
+        if rc<0 {fail Invalid{reason:"raw_generation_failed"};}
+        let packed=rc.to_u64();let state=packed/1000000u64;let n=packed-state*1000000u64;
+        if n>64u64 || n_native+n>req.max_new || state<2u64 || state>=5u64 {
+            fail Invalid{reason:"raw_generation_failed"};
+        }
+        let now=ChatHttp.monotonic_ms();
+        if n>0u64 {progress=now;}
+        else if state==2u64 && now-progress>120000u64 {fail Invalid{reason:"raw_generation_failed"};}
+        for i in 0u64..n {
+            let tid=scratch[i];n_native+=1u64;
+            if stopped {fail Invalid{reason:"raw_generation_failed"};} // native stop must be last
+            if tid.to_u64()==eos || m89_is_stop(stops,tid.to_u64()) {stopped=true;}
+            else {
+                // Stock raw stop token is not part of generated usage or text.
+                n_output+=1u64;
+                let (piece,err)=q35_raw_token(resident,tok,tid);
+                if !err.is_empty() {fail Invalid{reason:"raw_generation_failed"};}
+                let bytes=q35_raw_utf8(mut utf,piece.view_of());
+                if bytes.len()>output_cap-text.len() {fail Invalid{reason:"raw_generation_failed"};}
+                for b in bytes {text.push(b);}
+                if req.stream && bytes.len()>0u64 {
+                    let s=std.text.from_utf8_lossy(bytes.view_of());
+                    let chunk="$head$s";head="";
+                    if !q35_raw_chunk(client,mid,created,mj,chunk,"null","") {fail Invalid{reason:"client_gone"};}
+                    sent=ChatHttp.monotonic_ms();
+                }
+            }
+        }
+        // Only terminal empty poll proves ring drained.
+        if state==3u64 && n==0u64 {done=true;}
+        else if state==4u64 {fail Invalid{reason:"raw_generation_failed"};}
+        else if ChatHttp.connected(client)!=1 {fail Invalid{reason:"client_gone"};}
+        else if req.stream && ChatHttp.monotonic_ms()-sent>=2000u64 {
+            if ChatHttp.send(client,std.bytes.of_str(": keep-alive\n\n"),M136_SEND_TIMEOUT_MS)!=1 {fail Invalid{reason:"client_gone"};}
+            sent=ChatHttp.monotonic_ms();
+        }
+    }
+    if !stopped && n_native!=req.max_new {fail Invalid{reason:"raw_generation_failed"};}
+    let finish=if stopped {"\"stop\""} else {"\"length\""};
+    let np=ids.len();let total=np+n_output;
+    let usage=",\"usage\":{\"prompt_tokens\":$np,\"completion_tokens\":$n_output,\"total_tokens\":$total}";
+    let tail=if req.echo {req.suffix.clone()} else {""};
+    if req.stream {
+        let last="$head$tail";
+        if !q35_raw_chunk(client,mid,created,mj,last,finish,usage) {fail Invalid{reason:"client_gone"};}
+        if ChatHttp.send(client,std.bytes.of_str("data: [DONE]\n\n"),M136_SEND_TIMEOUT_MS)!=1 {fail Invalid{reason:"client_gone"};}
+    } else {
+        let completion=std.text.from_utf8_lossy(text.view_of());let all="$head$completion$tail";let tj=std.json.encode(all);
+        m85_json_response(client,"200 OK","{\"id\":\"$mid\",\"object\":\"text_completion\",\"created\":$created,\"model\":$mj,\"choices\":[{\"index\":0,\"text\":$tj,\"finish_reason\":$finish,\"stop_reason\":null}]$usage}");
+    }
+}
+
+fn q35_raw_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:bool,tok:u64,tag:u64,eos:u64,alias:str)->(u64,bool)
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env} {
+    let body=std.text.from_utf8_slice(raw) catch {std.Malformed{..}=>{m85_error(client,"400 Bad Request","invalid UTF-8");return (h,true);}};
+    let .Some(req)=q35_raw_parse(body,alias) else {
+        m85_error(client,"400 Bad Request","unsupported raw completion request; bounded text, greedy, explicit max_tokens 1..256");return (h,true);
+    };
+    // Stock PromptText separately tokenizes body and suffix (parse_special).
+    let (ids,err)=q35_util_encode(reg,tok,req.prompt,true);
+    let (tail,e2)=q35_util_encode(reg,tok,req.suffix,true);
+    if !err.is_empty() || !e2.is_empty() || ids.len()==0u64 || ids.len()+tail.len()+req.max_new>M89_MAX_CONTEXT {
+        m85_error(client,"400 Bad Request","prompt encode failed or context limit exceeded");return (h,true);
+    }
+    for id in tail {ids.push(id);}
+    if ChatHttp.connected(client)!=1 {return (h,true);}
+    let stream=req.stream;
+    q35_raw_generate(reg,h,ids,req,tok,client,tag,eos,alias) catch {
+        Invalid{reason}=>{
+            if reason=="client_gone" {return m89_serial_after_client_gone(h,path,real,M89_MAX_CONTEXT,M89_MAX_NEW_CAP);}
+            if stream && reason!="raw_before_start" {
+                let line="data: {\"error\":{\"message\":\"candidate inference failed\",\"type\":\"api_error\"}}\n\n";
+                let _sent=ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS);
+            } else {m85_error(client,"500 Internal Server Error","candidate inference failed");}
+            let _rel=BB88Bridge.release(h);
+            let (nh,_load)=m89_open_bridge(path,real,M89_MAX_CONTEXT,M89_MAX_NEW_CAP) catch {Invalid{..}=>{return (0u64,false);}};
+            return (nh,true);
+        }
+    };
+    (h,true)
+}

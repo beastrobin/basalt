@@ -9,6 +9,7 @@ extern service TextTok {
     fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode";
     fn encode_chat(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode_chat";
     fn decode(handle: u64, ids: [u32], mut text: [u8], preserve: i32) -> i32 = "bb_qwen_tok_decode";
+    fn decode_raw(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_qwen_tok_decode_raw";
     fn close(handle: u64) = "bb_qwen_tok_free";
 }
 

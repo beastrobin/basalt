@@ -26,6 +26,7 @@ struct Qwen35Request {
     max_new: u64,
     stream: bool,
     enable_thinking: bool,
+    include_usage: bool,
 }
 
 fn qwen35_push(mut out: Vec<u8>, s: str) {
@@ -154,6 +155,22 @@ fn qwen35_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Q
         if e != "xhigh" && e != "medium" && e != "low" { return .None; }
         effort = e.clone();
     }
+    // M317: stream_options.include_usage - OpenAI's streaming usage shape (stock serve/api/openai.py
+    // checked_stream_options): an optional object, a non-object is a 400, a present non-boolean
+    // include_usage is a 400, other keys are ignored, a JSON null is absent. The flag only ends the
+    // stream with a usage-only chunk when the request also streams.
+    let include_usage = false;
+    if body.get_view("stream_options") is .Some(sovv) {
+        if !sovv.is_null() {
+            if !sovv.is_object() { return .None; }
+            if sovv.get_view("include_usage") is .Some(iuv) {
+                if !iuv.is_null() {
+                    let .Some(iu) = iuv.as_bool() else { return .None; };
+                    include_usage = iu;
+                }
+            }
+        }
+    }
     // the plain-text lane refuses tools / response_format / image-video content parts
     if body.get_view("tools") is .Some(_) { return .None; }
     if body.get_view("response_format") is .Some(_) { return .None; }
@@ -162,7 +179,7 @@ fn qwen35_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Q
     if max_new == 0u64 || max_new > max_new_cap { return .None; }
     let rendered = qwen35_render_prompt(messages, enable_thinking, effort);
     let .Some(r) = rendered else { return .None; };
-    .Some(Qwen35Request { rendered: r, max_new, stream, enable_thinking })
+    .Some(Qwen35Request { rendered: r, max_new, stream, enable_thinking, include_usage: include_usage && stream })
 }
 
 // the count of optional keys present (so body.len() matches model+messages+the optional keys seen)
@@ -174,6 +191,7 @@ fn count_optional(body: std.json.Value) -> u64 {
     if body.get_view("temperature") is .Some(_) { n += 1u64; }
     if body.get_view("enable_thinking") is .Some(_) { n += 1u64; }
     if body.get_view("reasoning_effort") is .Some(_) { n += 1u64; }
+    if body.get_view("stream_options") is .Some(_) { n += 1u64; }
     n
 }
 
@@ -239,7 +257,8 @@ fn qwen35_emit_piece(client: u64, tag: u64, created: u64, piece: Vec<u8>, mut pe
 // events into the SSE path (or the non-stream JSON). The Qwen4 arm's loop verbatim, with the Qwen3.8
 // model on every frame and arch=qwen35 in x_blood. Returns (prompt_len, gen_count, finish).
 fn m89_qwen35_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
-                       created: u64, stream: bool, eos: u64, load_ms: u64, alias: str) -> (u64, u64, str)
+                       created: u64, stream: bool, include_usage: bool, eos: u64, load_ms: u64, alias: str,
+                       embed_blob: Vec<u8>) -> (u64, u64, str)
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "m89_prompt_context" }; }
     if ngen == 0u64 || ngen > M89_MAX_NEW { fail Invalid { reason: "m89_ngen" }; }
@@ -253,7 +272,14 @@ fn m89_qwen35_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok
     let t_req = ChatHttp.monotonic_ms();
     let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
     for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
-    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
+    // M318: the video arm's GENI records ride bb88_enqueue_embeds (the qwen4exp arm's blob path);
+    // a plain text request rides the untouched enqueue.
+    let erc = if embed_blob.len() > 0u64 {
+        BB88Bridge.enqueue_embeds(h, idbuf.view_of()[0u64..prompt.len()], ngen, M303_VIDEO_PAD,
+                                  embed_blob.view_of()[0u64..embed_blob.len()], embed_blob.len())
+    } else {
+        BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen)
+    };
     if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
     let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
     let pending = std.bytes.Bytes.new();
@@ -320,14 +346,24 @@ fn m89_qwen35_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok
     if stream {
         if !pending.is_empty() {
             let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
-            let _flushed = qwen35_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias);
+            if !qwen35_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias) { fail Invalid { reason: "client_gone" }; }
             delta_count += 1u64;
             pending.clear();
         }
         let model_j = std.json.encode(alias);
-        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"arch\":\"qwen35\"}}\n\n";
-        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
-        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+        let xb = "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"arch\":\"qwen35\"}";
+        if include_usage {
+            // M317: OpenAI's shape (stock include_usage) - finish chunk usage=null + a final
+            // usage-only chunk with empty choices, then [DONE].
+            let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":null,\"x_blood\":$xb}\n\n";
+            if ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+            let usage_only = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+            if ChatHttp.send(client, std.bytes.of_str(usage_only), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        } else {
+            let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":$xb}\n\n";
+            if ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        }
+        if ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
         return (prompt_len, gen_count, finish);
     }
     let content = decoded_text(reg, tok, gen_ids.view_of(), 0i32)?;
@@ -344,7 +380,79 @@ fn m89_qwen35_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok
 // never kills the service: the bridge is released and reopened; one that will not come back degrades
 // the service to 503.
 fn m89_qwen35_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
-                        eos: u64, load_ms: u64, alias: str) -> (u64, bool) needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } {
+                        eos: u64, load_ms: u64, alias: str) -> (u64, bool)
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, PackIO, M175Pack, std.sys.Env } {
+    // M318: the video arm - a "video" part in the body rides the common Blood-native model/token
+    // video eligibility gate (m303_model_supports_video) BEFORE the expensive frame sampling / vision
+    // encode / mmproj materialization, exactly as the qwen4exp lane's video path does. A gate refusal
+    // is a named 400 with no model/vision side effects; a pass materializes the frames + generates.
+    let (vishas, viscode, viframes, vifps_bits, visrcfps_bits, vismaxf, vistemp, vireason) = m303_scan_video(body);
+    if viscode != 0 {
+        m85_error(client, "400 Bad Request", vireason);
+        return (h, true);
+    }
+    if vishas {
+        let vbody = std.json.Value.parse(body) ?? std.json.Value.Null;
+        if !vbody.is_object() { m85_error(client, "400 Bad Request", "the request body is not a JSON object"); return (h, true); }
+        let .Some(model) = vbody.get_view("model") else { m85_error(client, "400 Bad Request", "the request has no model"); return (h, true); };
+        if (model.as_str() ?? "") != alias { m85_error(client, "400 Bad Request", "the model is not the served id"); return (h, true); }
+        let stream = false;
+        if vbody.get_view("stream") is .Some(sv) {
+            let .Some(b) = sv.as_bool() else { m85_error(client, "400 Bad Request", "stream must be a boolean"); return (h, true); };
+            stream = b;
+        }
+        // M317: stream_options.include_usage on the video arm too
+        let include_usage = false;
+        if vbody.get_view("stream_options") is .Some(sovv) {
+            if !sovv.is_null() {
+                if !sovv.is_object() { m85_error(client, "400 Bad Request", "stream_options: expected an object"); return (h, true); }
+                if sovv.get_view("include_usage") is .Some(iuv) {
+                    if !iuv.is_null() {
+                        let .Some(iu) = iuv.as_bool() else { m85_error(client, "400 Bad Request", "stream_options.include_usage: expected a boolean"); return (h, true); };
+                        include_usage = iu && stream;
+                    }
+                }
+            }
+        }
+        let max_new = 16u64;
+        if vbody.get_view("max_tokens") is .Some(mv) { max_new = mv.as_u64() ?? 0u64; }
+        if vbody.get_view("max_completion_tokens") is .Some(mv) { max_new = mv.as_u64() ?? 0u64; }
+        if max_new == 0u64 || max_new > M89_MAX_NEW { m85_error(client, "400 Bad Request", "max_tokens must be in 1-256"); return (h, true); }
+        let enable_thinking = true;
+        if vbody.get_view("enable_thinking") is .Some(ev) {
+            let .Some(th) = ev.as_bool() else { m85_error(client, "400 Bad Request", "enable_thinking must be a boolean"); return (h, true); };
+            enable_thinking = th;
+        }
+        // THE GATE - before any frame sampling / vision encode / mmproj materialization
+        let (gok, gwhy) = try { m303_model_supports_video(path)? } catch { Invalid { reason } => (false, "the pack header is invalid: $reason") };
+        if !gok {
+            m85_error(client, "400 Bad Request", gwhy);
+            return (h, true);
+        }
+        let (scode, idx, sreason) = m303_video_sample(viframes.len().to_i64(), visrcfps_bits, vifps_bits, vismaxf, vistemp);
+        if scode != 0 { m85_error(client, "400 Bad Request", sreason); return (h, true); }
+        if idx.len() == 0u64 { m85_error(client, "400 Bad Request", "the video frame sampling selected no frames"); return (h, true); }
+        let (ecode, blob, rows, ereason) = m303_video_encode(path, viframes, idx);
+        if ecode != 0 { m85_error(client, "500 Internal Server Error", ereason); return (h, true); }
+        let (pcode, prompt_ids, preason) = m303_video_prompt(reg, tok, vbody, rows, idx.len().to_i64(), visrcfps_bits, enable_thinking);
+        if pcode != 0 { m85_error(client, "400 Bad Request", preason); return (h, true); }
+        let created = ChatHttp.epoch();
+        let r = m89_qwen35_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, include_usage, eos, load_ms, alias, blob) catch {
+            Invalid { reason } => {
+                if reason == "client_gone" {
+                    return m89_serial_after_client_gone(h, path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP);
+                }
+                if !stream { m85_error(client, "500 Internal Server Error", "candidate inference failed"); }
+                let _rel = BB88Bridge.release(h);
+                let (new_h, _new_load) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
+                    Invalid { reason: _r2 } => { return (0u64, false); }
+                };
+                return (new_h, true);
+            }
+        };
+        let (_pt, _ct, _fin) = r;
+        return (h, true);
+    }
     let parsed = qwen35_parse_request(body, M89_MAX_NEW, alias);
     if parsed is .None {
         m85_error(client, "400 Bad Request", "Qwen3.8 chat needs {model: qwen35-nvfp4-blood-chat, messages:[{role: system|user|assistant, content: string[, reasoning_content]}], max_tokens 1-256, stream, temperature 0, enable_thinking, reasoning_effort xhigh|medium|low}; tools/response_format/image parts unsupported (the plain-text lane)");
@@ -357,9 +465,11 @@ fn m89_qwen35_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: s
         return (h, true);
     }
     let created = ChatHttp.epoch();
-    let r = m89_qwen35_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, eos, load_ms, alias) catch {
+    let r = m89_qwen35_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, req.include_usage, eos, load_ms, alias, Vec.new()) catch {
         Invalid { reason } => {
-            if reason == "client_gone" { return (h, true); }
+            if reason == "client_gone" {
+                return m89_serial_after_client_gone(h, path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP);
+            }
             if !req.stream { m85_error(client, "500 Internal Server Error", "candidate inference failed"); }
             let _rel = BB88Bridge.release(h);
             let (new_h, _new_load) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
@@ -375,7 +485,7 @@ fn m89_qwen35_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: s
 // The serial accept loop over the bridge (the qwen4exp arm's loop, with the Qwen3.8 model id).
 fn qwen35_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
                      load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
-    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, PackIO, M175Pack, std.sys.Env, std.sys.Stdio, NatTransport } {
     let h = h_in;
     let tag = 0u64;
     let bridge_dead = false;
@@ -398,22 +508,59 @@ fn qwen35_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real:
                     let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"}}]}";
                     m85_json_response(client, "200 OK", models_body);
                     ChatHttp.close(client);
+                } else if req.path == "/v1/completions" {
+                    if req.method != "POST" { nt_405(client, "POST", false); }
+                    else if bridge_dead || h == 0u64 { m85_error(client, "503 Service Unavailable", "M89 bridge unavailable"); }
+                    else {
+                        let (nh, alive) = q35_raw_turn(reg, h, client, req.body.view_of(), path, real, tok, tag, eos, alias);
+                        h = nh; bridge_dead = !alive;
+                    }
+                    ChatHttp.close(client);
+                } else if req.path == "/v1/completions/stream" {
+                    if req.method != "POST" { nt_405(client, "POST", false); }
+                    else { m85_error(client, "501 Not Implemented", "streaming input NDJSON sessions are unsupported"); }
+                    ChatHttp.close(client);
+                } else if q35_util_route(req.path) {
+                    if req.method != "POST" { nt_405(client, "POST", false); }
+                    else { q35_util_turn(reg, tok, client, req.path, req.body.view_of(), alias); }
+                    ChatHttp.close(client);
                 } else if req.method == "POST" && req.path == "/v1/chat/completions" {
                 let body = std.text.from_utf8_lossy(req.body.view_of());
                     if bridge_dead || h == 0u64 {
                         m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
                         ChatHttp.close(client);
                     } else {
-                        let recovered = m89_qwen35_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias);
+                        let parsed_tools = std.json.Value.parse(body) ?? std.json.Value.Null;
+                        let recovered = if q35_tool_candidate(parsed_tools) {
+                            if (std.text.from_utf8_slice(req.body.view_of()) ?? "").len()==0u64 {
+                                m85_error(client, "400 Bad Request", "invalid tool request UTF-8");
+                                (h,true)
+                            } else {
+                                q35_tool_turn(reg, h, client, parsed_tools, path, real, tok, tag, eos, alias)
+                            }
+                        } else {
+                            m89_qwen35_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias)
+                        };
                         let (new_h, alive) = recovered;
                         h = new_h;
                         bridge_dead = !alive;
                         ChatHttp.close(client);
                     }
+                } else if req.method == "POST" && (req.path == "/v1/messages" || req.path == "/v1/v1/messages" || req.path == "/v1/messages/count_tokens" || req.path == "/v1/v1/messages/count_tokens") {
+                    let count_only = req.path.ends_with("/count_tokens");
+                    let body = std.text.from_utf8_lossy(req.body.view_of());
+                    if !count_only && (bridge_dead || h == 0u64) {
+                        q35_an_error(client,"503 Service Unavailable","api_error","M89 bridge unavailable");
+                    } else {
+                        let (new_h,alive)=q35_an_turn(reg,h,client,body,path,real,tok,tag,eos,alias,count_only);
+                        h=new_h;
+                        if !count_only { bridge_dead=!alive; }
+                    }
+                    ChatHttp.close(client);
                 } else if req.path == "/v1/models" || req.path == "/health" {
                     nt_405(client, "GET", false);
                     ChatHttp.close(client);
-                } else if req.path == "/v1/chat/completions" || req.path == "/bench/generate"
+                } else if req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/v1/messages" || req.path == "/v1/messages/count_tokens" || req.path == "/v1/v1/messages/count_tokens" || req.path == "/bench/generate"
                     || req.path == "/muse/parse" || req.path == "/gemma/parse" || req.path == "/gemma/render"
                     || req.path == "/gemma/gen" || req.path == "/mistral/parse" || req.path == "/mistral/render"
                     || req.path == "/mistral/gen" {
@@ -425,6 +572,8 @@ fn qwen35_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real:
                 }
         }
     }
+    // The loop owns the latest recovered handle, not the original startup handle.
+    if h != 0u64 { let _rel = BB88Bridge.release(h); }
     return status;
 }
 
@@ -432,7 +581,7 @@ fn qwen35_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real:
 // pack metadata EOS, the bridge, and the serve loop. Installed via the m89_chat dispatch on the
 // pack's general.architecture == qwen35.
 fn m89_qwen35_serve_local(path: str, real: bool, alias: str) -> u8
-    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid, std.sys.IoError } {
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid, std.sys.IoError } {
     let use_m175 = m175_native_packread();
     let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
@@ -484,7 +633,6 @@ fn m89_qwen35_serve_local(path: str, real: bool, alias: str) -> u8
         let _rel = BB88Bridge.release(h);
         return 4u8;
     }
-    let status = qwen35_serve_loop(reg.view_of(), listener, h, path, real, tok, eos, load_ms, port, eff_alias, rid.model.clone(), rid.quant.clone())?;
-    let _rel = BB88Bridge.release(h);
+    let status = qwen35_serve_loop(reg.view_of(), listener, h, path, real, tok, eos, load_ms, port, eff_alias, rid.model.clone(), rid.quant.clone());
     return status;
 }

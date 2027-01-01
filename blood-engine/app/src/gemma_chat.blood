@@ -285,6 +285,7 @@ struct GemmaRequest {
     enable_thinking: bool,
     max_new: u64,
     stream: bool,
+    include_usage: bool,
 }
 
 // one message is acceptable when its role is plain text and its content is a string or text-only parts
@@ -354,6 +355,23 @@ fn gemma_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Ge
         mut_thinking = th;
         expected += 1u64;
     }
+    // M323: stream_options.include_usage - the same OpenAI streaming usage shape as the Muse/qwen35/
+    // qwen4 lanes (stock serve/api/openai.py checked_stream_options): an optional object, a non-object
+    // is a 400, a present non-boolean include_usage is a 400, other keys are ignored, a JSON null is
+    // absent. The flag only ends the stream with a usage-only chunk when the request also streams.
+    let mut_include_usage = false;
+    if body.get_view("stream_options") is .Some(sovv) {
+        expected += 1u64;
+        if !sovv.is_null() {
+            if !sovv.is_object() { return .None; }
+            if sovv.get_view("include_usage") is .Some(iuv) {
+                if !iuv.is_null() {
+                    let .Some(iu) = iuv.as_bool() else { return .None; };
+                    mut_include_usage = iu;
+                }
+            }
+        }
+    }
     if body.len() != expected { return .None; }
     if mut_max == 0u64 || mut_max > max_new_cap { return .None; }
     let nm = messages.len();
@@ -363,7 +381,7 @@ fn gemma_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Ge
         if !gemma_message_ok(m) { return .None; }
         mi += 1u64;
     }
-    .Some(GemmaRequest { messages: messages.to_owned(), enable_thinking: mut_thinking, max_new: mut_max, stream: mut_stream })
+    .Some(GemmaRequest { messages: messages.to_owned(), enable_thinking: mut_thinking, max_new: mut_max, stream: mut_stream, include_usage: mut_include_usage && mut_stream })
 }
 
 // ---- the Gemma4 reply parser (the stock Gemma4Parser state machine over the decoded token bytes) ----
@@ -558,7 +576,7 @@ fn gemma_emit_chunk(client: u64, tag: u64, created: u64, chunk: Vec<u8>, reasoni
 // One chat turn's Gemma generation: render -> encode -> enqueue -> drain, parsing the Gemma4 framing
 // out of the decoded stream. Returns (prompt_len, gen_count, finish).
 fn m89_gemma_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, gemma_tok: u64, client: u64, tag: u64,
-                      created: u64, stream: bool, load_ms: u64, thinking: bool, eos_ids: Vec<u64>, alias: str) -> (u64, u64, str)
+                      created: u64, stream: bool, include_usage: bool, load_ms: u64, thinking: bool, eos_ids: Vec<u64>, alias: str) -> (u64, u64, str)
     needs { GemmaTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "gemma_prompt_context" }; }
     if ngen == 0u64 || ngen > GEMMA_MAX_NEW { fail Invalid { reason: "gemma_ngen" }; }
@@ -621,16 +639,21 @@ fn m89_gemma_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, gemm
             pbuf = np; state = ns; fresh = nf;
             if cd.len() > 0u64 {
                 for x in cd { content_acc.push(x); }
-                if stream { let _e = gemma_emit_chunk(client, tag, created, cd, false, mut pending_c, alias); }
+                if stream { if !gemma_emit_chunk(client, tag, created, cd, false, mut pending_c, alias) { fail Invalid { reason: "client_gone" }; } }
             }
             if rd.len() > 0u64 {
                 for x in rd { reasoning_acc.push(x); }
-                if stream { let _e = gemma_emit_chunk(client, tag, created, rd, true, mut pending_r, alias); }
+                if stream { if !gemma_emit_chunk(client, tag, created, rd, true, mut pending_r, alias) { fail Invalid { reason: "client_gone" }; } }
             }
             i += 1u64;
         }
-        if state_p == 3u64 { settled = true; }
-        else if state_p == 4u64 { settled = true; }
+        // DONE is the producer state; a full 64-record poll can still leave mailbox entries.
+        // Do not return a partially drained mailbox or label cancelled output successful.
+        if state_p == 3u64 && n < 64u64 { settled = true; }
+        else if state_p == 4u64 {
+            if stream && ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
+            fail Invalid { reason: "gemma_cancelled" };
+        }
         else if state_p == 5u64 {
             let ebuf = Vec.filled<u8>(512, 0u8);
             let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
@@ -644,21 +667,21 @@ fn m89_gemma_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, gemm
     if state == 1u64 {
         if pbuf.len() > 0u64 {
             for x in pbuf { reasoning_acc.push(x); }
-            if stream { let _e = gemma_emit_chunk(client, tag, created, pbuf, true, mut pending_r, alias); }
+            if stream { if !gemma_emit_chunk(client, tag, created, pbuf, true, mut pending_r, alias) { fail Invalid { reason: "client_gone" }; } }
         }
     } else if pbuf.len() > 0u64 {
         for x in pbuf { content_acc.push(x); }
-        if stream { let _e = gemma_emit_chunk(client, tag, created, pbuf, false, mut pending_c, alias); }
+        if stream { if !gemma_emit_chunk(client, tag, created, pbuf, false, mut pending_c, alias) { fail Invalid { reason: "client_gone" }; } }
     }
     // flush the held incomplete UTF-8 of each channel
     if stream && !pending_c.is_empty() {
         let lossy = std.json.encode(std.text.from_utf8_lossy(pending_c.view_of()));
-        let _f = gemma_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias);
+        if !gemma_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias) { fail Invalid { reason: "client_gone" }; }
         pending_c.clear();
     }
     if stream && !pending_r.is_empty() {
         let lossy = std.json.encode(std.text.from_utf8_lossy(pending_r.view_of()));
-        let _f = gemma_sse_chunk(client, tag, created, "{\"reasoning_content\":$lossy}", alias);
+        if !gemma_sse_chunk(client, tag, created, "{\"reasoning_content\":$lossy}", alias) { fail Invalid { reason: "client_gone" }; }
         pending_r.clear();
     }
     let gen_count = gen_ids.len();
@@ -668,9 +691,19 @@ fn m89_gemma_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, gemm
     let total = prompt_len + gen_count;
     if stream {
         let model_j = std.json.encode(alias);
-        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
-        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
-        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+        if include_usage {
+            // M323: OpenAI's shape (stock serve/api/openai.py include_usage) - the finish chunk carries
+            // usage=null and the token counts go in a final usage-only chunk with empty choices, then
+            // [DONE]. Matches the Muse/qwen35/qwen4 lanes' stream tail exactly.
+            let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":null}\n\n";
+            if ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+            let usage_only = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+            if ChatHttp.send(client, std.bytes.of_str(usage_only), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        } else {
+            let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+            if ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        }
+        if ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
         return (prompt_len, gen_count, finish);
     }
     let content_s = std.text.from_utf8_lossy(content_acc.view_of());
@@ -702,9 +735,12 @@ fn m89_gemma_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: st
         }
     };
     let created = ChatHttp.epoch();
-    let r = m89_gemma_generate(reg, h, prompt, req.max_new, gemma_tok, client, tag, created, req.stream, load_ms, req.enable_thinking, eos_ids, alias) catch {
+    let r = m89_gemma_generate(reg, h, prompt, req.max_new, gemma_tok, client, tag, created, req.stream, req.include_usage, load_ms, req.enable_thinking, eos_ids, alias) catch {
         Invalid { reason } => {
-            if reason == "client_gone" { return (h, true); }
+            if reason == "client_gone" {
+                // Cancel is asynchronous. Settle/drain or reopen before returning the mailbox.
+                return m89_serial_after_client_gone(h, path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP);
+            }
             if !req.stream {
                 m85_error(client, "500 Internal Server Error", "Gemma generation failed: $reason");
             }
@@ -753,7 +789,7 @@ fn m89_gemma_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, re
                     let alias_j = std.json.encode(alias);
                     let rm_j = std.json.encode(reg_model);
                     let rq_j = std.json.encode(reg_quant);
-                    let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"}]}";
+                    let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"}}]}";
                     m85_json_response(client, "200 OK", models_body);
                     ChatHttp.close(client);
                 } else if req.method == "POST" && req.path == "/gemma/parse" {
@@ -894,6 +930,7 @@ fn m89_gemma_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, re
                 }
         }
     }
+    if h != 0u64 { let _rel = BB88Bridge.release(h); }
     return status;
 }
 
@@ -949,6 +986,5 @@ fn m89_gemma_serve_local(path: str, real: bool, alias: str) -> u8
         return 4u8;
     }
     let status = m89_gemma_serve_loop(reg.view_of(), listener, h, path, real, gemma_tok, load_ms, eos_ids, port, eff_alias, rid.model.clone(), rid.quant.clone())?;
-    let _rel = BB88Bridge.release(h);
     return status;
 }

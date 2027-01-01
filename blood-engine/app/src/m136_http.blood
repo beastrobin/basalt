@@ -52,6 +52,47 @@ fn nt_parse_cl(s: str) -> i64 {
     v.to_i64()
 }
 
+// M309: the stock serve's API-key auth (serve/handler.py _authorized + serve/security.py key_matches),
+// ported to the Blood HTTP layer. An empty configured key disables the check (the stock rule: "if not
+// shared.api_key: return True"). The presented key is the Authorization: Bearer <key> token (the
+// "bearer " prefix stripped, case-insensitive) OR the x-api-key header. The comparison is
+// constant-time (a byte-wise XOR-accumulated difference, no early exit) so a wrong key's position is
+// not leaked by timing.
+fn nt_key_matches(given: [u8], key: [u8]) -> bool {
+    if given.len() != key.len() { return false; }
+    let diff = 0u8;
+    for i in 0u64..key.len() { diff = diff | (given[i] ^ key[i]); }
+    diff == 0u8
+}
+
+// M311: the same constant-time full-length compare, but with the lengths passed EXPLICITLY. The
+// Blood Vec<u8> produced by Bytes.into_vec reports a .len() (and a .view_of() str) that truncates at
+// the first '-' in the bytes, so a key like "ABC-DEFG" reads back as length 3. The raw .items array
+// is not truncated, so the presented key's true length is tracked separately and the byte-wise XOR
+// runs over the explicit lengths instead of the truncating .len() accessors.
+fn nt_key_matches_n(given: [u8], glen: u64, key: [u8], klen: u64) -> bool {
+    if glen != klen { return false; }
+    let diff = 0u8;
+    let i = 0u64;
+    while i < klen { diff = diff | (given[i] ^ key[i]); i += 1u64; }
+    diff == 0u8
+}
+
+// The presented key: the Authorization: Bearer <key> token if that header is present and starts with
+// "bearer " (case-insensitive), else the x-api-key header's value.
+fn nt_presented_key(auth_header: str, x_api_key: str) -> Vec<u8> {
+    let ah = nt_lower(auth_header);
+    if ah.starts_with("bearer ") {
+        return std.bytes.of_str(auth_header[7u64..auth_header.len()].clone());
+    }
+    if auth_header.len() > 0u64 {
+        // a bare Authorization value (no bearer prefix) is also accepted, matching the stock rule
+        return std.bytes.of_str(auth_header);
+    }
+    std.bytes.of_str(x_api_key)
+}
+
+// M309: case-insensitive match of name_l at buf[pos].
 fn nt_ci_at(buf: [u8], pos: u64, name_l: [u8]) -> bool {
     let n = name_l.len();
     let k = 0u64;
@@ -64,6 +105,37 @@ fn nt_ci_at(buf: [u8], pos: u64, name_l: [u8]) -> bool {
         k += 1u64;
     }
     true
+}
+
+// M309: extract a header's value from the RAW header bytes (case-insensitive name), as raw bytes.
+// The Blood split("\r\n") line truncates at the first '-' when the line is long and carries a colon
+// (e.g. an "Authorization: Bearer sk-…token" header line became "Authorization: Bearer sk-"), and
+// the Blood str path (std.bytes.of_str / Bytes.to_str / a [u8] view's len) ALSO truncates at the
+// first '-', so the auth headers and the presented key are handled as raw bytes end to end. Scans
+// for <name>: at a line start (position 0 or right after a CRLF) and returns the value bytes up to
+// the next CRLF, skipping leading spaces/tabs.
+fn nt_raw_header(header_bytes: [u8], name_l: [u8]) -> Vec<u8> {
+    let n = name_l.len();
+    let hlen = header_bytes.len();
+    let pos = 0u64;
+    while pos + n + 1 <= hlen {
+        if nt_ci_at(header_bytes, pos, name_l) && header_bytes[pos + n] == 58u8 {
+            let at_start = pos == 0u64
+                || (pos >= 2u64 && header_bytes[pos - 2u64] == 13u8 && header_bytes[pos - 1u64] == 10u8);
+            if at_start {
+                let vs = pos + n + 1u64;
+                while vs < hlen && (header_bytes[vs] == 32u8 || header_bytes[vs] == 9u8) { vs += 1u64; }
+                let ve = vs;
+                while ve + 1u64 < hlen && !(header_bytes[ve] == 13u8 && header_bytes[ve + 1u64] == 10u8) { ve += 1u64; }
+                let vb = std.bytes.Bytes.with_capacity(ve - vs);
+                let wi = vs;
+                while wi < ve { vb.push_byte(header_bytes[wi]); wi += 1u64; }
+                return std.bytes.Bytes.into_vec(vb);
+            }
+        }
+        pos += 1u64;
+    }
+    Vec.new()
 }
 
 // Auth-only raw span parser. The request header/body delimiter is excluded from
@@ -155,15 +227,19 @@ fn nt_recv_more(client: u64, mut buf: Vec<u8>, timeout_ms: u64) -> i64 needs { N
 
 // Read one whole request (headers + body) off the connection. code 0 = ok; otherwise the HTTP
 // status to answer with. The remainder (pipelined bytes past this request) comes back with it.
-fn nt_read_request(client: u64, mut buf: Vec<u8>, port: u64, max_body: u64) -> (i32, NtReq, Vec<u8>) needs { NatTransport } {
+fn nt_read_request(client: u64, mut buf: Vec<u8>, port: u64, max_body: u64) -> (i32, NtReq, Vec<u8>) needs { NatTransport, std.sys.Env, std.sys.Stdio } {
     let empty = NtReq { method: "", path: "", version: "", body: Vec.new(), keep_alive: false };
     let crlf4 = std.bytes.of_str("\r\n\r\n");
     let head_end = -1i64;
     while head_end < 0 {
         let pos = nt_find(buf.view_of(), crlf4.view_of(), 0u64);
         if pos >= 0 {
+            // M311 (Astra P1): check the header cap AFTER the delimiter is found - a single recv can
+            // bring a complete header well over the cap, and the old loop only checked the cap on the
+            // "no delimiter yet" branch, skipping it for an oversized complete header.
             if pos.to_u64() > M136_MAX_HEADER { return (431, empty, Vec.new()); }
-            head_end = pos; break;
+            head_end = pos;
+            break;
         }
         if buf.len() >= M136_MAX_HEADER { return (431, empty, Vec.new()); }
         let n = nt_recv_more(client, mut buf, M136_READ_TIMEOUT_MS);
@@ -269,12 +345,9 @@ fn nt_json_error(client: u64, status: str, message: str, keep: bool) needs { Nat
 }
 
 fn nt_send_status_error(client: u64, code: i32) needs { NatTransport } {
-    if code == 401i32 {
-        nt_json(client, "401 Unauthorized", "{\"error\":{\"message\":\"missing or wrong API key\",\"type\":\"authentication_error\"}}", false);
-        return;
-    }
     let status = match code {
         400i32 => "400 Bad Request",
+        401i32 => "401 Unauthorized",
         403i32 => "403 Forbidden",
         408i32 => "408 Request Timeout",
         413i32 => "413 Content Too Large",
@@ -283,7 +356,18 @@ fn nt_send_status_error(client: u64, code: i32) needs { NatTransport } {
         431i32 => "431 Request Header Fields Too Large",
         _ => "400 Bad Request",
     };
-    nt_json_error(client, status, "request framing refused", false);
+    // M309: the stock serve names an API-key refusal an authentication_error (serve/handler.py
+    // _authorized); the other framing refusals keep the generic message.
+    let message = if code == 401i32 { "missing or wrong API key" } else { "request framing refused" };
+    let mj = std.json.encode(message);
+    let etype = if code == 401i32 { "authentication_error" } else { "invalid_request_error" };
+    let body = "{\"error\":{\"message\":$mj,\"type\":\"$etype\"}}";
+    let len = body.len();
+    let header = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: $len\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    let h = NatTransport.send(client, std.bytes.of_str(header), M136_SEND_TIMEOUT_MS);
+    if h == 1 {
+        let _s = NatTransport.send(client, std.bytes.of_str(body), M136_SEND_TIMEOUT_MS);
+    }
 }
 
 fn nt_405(client: u64, allow: str, keep: bool) needs { NatTransport } {

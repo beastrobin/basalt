@@ -206,7 +206,7 @@ fn m89_open_bridge(path: str, real: bool, max_context: u64, max_new_cap: u64) ->
     let tokbuf = Vec.filled<u32>(64, 0u32);
     while true {
         let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
-        if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
+        if packed < 0 { let _rel = BB88Bridge.release(h); fail Invalid { reason: "m89_poll_rc=$packed" }; }
         let packed_u = packed.to_u64();
         let state = packed_u / 1000000u64;
         if state == 1u64 { return (h, ChatHttp.monotonic_ms() - t_open); }
@@ -214,12 +214,57 @@ fn m89_open_bridge(path: str, real: bool, max_context: u64, max_new_cap: u64) ->
             let ebuf = Vec.filled<u8>(512, 0u8);
             let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
             let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            let _rel = BB88Bridge.release(h);
             fail Invalid { reason: "m89_bridge_failed: $reason" };
         }
-        if ChatHttp.monotonic_ms() - t0 > timeout_ms { fail Invalid { reason: "m89_idle_timeout" }; }
+        if ChatHttp.monotonic_ms() - t0 > timeout_ms { let _rel = BB88Bridge.release(h); fail Invalid { reason: "m89_idle_timeout" }; }
     }
     (h, ChatHttp.monotonic_ms() - t_open)
 }
+
+// Serial lanes own one mailbox and one request at a time. cancel() asks the
+// worker to stop asynchronously; returning the handle immediately lets the
+// next enqueue race a still-RUNNING request or its undrained token ring.
+fn m89_serial_settle_cancel(h: u64, real: bool) -> bool needs { ChatHttp, BB88Bridge } {
+    if h == 0u64 { return false; }
+    let buf = Vec.filled<u32>(64u64, 0u32);
+    let start = ChatHttp.monotonic_ms();
+    let last_cancel = start;
+    let requested = false;
+    let limit = if real { 120000u64 } else { 30000u64 };
+    while ChatHttp.monotonic_ms() - start <= limit {
+        let packed = BB88Bridge.poll(h, mut buf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { return false; }
+        let pu = packed.to_u64();
+        let state = pu / 1000000u64;
+        let n = pu - state * 1000000u64;
+        if n > 64u64 || state == 0u64 || state >= 5u64 { return false; }
+        if state == 1u64 || state == 3u64 || state == 4u64 {
+            if n == 0u64 { return true; }
+        } else if state == 2u64 {
+            let now = ChatHttp.monotonic_ms();
+            if !requested || now - last_cancel >= 10u64 {
+                if BB88Bridge.cancel(h) != 0 { return false; }
+                requested = true;
+                last_cancel = now;
+            }
+        }
+    }
+    false
+}
+
+// On an unsettled mailbox take the established release/reopen failure lane;
+// never hand back an old released pointer or report it healthy.
+fn m89_serial_after_client_gone(h: u64, path: str, real: bool, context: u64, max_new: u64) -> (u64, bool)
+    needs { ChatHttp, BB88Bridge } {
+    if m89_serial_settle_cancel(h, real) { return (h, true); }
+    if h != 0u64 { let _rel = BB88Bridge.release(h); }
+    let (new_h, _load) = m89_open_bridge(path, real, context, max_new) catch {
+        Invalid { .. } => { return (0u64, false); }
+    };
+    (new_h, true)
+}
+
 
 // Match the Qwen adapter's exact two stop token names rather than the
 // single legacy pack metadata EOS. Resolve through this pack's tokenizer.
@@ -242,7 +287,7 @@ fn m89_is_stop(stop: (u64, u64), tid: u64) -> bool {
 // finish). The bridge is serial; a FAILED bridge surfaces as m89_bridge_failed (the caller
 // recovers by releasing and reopening).
 fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
-                     created: u64, stream: bool, eos: u64, load_ms: u64, tools_present: bool,
+                     created: u64, stream: bool, include_usage: bool, eos: u64, load_ms: u64, tools_present: bool,
                      tool_names: Vec<str>, alias: str, embed_blob: Vec<u8>, move metrics: NmMetrics) -> (u64, u64, str, NmMetrics, u64)
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     let chat_context = m126_chat_context();
@@ -436,8 +481,19 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
             }
         }
         let model_j = std.json.encode(alias);
-        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}\n\n";
-        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+        let xb = "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}";
+        if include_usage {
+            // M317: OpenAI's shape (stock serve/api/openai.py include_usage) - the finish chunk
+            // carries usage=null and the token counts go in a final usage-only chunk with empty
+            // choices, then [DONE].
+            let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":null,\"x_blood\":$xb}\n\n";
+            let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+            let usage_only = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+            let _u = ChatHttp.send(client, std.bytes.of_str(usage_only), M136_SEND_TIMEOUT_MS);
+        } else {
+            let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":$xb}\n\n";
+            let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+        }
         let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
         return (prompt_len, gen_count, finish, metrics_s, end_ns);
     }
@@ -661,7 +717,7 @@ fn m89_stream_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Re
 // never kills the service: the bridge is released and reopened (the same mode); a bridge that
 // will not come back degrades the service to 503.
 fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
-                 eos: u64, load_ms: u64, alias: str, move metrics: NmMetrics) -> (u64, bool, NmMetrics) needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, std.sys.Env } {
+                 eos: u64, load_ms: u64, alias: str, move metrics: NmMetrics) -> (u64, bool, NmMetrics) needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, PackIO, M175Pack, std.sys.Env } {
     let t_arr_ms = ChatHttp.monotonic_ms();
     let metrics = nm_submit(metrics, tag, t_arr_ms * 1_000_000u64);
     // M303: the video arm - a "video" part in the body rides the video path (the real m299 frame
@@ -734,12 +790,13 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
     }
     let created = ChatHttp.epoch();
     let metrics_in = metrics.clone();
-    let r = m89_bb88_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, eos, load_ms, req.has_tools, req.tool_names.clone(), alias, Vec.new(), metrics_in) catch {
+    let r = m89_bb88_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, req.include_usage, eos, load_ms, req.has_tools, req.tool_names.clone(), alias, Vec.new(), metrics_in) catch {
         Invalid { reason } => {
             let now_ns = ChatHttp.monotonic_ms() * 1_000_000u64;
             if reason == "client_gone" {
                 let m = nm_finish(metrics, tag, now_ns, 0u64, "cancel");
-                return (h, true, m);
+                let (next_h, alive) = m89_serial_after_client_gone(h, path, real, chat_context, M126_CHAT_MAX_NEW_CAP);
+                return (next_h, alive, m);
             }
             let m = nm_finish(metrics, tag, now_ns, 0u64, "error");
             if !req.stream {
@@ -762,11 +819,981 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
     return (h, true, m3);
 }
 
+// ============================ M325: the OpenAI Responses API (/v1/responses) ============================
+// The stateless Responses API on the qwen4exp native lane, matching stock serve/api/responses.py +
+// response_events.py. A request's `input` (a string or a list of input items) + `instructions`
+// become the chat template's messages; the existing chat path (m85_render_tools /
+// m85_render_messages + the bridge drain + m85_parse_tool_calls) does the generation; the reply is
+// assembled as Responses output items + typed SSE events (stream) or the one non-stream response
+// JSON. Bounded text+token scope: message / function_call / function_call_output / reasoning /
+// custom_tool_call / custom_tool_call_output input items, function tools, max_output_tokens
+// 1..M126_CHAT_MAX_NEW. previous_response_id / conversation / background / prompt are refused
+// (stateless); hosted tools and image/video content parts are refused by name; item_reference is
+// refused, additional_tools / compaction items are skipped, agent_message keeps its text.
+// Blood notes: strings are built with a Vec<u8> accumulator (m85_push) + std.json.encode for the
+// dynamic pieces; numbers ride JSON literals as $var interpolation (local bindings only).
+
+struct ResponsesRequest {
+    messages_j: str,
+    has_tools: bool,
+    tool_names: Vec<str>,
+    stream: bool,
+    max_new: u64,
+    enable_thinking: bool,
+    reasoning_effort: str,
+    // the response-object echoes (JSON fragments; "null" when the request omitted them)
+    instructions_j: str,
+    max_output_tokens_j: str,
+    temperature_j: str,
+    reasoning_effort_j: str,
+    reasoning_summary_j: str,
+    tools_j: str,
+    template_tools_j: str,
+    tool_choice_j: str,
+    text_j: str,
+}
+
+// a ResponsesRequest with every echo field at its empty default (for early refusals)
+fn m89_responses_empty(model_name: str) -> ResponsesRequest {
+    ResponsesRequest { messages_j: "[]", has_tools: false,
+        tool_names: Vec.with_capacity(0u64), stream: false, max_new: CHAT_DEFAULT_MAX_NEW, enable_thinking: true,
+        reasoning_effort: "xhigh", instructions_j: "null", max_output_tokens_j: "null", temperature_j: "null",
+        reasoning_effort_j: "null", reasoning_summary_j: "null", tools_j: "[]", template_tools_j: "[]", tool_choice_j: "\"auto\"",
+        text_j: "{\"format\":{\"type\":\"text\"}}" }
+}
+
+// a message content (string, or an array of text parts) -> the template's string form. Image /
+// video / file parts are refused by name (this bounded lane is text+token only).
+fn m89_responses_content(content: std.json.Value, param: str) -> (str, str) {
+    if content.is_null() { return ("", ""); }
+    let s = content.as_str();
+    if s is .Some(t) { return (t.clone(), ""); }
+    if !content.is_array() { return ("", "${param}: expected a string or an array of content parts"); }
+    let out: Vec<u8> = Vec.with_capacity(64u64);
+    let n = content.len();
+    let i = 0u64;
+    while i < n {
+        let part = content.at_view(i) ?? std.json.Value.Null;
+        if !part.is_object() {
+            let e: Vec<u8> = Vec.with_capacity(64u64);
+            m85_push(mut e, param); m85_push(mut e, "["); m85_push(mut e, std.json.encode(i)); m85_push(mut e, "]: expected a content part object");
+            return ("", m85_bytes(e));
+        }
+        let tyv = part.get_view("type") ?? std.json.Value.Null;
+        let ty = tyv.as_str().unwrap_or("");
+        if ty == "input_text" || ty == "output_text" || ty == "text" || ty == "summary_text" || ty == "reasoning_text" {
+            let tv = part.get_view("text") ?? std.json.Value.Null;
+            m85_push(mut out, tv.as_str().unwrap_or(""));
+        } else if ty == "refusal" {
+            let rv = part.get_view("refusal") ?? std.json.Value.Null;
+            m85_push(mut out, rv.as_str().unwrap_or(""));
+        } else if ty == "input_image" || ty == "input_image_part" || ty == "image" || ty == "input_video" || ty == "video" || ty == "input_file" {
+            let e: Vec<u8> = Vec.with_capacity(96u64);
+            m85_push(mut e, param); m85_push(mut e, "["); m85_push(mut e, std.json.encode(i)); m85_push(mut e, "]: this bounded lane is text+token only; image, video and file content parts are not supported");
+            return ("", m85_bytes(e));
+        } else {
+            let e: Vec<u8> = Vec.with_capacity(96u64);
+            m85_push(mut e, param); m85_push(mut e, "["); m85_push(mut e, std.json.encode(i)); m85_push(mut e, "]: content parts of type '"); m85_push(mut e, ty); m85_push(mut e, "' are not supported (text is)");
+            return ("", m85_bytes(e));
+        }
+        i += 1u64;
+    }
+    (m85_bytes(out), "")
+}
+
+// The reasoning text of a reasoning input item: its reasoning_text/text content concatenated.
+fn m89_responses_reasoning_text(item: std.json.Value) -> str {
+    let cv = item.get_view("content") ?? std.json.Value.Null;
+    if !cv.is_array() { return ""; }
+    let out: Vec<u8> = Vec.with_capacity(64u64);
+    let n = cv.len();
+    let i = 0u64;
+    while i < n {
+        let p = cv.at_view(i) ?? std.json.Value.Null;
+        if p.is_object() {
+            let tyv = p.get_view("type") ?? std.json.Value.Null;
+            let ty = tyv.as_str().unwrap_or("");
+            if ty == "reasoning_text" || ty == "text" {
+                let tv = p.get_view("text") ?? std.json.Value.Null;
+                m85_push(mut out, tv.as_str().unwrap_or(""));
+            }
+        }
+        i += 1u64;
+    }
+    m85_bytes(out)
+}
+
+// input items + instructions -> the chat template's messages (a parsed JSON array). Returns
+// (messages, error). The open assistant turn accumulates the function_call tool_calls; a
+// user/system/tool message or the end closes it.
+fn m89_responses_input_messages(raw: str) -> (str, str) {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    let out: Vec<u8> = Vec.with_capacity(2048u64);
+    let nmsg = 0u64;
+    // the open assistant turn (pending): its content / reasoning / accumulated tool_calls
+    let pend_open = false;
+    let pend_content: Vec<u8> = Vec.with_capacity(64u64);
+    let pend_reasoning: Vec<u8> = Vec.with_capacity(64u64);
+    let pend_tools: Vec<u8> = Vec.with_capacity(64u64);   // the "[...]" array body, empty = none
+    let pend_has_tools = false;
+    let thinking: Vec<u8> = Vec.with_capacity(64u64);
+    let skipped_compaction = false;
+    let skipped_agent = false;
+    // close the pending assistant turn into `out`
+    // (inlined below wherever the turn ends)
+    let instructions = body.get_view("instructions") ?? std.json.Value.Null;
+    let sys_text = "";
+    let ins_s = instructions.as_str();
+    if ins_s is .Some(t) { sys_text = t.clone(); }
+    else if !instructions.is_null() {
+        let (ict, err) = m89_responses_content(instructions, "instructions");
+        if !err.is_empty() { return ("", err); }
+        sys_text = ict;
+    }
+    if sys_text.len() > 0u64 {
+        if nmsg > 0u64 { m85_push(mut out, ","); }
+        m85_push(mut out, "{\"role\":\"system\",\"content\":");
+        m85_push(mut out, std.json.encode(sys_text));
+        m85_push(mut out, "}");
+        nmsg += 1u64;
+    }
+    let items_v = body.get_view("input") ?? std.json.Value.Null;
+    if items_v.is_null() {
+        return ("", "input is required: a string or an array of input items");
+    }
+    let items: Vec<std.json.Value> = Vec.with_capacity(4u64);
+    if items_v.is_str() {
+        // a bare string input is one user message
+        let s: Vec<u8> = Vec.with_capacity(64u64);
+        m85_push(mut s, "{\"type\":\"message\",\"role\":\"user\",\"content\":");
+        m85_push(mut s, std.json.encode(items_v.as_str().unwrap_or("")));
+        m85_push(mut s, "}");
+        items.push(std.json.Value.parse(m85_bytes(s)) ?? std.json.Value.Null);
+    } else if items_v.is_array() {
+        let n = items_v.len();
+        let i = 0u64;
+        while i < n { items.push((items_v.at_view(i) ?? std.json.Value.Null).to_owned()); i += 1u64; }
+    } else {
+        return ("", "input must be a string or an array of input items");
+    }
+    let ni = items.len();
+    let ii = 0u64;
+    while ii < ni {
+        let item = items[ii];
+        let param: Vec<u8> = Vec.with_capacity(32u64);
+        m85_push(mut param, "input["); m85_push(mut param, std.json.encode(ii)); m85_push(mut param, "]");
+        let param_s = m85_bytes(param);
+        if !item.is_object() {
+            let e: Vec<u8> = Vec.with_capacity(64u64);
+            m85_push(mut e, param_s); m85_push(mut e, ": expected an input item object");
+            return ("", m85_bytes(e));
+        }
+        let tyv = item.get_view("type") ?? std.json.Value.Null;
+        let kind = tyv.as_str().unwrap_or("");
+        if kind.len() == 0u64 {
+            let rv = item.get_view("role") ?? std.json.Value.Null;
+            if !rv.is_null() { kind = "message"; }
+        }
+        if kind == "message" {
+            let rolev = item.get_view("role") ?? std.json.Value.Null;
+            let role = rolev.as_str().unwrap_or("");
+            if role != "user" && role != "assistant" && role != "system" && role != "developer" {
+                let e: Vec<u8> = Vec.with_capacity(64u64);
+                m85_push(mut e, param_s); m85_push(mut e, ".role: unknown message role '"); m85_push(mut e, role); m85_push(mut e, "'");
+                return ("", m85_bytes(e));
+            }
+            let (ct, err) = m89_responses_content(item.get_view("content") ?? std.json.Value.Null, "${param_s}.content");
+            if !err.is_empty() { return ("", err); }
+            if role == "assistant" {
+                // close any pending turn, then open this assistant turn
+                if pend_open {
+                    if nmsg > 0u64 { m85_push(mut out, ","); }
+                    m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+                    m85_push(mut out, std.json.encode(m85_bytes(pend_content)));
+                    if !m85_bytes(pend_reasoning).is_empty() {
+                        m85_push(mut out, ",\"reasoning_content\":");
+                        m85_push(mut out, std.json.encode(m85_bytes(pend_reasoning)));
+                    }
+                    if pend_has_tools { m85_push(mut out, ",\"tool_calls\":"); m85_push(mut out, m85_bytes(pend_tools)); }
+                    m85_push(mut out, "}");
+                    nmsg += 1u64;
+                    pend_open = false;
+                }
+                pend_open = true;
+                pend_content = std.bytes.of_str(ct);
+                pend_reasoning = thinking;
+                thinking = Vec.with_capacity(64u64);
+                pend_tools = std.bytes.of_str("[]");
+                pend_has_tools = false;
+            } else {
+                if pend_open {
+                    if nmsg > 0u64 { m85_push(mut out, ","); }
+                    m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+                    m85_push(mut out, std.json.encode(m85_bytes(pend_content)));
+                    if !m85_bytes(pend_reasoning).is_empty() { m85_push(mut out, ",\"reasoning_content\":"); m85_push(mut out, std.json.encode(m85_bytes(pend_reasoning))); }
+                    if pend_has_tools { m85_push(mut out, ",\"tool_calls\":"); m85_push(mut out, m85_bytes(pend_tools)); }
+                    m85_push(mut out, "}");
+                    nmsg += 1u64;
+                    pend_open = false;
+                }
+                thinking = Vec.with_capacity(64u64);
+                if nmsg > 0u64 { m85_push(mut out, ","); }
+                let mr = if role == "developer" { "system" } else { role };
+                m85_push(mut out, "{\"role\":");
+                m85_push(mut out, std.json.encode(mr));
+                m85_push(mut out, ",\"content\":");
+                m85_push(mut out, std.json.encode(ct));
+                m85_push(mut out, "}");
+                nmsg += 1u64;
+            }
+        } else if kind == "reasoning" {
+            let txt = m89_responses_reasoning_text(item);
+            if txt.len() > 0u64 {
+                // thinking that arrives while an assistant turn with content/calls is open starts a new turn
+                if pend_open && (m85_bytes(pend_content).len() > 0u64 || pend_has_tools) {
+                    if nmsg > 0u64 { m85_push(mut out, ","); }
+                    m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+                    m85_push(mut out, std.json.encode(m85_bytes(pend_content)));
+                    if pend_has_tools { m85_push(mut out, ",\"tool_calls\":"); m85_push(mut out, m85_bytes(pend_tools)); }
+                    m85_push(mut out, "}");
+                    nmsg += 1u64;
+                    pend_open = false;
+                }
+                m85_push(mut thinking, txt);
+            }
+        } else if kind == "function_call" {
+            let namev = item.get_view("name") ?? std.json.Value.Null;
+            let name = namev.as_str().unwrap_or("");
+            if name.len() == 0u64 {
+                let e: Vec<u8> = Vec.with_capacity(64u64);
+                m85_push(mut e, param_s); m85_push(mut e, ".name: a function_call needs a name");
+                return ("", m85_bytes(e));
+            }
+            let ns = item.get_view("namespace") ?? std.json.Value.Null;
+            let flat = name.clone();
+            if !ns.is_null() {
+                let nss = ns.as_str().unwrap_or("");
+                if nss.len() > 0u64 { return ("", "namespace function-call replay is not supported by this bounded lane"); }
+            }
+            let args = "";
+            if kind == "function_call" {
+                let av = item.get_view("arguments") ?? std.json.Value.Null;
+                let avs = av.as_str();
+                if avs is .Some(s) { args = s.clone(); }
+                else if !av.is_null() { args = std.json.encode(av); }
+            } else {
+                let iv = item.get_view("input") ?? std.json.Value.Null;
+                let a: Vec<u8> = Vec.with_capacity(32u64);
+                m85_push(mut a, "{\"input\":");
+                m85_push(mut a, std.json.encode(iv.as_str().unwrap_or("")));
+                m85_push(mut a, "}");
+                args = m85_bytes(a);
+            }
+            // no open turn (or pending thinking) -> start one
+            if !pend_open || !m85_bytes(thinking).is_empty() {
+                if pend_open {
+                    if nmsg > 0u64 { m85_push(mut out, ","); }
+                    m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+                    m85_push(mut out, std.json.encode(m85_bytes(pend_content)));
+                    if pend_has_tools { m85_push(mut out, ",\"tool_calls\":"); m85_push(mut out, m85_bytes(pend_tools)); }
+                    m85_push(mut out, "}");
+                    nmsg += 1u64;
+                }
+                pend_open = true;
+                pend_content = Vec.with_capacity(0u64);
+                pend_reasoning = thinking;
+                thinking = Vec.with_capacity(64u64);
+                pend_tools = std.bytes.of_str("[]");
+                pend_has_tools = false;
+            }
+            // append the call to the open turn's tool_calls
+            let tc: Vec<u8> = Vec.with_capacity(96u64);
+            m85_push(mut tc, "{\"function\":{\"name\":");
+            m85_push(mut tc, std.json.encode(flat));
+            m85_push(mut tc, ",\"arguments\":");
+            m85_push(mut tc, std.json.encode(args));
+            m85_push(mut tc, "}}");
+            if pend_has_tools {
+                // strip the trailing "]" of pend_tools, append ",<tc>", re-close
+                let plen = pend_tools.len();
+                let nt: Vec<u8> = Vec.with_capacity(plen + tc.len() + 2u64);
+                let pi = 0u64;
+                while pi + 1u64 < plen { nt.push(pend_tools[pi]); pi += 1u64; }
+                m85_push(mut nt, ",");
+                m85_push(mut nt, m85_bytes(tc));
+                m85_push(mut nt, "]");
+                pend_tools = nt;
+            } else {
+                let nt: Vec<u8> = Vec.with_capacity(tc.len() + 2u64);
+                m85_push(mut nt, "[");
+                m85_push(mut nt, m85_bytes(tc));
+                m85_push(mut nt, "]");
+                pend_tools = nt;
+                pend_has_tools = true;
+            }
+        } else if kind == "function_call_output" {
+            if pend_open {
+                if nmsg > 0u64 { m85_push(mut out, ","); }
+                m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+                m85_push(mut out, std.json.encode(m85_bytes(pend_content)));
+                if !m85_bytes(pend_reasoning).is_empty() { m85_push(mut out, ",\"reasoning_content\":"); m85_push(mut out, std.json.encode(m85_bytes(pend_reasoning))); }
+                if pend_has_tools { m85_push(mut out, ",\"tool_calls\":"); m85_push(mut out, m85_bytes(pend_tools)); }
+                m85_push(mut out, "}");
+                nmsg += 1u64;
+                pend_open = false;
+            }
+            thinking = Vec.with_capacity(64u64);
+            let outv = item.get_view("output") ?? std.json.Value.Null;
+            let content = "";
+            let os = outv.as_str();
+            if os is .Some(s) { content = s.clone(); }
+            else if !outv.is_null() { content = std.json.encode(outv); }
+            if nmsg > 0u64 { m85_push(mut out, ","); }
+            m85_push(mut out, "{\"role\":\"tool\",\"content\":");
+            m85_push(mut out, std.json.encode(content));
+            m85_push(mut out, "}");
+            nmsg += 1u64;
+        } else if kind == "item_reference" {
+            let e: Vec<u8> = Vec.with_capacity(96u64);
+            m85_push(mut e, param_s); m85_push(mut e, ": item references need stored responses, and this server keeps none: send the items themselves");
+            return ("", m85_bytes(e));
+        } else if kind == "additional_tools" {
+            // replayed tool declarations; skipped (the request's tools are the live set)
+        } else if kind == "agent_message" {
+            if pend_open {
+                if nmsg > 0u64 { m85_push(mut out, ","); }
+                m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+                m85_push(mut out, std.json.encode(m85_bytes(pend_content)));
+                if pend_has_tools { m85_push(mut out, ",\"tool_calls\":"); m85_push(mut out, m85_bytes(pend_tools)); }
+                m85_push(mut out, "}");
+                nmsg += 1u64;
+                pend_open = false;
+            }
+            thinking = Vec.with_capacity(64u64);
+            let cv = item.get_view("content") ?? std.json.Value.Null;
+            if !cv.is_array() {
+                let e: Vec<u8> = Vec.with_capacity(64u64);
+                m85_push(mut e, param_s); m85_push(mut e, ".content: agent message content must be an array");
+                return ("", m85_bytes(e));
+            }
+            let texts: Vec<u8> = Vec.with_capacity(32u64);
+            let cn = cv.len();
+            let ci = 0u64;
+            while ci < cn {
+                let p = cv.at_view(ci) ?? std.json.Value.Null;
+                if p.is_object() {
+                    let tyv = p.get_view("type") ?? std.json.Value.Null;
+                    let ty = tyv.as_str().unwrap_or("");
+                    if ty == "input_text" {
+                        let tv = p.get_view("text") ?? std.json.Value.Null;
+                        let t = tv.as_str().unwrap_or("");
+                        if t.trim().len() > 0u64 { m85_push(mut texts, t); }
+                    } else if ty == "encrypted_content" {
+                        m85_push(mut texts, "[Encrypted part unavailable]");
+                    }
+                }
+                ci += 1u64;
+            }
+            let tb = m85_bytes(texts);
+            if tb.len() > 0u64 {
+                let full: Vec<u8> = Vec.with_capacity(tb.len() + 32u64);
+                m85_push(mut full, "[Inter-agent message]\n");
+                m85_push(mut full, tb);
+                if nmsg > 0u64 { m85_push(mut out, ","); }
+                m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+                m85_push(mut out, std.json.encode(m85_bytes(full)));
+                m85_push(mut out, "}");
+                nmsg += 1u64;
+            } else { skipped_agent = true; }
+        } else if kind == "compaction" || kind == "context_compaction" {
+            if pend_open {
+                if nmsg > 0u64 { m85_push(mut out, ","); }
+                m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+                m85_push(mut out, std.json.encode(m85_bytes(pend_content)));
+                if pend_has_tools { m85_push(mut out, ",\"tool_calls\":"); m85_push(mut out, m85_bytes(pend_tools)); }
+                m85_push(mut out, "}");
+                nmsg += 1u64;
+                pend_open = false;
+            }
+            thinking = Vec.with_capacity(64u64);
+            skipped_compaction = true;
+        } else {
+            let e: Vec<u8> = Vec.with_capacity(96u64);
+            m85_push(mut e, param_s); m85_push(mut e, ".type: input items of type '"); m85_push(mut e, kind); m85_push(mut e, "' are not supported");
+            return ("", m85_bytes(e));
+        }
+        ii += 1u64;
+    }
+    // close a trailing pending assistant turn
+    if pend_open {
+        if nmsg > 0u64 { m85_push(mut out, ","); }
+        m85_push(mut out, "{\"role\":\"assistant\",\"content\":");
+        m85_push(mut out, std.json.encode(m85_bytes(pend_content)));
+        if !m85_bytes(pend_reasoning).is_empty() { m85_push(mut out, ",\"reasoning_content\":"); m85_push(mut out, std.json.encode(m85_bytes(pend_reasoning))); }
+        if pend_has_tools { m85_push(mut out, ",\"tool_calls\":"); m85_push(mut out, m85_bytes(pend_tools)); }
+        m85_push(mut out, "}");
+        nmsg += 1u64;
+    }
+    if (skipped_compaction || skipped_agent) && nmsg == 0u64 {
+        let omitted = if skipped_compaction { "compaction history" } else { "inter-agent history" };
+        return ("", "input: no conversation remains after skipping unreadable ${omitted}; resend readable history or send a new message");
+    }
+    if nmsg == 0u64 || nmsg > CHAT_MAX_MESSAGES {
+        return ("", "input: the conversation is empty or exceeds the message cap");
+    }
+    let arr: Vec<u8> = Vec.with_capacity(out.len() + 2u64);
+    m85_push(mut arr, "[");
+    m85_push(mut arr, m85_bytes(out));
+    m85_push(mut arr, "]");
+    if arr.len() < 2u64 { return ("", "input: the conversation could not be assembled"); }
+    (m85_bytes(arr), "")
+}
+// The Responses request parse. Returns (request, error); on error the request is the empty default.
+fn m89_responses_parse(raw: str, model_name: str, max_new_cap: u64) -> (ResponsesRequest, str) {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return (m89_responses_empty(model_name), "body must be a JSON object"); }
+    let mv = body.get_view("model") ?? std.json.Value.Null;
+    if (mv.as_str().unwrap_or("")) != model_name { return (m89_responses_empty(model_name), "model not found"); }
+    // the stateless refusals
+    if !(body.get_view("previous_response_id") ?? std.json.Value.Null).is_null() {
+        return (m89_responses_empty(model_name), "previous_response_id: this server keeps no responses (stateless): send the whole conversation in input instead");
+    }
+    if !(body.get_view("conversation") ?? std.json.Value.Null).is_null() {
+        return (m89_responses_empty(model_name), "conversation: this server keeps no conversations (stateless): send the whole conversation in input");
+    }
+    let background = body.get_view("background") ?? std.json.Value.Null;
+    if !background.is_null() && (background.as_bool().unwrap_or(true)) {
+        return (m89_responses_empty(model_name), "background: background responses are not supported: use stream or wait for the answer");
+    }
+    if !(body.get_view("prompt") ?? std.json.Value.Null).is_null() {
+        return (m89_responses_empty(model_name), "prompt: stored prompt templates are not supported: send instructions and input");
+    }
+    let stream = false;
+    if body.get_view("stream") is .Some(sv) {
+        let .Some(b) = sv.as_bool() else { return (m89_responses_empty(model_name), "stream: expected a boolean"); };
+        stream = b;
+    }
+    let max_new = CHAT_DEFAULT_MAX_NEW;
+    if body.get_view("max_output_tokens") is .Some(mv2) {
+        if !mv2.is_null() {
+            let n = mv2.as_u64() ?? 0u64;
+            if n == 0u64 || n > max_new_cap { return (m89_responses_empty(model_name), "max_output_tokens must be a positive whole number"); }
+            max_new = n;
+        }
+    }
+    let temperature_j = "null";
+    if body.get_view("temperature") is .Some(tv) {
+        if !tv.is_null() { temperature_j = std.json.encode(tv); }
+    }
+    // reasoning {effort, summary}
+    let enable_thinking = true;
+    let reasoning_effort: str = "xhigh";
+    let reasoning_effort_j = "null";
+    let reasoning_summary_j = "null";
+    if body.get_view("reasoning") is .Some(rv) {
+        if !rv.is_null() {
+            if !rv.is_object() { return (m89_responses_empty(model_name), "reasoning: expected an object"); }
+            if rv.get_view("effort") is .Some(ev) {
+                if !ev.is_null() {
+                    let e = ev.as_str().unwrap_or("");
+                    if e == "low" || e == "medium" || e == "high" || e == "xhigh" {
+                        reasoning_effort = if e == "high" { "xhigh" } else { e };
+                        reasoning_effort_j = std.json.encode(e);
+                        enable_thinking = true;
+                    } else if e == "none" || e == "off" { enable_thinking = false; reasoning_effort_j = std.json.encode(e); }
+                    else { return (m89_responses_empty(model_name), "reasoning.effort must be minimal, low, medium, high, xhigh or none"); }
+                }
+            }
+            if rv.get_view("summary") is .Some(sv2) {
+                if !sv2.is_null() {
+                    let s = sv2.as_str().unwrap_or("");
+                    if s == "auto" || s == "concise" || s == "detailed" || s == "none" { reasoning_summary_j = std.json.encode(s); }
+                    else { return (m89_responses_empty(model_name), "reasoning.summary must be one of auto, concise, detailed or none"); }
+                }
+            }
+        }
+    }
+    // text.format: text only in this bounded lane
+    let text_j = "{\"format\":{\"type\":\"text\"}}";
+    if body.get_view("text") is .Some(txv) {
+        if !txv.is_null() {
+            if !txv.is_object() { return (m89_responses_empty(model_name), "text: expected an object"); }
+            if txv.get_view("format") is .Some(fv) {
+                if !fv.is_null() {
+                    if !fv.is_object() { return (m89_responses_empty(model_name), "text.format: expected an object"); }
+                    let fty = (fv.get_view("type") ?? std.json.Value.Null).as_str().unwrap_or("");
+                    if fty != "text" {
+                        return (m89_responses_empty(model_name), "text.format.type: this bounded lane serves text only; json_object and json_schema are not supported");
+                    }
+                    text_j = std.json.encode(txv);
+                }
+            }
+        }
+    }
+    // tools: function / custom / tool_search; hosted tools dropped
+    let tools = std.json.Value.Null;
+    let tools_j = "[]";
+    let has_tools = false;
+    let tool_names: Vec<str> = Vec.with_capacity(8u64);
+    let tool_choice_j = "\"auto\"";
+    if body.get_view("tools") is .Some(tcv) {
+        if !tcv.is_null() {
+            if !tcv.is_array() { return (m89_responses_empty(model_name), "tools: expected an array"); }
+            let flat_tools: Vec<u8> = Vec.with_capacity(256u64);
+            let first_tool = true;
+            let tn = tcv.len();
+            let ti = 0u64;
+            while ti < tn {
+                let tool = tcv.at_view(ti) ?? std.json.Value.Null;
+                if !tool.is_object() {
+                    let e: Vec<u8> = Vec.with_capacity(64u64);
+                    m85_push(mut e, "tools["); m85_push(mut e, std.json.encode(ti)); m85_push(mut e, "]: expected a tool object");
+                    return (m89_responses_empty(model_name), m85_bytes(e));
+                }
+                let ty = (tool.get_view("type") ?? std.json.Value.Null).as_str().unwrap_or("");
+                let nm = (tool.get_view("name") ?? std.json.Value.Null).as_str().unwrap_or("");
+                let entry: Vec<u8> = Vec.with_capacity(128u64);
+                if ty == "function" {
+                    if nm.len() == 0u64 {
+                        let e: Vec<u8> = Vec.with_capacity(64u64);
+                        m85_push(mut e, "tools["); m85_push(mut e, std.json.encode(ti)); m85_push(mut e, "].name: a tool needs a name");
+                        return (m89_responses_empty(model_name), m85_bytes(e));
+                    }
+                    let desc = (tool.get_view("description") ?? std.json.Value.Null).as_str().unwrap_or("");
+                    let params = tool.get_view("parameters") ?? (tool.get_view("inputSchema") ?? std.json.Value.Null);
+                    m85_push(mut entry, "{\"name\":");
+                    m85_push(mut entry, std.json.encode(nm));
+                    m85_push(mut entry, ",\"description\":");
+                    m85_push(mut entry, std.json.encode(desc));
+                    m85_push(mut entry, ",\"parameters\":");
+                    if params.is_null() { m85_push(mut entry, "{\"type\":\"object\",\"properties\":{}}"); }
+                    else { m85_push(mut entry, std.json.encode(params)); }
+                    m85_push(mut entry, "}");
+                    tool_names.push(nm);
+                    has_tools = true;
+                } else {
+                    let e: Vec<u8> = Vec.with_capacity(96u64);
+                    m85_push(mut e, "tools["); m85_push(mut e, std.json.encode(ti)); m85_push(mut e, "].type: only function tools are supported by this bounded lane");
+                    return (m89_responses_empty(model_name), m85_bytes(e));
+                }
+                if ty == "function" {
+                    if !first_tool { m85_push(mut flat_tools, ","); }
+                    first_tool = false;
+                    m85_push(mut flat_tools, m85_bytes(entry));
+                }
+                ti += 1u64;
+            }
+            if has_tools {
+                let tj: Vec<u8> = Vec.with_capacity(flat_tools.len() + 2u64);
+                m85_push(mut tj, "[");
+                m85_push(mut tj, m85_bytes(flat_tools));
+                m85_push(mut tj, "]");
+                tools_j = m85_bytes(tj);
+                tools = std.json.Value.parse(tools_j.clone()) ?? std.json.Value.Null;
+            }
+        }
+    }
+    if body.get_view("tool_choice") is .Some(tchv) {
+        if !tchv.is_null() {
+            let choice = tchv.as_str().unwrap_or("");
+            if choice != "auto" && choice != "none" {
+                return (m89_responses_empty(model_name), "tool_choice: only auto and none are supported by this bounded lane");
+            }
+            tool_choice_j = std.json.encode(choice);
+            if choice == "none" { has_tools = false; tool_names = Vec.with_capacity(0u64); }
+        }
+    }
+    let tool_echo_v = body.get_view("tools") ?? std.json.Value.Null;
+    let tool_echo_j = if tool_echo_v.is_null() { "[]" } else { std.json.encode(tool_echo_v) };
+    let (messages_j, err) = m89_responses_input_messages(raw);
+    if !err.is_empty() { return (m89_responses_empty(model_name), err); }
+    // the echoes
+    let instructions_j = "null";
+    if body.get_view("instructions") is .Some(iv) { if !iv.is_null() { instructions_j = std.json.encode(iv); } }
+    let max_output_tokens_j = "null";
+    if body.get_view("max_output_tokens") is .Some(mv3) { if !mv3.is_null() { max_output_tokens_j = std.json.encode(mv3); } }
+    (ResponsesRequest { messages_j: messages_j.clone(), has_tools: has_tools, tool_names: tool_names.clone(),
+        stream: stream, max_new: max_new, enable_thinking: enable_thinking, reasoning_effort: reasoning_effort.clone(),
+        instructions_j: instructions_j.clone(), max_output_tokens_j: max_output_tokens_j.clone(), temperature_j: temperature_j.clone(),
+        reasoning_effort_j: reasoning_effort_j.clone(), reasoning_summary_j: reasoning_summary_j.clone(), tools_j: tool_echo_j.clone(), template_tools_j: tools_j.clone(),
+        tool_choice_j: tool_choice_j.clone(), text_j: text_j.clone() }, "")
+}
+// ---- M325: the Responses SSE event + response-object assembly (Vec<u8> builders) ----
+
+// one typed SSE event line: data: {"type":<kind>,"sequence_number":<n>,<data>}\n\n
+fn m89_responses_event(client: u64, seq: u64, kind: str, data: str) -> bool needs { ChatHttp } {
+    let line: Vec<u8> = Vec.with_capacity(512u64);
+    m85_push(mut line, "data: {\"type\":");
+    m85_push(mut line, std.json.encode(kind));
+    m85_push(mut line, ",\"sequence_number\":");
+    m85_push(mut line, std.json.encode(seq));
+    m85_push(mut line, ",");
+    m85_push(mut line, data);
+    m85_push(mut line, "}\n\n");
+    ChatHttp.send(client, std.bytes.of_str(m85_bytes(line)), M136_SEND_TIMEOUT_MS) == 1
+}
+
+// the response object. output_j is the JSON array of output items, usage_j the usage object (or
+// null), status one of in_progress / completed / incomplete / failed.
+fn m89_responses_obj(tag: u64, created_at: u64, model_j: str, req: ResponsesRequest, output_j: str,
+                     usage_j: str, status: str, completed_at_j: str, error_j: str) -> str {
+    let o: Vec<u8> = Vec.with_capacity(1024u64);
+    m85_push(mut o, "{\"id\":\"resp_m89-");
+    m85_push(mut o, std.json.encode(tag));
+    m85_push(mut o, "\",\"object\":\"response\",\"created_at\":");
+    m85_push(mut o, std.json.encode(created_at));
+    m85_push(mut o, ",\"status\":\"");
+    m85_push(mut o, status);
+    m85_push(mut o, "\",\"background\":false,\"error\":");
+    m85_push(mut o, error_j);
+    m85_push(mut o, ",\"incomplete_details\":");
+    if status == "incomplete" { m85_push(mut o, "{\"reason\":\"max_output_tokens\"}"); } else { m85_push(mut o, "null"); }
+    m85_push(mut o, ",\"instructions\":");
+    m85_push(mut o, req.instructions_j);
+    m85_push(mut o, ",\"max_output_tokens\":");
+    m85_push(mut o, req.max_output_tokens_j);
+    m85_push(mut o, ",\"model\":");
+    m85_push(mut o, model_j);
+    m85_push(mut o, ",\"output\":");
+    m85_push(mut o, output_j);
+    m85_push(mut o, ",\"parallel_tool_calls\":true,\"previous_response_id\":null,\"reasoning\":{\"effort\":");
+    m85_push(mut o, req.reasoning_effort_j);
+    m85_push(mut o, ",\"summary\":");
+    m85_push(mut o, req.reasoning_summary_j);
+    m85_push(mut o, "},\"store\":false,\"temperature\":");
+    m85_push(mut o, req.temperature_j);
+    m85_push(mut o, ",\"text\":");
+    m85_push(mut o, req.text_j);
+    m85_push(mut o, ",\"tool_choice\":");
+    m85_push(mut o, req.tool_choice_j);
+    m85_push(mut o, ",\"tools\":");
+    m85_push(mut o, req.tools_j);
+    m85_push(mut o, ",\"top_p\":null,\"top_logprobs\":null,\"truncation\":\"disabled\",\"usage\":");
+    m85_push(mut o, usage_j);
+    m85_push(mut o, ",\"user\":null,\"metadata\":{}");
+    if completed_at_j != "null" { m85_push(mut o, ",\"completed_at\":"); m85_push(mut o, completed_at_j); }
+    m85_push(mut o, "}");
+    m85_bytes(o)
+}
+
+// one message output item (the content fully assembled), status completed.
+fn m89_responses_message_item(tag: u64, idx: u64, content: str, status: str) -> str {
+    let o: Vec<u8> = Vec.with_capacity(256u64);
+    m85_push(mut o, "{\"id\":\"msg_m89-");
+    m85_push(mut o, std.json.encode(tag));
+    m85_push(mut o, "-");
+    m85_push(mut o, std.json.encode(idx));
+    m85_push(mut o, "\",\"type\":\"message\",\"status\":");
+    m85_push(mut o, std.json.encode(status));
+    m85_push(mut o, ",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":");
+    m85_push(mut o, std.json.encode(content));
+    m85_push(mut o, ",\"annotations\":[],\"logprobs\":[]}]}");
+    m85_bytes(o)
+}
+
+// one function_call output item.
+fn m89_responses_call_item(tag: u64, idx: u64, ci: u64, name: str, arguments: str) -> str {
+    let o: Vec<u8> = Vec.with_capacity(256u64);
+    m85_push(mut o, "{\"id\":\"fc_m89-");
+    m85_push(mut o, std.json.encode(tag));
+    m85_push(mut o, "-");
+    m85_push(mut o, std.json.encode(idx));
+    m85_push(mut o, "\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_m89-");
+    m85_push(mut o, std.json.encode(tag));
+    m85_push(mut o, "-");
+    m85_push(mut o, std.json.encode(ci));
+    m85_push(mut o, "\",\"name\":");
+    m85_push(mut o, std.json.encode(name));
+    m85_push(mut o, ",\"arguments\":");
+    m85_push(mut o, std.json.encode(arguments));
+    m85_push(mut o, "}");
+    m85_bytes(o)
+}
+
+// Open the output message only on the first actual visible delta.
+fn m89_responses_message_start(client: u64, seq: u64, tag: u64) -> bool needs { ChatHttp } {
+    let id = "msg_m89-$tag-0";
+    let item = "{\"id\":\"$id\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}";
+    let d = "\"output_index\":0,\"item\":$item";
+    if !m89_responses_event(client, seq, "response.output_item.added", d) { return false; }
+    let next = seq + 1u64;
+    let part = "\"item_id\":\"$id\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]}";
+    m89_responses_event(client, next, "response.content_part.added", part)
+}
+fn m89_responses_delta(client: u64, seq: u64, tag: u64, txt: str) -> bool needs { ChatHttp } {
+    let id = "msg_m89-$tag-0";
+    let j = std.json.encode(txt);
+    let d = "\"item_id\":\"$id\",\"output_index\":0,\"content_index\":0,\"delta\":$j,\"logprobs\":[]";
+    m89_responses_event(client, seq, "response.output_text.delta", d)
+}
+fn m89_responses_failed(client: u64, seq: u64, tag: u64, created: u64, model_j: str, req: ResponsesRequest,
+                        stream: bool, partial: str, msg_open: bool, error: str) -> bool needs { ChatHttp } {
+    if !stream { m85_error(client, "502 Bad Gateway", error); return true; }
+    let out = if msg_open {
+        let item = m89_responses_message_item(tag, 0u64, partial, "incomplete");
+        "[$item]"
+    } else { "[]" };
+    let err = std.json.encode(error);
+    let ej = "{\"code\":\"server_error\",\"message\":$err}";
+    let obj = m89_responses_obj(tag, created, model_j, req, out, "null", "failed", "null", ej);
+    let d = "\"response\":$obj";
+    m89_responses_event(client, seq, "response.failed", d)
+}
+
+// The Responses turn: encode the rendered prompt, drain the bridge, parse the tool calls, and
+// assemble the Responses output (typed SSE events when streaming, the one response JSON otherwise).
+// Returns (handle, alive). Safe cancellation rides the existing native handle: a mid-stream client
+// hangup fails client_gone and the serve loop's settle-cancel retires the session.
+fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesRequest, path: str, real: bool,
+                      tok: u64, tag: u64, eos: u64, load_ms: u64, alias: str) -> (u64, bool)
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
+    let chat_context = m126_chat_context();
+    let created_at = ChatHttp.epoch();
+    let model_j = std.json.encode(alias);
+    // the rendered segments (the same chat-template path the /v1/chat/completions lane uses)
+    let req_messages = std.json.Value.parse(req.messages_j) ?? std.json.Value.Null;
+    let req_tools = std.json.Value.parse(req.template_tools_j) ?? std.json.Value.Null;
+    let rendered = if req.has_tools { m85_render_tools(req_messages, req_tools, req.enable_thinking, req.reasoning_effort) } else { m85_render_messages(req_messages) };
+    if rendered is .None { m85_error(client, "400 Bad Request", "the conversation could not be rendered into the chat template"); return (h, true); }
+    let segs = rendered.unwrap_or(Vec.with_capacity(0u64));
+    if !req.has_tools {
+        segs.push(("<|im_start|>assistant\n", true));
+        segs.push(("<think>", true));
+        if !req.enable_thinking { segs.push(("</think>", true)); }
+    }
+    let (prompt_ids, enc_err) = m85_try_encode_segments(reg, tok, segs);
+    if enc_err != "" { m85_error(client, "500 Internal Server Error", "tokenizer encode failed"); return (h, true); }
+    if prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > chat_context {
+        let e: Vec<u8> = Vec.with_capacity(96u64);
+        m85_push(mut e, "prompt plus max_output_tokens exceeds the chat context (");
+        m85_push(mut e, std.json.encode(chat_context));
+        m85_push(mut e, ")");
+        m85_error(client, "400 Bad Request", m85_bytes(e));
+        return (h, true);
+    }
+    let stop_ids = m89_stop_ids(reg, tok) catch { Invalid { .. } => {
+        m85_error(client, "500 Internal Server Error", "tokenizer stop-id lookup failed");
+        return (h, true);
+    } };
+    let stream = req.stream;
+    let seq = 0u64;
+    if stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        let obj0 = m89_responses_obj(tag, created_at, model_j.clone(), req, "[]", "null", "in_progress", "null", "null");
+        let d0: Vec<u8> = Vec.with_capacity(obj0.len() + 16u64);
+        m85_push(mut d0, "\"response\":");
+        m85_push(mut d0, obj0);
+        if !m89_responses_event(client, seq, "response.created", m85_bytes(d0)) { fail Invalid { reason: "client_gone" }; }
+        seq += 1u64;
+        if !m89_responses_event(client, seq, "response.in_progress", m85_bytes(d0)) { fail Invalid { reason: "client_gone" }; }
+        seq += 1u64;
+    }
+    // enqueue + drain the bridge (the same resident-session path as the chat lane)
+    let idbuf = Vec.filled<u32>(prompt_ids.len(), 0u32);
+    let pi = 0u64;
+    while pi < prompt_ids.len() { idbuf[pi] = prompt_ids[pi].to_u32(); pi += 1u64; }
+    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt_ids.len()], req.max_new);
+    if erc != 0 {
+        let _err = m89_responses_failed(client, seq, tag, created_at, model_j.clone(), req, stream, "", false, "bridge enqueue failed");
+        fail Invalid { reason: "m89_enqueue_failed" };
+    }
+    let gen_ids: Vec<u64> = Vec.with_capacity(req.max_new);
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    let settled = false;
+    let pending = std.bytes.Bytes.new();
+    let emitted: Vec<u8> = Vec.with_capacity(256u64);
+    let msg_open = false;
+    let gen_error = "";
+    while !settled {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { gen_error = "bridge poll failed"; break; }
+        let packed_u = packed.to_u64();
+        let state = packed_u / 1000000u64;
+        let n = packed_u - state * 1000000u64;
+        if n > 64u64 || gen_ids.len() + n > req.max_new { gen_error = "invalid bridge token count"; break; }
+        if state == 4u64 { gen_error = "bridge generation cancelled"; break; }
+        if state == 5u64 { gen_error = "bridge generation failed"; break; }
+        if state > 5u64 { gen_error = "invalid bridge state"; break; }
+        let i = 0u64;
+        while i < n {
+            let tid = tokbuf[i].to_u64();
+            gen_ids.push(tid);
+            if stream && !req.has_tools {
+                let piece = m85_token_bytes(reg, tok, tid) catch { Invalid { .. } => {
+                    gen_error = "tokenizer decode failed";
+                    Vec.with_capacity(0u64)
+                } };
+                if !gen_error.is_empty() { break; }
+                for b in piece { pending.push_byte(b); }
+                // Same UTF-8 coalescing as the existing M85 chat stream. Hold an incomplete
+                // byte sequence until a later token, and flush impossible long runs lossy.
+                let delta = if pending.len() > 24u64 { std.text.from_utf8_lossy(pending.view_of()) }
+                    else { std.text.from_utf8_slice(pending.view_of()) ?? "" };
+                if !delta.is_empty() {
+                    if !msg_open {
+                        if !m89_responses_message_start(client, seq, tag) { fail Invalid { reason: "client_gone" }; }
+                        seq += 2u64; msg_open = true;
+                    }
+                    if !m89_responses_delta(client, seq, tag, delta) { fail Invalid { reason: "client_gone" }; }
+                    seq += 1u64;
+                    m85_push(mut emitted, delta);
+                    pending.clear();
+                }
+            }
+            i += 1u64;
+        }
+        if !gen_error.is_empty() { break; }
+        // DONE is the producer state, not proof the ring was drained. A full poll
+        // may leave another batch of already-published tokens. Take the next poll.
+        if state == 3u64 && n < 64u64 { settled = true; }
+        else if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
+    }
+    if !gen_error.is_empty() {
+        let _err = m89_responses_failed(client, seq, tag, created_at, model_j.clone(), req, stream, m85_bytes(emitted), msg_open, gen_error);
+        fail Invalid { reason: "m89_responses_generation_failed" };
+    }
+    if stream && !req.has_tools && !pending.is_empty() {
+        let delta = std.text.from_utf8_lossy(pending.view_of());
+        if !delta.is_empty() {
+            if !msg_open {
+                if !m89_responses_message_start(client, seq, tag) { fail Invalid { reason: "client_gone" }; }
+                seq += 2u64; msg_open = true;
+            }
+            if !m89_responses_delta(client, seq, tag, delta) { fail Invalid { reason: "client_gone" }; }
+            seq += 1u64; m85_push(mut emitted, delta);
+        }
+    }
+    let prompt_len = prompt_ids.len();
+    let gen_count = gen_ids.len();
+    let total = prompt_len + gen_count;
+    // decode the generated content (tool-call boundary specials preserved when tools are present)
+    let preserve_delims = if req.has_tools { 1i32 } else { 0i32 };
+    let content = if stream && !req.has_tools { m85_bytes(emitted) } else {
+        decoded_text(reg, tok, gen_ids.view_of(), preserve_delims) catch { Invalid { .. } => {
+            let _err = m89_responses_failed(client, seq, tag, created_at, model_j.clone(), req, stream, "", false, "tokenizer decode failed");
+            fail Invalid { reason: "m89_responses_decode_failed" };
+        } }
+    };
+    let finish_length = gen_count == 0u64 || (gen_count > 0u64 && !m89_is_stop(stop_ids, gen_ids[gen_count - 1u64]));
+    // parse the tool calls when the request supplied tools
+    let calls: Vec<M85ToolCall> = Vec.with_capacity(0u64);
+    let pre_call = content.clone();
+    if req.has_tools {
+        let (pc, cl, malformed) = m85_parse_tool_calls(content.clone(), req.tool_names.clone());
+        if malformed {
+            let _err = m89_responses_failed(client, seq, tag, created_at, model_j.clone(), req, stream, "", false,
+                "m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup");
+            return (h, true);
+        }
+        pre_call = pc;
+        calls = cl;
+    }
+    let has_calls = req.has_tools && calls.len() > 0u64;
+    let usage_j: Vec<u8> = Vec.with_capacity(160u64);
+    m85_push(mut usage_j, "{\"input_tokens\":"); m85_push(mut usage_j, std.json.encode(prompt_len));
+    m85_push(mut usage_j, ",\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":"); m85_push(mut usage_j, std.json.encode(gen_count));
+    m85_push(mut usage_j, ",\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":"); m85_push(mut usage_j, std.json.encode(total));
+    m85_push(mut usage_j, "}");
+    let msg_text = if has_calls { pre_call } else { content.clone() };
+    if stream {
+        let msg_id: Vec<u8> = Vec.with_capacity(32u64);
+        m85_push(mut msg_id, "msg_m89-"); m85_push(mut msg_id, std.json.encode(tag)); m85_push(mut msg_id, "-0");
+        let msg_id_s = m85_bytes(msg_id);
+        if !msg_open {
+            if !m89_responses_message_start(client, seq, tag) { fail Invalid { reason: "client_gone" }; }
+            seq += 2u64;
+            if !m89_responses_delta(client, seq, tag, msg_text) { fail Invalid { reason: "client_gone" }; }
+            seq += 1u64;
+        }
+        let d: Vec<u8> = Vec.with_capacity(160u64);
+        m85_push(mut d, "\"item_id\":\""); m85_push(mut d, msg_id_s); m85_push(mut d, "\",\"output_index\":0,\"content_index\":0,\"text\":"); m85_push(mut d, std.json.encode(msg_text)); m85_push(mut d, ",\"logprobs\":[]");
+        if !m89_responses_event(client, seq, "response.output_text.done", m85_bytes(d)) { fail Invalid { reason: "client_gone" }; }
+        seq += 1u64;
+        let d: Vec<u8> = Vec.with_capacity(192u64);
+        m85_push(mut d, "\"item_id\":\""); m85_push(mut d, msg_id_s); m85_push(mut d, "\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":"); m85_push(mut d, std.json.encode(msg_text)); m85_push(mut d, ",\"annotations\":[],\"logprobs\":[]}");
+        if !m89_responses_event(client, seq, "response.content_part.done", m85_bytes(d)) { fail Invalid { reason: "client_gone" }; }
+        seq += 1u64;
+        let msg_status = if finish_length && !has_calls { "incomplete" } else { "completed" };
+        let msg_item_done = m89_responses_message_item(tag, 0u64, msg_text, msg_status);
+        let d: Vec<u8> = Vec.with_capacity(160u64);
+        m85_push(mut d, "\"output_index\":0,\"item\":"); m85_push(mut d, msg_item_done);
+        if !m89_responses_event(client, seq, "response.output_item.done", m85_bytes(d)) { fail Invalid { reason: "client_gone" }; }
+        seq += 1u64;
+        // the output array: the message item + the function_call items
+        let output_items: Vec<u8> = Vec.with_capacity(512u64);
+        m85_push(mut output_items, "[");
+        m85_push(mut output_items, msg_item_done);
+        let ci = 0u64;
+        let oidx = 1u64;
+        while ci < calls.len() {
+            let c = calls[ci];
+            let fc_id: Vec<u8> = Vec.with_capacity(32u64);
+            m85_push(mut fc_id, "fc_m89-"); m85_push(mut fc_id, std.json.encode(tag)); m85_push(mut fc_id, "-"); m85_push(mut fc_id, std.json.encode(oidx));
+            let fc_id_s = m85_bytes(fc_id);
+            let call_item_inprog = "{\"id\":\"${fc_id_s}\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_m89-";
+            let call_item_inprog2: Vec<u8> = Vec.with_capacity(call_item_inprog.len() + 64u64);
+            m85_push(mut call_item_inprog2, call_item_inprog); m85_push(mut call_item_inprog2, std.json.encode(tag)); m85_push(mut call_item_inprog2, "-"); m85_push(mut call_item_inprog2, std.json.encode(ci));
+            m85_push(mut call_item_inprog2, "\",\"name\":"); m85_push(mut call_item_inprog2, std.json.encode(c.name)); m85_push(mut call_item_inprog2, ",\"arguments\":\"\"}");
+            let d: Vec<u8> = Vec.with_capacity(160u64);
+            m85_push(mut d, "\"output_index\":"); m85_push(mut d, std.json.encode(oidx)); m85_push(mut d, ",\"item\":"); m85_push(mut d, m85_bytes(call_item_inprog2));
+            if !m89_responses_event(client, seq, "response.output_item.added", m85_bytes(d)) { fail Invalid { reason: "client_gone" }; }
+            seq += 1u64;
+            let d: Vec<u8> = Vec.with_capacity(160u64);
+            m85_push(mut d, "\"item_id\":\""); m85_push(mut d, fc_id_s); m85_push(mut d, "\",\"output_index\":"); m85_push(mut d, std.json.encode(oidx)); m85_push(mut d, ",\"delta\":"); m85_push(mut d, std.json.encode(c.arguments));
+            if !m89_responses_event(client, seq, "response.function_call_arguments.delta", m85_bytes(d)) { fail Invalid { reason: "client_gone" }; }
+            seq += 1u64;
+            let d: Vec<u8> = Vec.with_capacity(192u64);
+            m85_push(mut d, "\"item_id\":\""); m85_push(mut d, fc_id_s); m85_push(mut d, "\",\"output_index\":"); m85_push(mut d, std.json.encode(oidx)); m85_push(mut d, ",\"name\":"); m85_push(mut d, std.json.encode(c.name)); m85_push(mut d, ",\"arguments\":"); m85_push(mut d, std.json.encode(c.arguments));
+            if !m89_responses_event(client, seq, "response.function_call_arguments.done", m85_bytes(d)) { fail Invalid { reason: "client_gone" }; }
+            seq += 1u64;
+            let call_item_done = m89_responses_call_item(tag, oidx, ci, c.name.clone(), c.arguments.clone());
+            let d: Vec<u8> = Vec.with_capacity(160u64);
+            m85_push(mut d, "\"output_index\":"); m85_push(mut d, std.json.encode(oidx)); m85_push(mut d, ",\"item\":"); m85_push(mut d, call_item_done);
+            if !m89_responses_event(client, seq, "response.output_item.done", m85_bytes(d)) { fail Invalid { reason: "client_gone" }; }
+            seq += 1u64;
+            m85_push(mut output_items, ",");
+            m85_push(mut output_items, call_item_done);
+            ci += 1u64;
+            oidx += 1u64;
+        }
+        m85_push(mut output_items, "]");
+        let status = if finish_length { "incomplete" } else { "completed" };
+        let completed_at_j = if status == "completed" { std.json.encode(ChatHttp.epoch()) } else { "null" };
+        let obj = m89_responses_obj(tag, created_at, model_j, req, m85_bytes(output_items), m85_bytes(usage_j), status, completed_at_j, "null");
+        let d: Vec<u8> = Vec.with_capacity(obj.len() + 16u64);
+        m85_push(mut d, "\"response\":"); m85_push(mut d, obj);
+        let ev_kind = if status == "completed" { "response.completed" } else { "response.incomplete" };
+        let _done = m89_responses_event(client, seq, ev_kind, m85_bytes(d));
+        return (h, true);
+    }
+    // non-stream: the one response JSON
+    let output_items: Vec<u8> = Vec.with_capacity(512u64);
+    m85_push(mut output_items, "[");
+    let msg_status = if finish_length && !has_calls { "incomplete" } else { "completed" };
+    let msg_item = m89_responses_message_item(tag, 0u64, msg_text, msg_status);
+    m85_push(mut output_items, msg_item);
+    let ci = 0u64;
+    let oidx = 1u64;
+    while ci < calls.len() {
+        let c = calls[ci];
+        m85_push(mut output_items, ",");
+        m85_push(mut output_items, m89_responses_call_item(tag, oidx, ci, c.name.clone(), c.arguments.clone()));
+        ci += 1u64;
+        oidx += 1u64;
+    }
+    m85_push(mut output_items, "]");
+    let status = if finish_length { "incomplete" } else { "completed" };
+    let completed_at_j = if status == "completed" { std.json.encode(ChatHttp.epoch()) } else { "null" };
+    let obj = m89_responses_obj(tag, created_at, model_j, req, m85_bytes(output_items), m85_bytes(usage_j), status, completed_at_j, "null");
+    m85_json_response(client, "200 OK", obj);
+    return (h, true);
+}
 // The serial accept loop over the bridge. The session lives in the DLL (the model loads once);
 // each chat turn is one mailbox request. Returns the process status.
 fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
                       load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
-    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
     let h = h_in;
     let tag = 0u64;
     let bridge_dead = false;
@@ -853,6 +1880,46 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                         bridge_dead = !alive;
                         metrics = metrics2;
                         ChatHttp.close(client);
+                    }
+                } else if req.method == "POST" && req.path == "/v1/responses" {
+                    // M325: the stateless OpenAI Responses API on the qwen4exp native lane. The
+                    // request's input+instructions become the chat template's messages; the reply is
+                    // assembled as Responses output items + typed SSE events (stream) or the one
+                    // response JSON. Safe cancellation rides the existing native handle: a
+                    // mid-stream client hangup settle-cancels the session (m89_serial_after_client_gone).
+                    let body = std.text.from_utf8_lossy(req.body.view_of());
+                    if paused {
+                        m85_error(client, "503 Service Unavailable", "paused; POST /wake resumes new requests");
+                        ChatHttp.close(client);
+                    } else if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let (rreq, perr) = m89_responses_parse(body, alias, M126_CHAT_MAX_NEW);
+                        if !perr.is_empty() {
+                            m85_error(client, "400 Bad Request", perr);
+                            ChatHttp.close(client);
+                        } else {
+                            let turn_result = m89_responses_turn(reg, h, client, rreq, path, real, tok, tag, eos, load_ms, alias) catch {
+                                Invalid { reason } => {
+                                    if reason == "client_gone" {
+                                        // settle-cancel the session via the existing native handle so the
+                                        // next request does not race a still-RUNNING mailbox
+                                        m89_serial_after_client_gone(h, path, real, m126_chat_context(), M126_CHAT_MAX_NEW_CAP)
+                                    } else {
+                                        let _rel = BB88Bridge.release(h);
+                                        let (new_h, _l) = m89_open_bridge(path, real, m126_chat_context(), M126_CHAT_MAX_NEW_CAP) catch {
+                                            Invalid { .. } => (0u64, 0u64)
+                                        };
+                                        (new_h, new_h != 0u64)
+                                    }
+                                }
+                            };
+                            let (new_h, alive) = turn_result;
+                            h = new_h;
+                            bridge_dead = !alive;
+                            ChatHttp.close(client);
+                        }
                     }
                 } else if (req.method == "POST" && (req.path == "/v1/load" || req.path == "/models/load"
                     || req.path == "/v1/unload" || req.path == "/models/unload"
@@ -1014,7 +2081,7 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                 } else if req.path == "/v1/models" || req.path == "/health" || req.path.starts_with("/v1/models/") || req.path.starts_with("/metrics") {
                     nt_405(client, "GET", false);
                     ChatHttp.close(client);
-                } else if req.path == "/v1/chat/completions" || req.path == "/bench/generate"
+                } else if req.path == "/v1/chat/completions" || req.path == "/v1/responses" || req.path == "/bench/generate"
                     || req.path == "/v1/load" || req.path == "/models/load"
                     || req.path == "/v1/unload" || req.path == "/models/unload"
                     || req.path == "/pause" || req.path == "/wake"
@@ -1029,6 +2096,7 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                 }
         }
     }
+    if h != 0u64 { let _rel = BB88Bridge.release(h); }
     return status;
 }
 
@@ -1090,7 +2158,7 @@ fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
     let reg = m180_make_reg();
     let tok = tokenizer_for(mut reg, id, pack)?;
     defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
-    // the EOS id from the pack metadata (the M85口径 verbatim; the bridge's own eos check is the
+    // the EOS id from the pack metadata (the M85鍙ｅ緞 verbatim; the bridge's own eos check is the
     // REAL arm's - the mock never hits it, and the HTTP finish_reason uses this id)
     let eos = EMBED_VOCAB;
     if pack.meta.get_view("gguf_kv") is .Some(kv) {
@@ -1124,7 +2192,6 @@ fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
         return 4u8;
     }
     let status = m89_serve_loop(reg.view_of(), listener, h, path, real, tok, eos, load_ms, port, eff_alias, rid.model.clone(), rid.quant.clone())?;
-    let _rel = BB88Bridge.release(h);
     return status;
 }
 
@@ -1311,7 +2378,7 @@ fn m89_bench_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, re
 // /bench/generate fixture endpoint. Serial over the one bridge (the fixture arm's bounded context).
 fn m89_bench_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
                         eos_ids: Vec<u64>, arch: str, n_vocab: u64, load_ms: u64, port: u64, alias: str) -> u8
-    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
     let h = h_in;
     let tag = 0u64;
     let bridge_dead = false;

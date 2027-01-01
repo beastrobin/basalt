@@ -1,0 +1,284 @@
+namespace bbm5a
+
+// Actual serial Qwen35 Anthropic text service. Tools, media, custom samplers,
+// arbitrary stop strings and requested thinking budgets are intentionally
+// refused until their native dialect/generation paths exist.
+struct Q35AnthropicRequest {
+    rendered: Vec<u8>,
+    max_new: u64,
+    stream: bool,
+    thinking: bool,
+}
+
+fn q35_an_text(content: std.json.Value) -> (bool, str) {
+    if content.as_str() is .Some(s) {
+        if s.len() > QWEN35_MAX_CONTENT || s.contains("\0") { return (false, ""); }
+        return (true, s.clone());
+    }
+    // Anthropic text blocks concatenate without inserted separators (stock
+    // TextParts), but no other modality or tool/control block is accepted.
+    if !content.is_array() && !content.is_object() { return (false, ""); }
+    let count = if content.is_object() { 1u64 } else { content.len() };
+    if count == 0u64 || count > 16u64 { return (false, ""); }
+    let out = std.bytes.Bytes.new();
+    for i in 0u64..count {
+        let v = if content.is_object() { content.clone() } else { (content.at_view(i) ?? std.json.Value.Null).to_owned() };
+        if !v.is_object() { return (false, ""); }
+        let kind = (v.get_view("type") ?? std.json.Value.Null).as_str() ?? "";
+        if kind != "text" && kind != "input_text" { return (false, ""); }
+        if v.len() != 2u64 { return (false, ""); }
+        let .Some(t) = v.get_view("text") else { return (false, ""); };
+        let .Some(piece) = t.as_str() else { return (false, ""); };
+        if piece.contains("\0") || piece.len() > QWEN35_MAX_CONTENT || out.len() + piece.len() > QWEN35_MAX_CONTENT { return (false, ""); }
+        for b in std.bytes.of_str(piece) { out.push_byte(b); }
+    }
+    (true, std.text.from_utf8_slice(out.view_of()) ?? "")
+}
+
+fn q35_an_parse(raw: str, alias: str, count_only: bool) -> (Option<Q35AnthropicRequest>, str) {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return (.None, "request must be a JSON object"); }
+    if ((body.get_view("model") ?? std.json.Value.Null).as_str() ?? "") != alias { return (.None, "model must be the served id"); }
+    let .Some(msgs) = body.get_view("messages") else { return (.None, "messages is required"); };
+    if !msgs.is_array() || msgs.len() == 0u64 || msgs.len() > QWEN35_MAX_MESSAGES { return (.None, "messages must be a nonempty bounded array"); }
+    let expected = 2u64;
+    let max_new = 16u64;
+    if body.get_view("max_tokens") is .Some(v) {
+        expected += 1u64;
+        let .Some(n) = v.as_u64() else { return (.None, "max_tokens must be an integer in 1-256"); };
+        if n == 0u64 || n > M89_MAX_NEW { return (.None, "max_tokens must be in 1-256"); }
+        max_new = n;
+    } else if !count_only { return (.None, "max_tokens is required"); }
+    let stream = false;
+    if body.get_view("stream") is .Some(v) {
+        expected += 1u64;
+        let .Some(b) = v.as_bool() else { return (.None, "stream must be a boolean"); };
+        stream = b;
+    }
+    if body.get_view("temperature") is .Some(v) {
+        expected += 1u64;
+        if (v.as_f64() ?? -1.0f64) != 0.0f64 { return (.None, "this Qwen35 lane supports greedy temperature 0 only"); }
+    }
+    // Stock Basalt anthropic_think_unasked defaults true. Only explicit
+    // disabled is supported here; no claims about budget/effort controllers.
+    let thinking = true;
+    if body.get_view("thinking") is .Some(v) {
+        expected += 1u64;
+        if !v.is_null() {
+            if !v.is_object() || v.len() != 1u64 || ((v.get_view("type") ?? std.json.Value.Null).as_str() ?? "") != "disabled" {
+                return (.None, "explicit thinking budgets are unsupported on this Qwen35 lane; use thinking.type=disabled or omit");
+            }
+            thinking = false;
+        }
+    }
+    if body.get_view("tools") is .Some(v) {
+        expected += 1u64;
+        if !v.is_null() && (!v.is_array() || v.len() != 0u64) { return (.None, "tools are unsupported on this text-only Anthropic lane"); }
+    }
+    if body.get_view("tool_choice") is .Some(_) { return (.None, "tool_choice is unsupported on this text-only Anthropic lane"); }
+    if body.get_view("stop_sequences") is .Some(v) {
+        expected += 1u64;
+        if !v.is_null() && (!v.is_array() || v.len() != 0u64) { return (.None, "custom stop_sequences are unsupported on this lane"); }
+    }
+    let normal = "[";
+    let nmsg = 0u64;
+    if body.get_view("system") is .Some(sv) {
+        expected += 1u64;
+        if !sv.is_null() {
+            let (ok, text) = q35_an_text(sv.to_owned());
+            if !ok { return (.None, "system supports plain text or text blocks only"); }
+            if text.len() > 0u64 {
+                let j = std.json.encode(text);
+                normal = "[{\"role\":\"system\",\"content\":$j}";
+                nmsg = 1u64;
+            }
+        }
+    }
+    if body.len() != expected { return (.None, "unsupported Anthropic request field on this Qwen35 text lane"); }
+    if nmsg + msgs.len() > QWEN35_MAX_MESSAGES { return (.None, "too many prompt messages including system"); }
+    for i in 0u64..msgs.len() {
+        let .Some(m) = msgs.at_view(i) else { return (.None, "invalid message"); };
+        if !m.is_object() || m.len() != 2u64 { return (.None, "messages need role and content only"); }
+        let role = (m.get_view("role") ?? std.json.Value.Null).as_str() ?? "";
+        if role != "user" && role != "assistant" { return (.None, "only user and assistant messages are supported; system is a top-level field"); }
+        let .Some(cv) = m.get_view("content") else { return (.None, "message content is required"); };
+        let (ok,text) = q35_an_text(cv.to_owned());
+        if !ok || text.len() == 0u64 { return (.None, "message content must be nonempty text; tools, thinking history and media blocks are unsupported"); }
+        let rj = std.json.encode(role);
+        let tj = std.json.encode(text);
+        let sep = if nmsg == 0u64 { "" } else { "," };
+        normal = "${normal}$sep{\"role\":$rj,\"content\":$tj}";
+        nmsg += 1u64;
+    }
+    normal = "${normal}]";
+    let messages = std.json.Value.parse(normal) ?? std.json.Value.Null;
+    let .Some(rendered) = qwen35_render_prompt(messages, thinking, "xhigh") else { return (.None, "the Qwen35 text template rejected the request"); };
+    (.Some(Q35AnthropicRequest { rendered, max_new, stream: stream && !count_only, thinking }), "")
+}
+
+fn q35_an_error(client: u64, status: str, kind: str, msg: str) needs { ChatHttp } {
+    let mj = std.json.encode(msg);
+    m85_json_response(client,status,"{\"type\":\"error\",\"error\":{\"type\":\"$kind\",\"message\":$mj}}");
+}
+fn q35_an_event(client: u64, name: str, json: str) -> bool needs { ChatHttp } {
+    let line = "event: $name\ndata: $json\n\n";
+    ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)==1
+}
+
+struct Q35AnBlocks {
+    open_kind: u64,
+    index: u64,
+    next_index: u64,
+    pending: std.bytes.Bytes,
+    blocks: Vec<str>,
+}
+fn q35_an_new_blocks() -> Q35AnBlocks {
+    Q35AnBlocks { open_kind:0u64,index:0u64,next_index:0u64,pending:std.bytes.Bytes.new(),blocks:Vec.new() }
+}
+fn q35_an_delta(client: u64, index: u64, kind: u64, text: str) -> bool needs { ChatHttp } {
+    let tj = std.json.encode(text);
+    let delta = if kind == 2u64 { "{\"type\":\"thinking_delta\",\"thinking\":$tj}" } else { "{\"type\":\"text_delta\",\"text\":$tj}" };
+    q35_an_event(client,"content_block_delta","{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":$delta}")
+}
+fn q35_an_close_block(client: u64, stream: bool, mut st: Q35AnBlocks) -> bool needs { ChatHttp } {
+    if st.open_kind == 0u64 { return true; }
+    let text = std.text.from_utf8_lossy(st.pending.view_of());
+    if stream {
+        if text.len() > 0u64 && !q35_an_delta(client,st.index,st.open_kind,text) { return false; }
+        let i = st.index;
+        if !q35_an_event(client,"content_block_stop","{\"type\":\"content_block_stop\",\"index\":$i}") { return false; }
+    } else {
+        let tj = std.json.encode(text);
+        let block = if st.open_kind==2u64 { "{\"type\":\"thinking\",\"thinking\":$tj,\"signature\":\"\"}" } else { "{\"type\":\"text\",\"text\":$tj}" };
+        st.blocks.push(block);
+    }
+    st.pending.clear();
+    st.open_kind=0u64;
+    true
+}
+fn q35_an_piece(client: u64, stream: bool, kind: u64, piece: Vec<u8>, mut st: Q35AnBlocks) -> bool needs { ChatHttp } {
+    if piece.len() == 0u64 { return true; }
+    if st.open_kind != kind {
+        if !q35_an_close_block(client,stream,mut st) { return false; }
+        st.index=st.next_index;
+        st.next_index+=1u64;
+        st.open_kind=kind;
+        if stream {
+            let i=st.index;
+            let block=if kind==2u64 { "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}" } else { "{\"type\":\"text\",\"text\":\"\"}" };
+            if !q35_an_event(client,"content_block_start","{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":$block}") { return false; }
+        }
+    }
+    for b in piece { st.pending.push_byte(b); }
+    if stream {
+        let text=if st.pending.len()>24u64 { std.text.from_utf8_lossy(st.pending.view_of()) } else { std.text.from_utf8_slice(st.pending.view_of()) ?? "" };
+        if text.len()>0u64 {
+            if !q35_an_delta(client,st.index,kind,text) { return false; }
+            st.pending.clear();
+        }
+    }
+    true
+}
+
+// Actual runtime mailbox generation. Token IDs, emitted bytes and usage all
+// originate from the same enqueue/poll/tokenizer used by the OpenAI lane.
+fn q35_an_generate(reg: [M180Slot],h: u64,prompt: Vec<u64>,req: Q35AnthropicRequest,tok: u64,client: u64,tag: u64,eos: u64,alias: str)
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
+    let stop_ids=m89_stop_ids(reg,tok) catch { Invalid { .. } => { fail Invalid { reason:"an_before_start" }; } };
+    let op=encode_chat_special(reg,tok,"<think>") catch { Invalid { .. } => { fail Invalid { reason:"an_before_start" }; } };
+    let cl=encode_chat_special(reg,tok,"</think>") catch { Invalid { .. } => { fail Invalid { reason:"an_before_start" }; } };
+    if op.len()!=1u64 || cl.len()!=1u64 { fail Invalid { reason:"an_before_start" }; }
+    let resident=if m180_native() {
+        let (t,e)=m180_get(reg,tok);
+        if !e.is_empty() { fail Invalid { reason:"an_before_start" }; }
+        t
+    } else { m131_empty_tok() };
+    let ib=Vec.filled<u32>(prompt.len(),0u32);
+    for i in 0u64..prompt.len() { ib[i]=prompt[i].to_u32(); }
+    // Enqueue before opening HTTP 200, so enqueue refusal returns structured
+    // normal error rather than a fabricated successful stream.
+    if BB88Bridge.enqueue(h,ib.view_of(),req.max_new)!=0 { fail Invalid { reason:"an_before_start" }; }
+    let created=ChatHttp.epoch();
+    let mid="msg_blood_${created}_$tag";
+    let mj=std.json.encode(alias);
+    let input_n=prompt.len();
+    if req.stream {
+        let hdr="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client,std.bytes.of_str(hdr),M136_SEND_TIMEOUT_MS)!=1 { fail Invalid { reason:"client_gone" }; }
+        let start="{\"type\":\"message_start\",\"message\":{\"id\":\"$mid\",\"type\":\"message\",\"role\":\"assistant\",\"model\":$mj,\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":$input_n,\"output_tokens\":0}}}";
+        if !q35_an_event(client,"message_start",start) { fail Invalid { reason:"client_gone" }; }
+    }
+    let blocks=q35_an_new_blocks();
+    let channel=if req.thinking {2u64} else {1u64};
+    let scratch=Vec.filled<u32>(64u64,0u32);
+    let gen=0u64;
+    let last=0xFFFFFFFFFFFFFFFFu64;
+    let settled=false;
+    let progress=ChatHttp.monotonic_ms();
+    while !settled {
+        let packed=BB88Bridge.poll(h,mut scratch.items.slice_mut(0u64,64u64));
+        if packed<0 { fail Invalid { reason:"an_generation_failed" }; }
+        let pu=packed.to_u64();let state=pu/1000000u64;let n=pu-state*1000000u64;
+        if n>64u64 || gen+n>req.max_new || state<2u64 || state>=5u64 { fail Invalid { reason:"an_generation_failed" }; }
+        if n>0u64 { progress=ChatHttp.monotonic_ms(); }
+        else if state==2u64 && ChatHttp.monotonic_ms()-progress>120000u64 { fail Invalid { reason:"an_generation_failed" }; }
+        for i in 0u64..n {
+            let tid=scratch[i].to_u64();gen+=1u64;last=tid;
+            if tid==op[0] { channel=2u64; }
+            else if tid==cl[0] { channel=1u64; }
+            else if tid!=eos && !m89_is_stop(stop_ids,tid) {
+                let piece=if m180_native() {
+                    let (p,pe)=m135_decode_one(resident.arena.view_of(),resident.starts.view_of(),resident.lens.view_of(),resident.types.view_of(),tid,0i32);
+                    if !pe.is_empty() { fail Invalid { reason:"an_generation_failed" }; }
+                    p
+                } else { m85_token_bytes(reg,tok,tid) catch { Invalid { .. } => { fail Invalid { reason:"an_generation_failed" }; } } };
+                if !q35_an_piece(client,req.stream,channel,piece,mut blocks) { fail Invalid { reason:"client_gone" }; }
+            }
+        }
+        // Native DONE may be reported while the ring still holds more than
+        // one poll worth of tokens; retire only after its terminal empty poll.
+        if state==3u64 && n==0u64 { settled=true; }
+        else if state==4u64 { fail Invalid { reason:"an_generation_failed" }; }
+        else if req.stream && ChatHttp.connected(client)!=1 { fail Invalid { reason:"client_gone" }; }
+    }
+    if !q35_an_close_block(client,req.stream,mut blocks) { fail Invalid { reason:"client_gone" }; }
+    let stop=if gen>0u64 && (last==eos || m89_is_stop(stop_ids,last)) {"end_turn"} else {"max_tokens"};
+    if req.stream {
+        let tail="{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":$input_n,\"output_tokens\":$gen}}";
+        if !q35_an_event(client,"message_delta",tail) { fail Invalid { reason:"client_gone" }; }
+        if !q35_an_event(client,"message_stop","{\"type\":\"message_stop\"}") { fail Invalid { reason:"client_gone" }; }
+    } else {
+        let arr="[";
+        for i in 0u64..blocks.blocks.len() {
+            let s=if i==0u64 {""} else {","};let b=blocks.blocks[i];arr="${arr}$s$b";
+        }
+        arr="${arr}]";
+        m85_json_response(client,"200 OK","{\"id\":\"$mid\",\"type\":\"message\",\"role\":\"assistant\",\"model\":$mj,\"content\":$arr,\"stop_reason\":\"$stop\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":$input_n,\"output_tokens\":$gen}}");
+    }
+}
+
+fn q35_an_turn(reg: [M180Slot],h: u64,client: u64,body: str,path: str,real: bool,tok: u64,tag: u64,eos: u64,alias: str,count_only: bool) -> (u64,bool)
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } {
+    let (parsed,why)=q35_an_parse(body,alias,count_only);
+    let .Some(req)=parsed else { q35_an_error(client,"400 Bad Request","invalid_request_error",why);return (h,true); };
+    let (ids,err)=qwen35_encode_prompt(reg,tok,req.rendered.view_of());
+    if err!="" || ids.len()==0u64 || ids.len()>M89_MAX_CONTEXT || (!count_only && ids.len()+req.max_new>M89_MAX_CONTEXT) {
+        q35_an_error(client,"400 Bad Request","invalid_request_error","prompt encode failed or context limit exceeded");return (h,true);
+    }
+    if count_only {
+        let n=ids.len();m85_json_response(client,"200 OK","{\"input_tokens\":$n}");return (h,true);
+    }
+    let stream=req.stream;
+    q35_an_generate(reg,h,ids,req,tok,client,tag,eos,alias) catch {
+        Invalid { reason } => {
+            if reason=="client_gone" { return m89_serial_after_client_gone(h,path,real,M89_MAX_CONTEXT,M89_MAX_NEW_CAP); }
+            if stream && reason!="an_before_start" {
+                let _e=q35_an_event(client,"error","{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"candidate inference failed\"}}");
+            } else { q35_an_error(client,"500 Internal Server Error","api_error","candidate inference failed"); }
+            let _rel=BB88Bridge.release(h);
+            let (new_h,_load)=m89_open_bridge(path,real,M89_MAX_CONTEXT,M89_MAX_NEW_CAP) catch { Invalid { .. } => { return (0u64,false); } };
+            return (new_h,true);
+        }
+    };
+    (h,true)
+}

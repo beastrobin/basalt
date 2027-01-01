@@ -27,21 +27,74 @@ const M303_MAX_VIDEO_FRAMES: u64 = 256
 const M303_MAX_FRAMES_PARAM: i64 = 512
 const M303_DEFAULT_SRC_FPS_BITS: u64 = 0x4038000000000000u64   // 24.0 f64
 
-// M307: the model capability gate - does this model's vocabulary carry its video token? Qwen4's
-// <|video_pad|> is 248057 (the qwen4 pack's vocab n_vocab 248320 does; a smaller-vocab / text-only
-// model does not). Muse Glimmer's video token is <|video|> (200091 in the o200k vocab, n_vocab
-// 202048 does). Pure host: m89_probe_pack reads the pack metadata + the adapter registry (no CUDA,
-// no session). The video route refuses video with a named 400 when the gate fails, BEFORE the frame
-// sampling / the encode / the enqueue. M309: architecture-aware (Muse Glimmer <|video|> 200091).
-const M303_MUSE_VIDEO: u64 = 200091u64;
-
-fn m303_model_supports_video(path: str) -> bool needs { BB88Bridge } {
-    let (probe_rc, n_vocab, _probe_eos, probe_arch) = m89_probe_pack(path);
-    if probe_rc != 0 { return false; }
-    if probe_arch == "museglimmer" {
-        return M303_MUSE_VIDEO < n_vocab;
+// M311: the REAL model/token capability gate. The M307 gate was only "248057 < n_vocab" (a vocab
+// LENGTH check - it never proved the model actually carries the <|video_pad|> special token, nor
+// that the family has a video encoder). This gate reads the pack's OWN tokenizer tables and proves
+// the video token end to end:
+//   1. tokenizer/tokenizer.json's "pre" names the family. Only qwen4/qwen35 (Qwen3-VL lineage) and
+//      museglimmer have a verified video route; any other family is refused by NAME (fail-closed).
+//   2. tokenizer/vocab.json ({"literal": id}) must map the family's video literal to its id:
+//      Qwen4 "<|video_pad|>" -> 248057, Muse "<|video|>" -> 200091. A large vocab missing the
+//      literal, or the literal at a different id, fails.
+//   3. tokenizer/token_type.json[video_id] must be 3 (a special-token literal), proving the token
+//      is a real framing special the encoder consumes - not a coincidental vocab entry.
+// Pure host: the pack is read through the same PackIO/m175 reader the serve lane uses (no CUDA, no
+// session, no model load). Returns (supported, named_reason); the reason is the 400 body's message.
+fn m303_model_supports_video(path: str) -> (bool, str) needs { PackIO, M175Pack, std.sys.Env } fails { Invalid } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0 { return (false, "the pack could not be opened"); }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = try { if use_m175 { m175_inspect(id)? } else { inspect(id)? } } catch { Invalid { reason } => return (false, "the pack header is invalid: $reason") };
+    // M318 defect 1: the pack's meta architecture (gguf_kv.general.architecture) selects the serving
+    // lane (and therefore its video encoder). Read it up front so the tokenizer-profile cross-check
+    // below can refuse a pack whose meta architecture and tokenizer profile belong to different families.
+    let meta_arch = "";
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(a) { meta_arch = a.as_str() ?? ""; }
     }
-    return M303_VIDEO_PAD < n_vocab;
+    let tj_raw = try { tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536)? } catch { Invalid { reason } => return (false, "the pack has no tokenizer profile: $reason") };
+    let tj = std.json.Value.parse(utf8(tj_raw.view_of())?) ?? std.json.Value.Null;
+    let pre = (tj.get_view("pre") ?? std.json.Value.Null).as_str() ?? "";
+    let video_lit = "";
+    let video_id = 0u64;
+    if pre == "qwen4" || pre == "qwen35" {
+        video_lit = "<|video_pad|>";
+        video_id = 248057u64;
+    } else if pre == "museglimmer" {
+        video_lit = "<|video|>";
+        video_id = 200091u64;
+    } else {
+        return (false, "the model family '$pre' has no verified video route (only qwen4/qwen35/museglimmer are)");
+    }
+    // M318 defect 1: the tokenizer profile "pre" selects the video token, but the meta architecture
+    // selects the serving lane and its encoder. When the two belong to different families the pack
+    // carries the wrong family's video token for its lane - e.g. a Muse-lane pack (meta arch
+    // museglimmer, whose encoder consumes <|video|>) shipped with a qwen4 tokenizer profile
+    // (pre=qwen4, providing <|video_pad|>). Refuse the mismatch by name, BEFORE frame sampling /
+    // the encode / the enqueue. A meta architecture with no video route of its own is refused.
+    let meta_video_lit = "";
+    if meta_arch == "museglimmer" {
+        meta_video_lit = "<|video|>";
+    } else if meta_arch == "qwen35" || meta_arch == "qwen35moe" || meta_arch == "qwen4" || meta_arch == "qwen4exp" {
+        meta_video_lit = "<|video_pad|>";
+    }
+    if meta_video_lit == "" { return (false, "the pack architecture '$meta_arch' has no verified video route"); }
+    if meta_video_lit != video_lit {
+        return (false, "the pack's architecture '$meta_arch' serves the $meta_video_lit video token but its tokenizer profile '$pre' provides $video_lit");
+    }
+    let vocab_raw = try { tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216)? } catch { Invalid { reason } => return (false, "the pack has no vocab: $reason") };
+    let vocab = std.json.Value.parse(utf8(vocab_raw.view_of())?) ?? std.json.Value.Null;
+    let .Some(vid) = vocab.get_view(video_lit) else { return (false, "the model's vocabulary has no $video_lit token") };
+    if (vid.as_u64() ?? 0) != video_id { return (false, "the model's $video_lit token is not at id $video_id"); }
+    let tt_raw = try { tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152)? } catch { Invalid { reason } => return (false, "the pack has no token_type: $reason") };
+    let tt = std.json.Value.parse(utf8(tt_raw.view_of())?) ?? std.json.Value.Null;
+    if !tt.is_array() { return (false, "the token_type is not an array"); }
+    if tt.len() <= video_id { return (false, "the token_type is shorter than the video id"); }
+    let .Some(tv) = tt.at_view(video_id) else { return (false, "the token_type entry is unreadable") };
+    let ttype = tv.as_u64() ?? 0;
+    if ttype != 3 { return (false, "the video token is not a special token (type $ttype, expected 3)"); }
+    (true, "")
 }
 
 // Resolve one video frame source (an OpenAI image_url part's url): (code, raw bytes, w, h, reason).
@@ -317,7 +370,7 @@ fn m303_bits_to_f64(bits: u64) -> f64 {
 // video prompt, then the same generate machinery with the owned blob riding bb88_enqueue_embeds.
 fn m303_video_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
                    eos: u64, load_ms: u64, alias: str, move metrics: NmMetrics) -> (u64, bool, NmMetrics)
-    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, std.sys.Env } fails { Invalid } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, PackIO, M175Pack, std.sys.Env } fails { Invalid } {
     let chat_context = m126_chat_context();
     let vbody = std.json.Value.parse(body) ?? std.json.Value.Null;
     if !vbody.is_object() { m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT); return (h, true, metrics); }
@@ -347,10 +400,12 @@ fn m303_video_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, r
         else { m85_error(client, "400 Bad Request", "the request has no video part"); }
         return (h, true, metrics);
     }
-    // M307: the model capability gate - refuse video for a model whose vocabulary carries no
-    // <|video_pad|> token (248057), BEFORE the frame sampling / the encode / the enqueue.
-    if !m303_model_supports_video(path) {
-        m85_error(client, "400 Bad Request", "the model does not support video (its vocabulary has no <|video_pad|> token)");
+    // M311: the real model/token capability gate - refuse video (with a NAMED reason) for a model
+    // whose pack does not actually carry its family's video special token, BEFORE the frame sampling
+    // / the encode / the enqueue.
+    let (vgok, vgwhy) = m303_model_supports_video(path)?;
+    if !vgok {
+        m85_error(client, "400 Bad Request", vgwhy);
         return (h, true, metrics);
     }
     // the real frame sampling (the m299 sample_frames)
@@ -368,7 +423,7 @@ fn m303_video_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, r
         return (h, true, metrics);
     }
     let created = ChatHttp.epoch();
-    let (_pl, _gc, _fin, gm, _end) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, eos, load_ms, false, Vec.new(), alias, blob, metrics.clone()) catch {
+    let (_pl, _gc, _fin, gm, _end) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, false, eos, load_ms, false, Vec.new(), alias, blob, metrics.clone()) catch {
         Invalid { reason } => {
             if reason == "client_gone" { return (h, true, metrics); }
             if !stream { m85_error(client, "500 Internal Server Error", "candidate inference failed: $reason"); }
