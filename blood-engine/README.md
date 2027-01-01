@@ -1,6 +1,53 @@
-> **Source staging checkpoint:** see [B.1 preparation](B1-PREVIEW.md) for the new native build graph and outstanding release gates. The historical build/run description below is retained for the preceding preview; the new checkout is not a published or fully validated package.
-
 # Blood Basalt Engine (experimental, Windows / Blackwell)
+
+> **Current source preview:** [B.5 scope and validation](B5-PREVIEW.md), following [B.4](B4-PREVIEW.md),
+> [B.3](B3-PREVIEW.md), [B.2](B2-PREVIEW.md) and [B.1](B1-PREVIEW.md). See [all releases](https://github.com/beastrobin/basalt/releases).
+> The old serial build instructions below are historical; use the current-source
+> build procedure instead. This is a source-only experimental release.
+
+## Current-source quickstart
+
+Build from the current clean committed checkout in a Windows x64 Visual Studio
+2022 developer shell with the supported NVIDIA Blackwell driver / CUDA Toolkit
+13.3, LLVM, CMake, Ninja, Git, Python, Blood 0.0.21 and matching standard store.
+Use the [native + media build and strict portable assembly procedure](B1-PREVIEW.md#reproducible-native-build-and-assembly)
+with the current checkout, not the older `build.ps1` archive workflow. The
+current native build verifies the actual committed tokenizer source closure
+([B.2](B2-PREVIEW.md)); install the external runtime dependencies separately.
+Run the appropriate model-free CPU checks before any real inference. The
+24 application runtime files are built locally, not downloaded with weights.
+
+Select a validated API route using the current preview's scope. The `m89chat`
+and `m89real` modes are bounded serial routes; `m170cb` is the Qwen4 concurrent
+route, with actual four-way short text and one flat auto function JSON/SSE acceptance
+in [B.1](B1-PREVIEW.md) and [B.3](B3-PREVIEW.md). The concurrent Responses route
+is text-only. For `m170cb`, `BLOOD_M170_TENSOR_BATCH=4` selects the tested width;
+`BLOOD_M157_REAL=1` explicitly selects real mode. Real mode also requires
+`BLOOD_BB88_REAL_AUTH=1`, the full `BLOOD_GPU_UUID`, `BLOOD_GPU_PCI` and
+`BLOOD_GPU_INDEX`, with `CUDA_VISIBLE_DEVICES` set to that exact UUID. Use a
+separately reserved idle GPU, a compatible locally supplied Qwen4 pack, and an
+unused loopback port via `BLOOD_M89_PORT`; configure an API key using
+`BLOOD_M89_API_KEY` and supply the matching authorization header. From the
+fresh assembled runtime directory, after filling in the above settings:
+
+```powershell
+.\blood-basalt.exe '<local-qwen4-pack>' 0 m170cb
+```
+
+Wait for native readiness and check `/health` and `/v1/models` before sending
+requests. Do not expose this loopback service to an untrusted network. Leave
+unverified policy gates off. Models and routes outside the documented scope,
+general tools, concurrent image requests, video/audio inference, long mixed
+requests and production readiness are not established. For the bounded serial
+Qwen4 image route, use `m89real` with the same device guard and auth, and see
+[B.5](B5-PREVIEW.md) for the two tested preprocessing modes and limits.
+
+## Historical serial prototype (reference only)
+
+The rest of this document records older package-specific build/run and
+measurement boundaries. It is not the current quickstart or current acceptance
+record. In particular the old single-request/plain-text limits below describe
+that historical serial prototype, not the separately validated concurrent route.
 
 A small **Blood 0.0.21** HTTP/SSE frontend with a persistent native inference session, using the existing Basalt **v0.12.0** C/C++/CUDA engine. This is a hybrid implementation, not a rewrite of the GPU kernels into Blood. The native bridge loads the model once and keeps it resident, drives bounded greedy decode or the opt-in Qwen4 native speculative path through the upstream Engine/Session, and exposes a bounded serial C ABI mailbox. The Blood frontend handles the loopback API, tokenizer integration, request validation, streaming and raw fixture requests.
 
@@ -15,7 +62,7 @@ This is an early experimental draft, **not a drop-in replacement for Basalt**. O
 
 Normal chat context is 4096 / max output 256; separate raw fixture mode context 66661 / max output 8192, subject to the pack's actual supported bounds. This is not evidence of full context-length coverage for every model. No tools, image/video, arbitrary sampling, multi-user concurrency or universal architecture support.
 
-## Build
+### Historical build
 
 Requirements: Windows x64, NVIDIA Blackwell SM120, CUDA Toolkit 13.3, Visual Studio 2022/MSVC 14.44 and Windows SDK 10.0.26100.0 (tested versions), CMake/Ninja, Git, Python, LLVM clang/lld-link, Blood **0.0.21** and its matching standard store. Upstream Basalt source is pinned to **09a63c28966a905ba28752d74fd99a7ce970c961**, the v0.12.0 release commit. No model weights or generated binaries are in this source directory.
 
@@ -27,7 +74,7 @@ Override -VsRoot, -MsvcRoot, -KitsRoot, -SdkVersion, -CudaRoot, -CMakeExe, -Ninj
 
 Stock baseline builder: use m86/build-v012.ps1 -BasaltRoot <basalt-checkout> -StockOnly. This uses a separate pristine checkout of the same release commit and upstream targets basalt and basalt-bench, without the bridge patch.
 
-## Local run and safety boundaries
+### Historical local run and safety boundaries
 
 The frontend binds to IPv4 **127.0.0.1** only, default port 18770 (override BLOOD_M89_PORT to an unused local port). It is not a remotely secured API. It must not be exposed to an untrusted network. The API accepts plain text chat and raw integer benchmark input only, with strict bounded sizes.
 
@@ -45,7 +92,7 @@ For Qwen4, use python tests/mock_http.py --exe <built-exe> --pack <local-qwen4-p
 
 The C ABI, native C/C++/CUDA libraries, custom HTTP transport, host operating system and driver are trust boundaries; the Blood type system does not sandbox them. No claim is made that this implementation is safer or more stable than stock Basalt. Do not expose it publicly or replace a working production backend without fresh local validation.
 
-## Optional tuning
+### Historical optional tuning
 
 One-row greedy decoding with fixed 1024-token logical prompt reads is the default Qwen4 path. The generic Muse/Gemma route is validated only for bounded greedy generation, not the Qwen4 speculative options below. All listed Qwen4 optimizations are explicit launch-time opt-ins:
 
@@ -59,9 +106,9 @@ One-row greedy decoding with fixed 1024-token logical prompt reads is the defaul
 
 The old six-counter ABI retains exactly 48 bytes; optional speculative counters use a separate four-int64 capacity-checked getter, and prompt-read counters a separate two-int64 getter. Short buffers are refused without writes. HTTP raw, chat JSON and SSE expose per-request draft and prefill counts. A mock mode count is synthetic, not a real draft acceptance rate.
 
-## Packaging and CPU-only tests
+### Historical packaging and CPU-only tests
 
-The source includes the 61-check native host contract and Qwen4 mock HTTP smoke. They exercise precise window acceptance/budget/EOS rules, oversized/short ABI buffer canaries, fixed/adaptive synthetic draft arithmetic, logical prompt plans, cancellation, invalid inputs and authorization guards. These are host-only tests, not a measurement of actual GPU inference or long-context stability. The previous Qwen4-only packaged build passed its then-current 52-check host contract and both default and opt-in Qwen4 mock HTTP smoke modes, including raw, JSON chat and SSE counters. The expanded contract adds registry, metadata, invalid pack and vocabulary-bound checks. This staged source has a fresh frontend check/build; a fresh full multi-model native build and independent packaged GPU retest remain release gates. Prior validated runs below refer to the corresponding implementation commits before this packaging-only stage.
+The source includes the 61-check native host contract and Qwen4 mock HTTP smoke. They exercise precise window acceptance/budget/EOS rules, oversized/short ABI buffer canaries, fixed/adaptive synthetic draft arithmetic, logical prompt plans, cancellation, invalid inputs and authorization guards. These are host-only tests, not a measurement of actual GPU inference or long-context stability. The previous Qwen4-only packaged build passed its then-current 52-check host contract and both default and opt-in Qwen4 mock HTTP smoke modes, including raw, JSON chat and SSE counters. The expanded contract adds registry, metadata, invalid pack and vocabulary-bound checks. At that earlier checkpoint, a fresh frontend check/build was complete; a fresh full multi-model native build and independent packaged GPU retest remained release gates. Prior validated runs below refer to the corresponding implementation commits before this packaging-only stage.
 
 The Qwen4-only tuned build had a frontend executable of 402,944 bytes and a native bridge DLL of 195,185,664 bytes (195,588,608 bytes combined). This is the application binary footprint only and excludes weights, profiles, driver, dynamic CUDA/cuBLAS libraries and OS. It does not estimate the new multi-family package size.
 
