@@ -12,6 +12,7 @@
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/mf_mistral_kv_owner.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -28,6 +29,18 @@ namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+namespace kv_owner = core::mf_mistral_kv;
+using KvPhase = kv_owner::Phase;
+using KvAct = kv_owner::Act;
+bool kv_policy(KvPhase phase,const KvEnsureState& st,kv_owner::Output& out,
+               uint64_t a=0,uint64_t b=0,uint64_t c=0,uint64_t d=0,uint64_t e=0,uint64_t f=0) {
+    return kv_owner::plan({kv_owner::kVersion,uint64_t(phase),uint64_t(st.attempt),
+        uint64_t(st.keep_prompt),uint64_t(st.lent),uint64_t(st.shrunk),a,b,c,d,e,f},out);
+}
+void kv_apply(KvEnsureState& st,const kv_owner::Output& o) {
+    st.attempt=int(o[kv_owner::NextAttempt]);st.keep_prompt=o[kv_owner::NextKeep]!=0;
+    st.lent=o[kv_owner::NextLent]!=0;st.shrunk=o[kv_owner::NextShrunk]!=0;
+}
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure) {
@@ -52,7 +65,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
             if (need == 0) return true;
             bool known = false;
             const uint64_t avail = platform::ram_budget(&known, true);
-            return !known || need <= avail;
+            kv_owner::Output p{};
+            return kv_policy(KvPhase::HostFit,{},p,need,avail,known) && kv_owner::action(p)==KvAct::Retry;
         };
         if (!host_fits()) {
             m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false);
@@ -67,13 +81,16 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
     core::SharedKvPool& pool = m_.kv_pool();
     const auto pool_short_for = [&] {
         const std::lock_guard<std::mutex> lk(pool.mu);
-        return pk_.growth(positions) > pool.pool.free();
+        kv_owner::Output p{};
+        return !kv_policy(KvPhase::PoolFit,{},p,pk_.growth(positions),pool.pool.free()) ||
+               kv_owner::action(p)==KvAct::PoolRefuse;
     };
     if (pool_short_for()) {
         m_.reclaim_idle_kv(this, pk_.growth(positions), 0, 0, false);
         const std::lock_guard<std::mutex> lk(pool.mu);
         const uint64_t need = pk_.growth(positions);
-        if (need > pool.pool.free()) {
+        kv_owner::Output p{};
+        if (!kv_policy(KvPhase::PoolFit,{},p,need,pool.pool.free()) || kv_owner::action(p)==KvAct::PoolRefuse) {
             refused = true;
             err = "the KV pool has no room for " + std::to_string(positions) + " positions in this slot (" +
                   std::to_string(pool.pool.free() >> 20) + " MiB free, " + std::to_string(need >> 20) + " MiB needed)";
@@ -90,24 +107,38 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
         bool short_pool = false;
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
-        const uint64_t shrinkable_ext = kv_ensure_shrinkable_ext(tier->frozen(), !has_homes && tier->partial_lend(), tier->mapped_ext());
-        const uint64_t keep_free =
-            kv_ensure_keep_free(tier->free_floor(), prompt_room, st, m_.experts()->copy_bytes(), shrinkable_ext);
+        kv_owner::Output p{};
+        // Preserve the exact soft reserve, but never feed a wrapped sum to backing.
+        const bool frozen=tier->frozen(), can_partial=!has_homes && tier->partial_lend();
+        const uint64_t ext=uint64_t(std::max<int64_t>(0,tier->mapped_ext()));
+        if (!kv_policy(KvPhase::Reserve,st,p,tier->free_floor(),prompt_room,
+                       m_.experts()->copy_bytes(),ext,frozen,can_partial)) {
+            if (st.needs_restore() && !prompt_->restore_tier(stream_,err)) return false;
+            err="KV reserve arithmetic exceeds the byte domain";return false;
+        }
+        const uint64_t shrinkable_ext=p[kv_owner::Aux], keep_free=p[kv_owner::Bytes];
         if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
-        if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
+        const bool usable=!pool_short && pk_.usable();
+        const bool host_oom=usable && m_.kv_host_vmm() && pk_.host_out_of_memory();
+        if(!kv_policy(KvPhase::FailedBack,st,p,pool_short,usable,host_oom)) {
+            if(st.needs_restore()&&!prompt_->restore_tier(stream_,err))return false;
+            err="invalid KV recovery state";return false;
+        }
+        if (kv_owner::action(p)==KvAct::PoolRefuse || kv_owner::action(p)==KvAct::Error) {
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
-            refused = pool_short;
+            refused = kv_owner::action(p)==KvAct::PoolRefuse;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
         // Host RAM exhaustion cannot be relieved by shrinking/lending VRAM experts or swapping slots to RAM.
-        if (m_.kv_host_vmm() && pk_.host_out_of_memory()) {
-            if (m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false)) continue;
+        if (kv_owner::action(p)==KvAct::ReclaimHost) {
+            const bool reclaimed=m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false);
+            if (kv_policy(KvPhase::HostResult,st,p,reclaimed) && kv_owner::action(p)==KvAct::Retry) continue;
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = true;
             if (host_pressure) *host_pressure = true;
@@ -115,23 +146,32 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
             return false;
         }
         // Reclaim empty idle-kept slot state first, then return optional decode copies before disturbing the tier.
-        if (m_.reclaim_idle_kv(this, 0, pk_.growth(positions), keep_free, true)) continue;
-        if (m_.experts()->copy_bytes()) {
+        const bool reclaimed=m_.reclaim_idle_kv(this, 0, pk_.growth(positions), keep_free, true);
+        const uint64_t copies=reclaimed?0:m_.experts()->copy_bytes();
+        if(!kv_policy(KvPhase::IdleResult,st,p,reclaimed,copies)){
+            if(st.needs_restore()&&!prompt_->restore_tier(stream_,err))return false;
+            err="invalid KV reclaim state";return false;
+        }
+        if (kv_owner::action(p)==KvAct::Retry) continue;
+        if (kv_owner::action(p)==KvAct::ReleaseCopies) {
             if (!m_.experts()->release_copies(stream_, err)) return false;
             continue;
         }
-        // When elastic ext_ holds part of the prompt reserve, try dropping only the leftover soft prompt slack before
-        // shrinking and reloading the whole ext_ arena (still shrinking if free_floor itself is short).
-        if (has_homes && shrinkable_ext > 0 && st.keep_prompt && prompt_room > shrinkable_ext) {
-            st.keep_prompt = false;
+        // If only soft slack remains, drop it before consulting the tier's
+        // current lend state, exactly as the original owner did.
+        const bool early_drop=has_homes && shrinkable_ext>0 && st.keep_prompt && prompt_room>shrinkable_ext;
+        const bool now_frozen=early_drop?false:tier->frozen();
+        const bool now_partial=early_drop?false:tier->partial_lend();
+        if(!kv_policy(KvPhase::Tier,st,p,has_homes,shrinkable_ext,prompt_room,now_frozen,now_partial)){
+            if(st.needs_restore()&&!prompt_->restore_tier(stream_,err))return false;
+            err="invalid KV tier state";return false;
+        }
+        const KvAct step=kv_owner::action(p);
+        if (step == KvAct::DropPrompt) {
+            kv_apply(st,p);
             continue;
         }
-        const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
-        if (step == KvEnsureStep::DropPromptRoom) {
-            st.keep_prompt = false;
-            continue;
-        }
-        if (step == KvEnsureStep::Refuse) {
+        if (step == KvAct::Refuse) {
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
@@ -141,20 +181,40 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
                   "; a smaller --max-context leaves more for the expert tier";
             return false;
         }
+        // Also reject a malformed partial byte sum before ending the prompt.
+        // Recheck after that operation, since the actual lend samples current growth.
+        if(step==KvAct::PartialLend && st.keep_prompt && pk_.growth(positions)>UINT64_MAX-prompt_room){
+            if(st.needs_restore()&&!prompt_->restore_tier(stream_,err))return false;
+            err="KV partial lend arithmetic exceeds the byte domain";return false;
+        }
+        // The candidate transition is already validated, but partial lend
+        // bytes depend on the actual post-prompt state, sampled as before.
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
-        if (step == KvEnsureStep::Shrink) {
+        if (step == KvAct::Shrink) {
             tier->shrink();
-            st.shrunk = true;
-            st.attempt = 1;
-        } else if (step == KvEnsureStep::PartialLend && tier->lend(pk_.growth(positions) + (st.keep_prompt ? prompt_room : 0))) {
-            st.lent = true;
-            st.attempt = 2;
+            kv_apply(st,p);
         } else {
-            std::string r;
-            if (st.lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
-            tier->lend_all();
-            st.lent = true;
-            st.attempt = 3;
+            bool partial=false;
+            if(step==KvAct::PartialLend){
+                kv_owner::Output size{};
+                if(!kv_policy(KvPhase::LendSize,st,size,pk_.growth(positions),prompt_room)){
+                    if(st.needs_restore()&&!prompt_->restore_tier(stream_,err))return false;
+                    err="KV partial lend arithmetic exceeds the byte domain";return false;
+                }
+                partial=tier->lend(size[kv_owner::Bytes]);
+            }
+            if(partial)kv_apply(st,p);
+            else{
+                kv_owner::Output full{};
+                if(!kv_policy(KvPhase::FullLend,st,full)){
+                    if(st.needs_restore()&&!prompt_->restore_tier(stream_,err))return false;
+                    err="invalid KV full lend state";return false;
+                }
+                std::string r;
+                if (st.lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
+                tier->lend_all();
+                kv_apply(st,full);
+            }
         }
         tier->settle();   // the slots given up are unmapped once their experts' copies landed
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
@@ -288,15 +348,19 @@ void Session::kv_trim(int64_t positions) {
         return;
     }
     positions = std::max<int64_t>(positions, 0);
-    cells_valid_ = std::min(cells_valid_, positions);
-    if (m_.vram_loan()) {
+    kv_owner::Output p{};
+    if(!kv_policy(KvPhase::Trim,{},p,uint64_t(positions),uint64_t(backed_),
+                  uint64_t(cells_valid_),m_.vram_loan()))return;
+    cells_valid_=int64_t(p[kv_owner::Bytes]);
+    if (kv_owner::action(p)==KvAct::KeepLoan) {
         if (positions == 0) stale_ = false;
         return;   // keep the backing promised to this slot for the duration of the loan
     }
-    if (positions >= backed_) return;
+    if (kv_owner::action(p)==KvAct::NoTrim) return;
     cudaStreamSynchronize(stream_);
     const uint64_t had = pk_.backing();
-    if (idle_kv_keep_on_trim(positions, m_.slots(), pk_.usable(), m_.vram_loan())) {
+    if (!kv_policy(KvPhase::TrimChoice,{},p,uint64_t(positions),uint64_t(m_.slots()),pk_.usable(),m_.vram_loan()))return;
+    if (kv_owner::action(p)==KvAct::KeepIdle) {
         {
             const std::lock_guard<std::mutex> lk(m_.sessions_mu());
             // Keep fixed state and the first cell granule mapped for immediate slot reuse;

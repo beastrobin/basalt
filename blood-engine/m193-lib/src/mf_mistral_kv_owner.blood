@@ -1,0 +1,70 @@
+namespace bbm5a
+@export("mf_mistral_kv_owner_v1_abi")
+pub fn mf_mistral_kv_owner_v1_abi()->u32{1u32}
+fn mfmk_rd(inp:[u8],off:u64)->u64{
+    let v=0u64;let i=0u64;while i<8u64{v=v|(inp[off+i].to_u64()<<(i*8u64));i+=1u64;}
+return v;
+}
+fn mfmk_wr(mut out:[u8],off:u64,v:u64){
+    let i=0u64;while i<8u64{out[off+i]=(v>>(i*8u64)).to_u8();i+=1u64;}
+}
+@export("mf_mistral_kv_owner_v1")
+pub fn mf_mistral_kv_owner_v1(mut inp:[u8],mut out:[u8],mut err:[u8])->u64{
+    if inp.len()!=96u64||out.len()!=72u64{return 1u64;}
+    let mode=mfmk_rd(inp,8u64);
+    let attempt=mfmk_rd(inp,16u64);let keep=mfmk_rd(inp,24u64);let lent=mfmk_rd(inp,32u64);let shrunk=mfmk_rd(inp,40u64);
+    if mfmk_rd(inp,0u64)!=1u64||mode>10u64||attempt>3u64||keep>1u64||lent>1u64||shrunk>1u64{return 2u64;}
+    if (attempt==0u64&&(lent!=0u64||shrunk!=0u64))||
+        (attempt==1u64&&(lent!=0u64||shrunk==0u64))||
+        (attempt>=2u64&&(lent==0u64||shrunk==0u64)){return 2u64;}
+    let a=mfmk_rd(inp,48u64);let b=mfmk_rd(inp,56u64);let c=mfmk_rd(inp,64u64);
+    let d=mfmk_rd(inp,72u64);let e=mfmk_rd(inp,80u64);let f=mfmk_rd(inp,88u64);
+    let umax=0xffffffffffffffffu64;let lmax=9223372036854775807u64;
+    let act=0u64;let na=attempt;let nk=keep;let nl=lent;let ns=shrunk;let bytes=0u64;let aux=0u64;
+    if mode==0u64{
+        if e>1u64||f>1u64||d>lmax{return 2u64;}
+        if e==0u64&&f==0u64{aux=d;}
+        let rem=if b>c{b-c}else{0u64};let extra=if keep==1u64&&rem>aux{rem-aux}else{0u64};
+        if a>umax-extra{return 2u64;}
+bytes=a+extra;act=0u64;
+    }else if mode==1u64{
+        if a>1u64||b>1u64||c>1u64||d!=0u64||e!=0u64||f!=0u64||(a==1u64&&(b!=0u64||c!=0u64))||(b==0u64&&c!=0u64){return 2u64;}
+        act=if a==1u64{1u64}else if b==0u64{2u64}else if c==1u64{3u64}else{4u64};
+    }else if mode==2u64{
+        if a>1u64||b!=0u64||c!=0u64||d!=0u64||e!=0u64||f!=0u64{return 2u64;}
+        act=if a==1u64{5u64}else{6u64};
+    }else if mode==3u64{
+        if a>1u64||c!=0u64||d!=0u64||e!=0u64||f!=0u64||(a==1u64&&b!=0u64){return 2u64;}
+        act=if a==1u64{5u64}else if b!=0u64{7u64}else{8u64};
+    }else if mode==4u64{
+        if a>1u64||d>1u64||e>1u64||f!=0u64{return 2u64;}
+        if a==1u64&&b!=0u64&&keep==1u64&&c>b{act=9u64;nk=0u64;}
+        else if d==0u64&&attempt==0u64{act=10u64;na=1u64;ns=1u64;}
+        else if d==0u64&&a==0u64&&attempt==1u64&&e==1u64{act=11u64;na=2u64;nl=1u64;}
+        else if d==0u64&&a==0u64&&attempt<=2u64{act=12u64;na=3u64;nl=1u64;}
+        else if keep==1u64&&c!=0u64{act=9u64;nk=0u64;}
+        else{act=13u64;}
+    }else if mode==5u64{
+        if attempt!=1u64||c!=0u64||d!=0u64||e!=0u64||f!=0u64{return 2u64;}
+        let extra=if keep==1u64{b}else{0u64};if a>umax-extra{return 2u64;}
+        bytes=a+extra;act=14u64;
+    }else if mode==6u64{
+        if attempt<1u64||attempt>2u64||a!=0u64||b!=0u64||c!=0u64||d!=0u64||e!=0u64||f!=0u64{return 2u64;}
+        act=12u64;na=3u64;nl=1u64;
+    }else if mode==7u64{
+        if a>lmax||b>lmax||c>lmax||d>1u64||e!=0u64||f!=0u64{return 2u64;}
+        bytes=if a<c{a}else{c};act=if d==1u64{15u64}else if a>=b{16u64}else{18u64};
+    }else if mode==8u64{
+        if a>lmax||b>2147483647u64||c>1u64||d>1u64||e!=0u64||f!=0u64{return 2u64;}
+        act=if a==0u64&&b>1u64&&c==1u64&&d==0u64{17u64}else{18u64};
+    }else if mode==9u64{
+        if c>1u64||d!=0u64||e!=0u64||f!=0u64{return 2u64;}
+        act=if a==0u64||c==0u64||a<=b{5u64}else{3u64};
+    }else{
+        if c!=0u64||d!=0u64||e!=0u64||f!=0u64{return 2u64;}
+        act=if a<=b{5u64}else{1u64};
+    }
+    mfmk_wr(mut out,0u64,1u64);mfmk_wr(mut out,8u64,7101001u64);mfmk_wr(mut out,16u64,act);
+    mfmk_wr(mut out,24u64,na);mfmk_wr(mut out,32u64,nk);mfmk_wr(mut out,40u64,nl);
+    mfmk_wr(mut out,48u64,ns);mfmk_wr(mut out,56u64,bytes);mfmk_wr(mut out,64u64,aux);return 0u64;
+}

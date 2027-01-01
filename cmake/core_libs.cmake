@@ -35,7 +35,7 @@ add_library(core_host STATIC src/core/conversation_buffer.cpp src/core/conversat
 target_include_directories(core_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(core_host PUBLIC platform warnings)
 # GLM metadata consumers call a gate-dark host reference even in stock builds.
-target_sources(core_host PRIVATE src/core/mf67_69_glm_host.cpp)
+target_sources(core_host PRIVATE src/core/mf67_69_glm_host.cpp src/core/mf_mistral_kv_owner.cpp)
 option(BLOOD_MF67_69_GLM_HOST "Enable optional GLM host planner" OFF)
 if(BLOOD_MF67_69_GLM_HOST AND NOT BLOOD_NATIVE_CANDIDATE)
   target_compile_definitions(core_host PRIVATE BLOOD_MF67_69_GLM_HOST=1)

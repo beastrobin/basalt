@@ -635,11 +635,12 @@ fn m89_muse_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, muse_
         m131_empty_tok()
     };
 
+    if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
     if stream {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
-        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
         if !muse_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias) {
-            fail Invalid { reason: "client_gone" };
+            fail Invalid { reason: "client_gone_before_enqueue" };
         }
     }
     let t_req = ChatHttp.monotonic_ms();
@@ -647,6 +648,7 @@ fn m89_muse_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, muse_
     for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
     // M309: the GENI embeddings enqueue when the request carries the owned video blob (the video
     // route's encoded frames); the <|video|> token (200091) is the pad the blob's records map onto.
+    if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
     let erc = if embed_blob.len() > 0u64 {
         BB88Bridge.enqueue_embeds(h, idbuf.view_of()[0u64..prompt.len()], ngen, 200091u64,
                                   embed_blob.view_of()[0u64..embed_blob.len()], embed_blob.len())
@@ -676,11 +678,15 @@ fn m89_muse_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, muse_
     let eom_lit = std.bytes.of_str(MUSE_EOM);
     let eot_lit = std.bytes.of_str(MUSE_EOT);
     while !settled {
+        if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
         let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
         if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
         let packed_u = packed.to_u64();
         let state = packed_u / 1000000u64;
         let n = packed_u - state * 1000000u64;
+        if n > 64u64 || n > ngen - gen_ids.len() || state < 2u64 || state > 5u64 {
+            fail Invalid { reason: "muse_invalid_poll" };
+        }
         let i = 0u64;
         while i < n {
             let tid = tokbuf[i].to_u64();
@@ -763,14 +769,17 @@ fn m89_muse_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, muse_
             }
             i += 1u64;
         }
-        if state == 3u64 { settled = true; }
-        else if state == 4u64 { settled = true; }
+        if state == 3u64 && n == 0u64 { settled = true; }
+        else if state == 4u64 {
+            if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
+            fail Invalid { reason: "muse_cancelled" };
+        }
         else if state == 5u64 {
             let ebuf = Vec.filled<u8>(512, 0u8);
             let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
             let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
             fail Invalid { reason: "m89_bridge_failed: $reason" };
-        } else if stream && ChatHttp.connected(client) != 1 {
+        } else if ChatHttp.connected(client) != 1 {
             fail Invalid { reason: "client_gone" };
         }
     }
@@ -906,6 +915,7 @@ fn m89_muse_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str
     let created = ChatHttp.epoch();
     let r = m89_muse_generate(reg, h, prompt, req.max_new, muse_tok, client, tag, created, req.stream, req.include_usage, load_ms, alias, vblob) catch {
         Invalid { reason } => {
+            if reason == "client_gone_before_enqueue" { return (h, true); }
             if reason == "client_gone" {
                 // M322: the client hung up mid-stream while the bridge session was still decoding.
                 // Cancel the request so the worker stops and the resident session is retired, instead

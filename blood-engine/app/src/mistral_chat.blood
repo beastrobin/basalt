@@ -508,16 +508,18 @@ fn m89_mistral_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, mi
         m131_empty_tok()
     };
 
+    if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
     if stream {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
-        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
         if !mistral_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias) {
-            fail Invalid { reason: "client_gone" };
+            fail Invalid { reason: "client_gone_before_enqueue" };
         }
     }
     let t_req = ChatHttp.monotonic_ms();
     let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
     for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
+    if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
     let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
     if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
     let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
@@ -533,11 +535,15 @@ fn m89_mistral_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, mi
     let eos_hit = false;
     let lead = true;
     while !settled {
+        if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
         let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
         if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
         let packed_u = packed.to_u64();
         let state_p = packed_u / 1000000u64;
         let n = packed_u - state_p * 1000000u64;
+        if n > 64u64 || n > ngen - gen_ids.len() || state_p < 2u64 || state_p > 5u64 {
+            fail Invalid { reason: "mistral_invalid_poll" };
+        }
         let i = 0u64;
         while i < n {
             let tid = tokbuf[i].to_u64();
@@ -555,22 +561,25 @@ fn m89_mistral_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, mi
             pbuf = np; state = ns; fresh = nf; lead = nlead;
             if cd.len() > 0u64 {
                 for x in cd { content_acc.push(x); }
-                if stream { let _e = mistral_emit_chunk(client, tag, created, cd, false, mut pending_c, alias); }
+                if stream { if !mistral_emit_chunk(client, tag, created, cd, false, mut pending_c, alias) { fail Invalid { reason: "client_gone" }; } }
             }
             if rd.len() > 0u64 {
                 for x in rd { reasoning_acc.push(x); }
-                if stream { let _e = mistral_emit_chunk(client, tag, created, rd, true, mut pending_r, alias); }
+                if stream { if !mistral_emit_chunk(client, tag, created, rd, true, mut pending_r, alias) { fail Invalid { reason: "client_gone" }; } }
             }
             i += 1u64;
         }
-        if state_p == 3u64 { settled = true; }
-        else if state_p == 4u64 { settled = true; }
+        if state_p == 3u64 && n == 0u64 { settled = true; }
+        else if state_p == 4u64 {
+            if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
+            fail Invalid { reason: "mistral_cancelled" };
+        }
         else if state_p == 5u64 {
             let ebuf = Vec.filled<u8>(512, 0u8);
             let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
             let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
             fail Invalid { reason: "m89_bridge_failed: $reason" };
-        } else if stream && ChatHttp.connected(client) != 1 {
+        } else if ChatHttp.connected(client) != 1 {
             fail Invalid { reason: "client_gone" };
         }
     }
@@ -578,20 +587,20 @@ fn m89_mistral_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, mi
     if state == 1u64 {
         if pbuf.len() > 0u64 {
             for x in pbuf { reasoning_acc.push(x); }
-            if stream { let _e = mistral_emit_chunk(client, tag, created, pbuf, true, mut pending_r, alias); }
+            if stream { if !mistral_emit_chunk(client, tag, created, pbuf, true, mut pending_r, alias) { fail Invalid { reason: "client_gone" }; } }
         }
     } else if pbuf.len() > 0u64 {
         for x in pbuf { content_acc.push(x); }
-        if stream { let _e = mistral_emit_chunk(client, tag, created, pbuf, false, mut pending_c, alias); }
+        if stream { if !mistral_emit_chunk(client, tag, created, pbuf, false, mut pending_c, alias) { fail Invalid { reason: "client_gone" }; } }
     }
     if stream && !pending_c.is_empty() {
         let lossy = std.json.encode(std.text.from_utf8_lossy(pending_c.view_of()));
-        let _f = mistral_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias);
+        if !mistral_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias) { fail Invalid { reason: "client_gone" }; }
         pending_c.clear();
     }
     if stream && !pending_r.is_empty() {
         let lossy = std.json.encode(std.text.from_utf8_lossy(pending_r.view_of()));
-        let _f = mistral_sse_chunk(client, tag, created, "{\"reasoning_content\":$lossy}", alias);
+        if !mistral_sse_chunk(client, tag, created, "{\"reasoning_content\":$lossy}", alias) { fail Invalid { reason: "client_gone" }; }
         pending_r.clear();
     }
     let gen_count = gen_ids.len();
@@ -602,8 +611,8 @@ fn m89_mistral_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, mi
     if stream {
         let model_j = std.json.encode(alias);
         let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
-        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
-        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+        if ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        if ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
         return (prompt_len, gen_count, finish);
     }
     let content_s = std.text.from_utf8_lossy(content_acc.view_of());
@@ -635,7 +644,8 @@ fn m89_mistral_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: 
     let created = ChatHttp.epoch();
     let r = m89_mistral_generate(reg, h, prompt, req.max_new, mistral_tok, client, tag, created, req.stream, load_ms, req.enable_thinking, eos_ids, alias) catch {
         Invalid { reason } => {
-            if reason == "client_gone" { return (h, true); }
+            if reason == "client_gone_before_enqueue" { return (h, true); }
+            if reason == "client_gone" { return m89_serial_after_client_gone(h, path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP); }
             if !req.stream { m85_error(client, "500 Internal Server Error", "Mistral generation failed: $reason"); }
             let _rel = BB88Bridge.release(h);
             let (new_h, _l) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
@@ -719,7 +729,7 @@ fn mistral_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real
                         let .Some(segs) = segments else {
                             m85_error(client, "400 Bad Request", "mistral render failed");
                             ChatHttp.close(client);
-                            return status;
+                            break;
                         };
                         // the rendered text (the concatenated segment strings) for a byte comparison,
                         // built before the segments move into the encode
@@ -830,6 +840,7 @@ fn mistral_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real
                 }
         }
     }
+    if h != 0u64 { let _rel = BB88Bridge.release(h); }
     return status;
 }
 
@@ -885,6 +896,5 @@ fn m89_mistral_serve_local(path: str, real: bool, alias: str) -> u8
         return 4u8;
     }
     let status = mistral_serve_loop(reg.view_of(), listener, h, path, real, mistral_tok, load_ms, eos_ids, port, eff_alias, rid.model.clone(), rid.quant.clone())?;
-    let _rel = BB88Bridge.release(h);
     return status;
 }

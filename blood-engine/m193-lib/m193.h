@@ -152,6 +152,8 @@ extern uint64_t mf65_ernie55_session_init_card_host_v2(uint8_t *inp_ptr, size_t 
 extern uint32_t mf65_ernie55_session_init_card_host_v2_abi(void);
 extern uint64_t mf67_69_glm_host_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint32_t mf67_69_glm_host_v2_abi(void);
+extern uint64_t mf_mistral_kv_owner_v1(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint32_t mf_mistral_kv_owner_v1_abi(void);
 extern uint64_t mf6_deepseek41_split(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf7_hy4flash_session(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf8_glm5next_session(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
