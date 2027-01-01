@@ -7,6 +7,7 @@
 // card's first and the second card's after them, and one kernel sums each token's picks in k order.
 #include "models/glm5next/prompt_moe.hpp"
 #include "basalt/core/mf59_glm5next_prompt_moe_host.hpp"
+#include "basalt/core/glm_ring_route.hpp"
 #include "basalt/core/mf59_checked_math.hpp"   // MF59: the GLM5Next prompt_moe.cpp host lifecycle/scheduling/dispatch in pure Blood
 
 #include "basalt/core/expert_tier.hpp"
@@ -333,7 +334,8 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
                        std::string& err) {
     const Geometry& g = m_.geo();
     const int K = g.n_used, NE = g.n_expert;
-    if (T > cap_) {
+    if (T <= 0 || T > cap_ || T > prefillp::kMaxChunk || K <= 0 || K > kMaxExpertsPerToken || NE < K ||
+        il < 0 || il >= g.n_model_layers() || !m_.has_experts(il) || !ids) {
         err = "glm5next prompt: a chunk wider than its buffers";
         return false;
     }
@@ -569,19 +571,23 @@ uint64_t PromptMoe::ring_bytes() const {
         for (int e = 0; e < g.n_expert; ++e) n += !(tier->share_for(l) && tier->locate(l, e).peer);
         most = std::max(most, n);
     }
-    return 2ull * (uint64_t) most * stride_ + read_past(m_.pack());
+    uint64_t bytes=0;
+    if (!stride_ || most < 0 || !math::mul(2ull*(uint64_t)most,stride_,bytes) || !math::add(bytes,read_past(m_.pack()),bytes)) return 0;
+    return bytes;
 }
 
 bool PromptMoe::open_ring() {
     if (ring_) return true;
     const Geometry& g = m_.geo();
     const uint64_t bytes = ring_bytes();
+    if (!bytes || !stride_ || g.n_expert <= 0) return false;
+    const size_t past = read_past(m_.pack());
+    if (bytes < past || (bytes-past)/2/stride_ > (uint64_t)g.n_expert || bytes > SIZE_MAX) return false;
     if (cudaMalloc((void**) &ring_, bytes) != cudaSuccess) {
         cudaGetLastError();
         ring_ = nullptr;
         return false;
     }
-    const size_t past = read_past(m_.pack());
     ring_cap_ = (int) ((bytes - past) / 2 / stride_);
     const size_t bnd_bytes = 2 * ((size_t) g.n_expert + 1) * sizeof(int32_t);
     const size_t ptr_bytes = (size_t) g.n_expert * sizeof(void*);
@@ -733,11 +739,45 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
     auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
     const std::vector<int32_t>& pos = ring_pos_[slot];
     const std::vector<const uint8_t*>& ptr = ring_ptr_[slot];
+    // Bounded host plan covers the entire row map, ordered peer experts, launch bounds and
+    // launch descriptors. The stock copy/event/peer/device path owns all pointers and resources.
+    namespace gr = basalt::core::glm_ring;
+    gr::Words plan;
+    gr::Layout pl{};
+    bool use_plan=false;
+    if (gr::enabled() && NE>0 && (uint64_t)NE<=gr::max_ne) {
+        if (start_.size()!=(size_t)NE+1 || pos.size()!=(size_t)NE || ptr.size()!=(size_t)NE ||
+            start_.back()<0 || (size_t)start_.back()>pairs_.size() || ring_cap_<0) {
+            err="glm5next prompt: invalid ring route state"; return false;
+        }
+        gr::Words in{1,(uint64_t)NE,(uint64_t)T,(uint64_t)K,(uint64_t)cap_,(uint64_t)zero_copy,
+                     (uint64_t)(m_.tier()->share_for(il)!=nullptr),(uint64_t)ring_cap_};
+        for (auto q:start_) in.push_back((uint64_t)q);
+        for (auto q:pos) in.push_back(q==-1?gr::missing:(uint64_t)q);
+        for (auto q:ptr) in.push_back(q?1:0);
+        for (int j=0;j<start_.back();++j) in.push_back((uint64_t)pairs_[(size_t)j]);
+        gr::Words expected;
+        if (!gr::layout(in,pl) || !gr::stock(in,expected)) {
+            err="glm5next prompt: invalid ring route plan"; return false;
+        }
+        use_plan=gr::blood(in,expected,plan);
+    }
     // the main card's rows in expert/slot order, the second card's after them; an expert in neither (a slot too small
     // for the layer) goes to the staged path's buffers through the second card's share or, without one, is refused
     std::vector<int> peer_e, active;
     int64_t at = 0;
     int n_slot = 0;
+    if (use_plan) {
+        gr::note_consumed();
+        at=(int64_t)plan[2]; n_slot=(int)plan[7];
+        // Publish only the main owner's rows now. Native start_peer owns its
+        // incremental row writes; a missing source must leave later rows at -1.
+        for (uint64_t j=0;j<pl.p;++j)
+            map_pin_[j]=plan[pl.map+j]<plan[2]?(int32_t)plan[pl.map+j]:-1;
+        for (int64_t j=0;j<at;++j) tok_pin_[j]=(int32_t)plan[pl.tok+j];
+        for (uint64_t j=0;j<plan[3];++j) peer_e.push_back((int)plan[pl.peer+j]);
+        for (uint64_t j=0;j<plan[4];++j) active.push_back((int)plan[pl.active+j]);
+    } else
     for (int e = 0; e < NE; ++e) {
         if (ptr[(size_t) e] != nullptr) {
             if (pos[(size_t) e] >= 0) n_slot = std::max(n_slot, pos[(size_t) e] + 1);
@@ -769,6 +809,30 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
         mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g.n_embd, g.n_embd, T, stream_);
     }
     cudaEventSynchronize(ring_done_[slot]);   // rb_pin_[slot] and rb_w_*_pin_[slot] from il - 2 are free
+    if (use_plan) {
+        for (uint64_t j=0;j<plan[6];++j) rb_pin_[slot][j]=(int32_t)plan[pl.bounds+j];
+        if (zero_copy) {
+            const size_t down_off=m_.expert_layout(il).down_off;
+            for (uint64_t j=0;j<plan[4];++j) {
+                const int e=(int)plan[pl.active+j];
+                rb_w_gu_pin_[slot][j]=ptr[(size_t)e];
+                rb_w_d_pin_[slot][j]=ptr[(size_t)e]+down_off;
+            }
+            if (plan[6]) {
+                cudaMemcpyAsync(rb_dev_[slot],rb_pin_[slot],(size_t)plan[6]*sizeof(int32_t),cudaMemcpyHostToDevice,stream_);
+                cudaMemcpyAsync(rb_w_gu_dev_[slot],rb_w_gu_pin_[slot],(size_t)plan[4]*sizeof(void*),cudaMemcpyHostToDevice,stream_);
+                cudaMemcpyAsync(rb_w_d_dev_[slot],rb_w_d_pin_[slot],(size_t)plan[4]*sizeof(void*),cudaMemcpyHostToDevice,stream_);
+            }
+        } else if (plan[6]) cudaMemcpyAsync(rb_dev_[slot],rb_pin_[slot],(size_t)plan[6]*sizeof(int32_t),cudaMemcpyHostToDevice,stream_);
+        if (ring_has_copy_[slot]) cudaStreamWaitEvent(stream_,ring_copied_[slot],0);
+        const uint8_t* base=ring_+(size_t)slot*(size_t)ring_cap_*stride_;
+        for (uint64_t j=0;j<plan[5];++j) {
+            const uint64_t q=pl.launch+6*j;const auto first=plan[q];const auto n=(int)plan[q+1];
+            const auto r0=(int64_t)plan[q+2],rows=(int64_t)plan[q+3],mx=(int64_t)plan[q+4];const auto b=plan[q+5];
+            if(zero_copy) products(il,T,nullptr,rb_w_gu_dev_[slot]+first,rb_w_d_dev_[slot]+first,rb_dev_[slot]+b,n,r0,rows,mx,clamp);
+            else products(il,T,base+stride_*(size_t)first,nullptr,nullptr,rb_dev_[slot]+b,n,r0,rows,mx,clamp);
+        }
+    } else
     if (zero_copy) {
         const size_t down_off = m_.expert_layout(il).down_off;
         struct L { int w0, n; int64_t r0, rows, max_rows; int b; };

@@ -27,6 +27,10 @@ extern uint64_t astra_session_cells_host(uint8_t *inp_ptr, size_t inp_len, uint8
 extern uint64_t astra_slot_window_host(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t b3_conversation_policy_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint32_t b3_conversation_policy_v2_abi(void);
+extern uint64_t glm_ring_route_v1(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint32_t glm_ring_route_v1_abi(void);
+extern uint64_t glm_forward_state_v1(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint32_t glm_forward_state_v1_abi(void);
 extern uint64_t m193_plan_dense(const uint8_t *text_ptr, size_t text_len, uint64_t arena_bytes, int64_t n_layers, const uint8_t *skip_names_ptr, size_t skip_names_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m197_experts_layout(const uint8_t *text_ptr, size_t text_len, int64_t n_layers, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m200_parse_muse_meta(const uint8_t *meta_text_ptr, size_t meta_text_len, const uint8_t *sections_ptr, size_t sections_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);

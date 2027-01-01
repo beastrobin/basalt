@@ -249,6 +249,7 @@ private:
     /// state then conv, allocated when the start asks for drafted windows.
     float* kda_first_ = nullptr;
     bool first_row_back(std::string& err);
+    bool begin_recurrent_window(int64_t pos,int n_tokens,std::string& err);
     int64_t kda_first_pos_ = -1;       ///< the position the saved state continues at, -1 when none is saved
     int64_t kda_end_ = -1;             ///< the position after the last window, where the KDA caches stand
     uint64_t row_bytes_ = 0;

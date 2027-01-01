@@ -1,0 +1,71 @@
+namespace bbm5a
+@export("glm_ring_route_v1_abi")
+pub fn glm_ring_route_v1_abi()->u32{1u32}
+fn gr_rd(b:[u8],i:u64)->u64{
+    let v=0u64;for j in 0u64..8u64{v=v|(b[i*8u64+j].to_u64()<<(j*8u64));}
+    v
+}
+fn gr_wr(mut b:[u8],i:u64,v:u64){for j in 0u64..8u64{b[i*8u64+j]=(v>>(j*8u64)).to_u8();}}
+@export("glm_ring_route_v1")
+pub fn glm_ring_route_v1(mut inp:[u8],mut out:[u8],mut err:[u8])->u64{
+    let nil=0xffffffffffffffffu64;
+    if inp.len()<64u64||inp.len()%8u64!=0u64||gr_rd(inp,0u64)!=1u64{return 1u64;}
+    let ne=gr_rd(inp,1u64);let t=gr_rd(inp,2u64);let k=gr_rd(inp,3u64);let cap=gr_rd(inp,4u64);
+    let z=gr_rd(inp,5u64);let share=gr_rd(inp,6u64);let rcap=gr_rd(inp,7u64);
+    if ne==0u64||ne>4096u64||t==0u64||t>8192u64||k==0u64||k>8u64||k>ne||cap<t||cap>8192u64||z>1u64||share>1u64||rcap>ne{return 2u64;}
+    let p=t*k;let st=8u64;let po=st+ne+1u64;let pr=po+ne;let pa=pr+ne;
+    if inp.len()/8u64<pa||gr_rd(inp,st)!=0u64{return 2u64;}
+    let n=gr_rd(inp,st+ne);
+    if n>p||inp.len()/8u64!=pa+n{return 2u64;}
+    let map=9u64;let tok=map+p;let peer=tok+p;let active=peer+ne;
+    let bounds=active+ne;let launch=bounds+2u64*(ne+1u64);let end=launch+6u64*ne;
+    if out.len()!=end*8u64{return 1u64;}
+    let seen=Vec.filled<u8>(p,0u8);let by=Vec.filled<u64>(ne,nil);let ns=0u64;
+    for e in 0u64..ne{
+        let lo=gr_rd(inp,st+e);let hi=gr_rd(inp,st+e+1u64);let pos=gr_rd(inp,po+e);let present=gr_rd(inp,pr+e);
+        if lo>hi||hi>p||hi-lo>cap||present>1u64||(present==0u64&&pos!=nil)||(z==0u64&&present==1u64&&pos==nil){return 2u64;}
+        if pos!=nil{if pos!=ns||pos>=rcap{return 2u64;}
+            by[pos]=e;ns+=1u64;}
+        let prev=nil;
+        for i in lo..hi{
+            let q=gr_rd(inp,pa+i);
+            if q>=p||seen[q]!=0u8||(prev!=nil&&q<=prev){return 2u64;}
+            seen[q]=1u8;prev=q;
+        }
+    }
+    for i in 0u64..end{gr_wr(mut out,i,nil);}
+    let at=0u64;let pc=0u64;let ac=0u64;
+    for e in 0u64..ne{
+        let lo=gr_rd(inp,st+e);let hi=gr_rd(inp,st+e+1u64);
+        if gr_rd(inp,pr+e)==1u64{
+            if hi>lo{
+                if z==1u64{gr_wr(mut out,active+ac,e);ac+=1u64;}
+                for i in lo..hi{let q=gr_rd(inp,pa+i);gr_wr(mut out,tok+at,q/k);gr_wr(mut out,map+q,at);at+=1u64;}
+            }
+        }else if hi>lo{
+            if share==0u64{return 2u64;}
+            gr_wr(mut out,peer+pc,e);pc+=1u64;
+        }
+    }
+    let main=at;
+    for j in 0u64..pc{let e=gr_rd(out,peer+j);for i in gr_rd(inp,st+e)..gr_rd(inp,st+e+1u64){gr_wr(mut out,map+gr_rd(inp,pa+i),at);at+=1u64;}}
+    let row=0u64;let nb=0u64;let nl=0u64;let i=0u64;let limit=if z==1u64{ac}else{ns};
+    while i<limit{
+        let first=i;let count=0u64;let sum=0u64;let mx=0u64;let b0=nb;gr_wr(mut out,bounds+nb,0u64);nb+=1u64;
+        while i<limit&&count<16u64{
+            let e=if z==1u64{gr_rd(out,active+i)}else{by[i]};
+            let c=if e==nil{0u64}else{gr_rd(inp,st+e+1u64)-gr_rd(inp,st+e)};
+            if count>0u64&&sum+c>cap{break;}
+            sum+=c;if c>mx{mx=c;}
+            gr_wr(mut out,bounds+nb,sum);nb+=1u64;count+=1u64;i+=1u64;
+        }
+        if sum>0u64{
+            let j=launch+6u64*nl;gr_wr(mut out,j,first);gr_wr(mut out,j+1u64,count);gr_wr(mut out,j+2u64,row);
+            gr_wr(mut out,j+3u64,sum);gr_wr(mut out,j+4u64,mx);gr_wr(mut out,j+5u64,b0);nl+=1u64;
+        }
+        row+=sum;
+    }
+    if row!=main||nb>2u64*(ne+1u64)||nl>ne{return 2u64;}
+    gr_wr(mut out,0u64,1u64);gr_wr(mut out,1u64,73101u64);gr_wr(mut out,2u64,main);
+    gr_wr(mut out,3u64,pc);gr_wr(mut out,4u64,ac);gr_wr(mut out,5u64,nl);gr_wr(mut out,6u64,nb);gr_wr(mut out,7u64,ns);gr_wr(mut out,8u64,at);0u64
+}

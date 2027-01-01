@@ -18,6 +18,7 @@
 #include "basalt/artifact/gguf_reader.hpp"  // ggml_type_name, for the dense types a pack carries
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/mf25_glm5next_forward_host.hpp"
+#include "basalt/core/glm_forward_state.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"   // add_inplace, the drafter block's residual adds
@@ -557,12 +558,17 @@ bool GlmForward::first_row_back(std::string& err) {
 }
 
 bool GlmForward::settle_at(int64_t pos, std::string& err) {
-    if (pos == kda_end_ || (pos == 0 && kda_end_ < 0)) return true;
-    if (kda_first_ && pos > 0 && pos == kda_first_pos_) {
-        if (!first_row_back(err)) return false;
-        kda_end_ = pos;
-        kda_first_pos_ = -1;
-        return true;
+    namespace gs=core::glm_forward_state;
+    gs::Output p{};
+    if(!gs::plan(gs::input(gs::Phase::Settle,gs::word(pos),gs::word(kda_end_),gs::word(kda_first_pos_),bool(kda_first_)),p)){
+        err="glm5next: invalid recurrent checkpoint state";return false;
+    }
+    if(gs::act(p)==uint64_t(gs::Act::Ready))return true;
+    if(gs::act(p)==uint64_t(gs::Act::Back)){
+        // A partial failed native copy leaves the old bookkeeping intact, as
+        // stock. The next owner may retry from the original first-row snapshot.
+        if(!first_row_back(err))return false;
+        kda_end_=gs::position(p[3]);kda_first_pos_=gs::position(p[4]);return true;
     }
     err = "glm5next: the recurrent state stands at position " + std::to_string(kda_end_) + ", not " +
           std::to_string(pos);
@@ -588,36 +594,55 @@ size_t GlmForward::checkpoint_bytes(const Geometry& g, uint64_t context) {
 
 bool GlmForward::running_state(int64_t pos, bool save, core::RunningState& state, std::string& err) {
     if (!drafts_) return true;
-    const int row = save && pos > 0 ? mtp_keep_row(pos - 1) : 0;
-    if (row < 0) {
-        err = "glm5next: the checkpoint has no predecessor hidden for its drafter";
-        return false;
+    if(!mtp_prev_h_||!mtp_prev_ids_){err="glm5next: invalid drafter checkpoint extent";return false;}
+    namespace gs=core::glm_forward_state;
+    gs::Output p{};
+    if(!gs::plan(gs::input(gs::Phase::Checkpoint,gs::word(pos),save,drafts_,uint64_t(mtp_keep_),
+                          gs::word(mtp_prev_pos_),uint64_t(mtp_prev_n_sel_[0]),uint64_t(mtp_prev_n_sel_[1]),
+                          uint64_t(geo_.n_embd),uint64_t(mtp_sel_stride_)),p)){
+        err="glm5next: invalid drafter checkpoint extent";return false;
     }
-    const int32_t head[2] = {1, save && pos > 0 ? mtp_prev_n_sel_[row] : 0};
+    if(gs::act(p)==uint64_t(gs::Act::Reject)){
+        err="glm5next: the checkpoint has no predecessor hidden for its drafter";return false;
+    }
+    if(gs::act(p)!=uint64_t(gs::Act::Regions)){
+        err="glm5next: invalid drafter checkpoint extent";return false;
+    }
+    const int32_t head[2]={1,int32_t(p[3])};
     state.head.resize(sizeof head);
-    if (save) std::memcpy(state.head.data(), head, sizeof head);
-    state.regions.push_back({mtp_prev_h_ + (size_t) row * geo_.n_embd, (size_t) geo_.n_embd * sizeof(float)});
-    state.regions.push_back({mtp_prev_ids_ + (size_t) row * mtp_sel_stride_, (size_t) mtp_sel_stride_ * sizeof(int32_t)});
+    if(save)std::memcpy(state.head.data(),head,sizeof head);
+    state.regions.push_back({mtp_prev_h_+size_t(p[4]),size_t(p[6])});
+    state.regions.push_back({mtp_prev_ids_+size_t(p[5]),size_t(p[7])});
     return true;
 }
 
 bool GlmForward::restored(int64_t pos, const uint8_t* head, std::string& err) {
+    namespace gs=core::glm_forward_state;
     int32_t saved[2]{};
-    if (drafts_) {
-        if (head) std::memcpy(saved, head, sizeof saved);
-        if (!head || saved[0] != 1 || saved[1] < 0 || saved[1] > mtp_sel_stride_ ||
-            (pos > 0 && saved[1] == 0) || (pos == 0 && saved[1] != 0)) {
-            err = "glm5next: invalid drafter checkpoint";
-            return false;
-        }
+    if(drafts_&&head)std::memcpy(saved,head,sizeof saved);
+    gs::Output p{};
+    if(!gs::plan(gs::input(gs::Phase::Restore,gs::word(pos),drafts_,head!=nullptr,uint64_t(saved[0]),
+                          uint64_t(saved[1]),uint64_t(mtp_sel_stride_)),p)||
+       gs::act(p)!=uint64_t(gs::Act::Restore)){
+        err="glm5next: invalid drafter checkpoint";return false;
     }
-    kda_end_ = pos;
-    kda_first_pos_ = -1;
-    mtp_keep_ = drafts_ && pos > 0 ? 1 : 0;
-    mtp_prev_pos_ = mtp_keep_ ? pos - 1 : -1;
-    mtp_prev_n_sel_[0] = saved[1];
-    mtp_prev_n_sel_[1] = 0;
+    kda_end_=gs::position(p[3]);kda_first_pos_=gs::position(p[4]);
+    mtp_keep_=int(p[5]);mtp_prev_pos_=gs::position(p[6]);
+    mtp_prev_n_sel_[0]=int(p[7]);mtp_prev_n_sel_[1]=int(p[8]);
     return true;
+}
+
+bool GlmForward::begin_recurrent_window(int64_t pos,int n_tokens,std::string& err){
+    namespace gs=core::glm_forward_state;
+    gs::Output p{};
+    if(!gs::plan(gs::input(gs::Phase::Window,gs::word(pos),uint64_t(n_tokens),gs::word(kda_end_),
+                          gs::word(kda_first_pos_),bool(kda_first_),kExpertRows,session_.caches().context()),p)){
+        err="glm5next: invalid recurrent window extent";return false;
+    }
+    if(gs::act(p)==uint64_t(gs::Act::Back)&&!first_row_back(err))return false;
+    // The original run publishes these positions before tier and device
+    // dispatch. Do not move that commit after kernels or fake rollback.
+    kda_first_pos_=gs::position(p[4]);kda_end_=gs::position(p[3]);return true;
 }
 
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
@@ -644,7 +669,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         return false;
     }
     const uint64_t end = (uint64_t) pos + (uint64_t) n_tokens;
-    if (pos < 0 || end > session_.caches().context()) {
+    if (pos < 0 || end > session_.caches().context() || end > uint64_t(INT32_MAX)) {
         err = "glm5next forward: the window reaches position " + std::to_string(end) + ", past the " +
               std::to_string(session_.caches().context()) + "-token cache";
         return false;
@@ -652,9 +677,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     if (n_tokens > cap_ && !grow(n_tokens, err)) return false;
     // A window that starts one row into the last one: the engine kept only that window's first row, so the KDA caches
     // go back to where that row left them. Every other cache is indexed by position and is written again in order.
-    if (kda_first_ && pos > 0 && pos != kda_end_ && pos == kda_first_pos_ && !first_row_back(err)) return false;
-    kda_first_pos_ = kda_first_ && n_tokens > 1 && n_tokens <= kExpertRows ? pos + 1 : -1;
-    kda_end_ = pos + n_tokens;
+    if (!begin_recurrent_window(pos,n_tokens,err)) return false;
     // The tier counts tokens for its placement bookkeeping; a window is one row per token.
     if (core::ExpertTier* tier = model_.tier()) {
         tier->begin_token(n_tokens);
