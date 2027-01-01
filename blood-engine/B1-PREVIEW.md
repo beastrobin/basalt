@@ -3,8 +3,7 @@
 This is an experimental **Windows x64/Blackwell source-only preview**. It
 documents how to build and assemble the runtime locally; it does not distribute
 executables or weights. It is not a complete upstream Basalt replacement or a
-production-ready release. It
-preserves the existing CLI and desktop source and reuses upstream-derived CUDA
+production-ready release. It preserves the existing CLI and desktop source and reuses upstream-derived CUDA
 kernels. Blood-native host policy, transport, tokenizer/registry integration and
 runtime glue are present; unvalidated host policy paths remain opt-in.
 
@@ -16,8 +15,8 @@ load every upstream model. The following scope is deliberately bounded:
 
 | Route or capability | Qwen4 `m170cb` concurrent | Qwen4 `m89chat` / `m89real` serial | Qwen35 `m89chat` / `m89real` family dispatch |
 |---|---|---|---|
-| OpenAI chat completions | Text, JSON/SSE per slot; bounded real text smoke on an earlier package | Text, JSON/SSE; CPU fixtures | Text, JSON/SSE; CPU mock |
-| OpenAI Responses | Text-only JSON/SSE per slot; bounded real text smoke on an earlier package | Stateless text and bounded function-tool route, JSON/SSE; CPU fixture | Not exposed (404) |
+| OpenAI chat completions | Text, JSON/SSE per slot; bounded real text acceptance on the assembled package | Text, JSON/SSE; CPU fixtures | Text, JSON/SSE; CPU mock |
+| OpenAI Responses | Text-only JSON/SSE per slot; bounded real text acceptance on the assembled package | Stateless text and bounded function-tool route, JSON/SSE; CPU fixture | Not exposed (404) |
 | OpenAI chat tool calls | Strict preview: one declared flat function, one generated call; `auto` only; string/integer/boolean fields; CPU fixture plus one real-model matched stock function case | Legacy declared-function markup parser/renderer; CPU fixture, broader schema semantics not verified | Strict bounded flat single-function/call preview; nonstream only; CPU fixture |
 | Tool-call streaming | Buffered until complete validated call, then structured SSE; ordinary text incremental | Legacy tool-bearing chat/Responses buffered, structured tail; CPU fixture | Tool-bearing requests not supported with streaming |
 | Anthropic Messages / count_tokens | Not exposed | Not exposed | Bounded text-only JSON/SSE / token counts; CPU mock |
@@ -48,7 +47,15 @@ fixture. Serial Responses permits function tools with `auto` or `none` choices,
 not hosted tools or image/video parts. No claim of complete OpenAI/Anthropic
 protocol parity or general coding-agent tool compatibility is made.
 
-Final source and fresh combined-runtime model-free CPU checks cover JSON/SSE,
+The tested source snapshot is `2aa77fcc7fb6e438ddedaa10a557d554d037bb9d`.
+An earlier clean native build completed 975 steps and built 17 media modules
+from `7d9ea49d94a0d35d45302f38feaf9597d7aeb3e7`. The final incremental native
+build audited the changed inputs, recompiled the bridge and generated Git-stamp
+translation units, rearchived and relinked. The frontend was freshly rebuilt
+and was byte-identical, and every other runtime file remained unchanged.
+The final assembled runtime passed 24 packaged Qwen35 CPU HTTP checks; the
+unchanged media closure had passed 21 model-free media checks.
+Source and model-free CPU checks cover JSON/SSE,
 authentication, cancellation/handle ownership, route validation, native
 concurrency fixtures, and tokenizer control IDs. The concurrent Qwen4
 structured-output tests use a deterministic native CPU fixture on the actual
@@ -57,20 +64,30 @@ No tiny fixture is presented as a real Qwen4 checkpoint. The media builder's
 numeric/ABI/route checks use generated buffers and model-free negative cases.
 They do not demonstrate real image, audio or video inference.
 
-**Real GPU acceptance boundaries:** an earlier isolated Qwen4 NVFP4 normal
-concurrent startup passed mixed chat/Responses JSON and SSE with four active
-slots. Each mixed text output matched its sequential comparison; a client
-cancellation, replacement request and clean GPU teardown also passed. Responses
-was ordinary text only, not Responses tools.
+In the concurrent Qwen4 lane, startup waits for actual native readiness before
+opening the loopback listener. If readiness fails or times out, no listener is
+opened. After startup, the health and model-list endpoints return HTTP 503
+when native state is not loaded; model discovery then returns no loaded models.
+The health response distinguishes real and mock modes. The readiness and timeout
+checks are CPU acceptance, not a claim about load speed or all model families.
 
-A later isolated real-model Qwen4 `m170cb` acceptance matched the stock reference
-for one declared flat function in JSON and structured SSE: 195 prompt tokens,
-27 completion tokens and the same typed call. This establishes only that
-specific bounded positive tool-call case, not general tool correctness, complex
-schemas, multiple functions, mixed tool/text concurrency or agent compatibility.
+**Real GPU acceptance boundaries:** the exact assembled runtime from the tested
+snapshot passed 16 bounded isolated real-model Qwen4 NVFP4 checks. Normal
+startup reported a genuinely loaded model and `mock: false`; authentication
+and multiple-function rejection were checked. Four simultaneous ordinary text
+requests mixed chat and Responses JSON/SSE, with client cancellation and a
+replacement request. All four completed outputs, usage, finish reasons and
+exposed raw token IDs matched their serial references. Actual native tensor
+batching reached width four (30 width-four passes out of 302 total passes).
+Responses was ordinary text only, not Responses tools. Clean GPU teardown passed.
+
+One declared flat function in the concurrent Qwen4 chat route produced the
+same typed call as the stock reference in JSON and structured SSE, with 195
+prompt tokens and 27 completion tokens. This establishes only that bounded
+positive tool-call case, not general tool correctness, complex schemas,
+multiple functions, mixed tool/text concurrency or agent compatibility.
 The deterministic controlled CPU structured-call fixture remains a separate,
-model-free check. Earlier package results are not a substitute for exact final
-binary acceptance. Long-context, all-family coverage, real media inference,
+model-free check. Long-context, all-family coverage, real media inference,
 all opt-in policies and comparative performance are not established. No claim of
 95% of upstream speed, broad parity, or production readiness is made.
 
@@ -136,8 +153,14 @@ also be identical. The output is a new directory; existing output is refused.
 It contains only the frontend and required DLLs, with a path-free hash manifest.
 The allowlisted application runtime consists of 24 files, excluding the hash
 manifest, model weights, vendor runtime libraries and build/test artifacts.
-The local manifest records the exact sizes and SHA-256 identities produced by
-the verified assembly; binary sizes are not guaranteed deterministic across builds.
+The local manifest records exact sizes and SHA-256 identities. The above
+source snapshot produced 244,796,928 bytes (about 233.46 MiB) of application
+runtime, excluding the manifest itself. The 2,425,856-byte frontend has SHA-256
+`7c744d45971b66415d1ee2baae0bc2ca5c34d9ca93afb95f9a9e06c2dd77e92f`; the
+236,494,848-byte native bridge has SHA-256
+`c63a70c208aa3777d7d136fda29de0797401d2e7091d2fde7ba38ef1267a409a`.
+These identify that local assembly, not redistributed files or a guarantee of
+deterministic binary size.
 No import/static libraries, test executables, private source receipts, caches,
 weights or stale binary are copied. Assembly does not launch executables.
 The optional `--frontend-build` is solely for an explicitly linked newer
