@@ -1,4 +1,5 @@
 #include "basalt/core/conversation_memory.hpp"
+#include "basalt/core/b3_conversation_policy.hpp"
 
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
@@ -62,6 +63,13 @@ Admission conversation_admission(bool guard_ok, uint64_t guard_floor, std::optio
     a.need = need;
     a.floor = floor;
     a.guard_floor = guard_floor;
+#if defined(BLOOD_B3_CONVERSATION_POLICY) && BLOOD_B3_CONVERSATION_POLICY
+    b3conv::Plan plan;
+    if(b3conv::blood_enabled()&&b3conv::resolve(b3conv::request(b3conv::Mode::Admission,
+        {available.has_value(),guard_ok,a.available,need,floor}),plan)){
+        a.check=(AdmitCheck)plan.value;return a;
+    }
+#endif
     if (!available) a.check = AdmitCheck::NoTelemetry;
     else if (!guard_ok) a.check = AdmitCheck::BelowGuard;
     else if (!conversation_memory_admit(available, need, floor)) a.check = AdmitCheck::Short;

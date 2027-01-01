@@ -25,6 +25,8 @@ extern "C" {
 extern uint64_t astra_round_begin_host(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t astra_session_cells_host(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t astra_slot_window_host(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t b3_conversation_policy_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint32_t b3_conversation_policy_v2_abi(void);
 extern uint64_t m193_plan_dense(const uint8_t *text_ptr, size_t text_len, uint64_t arena_bytes, int64_t n_layers, const uint8_t *skip_names_ptr, size_t skip_names_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m197_experts_layout(const uint8_t *text_ptr, size_t text_len, int64_t n_layers, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m200_parse_muse_meta(const uint8_t *meta_text_ptr, size_t meta_text_len, const uint8_t *sections_ptr, size_t sections_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
@@ -143,6 +145,8 @@ extern uint64_t sol_gguf_parse_v1(const uint8_t *a_ptr, size_t a_len, const uint
 extern uint64_t sol_model_config_v1(const uint8_t *a_ptr, size_t a_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t sol_model_host_plan_v1(const uint8_t *a_ptr, size_t a_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t sol_platform_memory_v1(const uint8_t *a_ptr, size_t a_len, const uint8_t *data_ptr, size_t data_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+
+extern uint64_t sol_qwen_slot_kv_plan_v1(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

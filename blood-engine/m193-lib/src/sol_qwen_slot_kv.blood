@@ -1,0 +1,66 @@
+namespace bbm5a
+
+// Qwen4 actual slot KV backing and deferred-trim lifecycle. Checked
+// 80-byte snapshot, 32-byte result; no owner state, CUDA or pointer inputs.
+fn skv_min(a:u64,b:u64)->u64 { if a<b {a} else {b} }
+fn skv_max(a:u64,b:u64)->u64 { if a>b {a} else {b} }
+fn skv_add(a:u64,b:u64,cap:u64)->u64 {
+    if a>=cap {return cap;}
+    if b>=cap-a {return cap;}
+    a+b
+}
+@export("sol_qwen_slot_kv_plan_v1")
+pub fn sol_qwen_slot_kv_plan_v1(mut inp:[u8],mut out:[u8],mut err:[u8])->u64 {
+    if inp.len()!=80u64||out.len()!=32u64{return 1u64;}
+    m306_wr(mut out,24u64,0u64);
+    let phase=m306_rd(inp,0u64);
+    let a=m306_rd(inp,8u64); let b=m306_rd(inp,16u64); let c=m306_rd(inp,24u64);
+    let d=m306_rd(inp,32u64); let e=m306_rd(inp,40u64); let f=m306_rd(inp,48u64);
+    let g=m306_rd(inp,56u64); let h=m306_rd(inp,64u64); let i=m306_rd(inp,72u64);
+    let upper=9223372036854775807u64;
+    if phase>5u64||a>upper||b>upper||c>upper||d>upper||e>upper||f>upper||g>upper||h>upper||i>upper{return 2u64;}
+    let action=1u64; let value=0u64;
+    if phase==0u64 {
+        if d!=0u64||e!=0u64||f!=0u64||g!=0u64||h!=0u64||i!=0u64{return 2u64;}
+        value=skv_min(skv_max(a,b),c);
+    }else if phase==1u64 {
+        if a>1u64||b>1u64||d>h||f>h||g>h||i==0u64{return 2u64;}
+        if a==0u64&&(c!=0u64||d!=0u64||e!=0u64||f!=0u64){return 2u64;}
+        if a==0u64{value=g;}
+        else {
+            let limit=skv_add(c,i,h);
+            if b==0u64 {value=skv_max(g,limit);}
+            else {
+                let grown=0u64;
+                if e>0u64{
+                    let private_cells=if d>e {d-e}else{0u64};
+                    if private_cells>0u64{grown=skv_min(skv_add(d,skv_max(private_cells,i/4u64),h),limit);}
+                }else{grown=skv_min(skv_max(skv_add(d,d,h),skv_min(i/4u64,h)),limit);}
+                value=skv_max(g,skv_max(f,grown));
+            }
+        }
+    }else if phase==2u64 {
+        if a>1u64||c>1u64||d>1u64||(d!=0u64&&b!=0u64)||e!=0u64||f!=0u64||g!=0u64||h!=0u64||i!=0u64{return 2u64;}
+        if a==0u64&&d!=0u64{action=9u64;}
+        else{
+            value=if a!=0u64 {0u64} else {b};
+            action=if value==0u64&&(a!=0u64||c!=0u64){3u64}else{2u64};
+        }
+    }else if phase==3u64||phase==4u64 {
+        if a>1u64||b>1u64||c!=0u64||d!=0u64||e!=0u64||f!=0u64||g!=0u64||h!=0u64||i!=0u64{return 2u64;}
+        if phase==3u64{action=if a!=0u64&&b!=0u64{4u64}else{5u64};}
+        else{action=if a!=0u64{6u64}else if b!=0u64{7u64}else{8u64};}
+    }else {
+        if a>2u64||b>1u64||c>1u64||h!=0u64||i!=0u64{return 2u64;}
+        if c==0u64&&d!=0u64{return 2u64;}
+        if c!=0u64&&a==0u64&&g>upper-d{return 2u64;}
+        if c==0u64{value=if a<=1u64&&b!=0u64 {e}else{0u64};}
+        else if a==0u64{value=d+g;}
+        else{value=if a==1u64&&b!=0u64{skv_max(f,e)}else{f};}
+    }
+    m306_wr(mut out,0u64,0u64);
+    m306_wr(mut out,8u64,action);
+    m306_wr(mut out,16u64,value);
+    m306_wr(mut out,24u64,36211u64);
+    return 0u64;
+}

@@ -3,7 +3,7 @@
 if(NOT WIN32)
   message(FATAL_ERROR "BLOOD_NATIVE_CANDIDATE is Windows-only")
 endif()
-foreach(_target IN ITEMS core_host core tokenizer tiers expert_tier model_deepseek41 model_mistral5
+foreach(_target IN ITEMS core_host core tokenizer tiers expert_tier model_qwen4exp model_deepseek41 model_mistral5
     model_glm5next model_ernie55 model_inkling2 model_qwen35 model_gemma4 museglimmer_vision_prep
     models serve_shared engine_session spec)
   if(NOT TARGET ${_target})
@@ -11,6 +11,8 @@ foreach(_target IN ITEMS core_host core tokenizer tiers expert_tier model_deepse
   endif()
 endforeach()
 set(_blood_candidate_sources
+  src/core/b3_conversation_policy.cpp
+  src/core/sol_slot_kv.cpp
   src/core/m306_blood_restore.cpp
   src/core/m309_blood_expert_cache.cpp
   src/core/m310_blood_tier_reclaim.cpp
@@ -34,8 +36,8 @@ foreach(_src IN LISTS _blood_candidate_sources)
 endforeach()
 target_sources(core_host PRIVATE ${_blood_candidate_sources})
 # Header inline decisions require consistent macro across linked consumers.
-target_compile_definitions(core_host PUBLIC BLOOD_M306_RESTORE_PREDICATES=1)
-target_compile_definitions(core_host PRIVATE BLOOD_M311_FETCH_SCRATCH=1
+target_compile_definitions(core_host PUBLIC BLOOD_M306_RESTORE_PREDICATES=1 BLOOD_SOL_QWEN_SLOT_KV=1)
+target_compile_definitions(core_host PRIVATE BLOOD_B3_CONVERSATION_POLICY=1 BLOOD_M311_FETCH_SCRATCH=1
   BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1 BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING=1
   BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META=1 BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
 target_compile_definitions(tiers PRIVATE BLOOD_M309_EXPERT_CACHE=1)
@@ -101,7 +103,7 @@ set_target_properties(bb88_bridge PROPERTIES
   ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin")
 # Declared target manifest; separately verify actual generator compile graph.
 set(_manifest "native-candidate=ON\nsource-root=${CMAKE_CURRENT_SOURCE_DIR}\nsidecar-root=${_sidecar}\n")
-foreach(_target IN ITEMS core_host core tokenizer tiers expert_tier model_deepseek41 model_mistral5
+foreach(_target IN ITEMS core_host core tokenizer tiers expert_tier model_qwen4exp model_deepseek41 model_mistral5
     model_glm5next model_ernie55 model_inkling2 model_qwen35 model_gemma4 bb88_bridge)
   get_target_property(_sources ${_target} SOURCES)
   get_target_property(_defs ${_target} COMPILE_DEFINITIONS)

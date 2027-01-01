@@ -1,5 +1,6 @@
 // src/core/conversation_cache.cpp - the conversation cache's bookkeeping (conversation_cache.hpp).
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/b3_conversation_policy.hpp"
 
 namespace basalt::core {
 
@@ -192,6 +193,12 @@ const ConversationKvReuse* ConversationCache::peek_reuse(const void* owner) cons
 }
 
 bool ConversationCache::can_fit(size_t incoming, size_t held) const {
+#if defined(BLOOD_B3_CONVERSATION_POLICY) && BLOOD_B3_CONVERSATION_POLICY
+    b3conv::Plan plan;
+    if(b3conv::blood_enabled() && b3conv::resolve(b3conv::request(b3conv::Mode::CanFit,
+        {enabled(),budget_,held,incoming,entries_.size()-slot_count_,slots_,prefault_bytes(),accounted_bytes()}),plan))
+        return plan.value!=0;
+#endif
     return enabled() && held <= budget_ && incoming <= budget_ - held &&
            entries_.size() - slot_count_ < slots_ && prefault_bytes() <= budget_ - held - incoming &&
            accounted_bytes() <= budget_ - held - incoming - prefault_bytes();
@@ -254,18 +261,47 @@ bool ConversationCache::drop_untiered_park(size_t recycle_limit) {
 }
 
 bool ConversationCache::holds(size_t incoming, size_t held, size_t warm_credit) const {
+#if defined(BLOOD_B3_CONVERSATION_POLICY) && BLOOD_B3_CONVERSATION_POLICY
+    b3conv::Plan plan;
+    if(b3conv::blood_enabled() && b3conv::resolve(b3conv::request(b3conv::Mode::Holds,
+        {enabled(),budget_,held,incoming,prefault_bytes(),warm_credit}),plan))return plan.value!=0;
+#endif
     return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
 }
 
 bool ConversationCache::make_room(size_t incoming, size_t held, size_t warm_credit) {
-    held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
-    if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-    // Drop optional retained K/V before evicting parked conversations (same accounted_bytes() currency as admission).
-    if (accounted_bytes() > budget_ - held - incoming) drop_reuse();
-    while (entries_.size() - slot_count_ >= slots_ || accounted_bytes() > budget_ - held - incoming) {
-        const auto cause = accounted_bytes() > budget_ - held - incoming ? ConversationDrop::Budget : ConversationDrop::Count;
-        if (evict_oldest(false, cause)) continue;
-        if (evict_oldest(true, cause)) continue;
+#if defined(BLOOD_B3_CONVERSATION_POLICY) && BLOOD_B3_CONVERSATION_POLICY
+    b3conv::Plan room_plan;
+    if(b3conv::blood_enabled()&&b3conv::resolve(b3conv::request(b3conv::Mode::Holds,
+        {enabled(),budget_,held,incoming,prefault_bytes(),warm_credit}),room_plan)){
+        if(!room_plan.value)return false;
+        held=(size_t)room_plan.aux;
+    }else
+#endif
+    {
+        held = budget_room_held(held, warm_credit, prefault_bytes());
+        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+    }
+    const size_t room=budget_-held-incoming;
+    // Keep stock ownership and eviction order: drop optional K/V first, then budgeted before slots.
+    if(accounted_bytes()>room)drop_reuse();
+    for(;;){
+        uint64_t pressure=0;
+#if defined(BLOOD_B3_CONVERSATION_POLICY) && BLOOD_B3_CONVERSATION_POLICY
+        b3conv::Plan step;
+        const bool planned=b3conv::blood_enabled()&&b3conv::resolve(b3conv::request(b3conv::Mode::Pressure,
+            {accounted_bytes(),room,entries_.size()-slot_count_,slots_}),step);
+        if(planned)pressure=step.value;
+        else
+#endif
+        {
+            if(entries_.size()-slot_count_>=slots_||accounted_bytes()>room)
+                pressure=accounted_bytes()>room?1:2;
+        }
+        if(!pressure)break;
+        const auto cause=pressure==1?ConversationDrop::Budget:ConversationDrop::Count;
+        if(evict_oldest(false,cause))continue;
+        if(evict_oldest(true,cause))continue;
         break;
     }
     return true;
@@ -372,6 +408,24 @@ bool ConversationCache::insert_budgeted(SavedConversation&& image, size_t held) 
 bool ConversationCache::covers(const SavedConversation& image, const std::vector<int32_t>& ids,
                                const std::vector<ConversationImageKey>& images,
                                const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) {
+#if defined(BLOOD_B3_CONVERSATION_POLICY) && BLOOD_B3_CONVERSATION_POLICY
+    if(b3conv::blood_enabled()&&image.checkpoints.size()<=b3conv::limit&&checkpoints.size()<=b3conv::limit){
+        // Exact IDs/images/source comparisons remain in their owning C++ vectors, never hash/count substitutes.
+        const bool adapter_ok=image.adapter==adapter,size_ok=image.live.ids.size()>=ids.size();
+        const auto live_equal=[&](const ConversationCheckpoint& c){return c.ids==ids&&c.imgs==images;};
+        auto in=b3conv::request(b3conv::Mode::Covers,{adapter_ok,size_ok,adapter_ok&&size_ok&&live_equal(image.live),
+            image.checkpoints.size(),checkpoints.size()});
+        if(adapter_ok&&size_ok){
+            for(size_t i=0;i<image.checkpoints.size();++i)in[b3conv::data+i]=live_equal(image.checkpoints[i]);
+            for(size_t i=0;i<checkpoints.size();++i){
+                const auto& wanted=checkpoints[i];
+                in[b3conv::data+b3conv::limit+i]=std::any_of(image.checkpoints.begin(),image.checkpoints.end(),[&](const auto& c){
+                    return c.source==wanted.source&&c.ids==wanted.ids&&c.imgs==wanted.imgs;});
+            }
+        }
+        b3conv::Plan plan;if(b3conv::resolve(in,plan))return plan.value!=0;
+    }
+#endif
     if (image.adapter != adapter || image.live.ids.size() < ids.size()) return false;
     const auto live_key = [&](const ConversationCheckpoint& c) { return c.ids == ids && c.imgs == images; };
     if (!live_key(image.live) && !std::any_of(image.checkpoints.begin(), image.checkpoints.end(), live_key)) return false;
@@ -385,6 +439,18 @@ bool ConversationCache::covers(const SavedConversation& image, const std::vector
 bool ConversationCache::supersedes(const SavedConversation& older, const std::vector<int32_t>& ids,
                                    const std::vector<ConversationImageKey>& images,
                                    const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) {
+#if defined(BLOOD_B3_CONVERSATION_POLICY) && BLOOD_B3_CONVERSATION_POLICY
+    if(b3conv::blood_enabled()&&older.checkpoints.size()<=b3conv::limit){
+        const bool adapter_ok=older.adapter==adapter;
+        auto in=b3conv::request(b3conv::Mode::Supersedes,{adapter_ok,older.checkpoints.size()});
+        for(size_t i=0;i<older.checkpoints.size();++i){
+            const auto& c=older.checkpoints[i];in[b3conv::data+i]=c.ids.size();
+            if(adapter_ok)in[b3conv::data+b3conv::limit+i]=(c.ids==ids&&c.imgs==images)||
+                std::any_of(checkpoints.begin(),checkpoints.end(),[&](const auto& w){return w.ids==c.ids&&w.imgs==c.imgs;});
+        }
+        b3conv::Plan plan;if(b3conv::resolve(in,plan))return plan.value!=0;
+    }
+#endif
     if (older.adapter != adapter) return false;
     const ConversationCheckpoint* deepest = nullptr;
     for (const auto& c : older.checkpoints)

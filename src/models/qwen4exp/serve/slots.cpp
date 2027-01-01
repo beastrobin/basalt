@@ -10,6 +10,7 @@
 #include "regrow_refill.hpp"
 #include "session.hpp"
 #include "slot_back.hpp"
+#include "slot_kv_lifecycle.hpp"
 
 #include <vector>
 
@@ -289,36 +290,35 @@ Result Engine::slot_kv_back(int b, int64_t positions) { return slot_kv_back_floo
 
 Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells) {
     // the slot backs cells again: a trim still held back for it would take them; the others' free room first
-    if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
+    slot_kv_lifecycle::cancel_pending(trim_due_, b);
     trims_due_apply();
     if (std::string ue; !slot_kv_usable_all(b, ue)) return {Status::Error, ue};
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
     if (kv_floor <= 0) return {};
     const auto need_for = [&](const basalt::core::SessionState& u) {
-        const int64_t pos_need = positions >= 0 ? cells_needed(u, positions) : 0;
-        return std::min<int64_t>(std::max<int64_t>(pos_need, min_backed_cells), u.max_cells);
+        const int64_t pos_need = positions >= 0 ? basalt::core::sol_slot_kv::position_need(positions, u.max_cells, basalt::kernels::kVerifySegMaxT) : 0;
+        const auto plan = basalt::core::sol_slot_kv::need(pos_need, min_backed_cells, u.max_cells);
+        return plan.action == basalt::core::sol_slot_kv::Action::Value ? (int64_t)plan.value : (int64_t)-1;
     };
     const int n_sides = (int) stages.size() + 1;   // side 0 is CUDA0, k >= 1 the stages
     if (stages.empty()) {   // one card: no side to agree with, so no vectors unless a grow is due
         basalt::core::SessionState& u = stage_state((size_t) 0, b);
-        if (need_for(u) <= basalt::core::session_kv_cells(u)) return {};
+        const int64_t need = need_for(u);
+        if (need < 0) return {Status::Error, "invalid slot backing capacity"};
+        const int64_t held = basalt::core::session_kv_cells(u);
+        if (held < -1) return {Status::Error, "invalid slot backing capacity"};
+        if (need <= held) return {};
     }
     std::vector<SlotBacking> before((size_t) n_sides);
     // A fit can fail after mapping some arenas on its own card. A failed reset must also leave
     // a fresh slot empty so the next admission cannot skip initialization.
     const auto rollback = [&](std::string why, bool refused) -> Result {
-        for (int j = n_sides - 1; j >= 0; --j) {
-            const SlotBacking& side = before[(size_t) j];
-            if (!side.state) continue;
-            const bool poisoned = !basalt::core::session_kv_usable(*side.state);
-            const int64_t back_to = poisoned ? 0 : side.cells;
-            std::string re;
-            if (!kv_release_side(kv_side(j), *side.state, back_to, re, false, back_to == 0 && (poisoned || b > 0)) && !poisoned) {
-                refused = false;
-                why += " (slot rollback failed: " + re + ")";
-            }
-        }
+        refused = slot_kv_lifecycle::rollback_sides(before, b, why, refused,
+            [](const basalt::core::SessionState& u) { return !basalt::core::session_kv_usable(u); },
+            [&](int j, basalt::core::SessionState& u, int64_t keep, std::string& re, bool force) {
+                return kv_release_side(kv_side(j), u, keep, re, false, force);
+            });
         regrow_due_ = true;
         kv_short = refused;
         return {refused ? Status::Refused : Status::Error, why};
@@ -327,9 +327,20 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         const int64_t need = need_for(u);
         const int64_t held = basalt::core::session_kv_cells(u);
+        if (need < 0 || held < -1) return rollback("invalid slot backing capacity", false);
         if (need <= held) continue;
+        // The original stock slot_cells formula is consumed here with its
+        // exact current shared/held cells and requested minimum. Read the
+        // shared prefix only for a growing positive-position batch slot.
+        const bool has_pos = positions >= 0;
+        const bool batch = o.batch > 0;
+        const int64_t shared = has_pos && batch ? basalt::core::session_kv_shared_cells(u) : 0;
+        const int64_t pos_need = has_pos && batch ? basalt::core::sol_slot_kv::position_need(positions, u.max_cells, basalt::kernels::kVerifySegMaxT) : 0;
+        const auto plan = basalt::core::sol_slot_kv::growth(has_pos, batch, has_pos ? positions : 0,
+            has_pos ? held : 0, shared, pos_need, need, u.max_cells, kKvGrowCells);
+        if (plan.action != basalt::core::sol_slot_kv::Action::Value) return rollback("invalid slot growth target", false);
+        const int64_t target = (int64_t)plan.value;
         before[(size_t) k] = {&u, held, k == 0 ? home_dev() : stages[(size_t) k - 1]->dev};
-        const int64_t target = std::min<int64_t>(std::max<int64_t>(need, positions >= 0 ? slot_cells(u, positions) : 0), u.max_cells);
         std::string ke;
         if (!kv_fit_side(kv_side(k), u, target, ke, true, need)) return rollback(ke, kv_short);
     }
@@ -373,16 +384,17 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     // cells go back to the expert cache then instead of staying backed for a conversation the slot no longer holds.
     bool lent = false;
     for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
-    if (b >= 0 && lent) {
-        if (trim_due_.size() <= (size_t) b) trim_due_.resize((size_t) b + 1, -1);
-        trim_due_[(size_t) b] = positions;
-        return;
-    }
-    if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
+    if (slot_kv_lifecycle::defer_or_clear(trim_due_, b, positions, lent)) return;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
-        const int64_t keep = trim_keep_cells(o.batch, b, positions, kv_floor, cells_needed(u, positions), kKvGrowCells);
+        const auto plan = basalt::core::sol_slot_kv::keep(o.batch, b, positions, kv_floor,
+            positions > 0 ? basalt::core::sol_slot_kv::position_need(positions, u.max_cells, basalt::kernels::kVerifySegMaxT) : 0, kKvGrowCells);
+        if (plan.action != basalt::core::sol_slot_kv::Action::Value) {
+            basalt::log::warn("basalt serve", "invalid slot trim retention");
+            continue;
+        }
+        const int64_t keep = (int64_t)plan.value;
         if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0)) {
             // the string carries its own "elastic KV: " prefix when it has one; errors that never had it - an
             // "expert loan residency:" refusal, say - keep the wrapper's context
@@ -403,14 +415,9 @@ bool Engine::trims_due() const {
 // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
 // the trims a loan held back, once it is back (between rounds and before a slot backs cells)
 void Engine::trims_due_apply() {
-    for (const PfPart& p : pf_parts)
-        if (!p.lent.empty()) return;
-    for (size_t b = 0; b < trim_due_.size(); ++b) {
-        if (trim_due_[b] < 0) continue;
-        const int64_t keep = trim_due_[b];
-        trim_due_[b] = -1;
-        slot_kv_trim((int) b, keep);
-    }
+    bool lent = false;
+    for (const PfPart& p : pf_parts) if (!p.lent.empty()) { lent = true; break; }
+    slot_kv_lifecycle::apply_due(trim_due_, lent, [&](int b, int64_t keep) { slot_kv_trim(b, keep); });
 }
 
 void Engine::room_take() {
