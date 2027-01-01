@@ -11,7 +11,7 @@ def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 TOKEN_WRAPPERS = ["m316_blood_merge_table", "m317_blood_vocab_unspell", "m324_blood_merges_parse"]
 TOKEN_MACROS = ["BLOOD_M316_MERGE_TABLE=1", "BLOOD_M317_VOCAB_UNSPELL=1", "BLOOD_M324_MERGES_PARSE=1"]
 TOKEN_CPP = ["src/program/tokenizer/" + name + ".cpp" for name in
-             ("bpe", "bpe_merge", "pretok_qwen35", "pretok_cased", "unicode_flags")] + ["src/program/json_scan.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
+             ("bpe", "bpe_merge", "pretok_qwen35", "pretok_glm4", "pretok_cased", "unicode_flags")] + ["src/program/json_scan.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
 TOKEN_ARCHIVE = ["include/basalt", "src/program/tokenizer", "src/program/json_scan.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
 
 def tokenizer_source(repo, commit, snap, nm):
@@ -38,7 +38,9 @@ def tokenizer_source(repo, commit, snap, nm):
     if proof.get("source") != commit or proof.get("sources") != TOKEN_CPP+["blood-engine/app/src/tokenizer_adapter.cpp"] or proof.get("macros") != TOKEN_MACROS or proof.get("library_sha256") != sha(lib) or not all(re.fullmatch("[0-9a-f]{64}", proof.get(x,"")) for x in ("compiler_sha256","librarian_sha256")):
         raise RuntimeError("tokenizer build identity mismatch")
     symbols = sh(nm, "--defined-only", lib).decode(errors="replace")
-    for rule in ("m316_calls","m317_calls","m324_calls","bb_qwen_tok_new"):
+    for rule in ("m316_calls","m317_calls","m324_calls","bb_qwen_tok_new",
+                 "pretok_glm4","bb_glm_template_supported","bb_glm_tok_new",
+                 "bb_glm_text_safe","bb_glm_tok_vocab"):
         if not any(re.search(r"\bT\s+.*"+re.escape(rule),line) for line in symbols.splitlines()):
             raise RuntimeError("tokenizer actual linked object symbol absent: "+rule)
     return files, proof
@@ -80,6 +82,10 @@ def main():
     package=(snap/"package.blood").read_text(encoding="utf-8-sig")
     main_src=(snap/"src/main.blood").read_text(encoding="utf-8-sig")
     if not re.search(r'\bentry:\s*"bbm5a\.main"',package) or "bb_qwen_tokenizer" not in package or "Ws2_32" not in package or "m89chat" not in main_src: raise RuntimeError("wrong package/entry")
+    glm_ref=sh("git", "-C", repo, "show", commit+":serve/tests/fixtures/glm5next_chat_template.jinja").replace(b"\r\n", b"\n")
+    glm_header=(snap/"src/glm_template_literal.hpp").read_bytes().replace(b"\r\n", b"\n")
+    if glm_header.split(b'R"glmref(',1)[1].split(b')glmref";',1)[0] != glm_ref:
+        raise RuntimeError("GLM template fixture differs from embedded reference")
     token_files, token_build = tokenizer_source(repo, commit, snap, p.llvm_nm)
     native={}
     for stem in ["bb_qwen_tokenizer"]+(["m299_video"] if '"m299_video"' in package else []):

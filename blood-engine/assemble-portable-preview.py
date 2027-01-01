@@ -25,7 +25,7 @@ WINDOWS = {'advapi32.dll', 'dxgi.dll', 'kernel32.dll', 'ws2_32.dll'}
 VC_RUNTIME = {'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'}
 TOKEN_WRAPPERS = ('m316_blood_merge_table','m317_blood_vocab_unspell','m324_blood_merges_parse')
 TOKEN_MACROS = ['BLOOD_M316_MERGE_TABLE=1','BLOOD_M317_VOCAB_UNSPELL=1','BLOOD_M324_MERGES_PARSE=1']
-TOKEN_CPP = ['src/program/tokenizer/'+x+'.cpp' for x in ('bpe','bpe_merge','pretok_qwen35','pretok_cased','unicode_flags')] + ['src/program/json_scan.cpp'] + ['src/core/'+x+'.cpp' for x in TOKEN_WRAPPERS]
+TOKEN_CPP = ['src/program/tokenizer/'+x+'.cpp' for x in ('bpe','bpe_merge','pretok_qwen35','pretok_glm4','pretok_cased','unicode_flags')] + ['src/program/json_scan.cpp'] + ['src/core/'+x+'.cpp' for x in TOKEN_WRAPPERS]
 TOKEN_ARCHIVE = ('include/basalt','src/program/tokenizer','src/program/json_scan.cpp',*('src/core/'+x+'.cpp' for x in TOKEN_WRAPPERS))
 
 

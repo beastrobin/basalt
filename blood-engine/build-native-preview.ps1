@@ -244,7 +244,7 @@ $archive=Join-Path $app 'tokenizer.tar'
 $tokWrappers=@('m316_blood_merge_table','m317_blood_vocab_unspell','m324_blood_merges_parse')
 $tokFlags=@('BLOOD_M316_MERGE_TABLE=1','BLOOD_M317_VOCAB_UNSPELL=1','BLOOD_M324_MERGES_PARSE=1')
 $tokCpp=@('src/program/tokenizer/bpe.cpp','src/program/tokenizer/bpe_merge.cpp',
-    'src/program/tokenizer/pretok_qwen35.cpp','src/program/tokenizer/pretok_cased.cpp',
+    'src/program/tokenizer/pretok_qwen35.cpp','src/program/tokenizer/pretok_glm4.cpp','src/program/tokenizer/pretok_cased.cpp',
     'src/program/tokenizer/unicode_flags.cpp','src/program/json_scan.cpp')
 $tokCpp+=@($tokWrappers|ForEach-Object {"src/core/$_.cpp"})
 Checked $git (@('-c','core.autocrlf=false','-c','core.eol=lf','-C',$repo,'archive','--format=tar','-o',$archive,$head,'include/basalt','src/program/tokenizer','src/program/json_scan.cpp')+

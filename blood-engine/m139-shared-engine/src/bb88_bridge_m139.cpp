@@ -37,6 +37,8 @@ namespace basalt::core::m312 { uint64_t calls(); }
 #endif
 #include "tb_text_prefill.hpp"
 #include "generic_draft_pack.hpp"
+#include "glm_chat_limits.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/core/mf26_mistral5_draft_chain.hpp"
 #include "basalt/core/mf27_gemma4_draft_planning.hpp"
 #include "basalt/core/mf39_mistral5_work_layout_batch_scratch_prompt_routing.hpp"
@@ -2884,6 +2886,17 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
         return;
     }
     const ModelDesc desc = adapter->describe(*g);
+    namespace gl = basalt::bridge::glm_chat;
+    const auto glm_mode=gl::mode(arch,std::getenv("BLOOD_GLM_CHAT_BOUNDED"));
+    const bool glm_bounded=glm_mode==gl::Mode::Bounded;
+    if (glm_mode==gl::Mode::Invalid ||
+        (glm_bounded && (!gl::exact_cache(std::getenv("BLOOD_M89_EXPERT_CACHE")) || !gl::allowed(b->max_context,b->max_new_cap,c.expert_cache,
+                                        draft,b->adaptive,b->batch_n,b->tb_n,b->shared_role,
+                                        basalt::platform::available_memory(),card.free_b,desc.context_length)))) {
+        bb88_set_err(b,"generic GLM: bounded launch profile or resource floor refused");
+        bb88_set_state(b,BB88_STATE_FAILED);
+        return;
+    }
     if (desc.n_vocab <= 0) {
         bb88_set_err(b, "generic: " + arch + " describes no vocabulary");
         bb88_set_state(b, BB88_STATE_FAILED);
@@ -2960,6 +2973,7 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     gc.label = "GPU " + std::to_string(card.index) + " (" + card.name + ")";
     gc.free = card.free_b;
     o.gpus.cards.push_back(gc);
+    if(glm_bounded) gl::options(o);
     if (const auto code = adapter->finish_flags(o); code && *code != 0) {
         bb88_set_err(b, "generic: " + arch + " flag validation failed: " + std::to_string(*code));
         bb88_set_state(b, BB88_STATE_FAILED);
@@ -2983,6 +2997,17 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     lreq.prompt_skip = true;
     lreq.prompt_cache_every = 0;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
+    gl::RamScope glm_ram;
+    if(glm_bounded) {
+        if (!gl::bind(o,lreq) || !glm_ram.enter(basalt::platform::ram_reserve,basalt::platform::set_ram_reserve)) {
+            bb88_set_err(b,"generic GLM: bounded load request or RAM reserve refused");
+            bb88_set_state(b,BB88_STATE_FAILED);
+            return;
+        }
+        fprintf(stderr,"bb88 GLM bounded load: context=%lld max_new=%lld expert_cache=%d resident_bytes=%llu ram_reserve_bytes=%llu vram_reserve_mib=%d spec=%d kv=%s\n",
+            (long long)lreq.max_context,(long long)o.max_new,lreq.expert_cache,(unsigned long long)lreq.resident_budget,
+            (unsigned long long)basalt::platform::ram_reserve(),lreq.vram_reserve_mib,lreq.spec,lreq.kv.c_str());
+    }
     Started started;
     basalt::model::Result r;
     const Bb88HostGateDiag host_load_diag(arch.c_str());
@@ -2998,11 +3023,22 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
         bb88_set_state(b, BB88_STATE_FAILED);
         return;
     }
+    if (glm_bounded && started.model->context()!=gl::context) {
+        bb88_set_err(b,"generic GLM: loaded context does not match bounded launch profile");
+        bb88_set_state(b,BB88_STATE_FAILED);
+        return;
+    }
     if (started.model->context() != 0) b->max_context = std::min(b->max_context, started.model->context());
     ModelSession* session = started.sessions[0].get();
     if (const basalt::model::Result pr = session->prepare(); !pr.ok()) {
         bb88_set_err(b, "generic: session prepare: " + pr.message);
         bb88_set_state(b, BB88_STATE_FAILED);
+        return;
+    }
+    if(glm_bounded && (basalt::platform::available_memory()<gl::ram_floor ||
+                       session->max_window()!=1)) {
+        bb88_set_err(b,"generic GLM: post-prepare RAM floor or greedy window refused");
+        bb88_set_state(b,BB88_STATE_FAILED);
         return;
     }
     if (draft) {

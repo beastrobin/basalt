@@ -1,5 +1,7 @@
 // Adapt the current committed Basalt BPE tokenizer without giving it a file or GPU handle.
 #include "basalt/program/qwen_forms.hpp"
+#include "basalt/program/glm_forms.hpp"
+#include "glm_template_literal.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "pretok_cased.hpp"
 #include "basalt/core/m316_blood_merge_table.hpp"
@@ -344,3 +346,49 @@ extern "C" int32_t bb_qwen_tok_decode_raw(uint64_t id, const uint32_t *tokens, s
         return (int32_t)at;
     } catch (...) { return -3; }
 }
+
+// GLM text-only frontend: use the original adapter's BPE profile and stock control vocabulary.
+// Unknown template/profile refuses before engine opening. The reference is the tracked stock fixture.
+extern "C" int32_t bb_glm_template_supported(const char* p, size_t n) {
+    if (!p || n > 65536) return 0;
+    std::string normalized; normalized.reserve(n);
+    for (size_t i=0;i<n;++i) {
+        if (p[i]=='\r' && i+1<n && p[i+1]=='\n') continue;
+        normalized.push_back(p[i]);
+    }
+    return normalized == glm_stock_template ? 1 : 0;
+}
+extern "C" uint64_t bb_glm_tok_new(const char *v, size_t vn, const char *m, size_t mn,
+                                    const char *t, size_t tn) {
+    if (!v || !m || !t || !vn || !mn || !tn || vn > 16777216 || mn > 16777216 || tn > 2097152) return 0;
+    try {
+        auto tok=std::make_unique<Tokenizer>(); std::string err;
+        tok->set_pretokenize(basalt::program::tokenizer::pretok_glm4);
+        tok->set_ignore_merges(true);
+        if (!tok->load({v,vn},{m,mn},{t,tn},err)) return 0;
+        struct C {const char* s; int id;};
+        for (auto c : {C{"<|endoftext|>",154820},C{"<|user|>",154827},C{"<|observation|>",154829},
+                       C{"<|assistant|>",154828},C{"<|system|>",-1},C{"[gMASK]",-1},C{"<sop>",-1},
+                       C{"<think>",-1},C{"</think>",-1}}) {
+            std::vector<int32_t> ids;
+            if (!tok->encode(c.s,true,{},{},ids,err) || ids.size()!=1 ||
+                (c.id>=0 && ids[0]!=c.id) || !tok->is_special(ids[0])) return 0;
+        }
+        return (uint64_t)(uintptr_t)tok.release();
+    } catch (...) { return 0; }
+}
+extern "C" int32_t bb_glm_text_safe(uint64_t h,const char* p,size_t n) {
+    if (!h || n>16384) return 0;
+    if (n==0) return 1;
+    if (!p) return 0;
+    try {
+        auto* tok=reinterpret_cast<Tokenizer*>(uintptr_t(h)); std::string err;
+        std::vector<int32_t> ids;
+        if (!tok->encode({p,n},true,{},{},ids,err)) return 0;
+        // Bounded plain subset: refuse message-embedded control literals rather than guessing marks.
+        for(auto i:ids) if(tok->is_special(i)) return 0;
+        return 1;
+    } catch (...){return 0;}
+}
+
+extern "C" uint64_t bb_glm_tok_vocab(uint64_t h) { return h ? reinterpret_cast<Tokenizer*>(uintptr_t(h))->vocab_size() : 0; }

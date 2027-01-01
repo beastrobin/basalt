@@ -1,0 +1,569 @@
+namespace bbm5a
+
+// Bounded GLM5Next plain Chat. The exact stock Jinja fixture gates pack startup;
+// the checked native glm4 tokenizer owns BPE. No tool/media or batch support.
+const GLM_CHAT_MODEL: str = "glm5next-blood-chat"
+const GLM_MAX_NEW: u64 = 256u64
+const GLM_MAX_CONTEXT: u64 = 2048u64
+const G_THINK: str = "<think>"
+const G_THINK_END: str = "</think>"
+const G_CALL: str = "<tool_call>"
+const G_ARGS: str = "<arg_key>"
+
+extern service GlmTok {
+    fn template_supported(text: [u8]) -> i32 = "bb_glm_template_supported";
+    fn vocab(handle:u64) -> u64 = "bb_glm_tok_vocab";
+    fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_glm_tok_new";
+    fn safe(handle: u64, text: [u8]) -> i32 = "bb_glm_text_safe";
+    fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_muse_tok_encode";
+    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_muse_tok_decode";
+    fn close(handle: u64) = "bb_muse_tok_free";
+}
+struct GlmRequest { prompt: str, max_new: u64, stream: bool, thinking: bool }
+
+fn glm_text(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) { return .Some(s.clone()); }
+    if !v.is_array() { return .None; }
+    let buf: Vec<u8> = Vec.new();
+    for i in 0u64..v.len() {
+        let item = v.at_view(i) ?? std.json.Value.Null;
+        if item.as_str() is .Some(_) { return .None; }
+        else {
+            if !item.is_object() || item.len() != 2u64 { return .None; }
+            let ty = item.get_view("type") ?? std.json.Value.Null;
+            if (ty.as_str() ?? "") != "text" { return .None; }
+            let t = item.get_view("text") ?? std.json.Value.Null;
+            let .Some(s) = t.as_str() else { return .None; };
+            gemma_push(mut buf, s);
+        }
+        if buf.len() > 16384u64 { return .None; }
+    }
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+// Python str.strip() in the stock Jinja fixture, not ASCII-only Blood trim.
+fn glm_py_space(b: [u8], i: u64) -> u64 {
+    let x=b[i];
+    if x==32u8 || (x>=9u8 && x<=13u8) || (x>=28u8 && x<=31u8) {return 1u64;}
+    if i+1u64<b.len() && x==194u8 && (b[i+1u64]==133u8 || b[i+1u64]==160u8) {return 2u64;}
+    if i+2u64<b.len() {
+        let y=b[i+1u64];let z=b[i+2u64];
+        if (x==225u8 && y==154u8 && z==128u8) ||
+           (x==226u8 && y==128u8 && ((z>=128u8 && z<=138u8) || z==168u8 || z==169u8 || z==175u8)) ||
+           (x==226u8 && y==129u8 && z==159u8) ||
+           (x==227u8 && y==128u8 && z==128u8) {return 3u64;}
+    }
+    0u64
+}
+fn glm_py_trim(text:str) -> str {
+    let b=std.bytes.of_str(text);let lo=0u64;let hi=0u64;let i=0u64;let started=false;
+    while i<b.len() {
+        let n=glm_py_space(b,i);
+        if n>0u64 {i+=n;}
+        else {
+            if !started {lo=i;started=true;}
+            i+=1u64;hi=i;
+        }
+    }
+    if !started {return "";}
+    std.text.from_utf8_slice(b[lo..hi]) ?? ""
+}
+
+fn glm_render(tok: u64, messages: std.json.Value, thinking: bool, effort: str, preserve: bool) -> Option<str> needs { GlmTok } {
+    if !messages.is_array() || messages.len() == 0u64 || messages.len() > 16u64 { return .None; }
+    let end = messages.len();
+    let begun = "";
+    if !thinking {
+        let last = messages.at_view(end-1u64) ?? std.json.Value.Null;
+        let lr = last.get_view("role") ?? std.json.Value.Null;
+        if (lr.as_str() ?? "") == "assistant" {
+            let cv=last.get_view("content") ?? std.json.Value.Null;
+            let eligible=cv.as_str() is .Some(_);
+            if cv.is_array() {
+                eligible=true;
+                for j in 0u64..cv.len() {
+                    let part=cv.at_view(j) ?? std.json.Value.Null;
+                    if !part.is_object() {eligible=false;}
+                }
+            }
+            if eligible {
+                let .Some(t)=glm_text(cv) else {return .None;};
+                if t.len()>16384u64 || t.contains("\0") || GlmTok.safe(tok,std.bytes.of_str(t))!=1 {return .None;}
+                // Keep validating any optional reasoning field although the stock prefill ignores it.
+                let extra=0u64;
+                if last.get_view("reasoning_content") is .Some(rc) {if rc.as_str() is .None {return .None;}; extra=1u64;}
+                if last.len()!=2u64+extra {return .None;}
+                begun=t;end-=1u64;
+            }
+        }
+    }
+    let last_user = 0u64;
+    let has_user = false;
+    for i in 0u64..end {
+        let v = messages.at_view(i) ?? std.json.Value.Null;
+        let r = v.get_view("role") ?? std.json.Value.Null;
+        if (r.as_str() ?? "") == "user" || ((r.as_str() ?? "") == "system" && i>0u64) { last_user = i; has_user = true; }
+    }
+    if !has_user { return .None; }
+    let buf: Vec<u8> = Vec.new();
+    let eff = if effort == "low" { "Low" } else if effort == "high" { "High" } else { "Max" };
+    gemma_push(mut buf, "[gMASK]<sop><|system|>Reasoning Effort: $eff");
+    for i in 0u64..end {
+        let v = messages.at_view(i) ?? std.json.Value.Null;
+        if !v.is_object() { return .None; }
+        let r = v.get_view("role") ?? std.json.Value.Null;
+        let role0 = r.as_str() ?? "";
+        let role = if role0=="system" && i>0u64 {"user"} else {role0};
+        let cv = v.get_view("content") ?? std.json.Value.Null;
+        let .Some(text) = glm_text(cv) else { return .None; };
+        if text.len() > 16384u64 || text.contains("\0") { return .None; }
+        let reason = "";
+        let extra = 0u64;
+        if v.get_view("reasoning_content") is .Some(rc) {
+            if role != "assistant" { return .None; }
+            let .Some(rs) = rc.as_str() else { return .None; };
+            reason = rs.clone(); extra = 1u64;
+        }
+        if v.len() != 2u64 + extra { return .None; }
+        if role == "assistant" {
+            // The stock template extracts raw think history only for explicit markers; preserve that branch.
+            if extra == 0u64 && text.contains("</think>") {
+                let pieces = text.split("</think>");
+                if pieces.len() != 2u64 { return .None; }
+                let head = pieces[0];
+                let parts = head.split("<think>");
+                if parts.len() > 2u64 { return .None; }
+                reason = parts[parts.len()-1u64].clone();
+                text = pieces[1].clone();
+            }
+        }
+        if GlmTok.safe(tok,std.bytes.of_str(text)) != 1 || GlmTok.safe(tok,std.bytes.of_str(reason)) != 1 { return .None; }
+        if role == "user" { gemma_push(mut buf, "<|user|>"); gemma_push(mut buf,text); }
+        else if role == "system" { gemma_push(mut buf, "<|system|>"); gemma_push(mut buf,text); }
+        else if role == "assistant" {
+            gemma_push(mut buf, "<|assistant|><think>");
+            if preserve || i > last_user { gemma_push(mut buf, reason); }
+            gemma_push(mut buf, "</think>");
+            gemma_push(mut buf, glm_py_trim(text));
+        } else { return .None; }
+        if buf.len() > 262144u64 { return .None; }
+    }
+    gemma_push(mut buf, "<|assistant|><think>");
+    if !thinking { gemma_push(mut buf, "</think>"); }
+    gemma_push(mut buf,begun);
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+fn glm_parse_request(tok: u64, raw: str, alias: str) -> Option<GlmRequest> needs { GlmTok } {
+    let b = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !b.is_object() { return .None; }
+    let model = b.get_view("model") ?? std.json.Value.Null;
+    if (model.as_str() ?? "") != alias { return .None; }
+    let messages = b.get_view("messages") ?? std.json.Value.Null;
+    let stream = false; let thinking = true; let effort = "max"; let preserve = true;
+    let n = 16u64; let keys = 2u64; let has_max = false;
+    if b.get_view("stream") is .Some(v) { let .Some(x) = v.as_bool() else { return .None; }; stream=x;keys+=1u64; }
+    if b.get_view("enable_thinking") is .Some(v) { let .Some(x) = v.as_bool() else { return .None; }; thinking=x;keys+=1u64; }
+    if b.get_view("chat_template_kwargs") is .Some(v) {
+        if !v.is_object() || v.len()!=1u64 {return .None;}
+        let pr=v.get_view("preserve_reasoning") ?? std.json.Value.Null;
+        let .Some(x)=pr.as_bool() else {return .None;};
+        preserve=x;keys+=1u64;
+    }
+    if b.get_view("reasoning_effort") is .Some(v) { let .Some(x) = v.as_str() else { return .None; }; if x!="low" && x!="high" && x!="max" { return .None; }; effort=x.clone();keys+=1u64; }
+    if b.get_view("max_tokens") is .Some(v) { n=v.as_u64() ?? 0u64;has_max=true;keys+=1u64; }
+    if b.get_view("max_completion_tokens") is .Some(v) { if has_max { return .None; }; n=v.as_u64() ?? 0u64;keys+=1u64; }
+    if b.get_view("temperature") is .Some(v) { if (v.as_f64() ?? -1.0f64) != 0.0f64 { return .None; }; keys+=1u64; }
+    if b.len()!=keys || n==0u64 || n>GLM_MAX_NEW { return .None; }
+    let .Some(prompt)=glm_render(tok,messages,thinking,effort,preserve) else { return .None; };
+    .Some(GlmRequest {prompt,max_new:n,stream,thinking})
+}
+
+fn glm_encode(tok:u64,text:str) -> Vec<u64> needs { GlmTok } fails { Invalid } {
+    let buf=Vec.filled<u32>(GLM_MAX_CONTEXT,0u32);
+    let n=GlmTok.encode(tok,std.bytes.of_str(text),mut buf.items.slice_mut(0u64,GLM_MAX_CONTEXT));
+    if n<=0 || n.to_u64()>GLM_MAX_CONTEXT { fail Invalid {reason:"glm_encode"}; }
+    let out:Vec<u64>=Vec.with_capacity(n.to_u64());
+    for i in 0u64..n.to_u64() { out.push(buf[i].to_u64()); }
+    out
+}
+fn glm_token_bytes(tok:u64,tid:u64) -> Vec<u8> needs { GlmTok } fails { Invalid } {
+    let ids=Vec.filled<u32>(1u64,tid.to_u32());
+    let buf=Vec.filled<u8>(4096u64,0u8);
+    let n=GlmTok.decode(tok,ids.view_of(),mut buf.items.slice_mut(0u64,4096u64));
+    if n<0 || n.to_u64()>4096u64 { fail Invalid {reason:"glm_decode"}; };
+    let out:Vec<u8>=Vec.with_capacity(n.to_u64());for i in 0u64..n.to_u64(){out.push(buf[i]);};out
+}
+fn glm_thought_opening(buf: Vec<u8>) -> (i64, i64) {
+    let tb = std.bytes.of_str(G_THINK);
+    if gemma_bytes_at(buf, 0u64, tb) { return (tb.len().to_i64(), 1i64); }
+    if gemma_prefix_of(buf, tb) { return (-1i64, 0i64); }   // the repeated <think> may still arrive
+    return (0i64, 2i64);
+}
+
+// one feed step: resolve one marker (or flush the held text). Returns (more, content_out,
+// reasoning_out, new_state, new_fresh, lead_stripped).
+fn glm_feed_step(buf: Vec<u8>, state: u64, fresh: bool) -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, u64, bool) {
+    let think_end_b = std.bytes.of_str(G_THINK_END);
+    let think_b = std.bytes.of_str(G_THINK);
+    let none: Vec<u8> = Vec.with_capacity(0u64);
+    let work: Vec<u8> = buf.clone();
+    if state == 0u64 {   // between: GLM prompt already opened reasoning; accept a repeated opening
+        let (consumed, next) = glm_thought_opening(work);
+        if consumed < 0i64 { return (false, work, none.clone(), none.clone(), 0u64, fresh); }
+        let nbuf = gemma_drop_front(work, consumed.to_u64());
+        let nstate = 1u64;
+        return (true, nbuf, none.clone(), none.clone(), nstate, fresh);
+    }
+    if state == 1u64 {   // reasoning: drop a repeated opening when it begins the held chunk.
+        if gemma_bytes_at(work,0u64,think_b) {
+            return (true,gemma_drop_front(work,think_b.len()),none.clone(),none.clone(),1u64,false);
+        }
+        if gemma_prefix_of(work,think_b) {return (false,work,none.clone(),none.clone(),1u64,false);}
+        let end = gemma_find(work, think_end_b, 0u64);
+        if end >= 0 {
+            let ei = end.to_u64();
+            let rout: Vec<u8> = Vec.with_capacity(ei);
+            for k in 0u64..ei { rout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, ei + think_end_b.len());
+            return (true, nbuf, none.clone(), rout, 2u64, false);
+        }
+        let clits: Vec<str> = Vec.with_capacity(2u64);
+        clits.push(G_THINK_END.clone());
+        clits.push(G_THINK.clone());
+        let keep = gemma_holdback(work, clits);
+        if work.len() > keep {
+            let cut = work.len() - keep;
+            let rout: Vec<u8> = Vec.with_capacity(cut);
+            for k in 0u64..cut { rout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, cut);
+            return (false, nbuf, none.clone(), rout, 1u64, false);
+        }
+        return (false, work, none.clone(), none.clone(), 1u64, false);
+    }
+    // state == 2: content - a <think> opens the reasoning, else the text is content
+    let at = gemma_find(work, think_b, 0u64);
+    if at < 0 {
+        let hlits: Vec<str> = Vec.with_capacity(4u64);
+        hlits.push(G_THINK.clone());
+        hlits.push(G_THINK_END.clone());
+        hlits.push(G_CALL.clone());
+        hlits.push(G_ARGS.clone());
+        let keep = gemma_holdback(work, hlits);
+        if work.len() > keep {
+            let cut = work.len() - keep;
+            let cout: Vec<u8> = Vec.with_capacity(cut);
+            for k in 0u64..cut { cout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, cut);
+            return (false, nbuf, cout, none.clone(), 2u64, fresh);
+        }
+        return (false, work, none.clone(), none.clone(), 2u64, fresh);
+    }
+    let ai = at.to_u64();
+    let cout: Vec<u8> = Vec.with_capacity(ai);
+    for k in 0u64..ai { cout.push(work[k]); }
+    let nbuf = gemma_drop_front(work, ai + think_b.len());
+    return (true, nbuf, cout, none.clone(), 1u64, false);
+}
+
+fn glm_drain_token(glm_tok: u64, tid: u64, is_stop: bool, pbuf: Vec<u8>, state: u64, fresh: bool, lead: bool) -> (Vec<u8>, u64, bool, Vec<u8>, Vec<u8>, bool) needs { GlmTok } fails { Invalid } {
+    let p: Vec<u8> = pbuf.clone();
+    let st = state;
+    let fr = fresh;
+    let ld = lead;
+    let cd2: Vec<u8> = Vec.with_capacity(0u64);
+    let rd2: Vec<u8> = Vec.with_capacity(0u64);
+    if !is_stop {
+        let piece = glm_token_bytes(glm_tok, tid)?;
+        for x in piece { p.push(x); }
+        let more = true;
+        while more {
+            let (m2, nbuf, co, ro, ns, nf) = glm_feed_step(p, st, fr);
+            p = nbuf; st = ns; fr = nf;
+            if co.len() > 0u64 {
+                if ld {
+                    let s2 = 0u64;
+                    while s2 < co.len() && co[s2] == 10u8 { s2 += 1u64; }
+                    if s2 < co.len() {
+                        for k in s2..co.len() { cd2.push(co[k]); }
+                        ld = false;
+                    }
+                } else {
+                    for x in co { cd2.push(x); }
+                }
+            }
+            for x in ro { rd2.push(x); }
+            more = m2;
+        }
+    }
+    return (p, st, fr, cd2, rd2, ld);
+}
+
+fn glm_sse_chunk(client: u64, tag: u64, created: u64, delta: str, model: str) -> bool needs { ChatHttp } {
+    let model_j = std.json.encode(model);
+    let line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}\n\n";
+    ChatHttp.send(client, std.bytes.of_str(line), M136_SEND_TIMEOUT_MS) == 1
+}
+
+// One parsed body chunk -> an SSE delta on the right channel (content / reasoning_content), with the
+// pending-buffer UTF-8 coalescing (a multi-byte char split across tokens is held).
+fn glm_emit_chunk(client: u64, tag: u64, created: u64, chunk: Vec<u8>, reasoning: bool, mut pending: std.bytes.Bytes, alias: str) -> bool
+    needs { ChatHttp } {
+    for b in chunk { pending.push_byte(b); }
+    let fname = if reasoning { "reasoning_content" } else { "content" };
+    if pending.len() > 24u64 {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+        let ok = glm_sse_chunk(client, tag, created, "{\"$fname\":$lossy}", alias);
+        pending.clear();
+        return ok;
+    }
+    if !pending.is_empty() {
+        let complete = std.text.from_utf8_slice(pending.view_of()) ?? "";
+        if !complete.is_empty() {
+            let tj = std.json.encode(complete);
+            let ok = glm_sse_chunk(client, tag, created, "{\"$fname\":$tj}", alias);
+            pending.clear();
+            return ok;
+        }
+    }
+    true
+}
+
+fn m89_glm_generate( h: u64, prompt: Vec<u64>, ngen: u64, glm_tok: u64, client: u64, tag: u64,
+                        created: u64, stream: bool, load_ms: u64, thinking: bool, eos_ids: Vec<u64>, alias: str) -> (u64, u64, str)
+    needs { GlmTok, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
+    if prompt.len() == 0u64 || prompt.len() + ngen > GLM_MAX_CONTEXT { fail Invalid { reason: "glm_prompt_context" }; }
+    if ngen == 0u64 || ngen > GLM_MAX_NEW { fail Invalid { reason: "glm_ngen" }; }
+    if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
+    if stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
+        if !glm_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias) {
+            fail Invalid { reason: "client_gone_before_enqueue" };
+        }
+    }
+    let t_req = ChatHttp.monotonic_ms();
+    let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
+    for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
+    if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone_before_enqueue" }; }
+    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
+    if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
+    let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
+    let pbuf: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let state = if thinking { 0u64 } else { 2u64 };
+    let fresh = false;
+    let content_acc: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let reasoning_acc: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let pending_c = std.bytes.Bytes.new();
+    let pending_r = std.bytes.Bytes.new();
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    let settled = false;
+    let eos_hit = false;
+    let lead = true;
+    while !settled {
+        if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
+        let packed_u = packed.to_u64();
+        let state_p = packed_u / 1000000u64;
+        let n = packed_u - state_p * 1000000u64;
+        if n > 64u64 || n > ngen - gen_ids.len() || state_p < 2u64 || state_p > 5u64 {
+            fail Invalid { reason: "glm_invalid_poll" };
+        }
+        let i = 0u64;
+        while i < n {
+            if eos_hit { fail Invalid { reason: "glm_tokens_after_stop" }; }
+            let tid = tokbuf[i].to_u64();
+            gen_ids.push(tid);
+            // the probed GLM stop marker stays in generated_ids but its text is NOT part of the
+            // visible reply: the stock serve appends the stop token and breaks before detok.push
+            let is_stop = false;
+            let en = eos_ids.len();
+            let k = 0u64;
+            while k < en {
+                if eos_ids[k] == tid { is_stop = true; eos_hit = true; break; }
+                k += 1u64;
+            }
+            let (np, ns, nf, cd, rd, nlead) = glm_drain_token( glm_tok, tid, is_stop, pbuf, state, fresh, lead)?;
+            pbuf = np; state = ns; fresh = nf; lead = nlead;
+            if cd.len() > 0u64 {
+                for x in cd { content_acc.push(x); }
+                if stream { if !glm_emit_chunk(client, tag, created, cd, false, mut pending_c, alias) { fail Invalid { reason: "client_gone" }; } }
+            }
+            if rd.len() > 0u64 {
+                for x in rd { reasoning_acc.push(x); }
+                if stream { if !glm_emit_chunk(client, tag, created, rd, true, mut pending_r, alias) { fail Invalid { reason: "client_gone" }; } }
+            }
+            i += 1u64;
+        }
+        if state_p == 3u64 && n == 0u64 {
+            if !eos_hit && gen_ids.len()!=ngen {fail Invalid {reason:"glm_short_done"};}
+            settled = true;
+        }
+        else if state_p == 4u64 {
+            if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
+            fail Invalid { reason: "glm_cancelled" };
+        }
+        else if state_p == 5u64 {
+            let ebuf = Vec.filled<u8>(512, 0u8);
+            let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+            let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            fail Invalid { reason: "m89_bridge_failed: $reason" };
+        } else if ChatHttp.connected(client) != 1 {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    // the stock finish(): the held remainder flushes to its channel
+    if state == 0u64 || state == 1u64 {
+        if pbuf.len() > 0u64 {
+            for x in pbuf { reasoning_acc.push(x); }
+            if stream { if !glm_emit_chunk(client, tag, created, pbuf, true, mut pending_r, alias) { fail Invalid { reason: "client_gone" }; } }
+        }
+    } else if pbuf.len() > 0u64 {
+        for x in pbuf { content_acc.push(x); }
+        if stream { if !glm_emit_chunk(client, tag, created, pbuf, false, mut pending_c, alias) { fail Invalid { reason: "client_gone" }; } }
+    }
+    if stream && !pending_c.is_empty() {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending_c.view_of()));
+        if !glm_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias) { fail Invalid { reason: "client_gone" }; }
+        pending_c.clear();
+    }
+    if stream && !pending_r.is_empty() {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending_r.view_of()));
+        if !glm_sse_chunk(client, tag, created, "{\"reasoning_content\":$lossy}", alias) { fail Invalid { reason: "client_gone" }; }
+        pending_r.clear();
+    }
+    let gen_count = gen_ids.len();
+    let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
+    let request_ms = ChatHttp.monotonic_ms() - t_req;
+    let prompt_len = prompt.len();
+    let total = prompt_len + gen_count;
+    if stream {
+        let model_j = std.json.encode(alias);
+        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+        if ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        if ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        return (prompt_len, gen_count, finish);
+    }
+    let content_s = std.text.from_utf8_lossy(content_acc.view_of());
+    let reasoning_s = std.text.from_utf8_lossy(reasoning_acc.view_of());
+    let cj = std.json.encode(content_s);
+    let rj = std.json.encode(reasoning_s);
+    let prompt_ids_j = std.json.encode(prompt);
+    let gen_ids_j = std.json.encode(gen_ids);
+    let model_j = std.json.encode(alias);
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj,\"reasoning_content\":$rj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"arch\":\"glm5next\",\"load_ms\":$load_ms,\"request_ms\":$request_ms}}";
+    m85_json_response(client, "200 OK", body);
+    return (prompt_len, gen_count, finish);
+}
+
+// One GLM chat turn: parse -> render -> encode -> generate. Returns (handle, alive).
+fn m89_glm_chat_turn( h: u64, client: u64, body: str, path: str, real: bool, glm_tok: u64, tag: u64,
+                         load_ms: u64, eos_ids: Vec<u64>, alias: str) -> (u64, bool) needs { GlmTok, ChatHttp, BB88Bridge, std.sys.Env } {
+    let parsed = glm_parse_request(glm_tok,body,alias);
+    if parsed is .None {
+        m85_error(client, "400 Bad Request", "GLM plain text request unsupported");
+        return (h, true);
+    }
+    let .Some(req) = parsed else { return (h, true); };
+    let prompt = glm_encode(glm_tok,req.prompt) catch { Invalid {reason} => { m85_error(client,"400 Bad Request",reason);return (h,true); } };
+    if prompt.len() + req.max_new > GLM_MAX_CONTEXT {m85_error(client,"400 Bad Request","GLM context limit");return (h,true);}
+    let created = ChatHttp.epoch();
+    let r = m89_glm_generate(h, prompt, req.max_new, glm_tok, client, tag, created, req.stream, load_ms, req.thinking, eos_ids, alias) catch {
+        Invalid { reason } => {
+            if reason == "client_gone_before_enqueue" { return (h, true); }
+            if reason == "client_gone" { return m89_serial_after_client_gone(h, path, real, GLM_MAX_CONTEXT, M89_MAX_NEW_CAP); }
+            if !req.stream { m85_error(client, "500 Internal Server Error", "GLM generation failed: $reason"); }
+            let _rel = BB88Bridge.release(h);
+            let (new_h, _l) = m89_open_bridge(path, real, GLM_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
+                Invalid { reason: _r2 } => { return (0u64, false); }
+            };
+            return (new_h, true);
+        }
+    };
+    let (_pt, _ct, _fin) = r;
+    return (h, true);
+}
+
+
+fn glm_serve_loop(listener:u64,h_in:u64,path:str,real:bool,tok:u64,load_ms:u64,port:u64,alias:str,eos:Vec<u64>) -> u8 needs {GlmTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} {
+    let h=h_in;let tag=0u64;let status=0u8;
+    while true {
+        let client=ChatHttp.accept(listener,0u32);
+        if client==18446744073709551615u64 {break;}
+        if client==0u64 {status=4u8;break;}
+        tag+=1u64;
+        let rbuf:Vec<u8>=Vec.new();
+        let (code,req,_rest)=nt_read_request(client,mut rbuf,port,524288u64);
+        if code!=0 { nt_send_status_error(client,code); }
+        else if req.method=="GET" && req.path=="/v1/models" && req.body.len()==0u64 {
+            let a=std.json.encode(alias);
+            m85_json_response(client,"200 OK","{\"object\":\"list\",\"data\":[{\"id\":$a,\"object\":\"model\"}]}");
+        } else if req.method=="POST" && req.path=="/v1/chat/completions" {
+            if h==0u64 {m85_error(client,"503 Service Unavailable","GLM bridge unavailable");}
+            else {
+                let body=std.text.from_utf8_slice(req.body.view_of()) ?? "";
+                let (nh,_alive)=m89_glm_chat_turn(h,client,body,path,real,tok,tag,load_ms,eos,alias);
+                h=nh;
+            }
+        } else if req.path=="/v1/models" {nt_405(client,"GET",false);}
+        else if req.path=="/v1/chat/completions" {nt_405(client,"POST",false);}
+        else {m85_error(client,"404 Not Found","route unavailable");}
+        ChatHttp.close(client);
+    }
+    if h!=0u64 {let _r=BB88Bridge.release(h);}
+    status
+}
+
+// The real route requires exact values supplied at process launch; do not set
+// an OS environment value behind the CRT or silently accept a missing budget.
+fn glm_launch_value(name:str, expected:str) -> bool needs {NatTransport} {
+    let data=Vec.filled<u8>(16u64,0u8);
+    let n=NatTransport.get_env(std.bytes.of_str(name),mut data.items.slice_mut(0u64,16u64));
+    if n<0 || n.to_u64()!=expected.len() || n.to_u64()>16u64 {return false;}
+    (std.text.from_utf8_slice(data.view_of()[0u64..n.to_u64()]) ?? "")==expected
+}
+
+fn m89_glm_serve_local(path:str,real:bool,alias_in:str) -> u8 needs {PackIO,M175Pack,GlmTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError} {
+    if real && (!glm_launch_value("BLOOD_GLM_CHAT_BOUNDED","1") ||
+                !glm_launch_value("BLOOD_M89_EXPERT_CACHE","7200")) {
+        fail Invalid {reason:"glm_real_requires_bounded_launch_profile"};
+    }
+    let use_m175=m175_native_packread();
+    let id=if use_m175 {m175_open(std.bytes.of_str(path))} else {PackIO.open(std.bytes.of_str(path))};
+    if id==0u64 {fail Invalid {reason:"pack_open"};}
+    defer {if use_m175 {let _f=m175_close(id);} else {let _f=PackIO.close(id);}}
+    let pack=if use_m175 {m175_inspect(id)?} else {inspect(id)?};
+    let template=tokenizer_table(id,pack,"tokenizer/chat_template.jinja",65536u64)?;
+    if GlmTok.template_supported(template.view_of())!=1 {fail Invalid {reason:"glm_template_not_supported"};}
+    let raw=tokenizer_table(id,pack,"tokenizer/tokenizer.json",65536u64)?;
+    let meta=std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    let pre=meta.get_view("pre") ?? std.json.Value.Null;
+    let mod=meta.get_view("model") ?? std.json.Value.Null;
+    let bos=meta.get_view("add_bos_token") ?? std.json.Value.Null;
+    if ((pre.as_str() ?? "")!="glm4" && (pre.as_str() ?? "")!="glm5") || (mod.as_str() ?? "")!="gpt2" || (bos.as_bool() ?? true) {fail Invalid {reason:"glm_tokenizer_profile"};}
+    let v=tokenizer_table(id,pack,"tokenizer/vocab.json",16777216u64)?;
+    let m=tokenizer_table(id,pack,"tokenizer/merges.txt",16777216u64)?;
+    let t=tokenizer_table(id,pack,"tokenizer/token_type.json",2097152u64)?;
+    let tok=GlmTok.open(v.view_of(),m.view_of(),t.view_of());
+    if tok==0u64 {fail Invalid {reason:"glm_tokenizer_load"};}
+    defer {GlmTok.close(tok);}
+    // The pure metadata probe is an export of the already loaded bridge, not
+    // a session. Load under exactly the normal mock/real device gate first.
+    // m89_open_bridge later repeats this idempotent load and creates the owner.
+    let dll_rc=BB88Bridge.load(if real {1u64} else {0u64});
+    if dll_rc!=0 {fail Invalid {reason:"glm_probe_dll_load_rc=$dll_rc"};}
+    let (rc,nv,eos,arch)=m89_probe_pack(path);
+    let vs=meta.get_view("vocab_size") ?? std.json.Value.Null;
+    if rc!=0 || nv!=GlmTok.vocab(tok) || (vs.as_u64() ?? 0u64)!=nv || (arch!="glm5next" && arch!="glm5-next") {fail Invalid {reason:"glm_native_profile"};}
+    if eos.len()!=3u64 {fail Invalid {reason:"glm_stop_profile"};}
+    let seen=0u64;for e in eos {if e==154820u64 {seen=seen|1u64;} else if e==154827u64 {seen=seen|2u64;} else if e==154829u64 {seen=seen|4u64;}}
+    if seen!=7u64 {fail Invalid {reason:"glm_stop_profile"};}
+    let (h,load_ms)=m89_open_bridge(path,real,GLM_MAX_CONTEXT,M89_MAX_NEW_CAP)?;
+    let port=m136_resolve_port().to_u64();
+    let listener=if port==0u64 {0u64} else {ChatHttp.listen(port.to_u32())};
+    if listener==0u64 {let _r=BB88Bridge.release(h);fail Invalid {reason:"loopback_listen"};}
+    defer {ChatHttp.close(listener);}
+    let alias=if alias_in.len()==0u64 {GLM_CHAT_MODEL} else {alias_in};
+    glm_serve_loop(listener,h,path,real,tok,load_ms,port,alias,eos)
+}
