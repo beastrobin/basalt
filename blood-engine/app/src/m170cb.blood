@@ -28,6 +28,13 @@ extern service M263Stats {
     fn stats(mut ln_calls: [u64], mut gelu_calls: [u64], mut sm_calls: [u64], mut table_calls: [u64], mut rot_calls: [u64], mut pos_calls: [u64], mut residual_calls: [u64], mut merge_calls: [u64], mut layout_calls: [u64], mut head_scatter_calls: [u64], mut q_gather_calls: [u64], mut qkv_bias_calls: [u64], mut graph_entry_calls: [u64], mut prep_patchify_calls: [u64], mut err: [u64]) -> i32 = "bb_m263_stats";
 }
 
+struct M170ToolCtx {
+    spec: Q35ToolSpec,
+    marks: Q35ToolMarkers,
+    thinking: bool,
+    include_usage: bool,
+}
+
 struct M170Client {
     sock: u64,
     slot: u64,
@@ -42,6 +49,23 @@ struct M170Client {
     pending: std.bytes.Bytes,
     t_req_ns: u64,
     t_first_ns: u64,
+    max_new: u64,
+    response_mode: bool,
+    response_req: ResponsesRequest,
+    response_seq: u64,
+    response_open: bool,
+    response_text: Vec<u8>,
+    tool_ctx: Option<M170ToolCtx>,
+}
+
+// An already-started SSE connection gets one error event, no success finish
+// or [DONE]. An unopened/nonstream socket gets a typed HTTP error.
+fn m170_tools_terminal_error(client:u64,stream:bool,status:str,reason:str) needs {ChatHttp} {
+    if stream {
+        let message=std.json.encode(reason);
+        let line="data: {\"error\":{\"message\":$message,\"type\":\"server_error\"}}\n\n";
+        let _e=ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS);
+    } else {m85_error(client,status,reason);}
 }
 
 fn m170_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>, str) needs { TextTok, M135Reg, std.sys.Env } {
@@ -62,6 +86,184 @@ fn m170_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>
     (prompt_ids, if prefix_err != "" { prefix_err } else { enc_err })
 }
 
+// Bounded Responses text lane. Do not silently claim tool, media, stateful,
+// sampling, reasoning or arbitrary metadata parameters. One request = one native TB slot.
+fn m170_responses_parse(raw: str, alias: str) -> (ResponsesRequest, str) {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return (m89_responses_empty(alias), "body must be a JSON object"); }
+    let expected = 2u64;
+    if body.get_view("model") is .None || body.get_view("input") is .None {
+        return (m89_responses_empty(alias), "model and input are required");
+    }
+    if body.get_view("instructions") is .Some(v) {
+        expected += 1u64;
+        if !v.is_null() && !v.is_str() { return (m89_responses_empty(alias), "instructions must be text"); }
+    }
+    if body.get_view("stream") is .Some(v) { expected += 1u64; }
+    if body.get_view("max_output_tokens") is .Some(v) { expected += 1u64; }
+    if body.get_view("background") is .Some(v) { expected += 1u64; if !v.is_null() && v.as_bool().unwrap_or(true) { return (m89_responses_empty(alias), "background responses are unsupported"); } }
+    if body.get_view("store") is .Some(v) { expected += 1u64; if !v.is_null() && v.as_bool().unwrap_or(true) { return (m89_responses_empty(alias), "stored responses are unsupported"); } }
+    if body.get_view("tools") is .Some(v) {
+        expected += 1u64;
+        if !v.is_null() && (!v.is_array() || v.len() != 0u64) { return (m89_responses_empty(alias), "tools are unsupported in the batched Responses text lane"); }
+    }
+    if body.get_view("tool_choice") is .Some(v) {
+        expected += 1u64;
+        let choice = v.as_str().unwrap_or("");
+        if !v.is_null() && choice != "auto" && choice != "none" { return (m89_responses_empty(alias), "tool_choice requires unsupported tools"); }
+    }
+    if body.get_view("temperature") is .Some(v) {
+        expected += 1u64;
+        let z = std.json.encode(v);
+        if !v.is_null() && z != "0" && z != "0.0" { return (m89_responses_empty(alias), "only greedy temperature=0 is supported"); }
+    }
+    if body.get_view("reasoning") is .Some(v) {
+        expected += 1u64;
+        if !v.is_null() {
+            if !v.is_object() { return (m89_responses_empty(alias), "reasoning must be an object"); }
+            let nr = 0u64;
+            if v.get_view("effort") is .Some(ev) {
+                nr += 1u64;
+                let effort = ev.as_str().unwrap_or("");
+                if !ev.is_null() && effort != "none" && effort != "off" { return (m89_responses_empty(alias), "reasoning output is unsupported; use effort none"); }
+            }
+            if v.get_view("summary") is .Some(sv) {
+                nr += 1u64;
+                if !sv.is_null() && sv.as_str().unwrap_or("") != "none" { return (m89_responses_empty(alias), "reasoning summaries are unsupported"); }
+            }
+            if v.len() != nr { return (m89_responses_empty(alias), "unsupported reasoning parameter"); }
+        }
+    }
+    if body.get_view("text") is .Some(v) {
+        expected += 1u64;
+        if !v.is_null() {
+            if !v.is_object() || v.len() != 1u64 { return (m89_responses_empty(alias), "only text.format.type=text is supported"); }
+            let f = v.get_view("format") ?? std.json.Value.Null;
+            if !f.is_object() || f.len() != 1u64 || (f.get_view("type") ?? std.json.Value.Null).as_str().unwrap_or("") != "text" {
+                return (m89_responses_empty(alias), "only text.format.type=text is supported");
+            }
+        }
+    }
+    if body.len() != expected { return (m89_responses_empty(alias), "unsupported Responses parameter in this stateless text lane"); }
+    let input = body.get_view("input") ?? std.json.Value.Null;
+    if input.is_array() {
+        let i = 0u64;
+        while i < input.len() {
+            let item = input.at_view(i) ?? std.json.Value.Null;
+            if !item.is_object() { return (m89_responses_empty(alias), "input entries must be text messages"); }
+            let kind = (item.get_view("type") ?? std.json.Value.Null).as_str().unwrap_or("message");
+            if kind != "message" { return (m89_responses_empty(alias), "only text message input items are supported"); }
+            let cv = item.get_view("content") ?? std.json.Value.Null;
+            if cv.is_array() {
+                let j = 0u64;
+                while j < cv.len() {
+                    let part = cv.at_view(j) ?? std.json.Value.Null;
+                    let pt = (part.get_view("type") ?? std.json.Value.Null).as_str().unwrap_or("");
+                    let txt = part.get_view("text") ?? std.json.Value.Null;
+                    if !part.is_object() || (pt != "input_text" && pt != "output_text" && pt != "text") || !txt.is_str() {
+                        return (m89_responses_empty(alias), "only text content parts are supported");
+                    }
+                    j += 1u64;
+                }
+            } else if !cv.is_str() { return (m89_responses_empty(alias), "message content must be text"); }
+            i += 1u64;
+        }
+    } else if !input.is_str() { return (m89_responses_empty(alias), "input must be a string or text-message array"); }
+    let (rr, err) = m89_responses_parse(raw, alias, M126_CHAT_MAX_NEW);
+    if !err.is_empty() { return (rr, err); }
+    // This first batched Responses route is text-only, no reasoning channel.
+    rr.enable_thinking = false;
+    rr.reasoning_effort = "off";
+    (rr, "")
+}
+
+fn m170_responses_prompt(reg: [M180Slot], tok: u64, rr: ResponsesRequest) -> (Vec<u64>, str)
+    needs { TextTok, M135Reg, std.sys.Env } {
+    let messages = std.json.Value.parse(rr.messages_j) ?? std.json.Value.Null;
+    let rendered = m85_render_messages(messages);
+    if rendered is .None { return (Vec.new(), "could not render text input"); }
+    let segs = rendered.unwrap_or(Vec.with_capacity(0u64));
+    segs.push(("<|im_start|>assistant\n", true));
+    segs.push(("<think>", true));
+    segs.push(("</think>", true));
+    // Same explicit no-thinking system setting as m170 chat.
+    let prefix: Vec<(str, bool)> = Vec.with_capacity(3u64);
+    prefix.push(("<|im_start|>system\n", true));
+    prefix.push(("Reasoning effort is set to off.", false));
+    prefix.push(("<|im_end|>\n", true));
+    for seg in segs { prefix.push(seg.clone()); }
+    m85_try_encode_segments(reg, tok, prefix)
+}
+
+fn m170_responses_begin(client: u64, tag: u64, created: u64, alias: str, rr: ResponsesRequest) -> bool
+    needs { ChatHttp } {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { return false; }
+    let model_j = std.json.encode(alias);
+    let obj = m89_responses_obj(tag, created, model_j, rr, "[]", "null", "in_progress", "null", "null");
+    let d = "\"response\":$obj";
+    m89_responses_event(client, 0u64, "response.created", d) &&
+        m89_responses_event(client, 1u64, "response.in_progress", d)
+}
+
+fn m170_responses_emit(mut cl: M170Client, txt: str) -> bool needs { ChatHttp } {
+    if txt.is_empty() { return true; }
+    if !cl.response_open {
+        if !m89_responses_message_start(cl.sock, cl.response_seq, cl.tag) { return false; }
+        cl.response_seq += 2u64;
+        cl.response_open = true;
+    }
+    if !m89_responses_delta(cl.sock, cl.response_seq, cl.tag, txt) { return false; }
+    cl.response_seq += 1u64;
+    m85_push(mut cl.response_text, txt);
+    true
+}
+
+fn m170_responses_finish(reg: [M180Slot], tok: u64, mut cl: M170Client, alias: str, is_stop: bool) -> bool
+    needs { ChatHttp, TextTok, M135Reg, std.sys.Env } {
+    if cl.stream && !cl.pending.is_empty() {
+        let txt = std.text.from_utf8_lossy(cl.pending.view_of());
+        if !m170_responses_emit(mut cl, txt) { return false; }
+        cl.pending.clear();
+    }
+    let model_j = std.json.encode(alias);
+    let content = if cl.stream { m85_bytes(cl.response_text) } else {
+        decoded_text(reg, tok, cl.gen.view_of(), 0i32) catch { Invalid { .. } => {
+            let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, model_j, cl.response_req, false, "", false, "tokenizer decode failed");
+            return false;
+        } }
+    };
+    let st = if is_stop { "completed" } else { "incomplete" };
+    let item = m89_responses_message_item(cl.tag, 0u64, content, st);
+    let out = if content.is_empty() && !cl.response_open { "[]" } else { "[$item]" };
+    if cl.stream && cl.response_open {
+        let tag = cl.tag;
+        let id = "msg_m89-$tag-0";
+        let cj = std.json.encode(content);
+        let d = "\"item_id\":\"$id\",\"output_index\":0,\"content_index\":0,\"text\":$cj,\"logprobs\":[]";
+        if !m89_responses_event(cl.sock, cl.response_seq, "response.output_text.done", d) { return false; }
+        cl.response_seq += 1u64;
+        let d = "\"item_id\":\"$id\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":$cj,\"annotations\":[],\"logprobs\":[]}";
+        if !m89_responses_event(cl.sock, cl.response_seq, "response.content_part.done", d) { return false; }
+        cl.response_seq += 1u64;
+        let d = "\"output_index\":0,\"item\":$item";
+        if !m89_responses_event(cl.sock, cl.response_seq, "response.output_item.done", d) { return false; }
+        cl.response_seq += 1u64;
+    }
+    let pn = cl.prompt_tokens;
+    let gn = cl.gen.len();
+    let total = pn + gn;
+    let usage = "{\"input_tokens\":$pn,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":$gn,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":$total}";
+    let completed = if is_stop { std.json.encode(ChatHttp.epoch()) } else { "null" };
+    let obj = m89_responses_obj(cl.tag, cl.created, model_j, cl.response_req, out, usage, st, completed, "null");
+    if cl.stream {
+        let ev = if is_stop { "response.completed" } else { "response.incomplete" };
+        let d = "\"response\":$obj";
+        return m89_responses_event(cl.sock, cl.response_seq, ev, d);
+    }
+    m85_json_response(cl.sock, "200 OK", obj);
+    true
+}
 fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u64, eos: u64,
                    load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
                    h: u64, batch_n: u64, move metrics: NmMetrics) -> u8
@@ -264,6 +466,53 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 let resp = "{\"object\":\"m170cb.debug\",\"m195_calls\":$m195_calls,\"m195_err\":$m195_err,\"m263_ln_calls\":$m263_ln_calls,\"m263_gelu_calls\":$m263_gelu_calls,\"m263_sm_calls\":$m263_sm_calls,\"m263_table_calls\":$m263_table_calls,\"m263_rot_calls\":$m263_rot_calls,\"m263_pos_calls\":$m263_pos_calls,\"m263_residual_calls\":$m263_residual_calls,\"m263_merge_calls\":$m263_merge_calls,\"m263_layout_calls\":$m263_layout_calls,\"m263_head_scatter_calls\":$m263_head_scatter_calls,\"m263_q_gather_calls\":$m263_q_gather_calls,\"m263_qkv_bias_calls\":$m263_qkv_bias_calls,\"m263_graph_entry_calls\":$m263_graph_entry_calls,\"m263_prep_patchify_calls\":$m263_prep_patchify_calls,\"m263_err\":$m263_err,\"bridge_err\":\"$bridge_err\",\"load_blood\":{\"m204\":$ls_m204,\"m203\":$ls_m203,\"m193\":$ls_m193,\"m197\":$ls_m197,\"m200\":$ls_m200,\"m210\":$ls_m210,\"m213_blood\":$ls_m213b,\"m213_stock\":$ls_m213s,\"m216\":$ls_m216,\"m218\":$ls_m218,\"m222\":$ls_m222,\"m220\":$ls_m220,\"m225\":$ls_m225,\"m228\":$ls_m228,\"m248\":$ls_m248,\"m230\":$ls_m230,\"m233\":$ls_m233,\"m236\":$ls_m236,\"m237\":$ls_m237,\"m241\":$ls_m241,\"m243\":$ls_m243,\"m245\":$ls_m245,\"m247\":$ls_m247,\"m249\":$ls_m249,\"m253\":$ls_m253,\"m258\":$ls_m258,\"m261\":$ls_m261,\"m264\":$ls_m264,\"m267\":$ls_m267,\"m272\":$ls_m272},\"slots\":[{\"slot\":0,\"nrec\":$s0n_v,\"blob_len\":$s0b_v,\"r0start\":$s0r0,\"r0len\":$s0r1},{\"slot\":1,\"nrec\":$s1n_v,\"blob_len\":$s1b_v,\"r0start\":$s1r0,\"r0len\":$s1r1},{\"slot\":2,\"nrec\":$s2n_v,\"blob_len\":$s2b_v,\"r0start\":$s2r0,\"r0len\":$s2r1},{\"slot\":3,\"nrec\":$s3n_v,\"blob_len\":$s3b_v,\"r0start\":$s3r0,\"r0len\":$s3r1}]}";
                 nt_json(ac, "200 OK", resp, req.keep_alive);
                 ChatHttp.close(ac);
+            } else if req.method == "POST" && req.path == "/v1/responses" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                let (rr, parse_err) = m170_responses_parse(body, alias);
+                if !parse_err.is_empty() {
+                    m85_error(ac, "400 Bad Request", parse_err);
+                    ChatHttp.close(ac);
+                } else {
+                    let (ids, enc_err) = m170_responses_prompt(reg, tok, rr);
+                    if !enc_err.is_empty() {
+                        m85_error(ac, "400 Bad Request", enc_err);
+                        ChatHttp.close(ac);
+                    } else if ids.len() == 0u64 || ids.len() + rr.max_new > chat_context {
+                        metrics = nm_kv_refused_admit(metrics);
+                        m85_error(ac, "400 Bad Request", "prompt plus max_output_tokens exceeds the chat context");
+                        ChatHttp.close(ac);
+                    } else {
+                        let created = ChatHttp.epoch();
+                        let t_req = ChatHttp.monotonic_ms() * 1_000_000u64;
+                        let ids32: Vec<u32> = Vec.with_capacity(ids.len());
+                        for id in ids { ids32.push(id.to_u32()); }
+                        let bound = 18446744073709551615u64;
+                        let si = 0u64;
+                        while si < batch_n && bound == 18446744073709551615u64 {
+                            if !slot_busy[si] {
+                                let rc = BB88Bridge.m170tb_enqueue(h, si, ids32.view_of(), rr.max_new);
+                                if rc == 0 { slot_busy[si] = true; bound = si; }
+                            }
+                            si += 1u64;
+                        }
+                        if bound == 18446744073709551615u64 {
+                            metrics = nm_queue_refused_full(metrics);
+                            m85_error(ac, "503 Service Unavailable", "all tensor-batch slots are busy; retry after one frees");
+                            ChatHttp.close(ac);
+                        } else {
+                            metrics = nm_submit(metrics, tag, t_req);
+                            let sock = ac;
+                            if rr.stream && !m170_responses_begin(ac, tag, created, alias, rr) {
+                                let _crc = BB88Bridge.m170tb_cancel(h, bound);
+                                ChatHttp.close(ac); sock = 0u64;
+                            }
+                            let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, active: true,
+                                prompt_tokens: ids.len(), prompt_ids: ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req, t_first_ns: 0u64,
+                                max_new: rr.max_new, response_mode: true, response_req: rr, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: .None };
+                            clients.push(cl);
+                        }
+                    }
+                }
             } else if req.method == "POST" && req.path == "/v1/chat/completions" {
                 let body = std.text.from_utf8_lossy(req.body.view_of());
                 // M201/M195: the vision branch - image parts in the body ride the bound slot's GENI
@@ -277,11 +526,30 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 // this arm before the image arm; a body without one falls through to the image arm /
                 // the text path. The video request's GENI blob rides the bound slot's inbox
                 // (m170tb_enqueue_embeds) with the video_pad id.
-                let (vishas, viscode, viframes, vifps_bits, visrcfps_bits, vismaxf, vistemp, vireason) = m303_scan_video(body);
-                let (vhas, vcode, vimages, vreason) = m161_scan_images(body);
+                let tool_body = std.json.Value.parse(body) ?? std.json.Value.Null;
+                let tool_candidate = m170_tools_candidate(tool_body);
+                // Strict text tool history allows null assistant content. The
+                // old image scanner rejects that before the real tool parser.
+                // Tool requests never reach media decoding; parts arrays are
+                // explicitly refused and all other text/history fields checked.
+                let tool_parts = false;
+                if tool_candidate {
+                    let messages=tool_body.get_view("messages")??std.json.Value.Null;
+                    for mi in 0u64..messages.len(){
+                        let msg=messages.at_view(mi)??std.json.Value.Null;
+                        if (msg.get_view("content")??std.json.Value.Null).is_array(){tool_parts=true;}
+                    }
+                }
+                let (vishas, viscode, viframes, vifps_bits, visrcfps_bits, vismaxf, vistemp, vireason) =
+                    if tool_candidate {(false,0i32,Vec.with_capacity<Vec<u8>>(0u64),0u64,0u64,0i64,0i64,"")} else {m303_scan_video(body)};
+                let (vhas, vcode, vimages, vreason) =
+                    if tool_candidate {(false,0i32,Vec.with_capacity<Vec<u8>>(0u64),"")} else {m161_scan_images(body)};
                 if viscode != 0 || vcode != 0 {
                     let vscan_err = if viscode != 0 { vireason } else { vreason };
                     m85_error(ac, "400 Bad Request", vscan_err);
+                    ChatHttp.close(ac);
+                } else if tool_candidate && tool_parts {
+                    m85_error(ac, "400 Bad Request", "tensor-batch tool preview does not support media with tools");
                     ChatHttp.close(ac);
                 } else {
                     let prompt_ids_init = Vec.with_capacity<u64>(256u64);
@@ -292,6 +560,8 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     let qmax_new = 32u64;
                     let qstream = false;
                     let qenable = true;
+                    let tool_ctx: Option<M170ToolCtx> = .None;
+                    let tool_error = "";
                     let vis_pad_id = 248056u64;   // image_pad; the video arm switches to 248057 (video_pad)
                     let video_gate_bad = false;   // M311: the model capability gate failed (the pack does not actually carry its family's video special token)
                     let video_gate_reason = "";
@@ -365,6 +635,19 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                 else { prompt_ids_m = vpids; }
                             }
                         }
+                    } else if tool_candidate {
+                        if m170_tools_request(tool_body, alias) is .Some(tr) {
+                            if m170_tools_markers(reg,tok) is .Some(marks) {
+                                qmax_new = tr.chat.max_new; qstream = tr.chat.stream; qenable = tr.chat.enable_thinking;
+                                let include = tr.chat.include_usage;
+                                let (tpids,terr) = m170_encode_prompt(reg,tok,tr.chat);
+                                if !terr.is_empty() { tool_error = "tensor-batch tool prompt tokenizer refused"; }
+                                else {
+                                    prompt_ids_m = tpids;
+                                    tool_ctx = .Some(M170ToolCtx {spec:tr.spec,marks:marks,thinking:qenable,include_usage:include});
+                                }
+                            } else { tool_error = "tensor-batch tool preview unavailable: native control tokens not distinct"; }
+                        } else { tool_error = "tensor-batch tool preview supports one declared flat function, one call, auto, typed text history; unsupported tool fields or schema"; }
                     } else {
                         let parsed = m85_parse_request(body, M126_CHAT_MAX_NEW, alias);
                         if parsed is .None {
@@ -422,7 +705,11 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                                           m185_blob.view_of(), m185_blob.len(), 64u64, 4096u64, 67108864u64);
                         if !m185_res.ok { m185_bad = true; m185_reason = m185_res.reason; }
                     }
-                    if m185_bad {
+                    if !tool_error.is_empty() {
+                        metrics = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        m85_error(ac, "400 Bad Request", tool_error);
+                        ChatHttp.close(ac);
+                    } else if m185_bad {
                         let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
                         metrics = m;
                         m85_error(ac, "400 Bad Request", "m185 pre-validation: $m185_reason");
@@ -475,12 +762,21 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             ChatHttp.close(ac);
                         } else {
                             metrics = nm_submit(metrics, tag, t_req * 1_000_000u64);
+                            let sock = ac;
                             if qstream {
                                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
-                                let _s = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
-                                let _r = m85_sse_chunk(ac, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias);
+                                if tool_ctx is .Some(tc) {
+                                    let role = m170_tools_role_frame(tag,created,alias,tc.include_usage);
+                                    if ChatHttp.send(ac,std.bytes.of_str(hdr),M136_SEND_TIMEOUT_MS)!=1 || ChatHttp.send(ac,std.bytes.of_str(role),M136_SEND_TIMEOUT_MS)!=1 {
+                                        let _crc=BB88Bridge.m170tb_cancel(h,bound_slot);
+                                        ChatHttp.close(ac); sock=0u64;
+                                    }
+                                } else {
+                                    let _s = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                                    let _r = m85_sse_chunk(ac, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias);
+                                }
                             }
-                            let cl = M170Client { sock: ac, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64 };
+                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx };
                             clients.push(cl);
                         }
                     }
@@ -512,52 +808,154 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
             let cl_stream = cl.stream;
             let cl_slot = cl.slot;
             let cl_prompt_tokens = cl.prompt_tokens;
-            // a gone client: cancel ONLY this slot; the other slots keep running.
-            if cl_stream && ChatHttp.connected(cl_sock) != 1 {
+            // Closing a client requests cancellation but does NOT relinquish its native slot.
+            // Keep polling/discarding its own ring until a terminal short poll shows no residue.
+            if cl.sock != 0u64 && cl_stream && ChatHttp.connected(cl.sock) != 1 {
                 let _crc = BB88Bridge.m170tb_cancel(h, cl_slot);
-                slot_busy[cl_slot] = false;
-                let now = ChatHttp.monotonic_ms() * 1_000_000u64;
-                metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
-                metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
-                metrics = nm_finish(metrics, cl_tag, now, cl.gen.len(), "cancel");
-                metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
-                ChatHttp.close(cl_sock);
-                continue;
+                ChatHttp.close(cl.sock);
+                cl.sock = 0u64;
             }
-            // poll this slot's own ring: packed = n + state*1000000 (state 0 idle/1 busy/2 done/3 cancelled)
             let tokbuf: Vec<u32> = Vec.filled<u32>(256u64, 0u32);
             let packed = BB88Bridge.m170tb_poll(h, cl_slot, mut tokbuf.items.slice_mut(0u64, 256u64));
-            let gone = false;
+            if packed < 0 {
+                // No proof of terminal ownership; quarantine this slot rather than reuse it.
+                if cl.sock != 0u64 {
+                    if cl.response_mode {
+                        let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, std.json.encode(alias), cl.response_req, cl.stream, m85_bytes(cl.response_text), cl.response_open, "tensor-batch poll failed");
+                    } else if cl.tool_ctx is .Some(_) {
+                        m170_tools_terminal_error(cl.sock,cl.stream,"500 Internal Server Error","tensor-batch tool poll failed");
+                    } else if !cl.stream { m85_error(cl.sock, "500 Internal Server Error", "tensor-batch poll failed"); }
+                    ChatHttp.close(cl.sock);
+                }
+                let _crc = BB88Bridge.m170tb_cancel(h, cl_slot);
+                metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                metrics = nm_finish(metrics, cl_tag, ChatHttp.monotonic_ms() * 1_000_000u64, cl.gen.len(), "error");
+                metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
+                continue;
+            }
             if packed >= 0 {
                 let state = packed / 1000000;
                 let n = (packed % 1000000).to_u64();
+                let gone = false;
+                let decode_failed = false;
+                if n > 256u64 || cl.gen.len() + n > cl.max_new || state > 5 {
+                    if cl.sock != 0u64 {
+                        if cl.response_mode {
+                            let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, std.json.encode(alias), cl.response_req, cl.stream, m85_bytes(cl.response_text), cl.response_open, "invalid tensor-batch poll result");
+                        } else if cl.tool_ctx is .Some(_) {
+                            m170_tools_terminal_error(cl.sock,cl.stream,"500 Internal Server Error","invalid tensor-batch tool poll result");
+                        } else if !cl.stream { m85_error(cl.sock, "500 Internal Server Error", "invalid tensor-batch poll result"); }
+                        ChatHttp.close(cl.sock);
+                    }
+                    let _crc = BB88Bridge.m170tb_cancel(h, cl_slot);
+                    metrics = nm_finish(metrics, cl_tag, ChatHttp.monotonic_ms() * 1_000_000u64, cl.gen.len(), "error");
+                    continue;
+                }
                 let j = 0u64;
-                while j < n && !gone {
+                while j < n {
                     let tid = tokbuf.items[j].to_u64();
                     cl.gen.push(tid);
-                    let piece = m85_token_bytes(reg, tok, tid)?;
-                    if cl_stream {
-                        let (eok, _edn) = m85_emit_token_piece(cl_sock, cl_tag, cl_created, piece, mut cl.pending, alias);
-                        if !eok { gone = true; }
+                    // Tool-bearing output is never emitted or decoded piecemeal;
+                    // only the terminal fully drained ID vector may be validated.
+                    if cl.sock != 0u64 && cl_stream && !gone && !decode_failed && cl.tool_ctx is .None {
+                        let piece = m85_token_bytes(reg, tok, tid) catch { Invalid { .. } => {
+                            decode_failed = true; Vec.with_capacity(0u64)
+                        } };
+                        if !decode_failed && cl.response_mode {
+                            for b in piece { cl.pending.push_byte(b); }
+                            let txt = if cl.pending.len() > 24u64 { std.text.from_utf8_lossy(cl.pending.view_of()) } else { std.text.from_utf8_slice(cl.pending.view_of()) ?? "" };
+                            if !txt.is_empty() {
+                                if !m170_responses_emit(mut cl, txt) { gone = true; }
+                                cl.pending.clear();
+                            }
+                        } else if !decode_failed {
+                            let (eok, _edn) = m85_emit_token_piece(cl.sock, cl_tag, cl_created, piece, mut cl.pending, alias);
+                            if !eok { gone = true; }
+                        }
                     }
                     j += 1u64;
                 }
-                if j > 0 { cl.gen_sent = cl.gen.len(); }
-                if cl.t_first_ns == 0u64 && cl.gen.len() > 0 { cl.t_first_ns = ChatHttp.monotonic_ms() * 1_000_000u64; }
-                // a gone client mid-stream: cancel this slot only
-                if gone {
+                if j > 0u64 { cl.gen_sent = cl.gen.len(); }
+                if cl.t_first_ns == 0u64 && cl.gen.len() > 0u64 { cl.t_first_ns = ChatHttp.monotonic_ms() * 1_000_000u64; }
+                if cl.sock != 0u64 && (gone || decode_failed) {
+                    if decode_failed && cl.response_mode {
+                        let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, std.json.encode(alias), cl.response_req, cl.stream, m85_bytes(cl.response_text), cl.response_open, "tokenizer decode failed");
+                    }
                     let _crc = BB88Bridge.m170tb_cancel(h, cl_slot);
-                    slot_busy[cl_slot] = false;
+                    ChatHttp.close(cl.sock);
+                    cl.sock = 0u64;
+                }
+                // DONE/CANCELLED/ROOM/ERROR producer state may coexist with already published
+                // full poll; only a short poll is proof the ring is drained.
+                let terminal = (state == 2 || state == 3 || state == 4 || state == 5) && n < 256u64;
+                if terminal && cl.sock == 0u64 {
                     let now = ChatHttp.monotonic_ms() * 1_000_000u64;
                     metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
                     metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
                     metrics = nm_finish(metrics, cl_tag, now, cl.gen.len(), "cancel");
                     metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
-                    ChatHttp.close(cl_sock);
-                    continue;
-                }
-                // done (state 2) or cancelled (state 3): finish this request, free the slot
-                if state == 2 || state == 3 {
+                    slot_busy[cl_slot] = false;
+                    cl.active = false;
+                } else if terminal && cl.response_mode {
+                    let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                    let gen_count = cl.gen.len();
+                    let is_stop = gen_count > 0u64 && m89_is_stop(stop_ids, cl.gen[gen_count - 1u64]);
+                    let reason = if state == 3 { "cancel" } else if state == 4 { "admission_room" } else if state == 5 { "admission_error" } else if is_stop { "stop" } else { "length" };
+                    if state != 2 {
+                        let err = if state == 3 { "generation cancelled" } else if state == 4 { "admission refused: no KV room" } else { "admission error: kv_back failed" };
+                        if cl.stream {
+                            let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, std.json.encode(alias), cl.response_req, true, m85_bytes(cl.response_text), cl.response_open, err);
+                        } else {
+                            let status_s = if state == 4 { "503 Service Unavailable" } else { "500 Internal Server Error" };
+                            m85_error(cl.sock, status_s, err);
+                        }
+                    } else {
+                        let _ok = m170_responses_finish(reg, tok, mut cl, alias, is_stop);
+                    }
+                    metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                    metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                    metrics = nm_finish(metrics, cl_tag, now, gen_count, reason);
+                    metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
+                    ChatHttp.close(cl.sock);
+                    slot_busy[cl_slot] = false;
+                    cl.active = false;
+                } else if terminal && cl.tool_ctx is .Some(tc) {
+                    let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                    let count = cl.gen.len();
+                    let stop = count>0u64 && m89_is_stop(stop_ids,cl.gen[count-1u64]);
+                    let reason = "error";
+                    if state != 2 {
+                        let status_s = if state==4 {"503 Service Unavailable"} else {"500 Internal Server Error"};
+                        let err = if state==3 {"tensor-batch tool generation cancelled"} else if state==4 {"tensor-batch tool admission refused: no KV room"} else {"tensor-batch tool admission error"};
+                        m170_tools_terminal_error(cl.sock,cl.stream,status_s,err);
+                        reason=if state==3 {"cancel"} else if state==4 {"admission_room"} else {"admission_error"};
+                    } else if m170_tools_output(reg,tok,tc.spec,tc.marks,cl.gen.view_of(),tc.thinking,stop_ids) is .Some(o) {
+                        let sent=true;
+                        let has_call=o.has_call;
+                        if cl.stream {
+                            let frames=m170_tools_frames(o,tc.spec,cl.tag,cl.created,cl.prompt_tokens,count,stop,tc.include_usage,alias);
+                            for frame in frames {
+                                if sent && ChatHttp.send(cl.sock,std.bytes.of_str(frame),M136_SEND_TIMEOUT_MS)!=1 {sent=false;}
+                            }
+                        } else {
+                            let body=m170_tools_chat_json(o,tc.spec,cl.tag,cl.created,cl.prompt_tokens,count,stop,alias);
+                            m85_json_response(cl.sock,"200 OK",body);
+                        }
+                        reason=if !sent {"cancel"} else if has_call || stop {"stop"} else {"length"};
+                    } else {
+                        // Malformed actual control markers/arguments: never serialize
+                        // raw markup as assistant content or report success.
+                        m170_tools_terminal_error(cl.sock,cl.stream,"502 Bad Gateway","tensor-batch tool output malformed or undeclared");
+                    }
+                    metrics = nm_read(metrics,cl_tag,cl.t_req_ns);
+                    metrics = nm_first_token(metrics,cl_tag,cl.t_first_ns);
+                    metrics = nm_finish(metrics,cl_tag,now,count,reason);
+                    metrics = nm_add_prompt_tokens(metrics,cl_prompt_tokens);
+                    ChatHttp.close(cl.sock);
+                    slot_busy[cl_slot]=false;
+                    cl.active=false;
+                } else if terminal && (state == 2 || state == 3) {
                     let now = ChatHttp.monotonic_ms() * 1_000_000u64;
                     let gen_count = cl.gen.len();
                     let prompt_len = cl_prompt_tokens;
@@ -580,7 +978,13 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         let _s = ChatHttp.send(cl_sock, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
                         let _d = ChatHttp.send(cl_sock, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
                     } else {
-                        let content = decoded_text(reg, tok, gen64.view_of(), 0i32)?;
+                        let content = decoded_text(reg, tok, gen64.view_of(), 0i32) catch { Invalid { .. } => {
+                            m85_error(cl_sock, "500 Internal Server Error", "tokenizer decode failed");
+                            ChatHttp.close(cl_sock);
+                            slot_busy[cl_slot] = false;
+                            metrics = nm_finish(metrics, cl_tag, now, gen_count, "error");
+                            continue;
+                        } };
                         let content_j = std.json.encode(content);
                         let prompt_ids_j = std.json.encode(cl.prompt_ids);
                         let gen_ids_j = std.json.encode(gen64);
@@ -602,7 +1006,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 // normal finish_reason length + [DONE]). state5 -> HTTP500 (error) / SSE error event. The slot's
                 // ring is empty at admission refusal/error (no tokens generated), so drain-before-reuse is a
                 // no-op; the active count is decremented once; the metrics finish reason is the admission error.
-                else if state == 4 || state == 5 {
+                else if terminal && (state == 4 || state == 5) {
                     let now = ChatHttp.monotonic_ms() * 1_000_000u64;
                     let gen_count = cl.gen.len();
                     let prompt_len = cl_prompt_tokens;

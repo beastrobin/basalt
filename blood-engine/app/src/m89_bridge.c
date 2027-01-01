@@ -602,7 +602,8 @@ int bb_m170tb_poll(uint64_t h, uint64_t slot, uint32_t* out, uint64_t cap) {
     int32_t buf[65536];
     int n = 0, state = -1;
     const int rc = g_m170tb_poll(b, (int)slot, buf, (int)cap, &n, &state);
-    if (rc != 0) return rc;
+    if (rc != 0) return rc < 0 ? rc : -rc;
+    if (n < 0 || (uint64_t)n > cap || state < 0 || state > 5) return -1;
     for (int i = 0; i < n; ++i) out[i] = (uint32_t)buf[i];
     return n + state * 1000000;
 }

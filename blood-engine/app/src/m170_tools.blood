@@ -1,0 +1,157 @@
+namespace bbm5a
+
+// M170 bounded native tool preview. Shared strict schema/history and tokenizer
+// control-ID parsing, with the actual Qwen4 prompt renderer. No socket, mailbox,
+// scheduler or execution here: the per-slot caller owns admission, polling,
+// cancellation and sends. All unsupported tool requests refuse before enqueue.
+struct M170ToolRequest {
+    spec: Q35ToolSpec,
+    chat: ChatRequest,
+}
+
+fn m170_tools_candidate(body: std.json.Value) -> bool {
+    !(body.get_view("tools") ?? std.json.Value.Null).is_null() || body.get_view("tool_choice") is .Some(_) || body.get_view("parallel_tool_calls") is .Some(_)
+}
+
+// The Qwen4 renderer currently accepts historical arguments as an object.
+// OpenAI supplies a JSON-object string, so normalize ONLY validated historical
+// arguments to their typed object; preserve every other field verbatim as JSON.
+fn m170_tools_normalized_body(body:std.json.Value,spec:Q35ToolSpec)->Option<str> {
+    let messages=body.get_view("messages")??std.json.Value.Null;
+    let out=Vec.with_capacity<u8>(1024u64);
+    m85_push(mut out,"{");
+    match body {
+        std.json.Value.Object{keys,values}=>{
+            for i in 0u64..keys.len() {
+                if i>0u64{m85_push(mut out,",");}
+                let k=keys[i];let kj=std.json.encode(k);
+                m85_push(mut out,"$kj:");
+                if k!="messages"{m85_push(mut out,std.json.encode(values[i]));}
+                else {
+                    m85_push(mut out,"[");
+                    for j in 0u64..messages.len(){
+                        if j>0u64{m85_push(mut out,",");}
+                        let msg=messages.at_view(j)??std.json.Value.Null;
+                        match msg{
+                            std.json.Value.Object{keys:mkeys,values:mvals}=>{
+                                m85_push(mut out,"{");
+                                for z in 0u64..mkeys.len(){
+                                    if z>0u64{m85_push(mut out,",");}
+                                    let mk=mkeys[z];let mkj=std.json.encode(mk);
+                                    m85_push(mut out,"$mkj:");
+                                    if mk!="tool_calls"{m85_push(mut out,std.json.encode(mvals[z]));}
+                                    else{
+                                        let tc=mvals[z].at_view(0u64)??std.json.Value.Null;
+                                        let .Some(args)=q35_tool_history_args(tc.get_view("function")??std.json.Value.Null,spec) else{return .None;};
+                                        let id=std.json.encode(tc.get_view("id")??std.json.Value.Null);
+                                        let name=std.json.encode(spec.name);let ar=std.json.encode(args);
+                                        m85_push(mut out,"[{\"id\":$id,\"type\":\"function\",\"function\":{\"name\":$name,\"arguments\":$ar}}]");
+                                    }
+                                }
+                                m85_push(mut out,"}");
+                            },_=>{return .None;}
+                        }
+                    }
+                    m85_push(mut out,"]");
+                }
+                if out.len()>524288u64{return .None;}
+            }
+        },_=>{return .None;}
+    }
+    m85_push(mut out,"}");.Some(m85_bytes(out))
+}
+
+fn m170_tools_request(body: std.json.Value, alias: str) -> Option<M170ToolRequest> {
+    if !body.is_object() { return .None; }
+    let .Some(spec) = q35_tool_spec(body.get_view("tools") ?? std.json.Value.Null) else { return .None; };
+    // One declared function; auto only. Strict history has exactly one call per
+    // assistant turn, matched ID/result and typed declared arguments. The
+    // Qwen35 helper's rendered bytes are intentionally NOT the Qwen4 prompt.
+    let messages = body.get_view("messages") ?? std.json.Value.Null;
+    let thinking = (body.get_view("enable_thinking") ?? std.json.Value.Null).as_bool().unwrap_or(true);
+    let effort_in = (body.get_view("reasoning_effort") ?? std.json.Value.Null).as_str().unwrap_or("xhigh");
+    let effort = if effort_in == "high" { "xhigh" } else { effort_in.clone() };
+    if q35_tool_render(messages, spec, thinking, effort) is .None { return .None; }
+    // The actual Qwen4 validator/renderer owns request fields, tool_choice,
+    // stream/include_usage, prompt bounds, effort and role/template syntax.
+    // It rejects parallel_tool_calls and unsupported sampling/media fields;
+    // we do not strip unknown fields to force acceptance.
+    let .Some(normalized)=m170_tools_normalized_body(body,spec) else{return .None;};
+    let .Some(chat) = m85_parse_request(normalized, M126_CHAT_MAX_NEW, alias) else { return .None; };
+    if !chat.has_tools || chat.tool_names.len() != 1u64 || chat.tool_names[0] != spec.name { return .None; }
+    .Some(M170ToolRequest{spec, chat})
+}
+
+fn m170_tools_markers(reg: [M180Slot], tok: u64) -> Option<Q35ToolMarkers>
+    needs {TextTok,M135Reg,std.sys.Env} {
+    // Resolve each native control token with parse_special=true and confirm
+    // ordinary encoding does not produce the same single ID; no hardcoded
+    // Qwen35 token IDs enter the Qwen4 lane.
+    q35_tool_markers(reg,tok)
+}
+
+// A terminal per-slot generation's full ID vector. The final EOS/control stop
+// contributes to usage but not the parser. Reject any earlier stop or oversize,
+// never parse a partially generated tool or reinterpret literal ordinary text.
+fn m170_tools_output(reg: [M180Slot], tok: u64, spec: Q35ToolSpec, marks: Q35ToolMarkers,
+                     ids: [u64], thinking: bool, stop_ids: (u64,u64)) -> Option<Q35ToolOutput>
+    needs {TextTok,M135Reg,std.sys.Env} {
+    if ids.len() > M126_CHAT_MAX_NEW { return .None; }
+    if m89_is_stop(stop_ids,marks.op)||m89_is_stop(stop_ids,marks.cl)||m89_is_stop(stop_ids,marks.th)||m89_is_stop(stop_ids,marks.te){return .None;}
+    let data = Vec.with_capacity<u32>(ids.len());
+    for i in 0u64..ids.len() {
+        let id=ids[i];
+        if id >= EMBED_VOCAB { return .None; }
+        if m89_is_stop(stop_ids,id) {
+            if i+1u64 != ids.len() { return .None; }
+        } else { data.push(id.to_u32()); }
+    }
+    q35_tool_output(reg,tok,spec,marks,data.view_of(),thinking)
+}
+
+fn m170_tools_chat_json(o:Q35ToolOutput,spec:Q35ToolSpec,tag:u64,created:u64,np:u64,count:u64,stop:bool,alias:str)->str {
+    q35_tool_result_json(o,spec,tag,created,np,count,stop,alias)
+}
+
+// Buffered SSE only after the full typed output validates. The caller sends
+// the initial assistant-role chunk on admission, then these frames on terminal
+// DONE; malformed output has a named error and never emits a success tail.
+fn m170_tools_frame(tag:u64,created:u64,alias:str,delta:str,finish:str,usage_tail:str)->str {
+    let model=std.json.encode(alias);
+    "data: {\"id\":\"chatcmpl-blood-${created}-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model,\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]$usage_tail}\n\n"
+}
+
+fn m170_tools_role_frame(tag:u64,created:u64,alias:str,include_usage:bool)->str{
+    let none=if include_usage {",\"usage\":null"} else {""};
+    m170_tools_frame(tag,created,alias,"{\"role\":\"assistant\",\"content\":\"\"}","null",none)
+}
+
+fn m170_tools_frames(o:Q35ToolOutput,spec:Q35ToolSpec,tag:u64,created:u64,np:u64,count:u64,
+                     stop:bool,include_usage:bool,alias:str)->Vec<str> {
+    let frames=Vec.with_capacity<str>(6u64);
+    let none=if include_usage {",\"usage\":null"} else {""};
+    if o.reasoning.len()>0u64 {
+        let r=std.json.encode(o.reasoning);
+        frames.push(m170_tools_frame(tag,created,alias,"{\"reasoning_content\":$r}","null",none));
+    }
+    if o.has_call {
+        let name=std.json.encode(spec.name);let args=std.json.encode(o.arguments);
+        let delta="{\"tool_calls\":[{\"index\":0,\"id\":\"call_blood_${created}_$tag\",\"type\":\"function\",\"function\":{\"name\":$name,\"arguments\":$args}}]}";
+        frames.push(m170_tools_frame(tag,created,alias,delta,"null",none));
+    } else if o.content.len()>0u64 {
+        let c=std.json.encode(o.content);
+        frames.push(m170_tools_frame(tag,created,alias,"{\"content\":$c}","null",none));
+    }
+    let finish=if o.has_call {"\"tool_calls\""} else if stop {"\"stop\""} else {"\"length\""};
+    let total=np+count;
+    let usage="{\"prompt_tokens\":$np,\"completion_tokens\":$count,\"total_tokens\":$total}";
+    if include_usage {
+        frames.push(m170_tools_frame(tag,created,alias,"{}",finish,",\"usage\":null"));
+        let model=std.json.encode(alias);
+        frames.push("data: {\"id\":\"chatcmpl-blood-${created}-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model,\"choices\":[],\"usage\":$usage}\n\n");
+    } else {
+        frames.push(m170_tools_frame(tag,created,alias,"{}",finish,",\"usage\":$usage"));
+    }
+    frames.push("data: [DONE]\n\n");
+    frames
+}
