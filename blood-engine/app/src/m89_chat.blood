@@ -1002,6 +1002,7 @@ struct ResponsesRequest {
     tools_j: str,
     template_tools_j: str,
     tool_choice_j: str,
+    parallel_calls: bool,
     text_j: str,
 }
 
@@ -1011,7 +1012,7 @@ fn m89_responses_empty(model_name: str) -> ResponsesRequest {
         tool_names: Vec.with_capacity(0u64), stream: false, max_new: CHAT_DEFAULT_MAX_NEW, enable_thinking: true,
         reasoning_effort: "xhigh", instructions_j: "null", max_output_tokens_j: "null", temperature_j: "null",
         reasoning_effort_j: "null", reasoning_summary_j: "null", tools_j: "[]", template_tools_j: "[]", tool_choice_j: "\"auto\"",
-        text_j: "{\"format\":{\"type\":\"text\"}}" }
+        parallel_calls: true, text_j: "{\"format\":{\"type\":\"text\"}}" }
 }
 
 // a message content (string, or an array of text parts) -> the template's string form. Image /
@@ -1568,7 +1569,7 @@ fn m89_responses_parse(raw: str, model_name: str, max_new_cap: u64) -> (Response
         stream: stream, max_new: max_new, enable_thinking: enable_thinking, reasoning_effort: reasoning_effort.clone(),
         instructions_j: instructions_j.clone(), max_output_tokens_j: max_output_tokens_j.clone(), temperature_j: temperature_j.clone(),
         reasoning_effort_j: reasoning_effort_j.clone(), reasoning_summary_j: reasoning_summary_j.clone(), tools_j: tool_echo_j.clone(), template_tools_j: tools_j.clone(),
-        tool_choice_j: tool_choice_j.clone(), text_j: text_j.clone() }, "")
+        tool_choice_j: tool_choice_j.clone(), parallel_calls: true, text_j: text_j.clone() }, "")
 }
 // ---- M325: the Responses SSE event + response-object assembly (Vec<u8> builders) ----
 
@@ -1608,7 +1609,7 @@ fn m89_responses_obj(tag: u64, created_at: u64, model_j: str, req: ResponsesRequ
     m85_push(mut o, model_j);
     m85_push(mut o, ",\"output\":");
     m85_push(mut o, output_j);
-    m85_push(mut o, ",\"parallel_tool_calls\":true,\"previous_response_id\":null,\"reasoning\":{\"effort\":");
+    let parallel=if req.parallel_calls{"true"}else{"false"};m85_push(mut o, ",\"parallel_tool_calls\":$parallel,\"previous_response_id\":null,\"reasoning\":{\"effort\":");
     m85_push(mut o, req.reasoning_effort_j);
     m85_push(mut o, ",\"summary\":");
     m85_push(mut o, req.reasoning_summary_j);

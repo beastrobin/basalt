@@ -269,6 +269,10 @@ fn m170_tools_none_output(reg:[M180Slot],tok:u64,marks:Q35ToolMarkers,ids:[u32],
 // exactly the already-enqueued forced prefix once, independently of billing.
 fn m170_tools_output(reg: [M180Slot], tok:u64, ctx:M170ToolCtx, ids:[u64], stop_ids:(u64,u64))->Option<Q35ToolOutput>
     needs {TextTok,M135Reg,std.sys.Env}{
+    m170_tools_output_mode(reg,tok,ctx,ids,stop_ids,false)
+}
+fn m170_tools_output_mode(reg:[M180Slot],tok:u64,ctx:M170ToolCtx,ids:[u64],stop_ids:(u64,u64),allow_text_call:bool)->Option<Q35ToolOutput>
+    needs {TextTok,M135Reg,std.sys.Env}{
     if ids.len()>M126_CHAT_MAX_NEW{return .None;}
     let marks=ctx.marks;
     if m89_is_stop(stop_ids,marks.op)||m89_is_stop(stop_ids,marks.cl)||m89_is_stop(stop_ids,marks.th)||m89_is_stop(stop_ids,marks.te){return .None;}
@@ -283,7 +287,7 @@ fn m170_tools_output(reg: [M180Slot], tok:u64, ctx:M170ToolCtx, ids:[u64], stop_
         else{data.push(id.to_u32());}
     }
     if ctx.mode==M170_TOOL_NONE{return m170_tools_none_output(reg,tok,marks,data.view_of(),ctx.thinking);}
-    let .Some(o)=q35_tool_output(reg,tok,ctx.spec,marks,data.view_of(),ctx.thinking) else{return .None;};
+    let .Some(o)=q35_tool_output_mode(reg,tok,ctx.spec,marks,data.view_of(),ctx.thinking,allow_text_call) else{return .None;};
     if m170_tool_forced(ctx.mode)&&!o.has_call{return .None;}
     .Some(o)
 }

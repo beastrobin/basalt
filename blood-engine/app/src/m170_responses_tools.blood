@@ -1,0 +1,285 @@
+namespace bbm5a
+// Bounded stateless Responses tools, Qwen4 native m170 only. Convert the
+// Responses item history into the already validated Chat tool dialect without
+// dropping call IDs or interpreting client-provided tool results as controls.
+fn m170_resp_fields(v:std.json.Value,allowed:str)->bool{
+    match v{
+        std.json.Value.Object{keys,values}=>{
+            let seen=Vec.with_capacity<str>(keys.len());
+            if keys.len()!=values.len(){return false;}
+            for i in 0u64..keys.len(){let key=keys[i];
+                if key.contains("|")||!allowed.contains("|$key|")||q35_tool_index(seen.view_of(),key)>=0{return false;}
+                seen.push(key.clone());
+            }
+            true
+        },_=>{false}
+    }
+}
+fn m170_resp_item_meta(v:std.json.Value)->bool{
+    if v.get_view("id") is .Some(id){let .Some(s)=id.as_str() else{return false;};if !q35_tool_name(s){return false;}}
+    if v.get_view("status") is .Some(st){if st.as_str().unwrap_or("")!="completed"{return false;}}
+    true
+}
+fn m170_resp_text(v:std.json.Value)->Option<str>{
+    if v.as_str() is .Some(s){if q35_tool_data(s){return .Some(s.clone());};return .None;}
+    if !v.is_array()||v.len()>QWEN35_MAX_MESSAGES{return .None;}
+    let out=Vec.with_capacity<u8>(64u64);
+    for i in 0u64..v.len(){
+        let part=v.at_view(i)??std.json.Value.Null;
+        if !m170_resp_fields(part,"|type|text|annotations|logprobs|"){return .None;}
+        let kind=(part.get_view("type")??std.json.Value.Null).as_str().unwrap_or("");
+        if kind!="input_text"&&kind!="output_text"&&kind!="text"{return .None;}
+        if part.get_view("annotations") is .Some(x){if !x.is_array()||x.len()!=0u64{return .None;}}
+        if part.get_view("logprobs") is .Some(x){if !x.is_array()||x.len()!=0u64{return .None;}}
+        let .Some(text)=(part.get_view("text")??std.json.Value.Null).as_str() else{return .None;};
+        if !q35_tool_data(text)||text.len()>QWEN35_MAX_CONTENT-out.len(){return .None;}
+        m85_push(mut out,text);
+    }
+    .Some(m85_bytes(out))
+}
+fn m170_resp_message(role:str,content:str)->str{
+    let r=std.json.encode(role);let c=std.json.encode(content);
+    "{\"role\":$r,\"content\":$c}"
+}
+fn m170_resp_tool_messages(body:std.json.Value,spec:Q35ToolSpec)->Option<str>{
+    let system=(body.get_view("instructions")??std.json.Value.Null).as_str().unwrap_or("");
+    if !q35_tool_data(system){return .None;}
+    let input=body.get_view("input")??std.json.Value.Null;
+    let messages=Vec.with_capacity<str>(8u64);
+    let pending="";
+    let pend_open=false;
+    let waiting="";
+    let used=Vec.with_capacity<str>(8u64);
+    if input.as_str() is .Some(text){
+        messages.push(m170_resp_message("user",text));
+    }else{
+        if !input.is_array()||input.len()==0u64||input.len()>QWEN35_MAX_MESSAGES{return .None;}
+        for i in 0u64..input.len(){
+            let item=input.at_view(i)??std.json.Value.Null;
+            if !item.is_object()||!m170_resp_item_meta(item){return .None;}
+            let ty=item.get_view("type")??std.json.Value.Null;
+            let kind=if ty.is_null(){"message"}else{ty.as_str().unwrap_or("")};
+            if waiting.len()>0u64&&kind!="function_call_output"{return .None;}
+            if kind=="message"{
+                if !m170_resp_fields(item,"|type|id|status|role|content|"){return .None;}
+                let role=(item.get_view("role")??std.json.Value.Null).as_str().unwrap_or("");
+                let .Some(text)=m170_resp_text(item.get_view("content")??std.json.Value.Null) else{return .None;};
+                if pend_open{
+                    messages.push(m170_resp_message("assistant",pending));
+                    pending="";pend_open=false;
+                }
+                if role=="system"||role=="developer"{
+                    if messages.len()!=0u64{return .None;}
+                    let joined=if system.len()==0u64{text}else{"$system\n\n$text"};
+                    if !q35_tool_data(joined){return .None;}
+                    system=joined;
+                }else if role=="assistant"{pending=text;pend_open=true;}
+                else if role=="user"{messages.push(m170_resp_message(role,text));}
+                else{return .None;}
+            }else if kind=="function_call"{
+                if !m170_resp_fields(item,"|type|id|status|call_id|name|arguments|"){return .None;}
+                let id=(item.get_view("call_id")??std.json.Value.Null).as_str().unwrap_or("");
+                let name=(item.get_view("name")??std.json.Value.Null).as_str().unwrap_or("");
+                let .Some(args)=(item.get_view("arguments")??std.json.Value.Null).as_str() else{return .None;};
+                if args.len()>Q35_UTIL_CAP{return .None;}
+                let argval=std.json.Value.parse(args)??std.json.Value.Null;
+                if !q35_tool_name(id)||name!=spec.name||q35_tool_index(used.view_of(),id)>=0||args.len()>Q35_UTIL_CAP||!q35_tool_args(spec,argval){return .None;}
+                waiting=id.clone();used.push(id.clone());
+                let cid=std.json.encode(id);let nj=std.json.encode(name);let aj=std.json.encode(args);
+                let cj=std.json.encode(if pend_open{pending}else{""});
+                messages.push("{\"role\":\"assistant\",\"content\":$cj,\"tool_calls\":[{\"id\":$cid,\"type\":\"function\",\"function\":{\"name\":$nj,\"arguments\":$aj}}]}");
+                pending="";pend_open=false;
+            }else if kind=="function_call_output"{
+                if !m170_resp_fields(item,"|type|id|status|call_id|output|"){return .None;}
+                let id=(item.get_view("call_id")??std.json.Value.Null).as_str().unwrap_or("");
+                let .Some(text)=(item.get_view("output")??std.json.Value.Null).as_str() else{return .None;};
+                if waiting.len()==0u64||id!=waiting||!q35_tool_data(text){return .None;}
+                let cj=std.json.encode(text);let cid=std.json.encode(id);
+                messages.push("{\"role\":\"tool\",\"tool_call_id\":$cid,\"content\":$cj}");
+                waiting="";
+            }else{return .None;}
+        }
+    }
+    if waiting.len()!=0u64{return .None;}
+    if pend_open{messages.push(m170_resp_message("assistant",pending));}
+    let raw=Vec.with_capacity<u8>(256u64);m85_push(mut raw,"[");
+    let first=true;
+    if system.len()!=0u64{m85_push(mut raw,m170_resp_message("system",system));first=false;}
+    for msg in messages{
+        if !first{m85_push(mut raw,",");};first=false;m85_push(mut raw,msg);
+        if raw.len()>Q35_UTIL_CAP{return .None;}
+    }
+    m85_push(mut raw,"]");
+    let result=m85_bytes(raw);
+    let parsed=std.json.Value.parse(result)??std.json.Value.Null;
+    if q35_tool_render(parsed,spec,false,"high") is .None{return .None;}
+    .Some(result)
+}
+// The Responses declaration is flat, unlike Chat's nested function wrapper.
+fn m170_resp_tool_def(body:std.json.Value)->Option<(str,Q35ToolSpec,str)>{
+    let tools=body.get_view("tools")??std.json.Value.Null;
+    if !tools.is_array()||tools.len()!=1u64{return .None;}
+    let tool=tools.at_view(0u64)??std.json.Value.Null;
+    if !m170_resp_fields(tool,"|type|name|description|parameters|strict|")||
+       (tool.get_view("type")??std.json.Value.Null).as_str().unwrap_or("")!="function"{return .None;}
+    if tool.get_view("strict") is .Some(v){if !v.is_null()&&v.as_bool().unwrap_or(true){return .None;}}
+    let .Some(name)=(tool.get_view("name")??std.json.Value.Null).as_str() else{return .None;};
+    if !q35_tool_name(name){return .None;}
+    let nj=std.json.encode(name);let params=std.json.encode(tool.get_view("parameters")??std.json.Value.Null);
+    let desc=",\"description\":\"\"";
+    if tool.get_view("description") is .Some(v){
+        let .Some(s)=v.as_str() else{return .None;};if !q35_tool_data(s){return .None;}
+        let dj=std.json.encode(s);desc=",\"description\":$dj";
+    }
+    let chat="[{\"type\":\"function\",\"function\":{\"name\":$nj$desc,\"parameters\":$params}}]";
+    let .Some(spec)=q35_tool_spec(std.json.Value.parse(chat)??std.json.Value.Null) else{return .None;};
+    let choice_v=body.get_view("tool_choice")??std.json.Value.Null;
+    let choice=if choice_v.is_object(){
+        if !m170_resp_fields(choice_v,"|type|name|")||choice_v.len()!=2u64||
+           (choice_v.get_view("type")??std.json.Value.Null).as_str().unwrap_or("")!="function"||
+           (choice_v.get_view("name")??std.json.Value.Null).as_str().unwrap_or("")!=name{return .None;}
+        "{\"type\":\"function\",\"function\":{\"name\":$nj}}"
+    }else{std.json.encode(choice_v)};
+    if m170_tool_choice(std.json.Value.parse(choice)??std.json.Value.Null,name) is .None{return .None;}
+    .Some((chat,spec,choice))
+}
+fn m170_resp_tool_normalized(body:std.json.Value)->str{
+    let out=Vec.with_capacity<u8>(256u64);m85_push(mut out,"{");
+    match body{
+        std.json.Value.Object{keys,values}=>{
+            for i in 0u64..keys.len(){
+                if i!=0u64{m85_push(mut out,",");}
+                m85_push(mut out,std.json.encode(keys[i]));m85_push(mut out,":");
+                // m89 common metadata parser knows auto/none only; its
+                // normalized choice is never used for typed execution.
+                m85_push(mut out,if keys[i]=="tool_choice"{"\"auto\""}else{std.json.encode(values[i])});
+            }
+        },_=>{}
+    }
+    m85_push(mut out,"}");m85_bytes(out)
+}
+fn m170_responses_request(raw:str,alias:str)->(ResponsesRequest,Option<M170ToolRequest>,str){
+    let body=std.json.Value.parse(raw)??std.json.Value.Null;
+    let tools=body.get_view("tools")??std.json.Value.Null;
+    let declared=!tools.is_null()&&(!tools.is_array()||tools.len()!=0u64);
+    if !declared{let (rr,err)=m170_responses_parse(raw,alias,false);return (rr,.None,err);}
+    if !m170_resp_fields(body,"|model|input|instructions|stream|max_output_tokens|background|store|tools|tool_choice|parallel_tool_calls|temperature|reasoning|text|"){return (m89_responses_empty(alias),.None,"unsupported or duplicate Responses parameter");}
+    let .Some((chat_tools,spec,choice))=m170_resp_tool_def(body) else{
+        return (m89_responses_empty(alias),.None,"only one flat non-strict Responses function and auto/none/required/named choice are supported");
+    };
+    let .Some(messages)=m170_resp_tool_messages(body,spec) else{
+        return (m89_responses_empty(alias),.None,"invalid text/tool history: resend one declared function_call with a matching call_id and text function_call_output");
+    };
+    let norm=m170_resp_tool_normalized(body);
+    let (rr,err)=m170_responses_parse(norm,alias,true);
+    if !err.is_empty(){return (rr,.None,err);}
+    let mj=std.json.encode(alias);let budget=rr.max_new;let stream=if rr.stream{"true"}else{"false"};
+    let chat="{\"model\":$mj,\"messages\":$messages,\"tools\":$chat_tools,\"tool_choice\":$choice,\"stream\":$stream,\"max_tokens\":$budget,\"enable_thinking\":false}";
+    let .Some(tr)=m170_tools_request(std.json.Value.parse(chat)??std.json.Value.Null,alias) else{
+        return (rr,.None,"native Qwen4 Responses tool request refused");
+    };
+    rr.messages_j=messages;
+    rr.tool_choice_j=if body.get_view("tool_choice") is .Some(v){std.json.encode(v)}else{"\"auto\""};
+    rr.parallel_calls=false;
+    (rr,.Some(tr),"")
+}
+
+// A fresh call ID must not collide with a replayed ID even if a process
+// restarted and its local sequence counter began again.
+fn m170_resp_call_id(req:ResponsesRequest,tag:u64,created:u64)->str{
+    let messages=std.json.Value.parse(req.messages_j)??std.json.Value.Null;
+    for i in 0u64..QWEN35_MAX_MESSAGES+1u64{
+        let candidate="call_m170-$created-$tag-$i";
+        let found=false;
+        for j in 0u64..messages.len(){
+            let msg=messages.at_view(j)??std.json.Value.Null;
+            let calls=msg.get_view("tool_calls")??std.json.Value.Null;
+            for k in 0u64..calls.len(){
+                let call=calls.at_view(k)??std.json.Value.Null;
+                if (call.get_view("id")??std.json.Value.Null).as_str().unwrap_or("")==candidate{found=true;}
+            }
+        }
+        if !found{return candidate;}
+    }
+    ""
+}
+fn m170_resp_call_item(id:str,call_id:str,name:str,arguments:str,status:str)->str{
+    let ij=std.json.encode(id);let cj=std.json.encode(call_id);let nj=std.json.encode(name);
+    let aj=std.json.encode(arguments);let sj=std.json.encode(status);
+    "{\"id\":$ij,\"type\":\"function_call\",\"status\":$sj,\"call_id\":$cj,\"name\":$nj,\"arguments\":$aj}"
+}
+fn m170_responses_tool_finish(reg:[M180Slot],tok:u64,cl:M170Client,ctx:M170ToolCtx,alias:str,
+                               is_stop:bool,stop_ids:(u64,u64))->str
+    needs {ChatHttp,TextTok,M135Reg,std.sys.Env}{
+    let model_j=std.json.encode(alias);
+    let .Some(o)=m170_tools_output_mode(reg,tok,ctx,cl.gen.view_of(),stop_ids,true) else{
+        let _e=m89_responses_failed(cl.sock,cl.response_seq,cl.tag,cl.created,model_j,cl.response_req,cl.stream,"",false,"invalid native tool output");
+        return "error";
+    };
+    if !o.reasoning.is_empty(){
+        let _e=m89_responses_failed(cl.sock,cl.response_seq,cl.tag,cl.created,model_j,cl.response_req,cl.stream,"",false,"reasoning output is unsupported in this Responses tool lane");
+        return "error";
+    }
+    let tag=cl.tag;let created=cl.created;let seq=cl.response_seq;
+    let status=if is_stop{"completed"}else{"incomplete"};
+    let has_text=!o.content.is_empty();
+    // Construct and validate all item identities before publishing any item.
+    let call_id=if o.has_call{m170_resp_call_id(cl.response_req,tag,created)}else{""};
+    if o.has_call&&call_id.is_empty(){
+        let _e=m89_responses_failed(cl.sock,seq,tag,created,model_j,cl.response_req,cl.stream,"",false,"could not assign unique call ID");
+        return "error";
+    }
+    let idx=if has_text{1u64}else{0u64};
+    let id="fc_m170-$created-$tag-$idx";
+    let text_item=if has_text{m89_responses_message_item(tag,0u64,o.content,if o.has_call{"completed"}else{status})}else{""};
+    let call_item=if o.has_call{m170_resp_call_item(id,call_id,ctx.spec.name,o.arguments,"completed")}else{""};
+    let output=if has_text&&o.has_call{"[$text_item,$call_item]"}else if has_text{"[$text_item]"}else if o.has_call{"[$call_item]"}else{"[]"};
+    let pn=cl.prompt_tokens;let gn=cl.gen.len();let total=pn+gn;
+    let usage="{\"input_tokens\":$pn,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":$gn,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":$total}";
+    let completed=if is_stop{std.json.encode(ChatHttp.epoch())}else{"null"};
+    let obj=m89_responses_obj(tag,created,model_j,cl.response_req,output,usage,status,completed,"null");
+    if cl.stream{
+        // Typed tool lane is buffered until full native marker/schema
+        // validation. Text preceding a call is an independent message item.
+        if has_text{
+            if !m89_responses_message_start(cl.sock,seq,tag){return "cancel";}
+            seq+=2u64;
+            if !m89_responses_delta(cl.sock,seq,tag,o.content){return "cancel";}
+            seq+=1u64;
+            let text_id="msg_m89-$tag-0";let cj=std.json.encode(o.content);
+            let d="\"item_id\":\"$text_id\",\"output_index\":0,\"content_index\":0,\"text\":$cj,\"logprobs\":[]";
+            if !m89_responses_event(cl.sock,seq,"response.output_text.done",d){return "cancel";}
+            seq+=1u64;
+            let d="\"item_id\":\"$text_id\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":$cj,\"annotations\":[],\"logprobs\":[]}";
+            if !m89_responses_event(cl.sock,seq,"response.content_part.done",d){return "cancel";}
+            seq+=1u64;
+            let d="\"output_index\":0,\"item\":$text_item";
+            if !m89_responses_event(cl.sock,seq,"response.output_item.done",d){return "cancel";}
+            seq+=1u64;
+        }
+        if o.has_call{
+            let added=m170_resp_call_item(id,call_id,ctx.spec.name,"","in_progress");
+            let d="\"output_index\":$idx,\"item\":$added";
+            if !m89_responses_event(cl.sock,seq,"response.output_item.added",d){return "cancel";}
+            seq+=1u64;
+            let ij=std.json.encode(id);let aj=std.json.encode(o.arguments);let nj=std.json.encode(ctx.spec.name);
+            let d="\"item_id\":$ij,\"output_index\":$idx,\"delta\":$aj";
+            if !m89_responses_event(cl.sock,seq,"response.function_call_arguments.delta",d){return "cancel";}
+            seq+=1u64;
+            let d="\"item_id\":$ij,\"output_index\":$idx,\"name\":$nj,\"arguments\":$aj";
+            if !m89_responses_event(cl.sock,seq,"response.function_call_arguments.done",d){return "cancel";}
+            seq+=1u64;
+            let d="\"output_index\":$idx,\"item\":$call_item";
+            if !m89_responses_event(cl.sock,seq,"response.output_item.done",d){return "cancel";}
+            seq+=1u64;
+        }
+        let ev=if is_stop{"response.completed"}else{"response.incomplete"};
+        let d="\"response\":$obj";
+        if !m89_responses_event(cl.sock,seq,ev,d){return "cancel";}
+    }else{
+        let len=obj.len();
+        let header="HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $len\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(cl.sock,std.bytes.of_str(header),M136_SEND_TIMEOUT_MS)!=1||ChatHttp.send(cl.sock,std.bytes.of_str(obj),M136_SEND_TIMEOUT_MS)!=1{return "cancel";}
+    }
+    if is_stop{"stop"}else{"length"}
+}

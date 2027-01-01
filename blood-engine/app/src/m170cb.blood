@@ -82,7 +82,7 @@ fn m170_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>
 
 // Bounded Responses text lane. Do not silently claim tool, media, stateful,
 // sampling, reasoning or arbitrary metadata parameters. One request = one native TB slot.
-fn m170_responses_parse(raw: str, alias: str) -> (ResponsesRequest, str) {
+fn m170_responses_parse(raw: str, alias: str, typed_tools:bool) -> (ResponsesRequest, str) {
     let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
     if !body.is_object() { return (m89_responses_empty(alias), "body must be a JSON object"); }
     let expected = 2u64;
@@ -99,12 +99,15 @@ fn m170_responses_parse(raw: str, alias: str) -> (ResponsesRequest, str) {
     if body.get_view("store") is .Some(v) { expected += 1u64; if !v.is_null() && v.as_bool().unwrap_or(true) { return (m89_responses_empty(alias), "stored responses are unsupported"); } }
     if body.get_view("tools") is .Some(v) {
         expected += 1u64;
-        if !v.is_null() && (!v.is_array() || v.len() != 0u64) { return (m89_responses_empty(alias), "tools are unsupported in the batched Responses text lane"); }
+        if !typed_tools && !v.is_null() && (!v.is_array() || v.len() != 0u64) { return (m89_responses_empty(alias), "tools are unsupported in the batched Responses text lane"); }
     }
     if body.get_view("tool_choice") is .Some(v) {
         expected += 1u64;
         let choice = v.as_str().unwrap_or("");
         if !v.is_null() && choice != "auto" && choice != "none" { return (m89_responses_empty(alias), "tool_choice requires unsupported tools"); }
+    }
+    if typed_tools && body.get_view("parallel_tool_calls") is .Some(v){
+        expected+=1u64;if !v.is_null()&&v.as_bool().unwrap_or(true){return (m89_responses_empty(alias),"parallel tool calls are unsupported in this bounded Responses lane");}
     }
     if body.get_view("temperature") is .Some(v) {
         expected += 1u64;
@@ -140,7 +143,9 @@ fn m170_responses_parse(raw: str, alias: str) -> (ResponsesRequest, str) {
     }
     if body.len() != expected { return (m89_responses_empty(alias), "unsupported Responses parameter in this stateless text lane"); }
     let input = body.get_view("input") ?? std.json.Value.Null;
-    if input.is_array() {
+    if typed_tools {
+        // The strict typed history owner has independently checked every item.
+    } else if input.is_array() {
         let i = 0u64;
         while i < input.len() {
             let item = input.at_view(i) ?? std.json.Value.Null;
@@ -512,12 +517,14 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 ChatHttp.close(ac);
             } else if req.method == "POST" && req.path == "/v1/responses" {
                 let body = std.text.from_utf8_lossy(req.body.view_of());
-                let (rr, parse_err) = m170_responses_parse(body, alias);
+                let (rr, tool_req, parse_err) = m170_responses_request(body, alias);
                 if !parse_err.is_empty() {
                     m85_error(ac, "400 Bad Request", parse_err);
                     ChatHttp.close(ac);
                 } else {
-                    let (ids, enc_err) = m170_responses_prompt(reg, tok, rr);
+                    let (ids, tool_ctx, enc_err)=if tool_req is .Some(tr){m170_tools_prepare(reg,tok,tr)}else{
+                        let (p,e)=m170_responses_prompt(reg,tok,rr);let tc:Option<M170ToolCtx>=.None;(p,tc,e)
+                    };
                     if !enc_err.is_empty() {
                         m85_error(ac, "400 Bad Request", enc_err);
                         ChatHttp.close(ac);
@@ -553,7 +560,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             }
                             let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, active: true,
                                 prompt_tokens: ids.len(), prompt_ids: ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req, t_first_ns: 0u64,
-                                max_new: rr.max_new, response_mode: true, response_req: rr, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: .None,think_flow:m170_think_start(.None) };
+                                max_new: rr.max_new, response_mode: true, response_req: rr, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(.None) };
                             clients.push(cl);
                         }
                     }
@@ -1001,7 +1008,11 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             m85_error(cl.sock, status_s, err);
                         }
                     } else {
-                        let _ok = m170_responses_finish(reg, tok, mut cl, alias, is_stop);
+                        if cl.tool_ctx is .Some(tc){
+                            reason=m170_responses_tool_finish(reg,tok,cl,tc,alias,is_stop,stop_ids);
+                        }else{
+                            let _ok = m170_responses_finish(reg, tok, mut cl, alias, is_stop);
+                        }
                     }
                     metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
                     metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);

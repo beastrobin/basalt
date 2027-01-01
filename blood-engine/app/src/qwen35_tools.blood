@@ -319,6 +319,10 @@ struct Q35ToolOutput{reasoning:str,content:str,has_call:bool,arguments:str}
 // open/close a tool, never the same literal spelled via ordinary data tokens.
 fn q35_tool_output(reg:[M180Slot],tok:u64,spec:Q35ToolSpec,marks:Q35ToolMarkers,ids:[u32],thinking:bool)->Option<Q35ToolOutput>
     needs {TextTok,M135Reg,std.sys.Env}{
+    q35_tool_output_mode(reg,tok,spec,marks,ids,thinking,false)
+}
+fn q35_tool_output_mode(reg:[M180Slot],tok:u64,spec:Q35ToolSpec,marks:Q35ToolMarkers,ids:[u32],thinking:bool,allow_text_call:bool)->Option<Q35ToolOutput>
+    needs {TextTok,M135Reg,std.sys.Env}{
     let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
     let reason=Vec.with_capacity<u8>(256u64);let text=Vec.with_capacity<u8>(256u64);let xml=Vec.with_capacity<u8>(256u64);
     let phase=if thinking{0u64}else{1u64}; // reasoning, visible, call, closed
@@ -327,7 +331,7 @@ fn q35_tool_output(reg:[M180Slot],tok:u64,spec:Q35ToolSpec,marks:Q35ToolMarkers,
         if id==marks.th{return .None;}
         if id==marks.te{if phase!=0u64{return .None;};phase=1u64;continue;}
         if id==marks.op{
-            if phase!=1u64||m85_bytes(text).trim().len()>0u64{return .None;}
+            if phase!=1u64||(!allow_text_call&&m85_bytes(text).trim().len()>0u64){return .None;}
             phase=2u64;continue;
         }
         if id==marks.cl{if phase!=2u64{return .None;};phase=3u64;continue;}
@@ -343,7 +347,12 @@ fn q35_tool_output(reg:[M180Slot],tok:u64,spec:Q35ToolSpec,marks:Q35ToolMarkers,
     if phase==3u64{
         let raw=std.text.from_utf8_slice(xml.view_of())??"";
         let .Some(args)=q35_tool_xml(spec,raw) else{return .None;};
-        return .Some(Q35ToolOutput{reasoning:m85_bytes(reason),content:"",has_call:true,arguments:args});
+        // Only Responses accepts a visible prefix before a single validated
+        // call. Never publish malformed UTF-8 as actionable structured output.
+        let content=if allow_text_call{
+            std.text.from_utf8_slice(text.view_of()) catch {std.Malformed{..}=>{return .None;}}
+        }else{""};
+        return .Some(Q35ToolOutput{reasoning:m85_bytes(reason),content,has_call:true,arguments:args});
     }
     .Some(Q35ToolOutput{reasoning:m85_bytes(reason),content:m85_bytes(text),has_call:false,arguments:""})
 }
