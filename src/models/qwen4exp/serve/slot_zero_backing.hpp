@@ -8,6 +8,14 @@ struct SlotZeroSide {
     int64_t fixed_cells = -1; // -1: ordinary/eager fixed state, not a lazy arena
     uint64_t mapped = 0;      // actual mapped bytes of all this side's KV ranges
 };
+// Exactly the established prompt-loan handoff when the required first
+// backing sees a loan. The caller still owns settlement/release and flags.
+template<class Finish, class ReadBack, class Ensure>
+basalt::model::Result back_zero_state(bool lent,int64_t first,Finish&& finish,ReadBack&& read_back,Ensure&& ensure) {
+    if (!lent) return ensure(first);
+    if (const auto r=finish(); !r.ok()) return r;
+    return read_back(first);
+}
 template<class Inspect, class Back, class Clear>
 basalt::model::Result zero_backed_sides(int sides, int64_t keep_cells, Inspect&& inspect, Back&& back, Clear&& clear) {
     using basalt::model::Result;

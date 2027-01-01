@@ -14,13 +14,20 @@ struct Case {
     Result backing{};
     bool map=true;
     int fail_clear=-1;
+    bool lent=false;
+    Result finish_result{};
     Result run(int64_t keep) {
         return zero_backed_sides((int)sides.size(),keep,
             [&](int k){return sides.at((size_t)k);},
-            [&](int64_t first){ck(first==1);events.push_back("back1");
-                if(!backing.ok())return backing;
-                if(map)for(auto& s:sides)if(s.fixed_cells==0){s.fixed_cells=8192;s.mapped=1;}
-                return Result{};},
+            [&](int64_t first){ck(first==1);
+                const auto do_back=[&](int64_t n,const char* event){ck(n==1);events.push_back(event);
+                    if(!backing.ok())return backing;
+                    if(map)for(auto& s:sides)if(s.fixed_cells==0){s.fixed_cells=8192;s.mapped=1;}
+                    return Result{};};
+                return back_zero_state(lent,first,
+                    [&]{events.push_back("finish-loan");return finish_result;},
+                    [&](int64_t n){return do_back(n,"read-back1");},
+                    [&](int64_t n){return do_back(n,"back1");});},
             [&](int k,bool empty){const auto s=sides.at((size_t)k);ck(empty==(s.fixed_cells==0));
                 ck(empty?s.mapped==0:(s.fixed_cells==-1||s.fixed_cells>0));
                 events.push_back((empty?"skip":"clear")+std::to_string(k));
@@ -51,6 +58,12 @@ int main(){
     // a discarded wholly empty side needs first backing before device zero.
     {Case c{{{8192,12}}};c.events.push_back("cow-restored");ck(c.run(4).ok());ck(c.events==std::vector<std::string>{"cow-restored","clear0"});}
     {Case c{{{0,0}}};c.events.push_back("cow-unmapped");ck(c.run(4).ok());ck(c.events==std::vector<std::string>{"cow-unmapped","back1","clear0"});}
+    {Case c{{{0,0}}};c.lent=true;ck(c.run(1).ok());ck(c.events==std::vector<std::string>{"finish-loan","read-back1","clear0"});}
+    {Case c{{{0,0}}};c.lent=true;ck(c.run(-1).ok());ck(c.events==std::vector<std::string>{"skip0"});}
+    {Case c{{{0,0}}};c.lent=true;c.finish_result={Status::Error,"return failed"};auto r=c.run(1);ck(r.status==Status::Error&&r.message=="return failed");ck(c.events==std::vector<std::string>{"finish-loan"});}
+    {Case c{{{8192,8},{0,0}}};c.lent=true;c.backing={Status::Refused,"no room"};auto r=c.run(1);ck(r.status==Status::Refused&&r.message=="no room");ck(c.events==std::vector<std::string>{"finish-loan","read-back1"});}
+    {Case c{{{8192,8}}};c.lent=true;ck(c.run(4).ok());ck(c.events==std::vector<std::string>{"clear0"});}
+    {Case c{{{0,0}}};c.lent=true;c.events.push_back("cow-unmapped");ck(c.run(4).ok());ck(c.events==std::vector<std::string>{"cow-unmapped","finish-loan","read-back1","clear0"});}
     // Exhaustive small side-state combinations and positive/default/pure clear.
     for(const SlotZeroSide a:std::vector<SlotZeroSide>{{-1,0},{0,0},{0,64},{8192,64}})
     for(const SlotZeroSide b:std::vector<SlotZeroSide>{{-1,0},{0,0},{0,64},{8192,64}})

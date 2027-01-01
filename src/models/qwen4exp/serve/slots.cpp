@@ -262,7 +262,23 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             const auto before = cudaPeekAtLastError();
             zero_trace("zero_before_back",-1,inspect(0).fixed_cells,before);
             if (before != cudaSuccess) return {Status::Error,std::string("before backing slot state: ")+cudaGetErrorString(before)};
-            const Result backed = ensure_slot_backed(b,first);
+            bool lent = false;
+            for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
+            const Result backed = back_zero_state(lent,first,
+                [&]() -> Result {
+                    std::string re;
+                    if (!finish_loan_return(true,re)) return {Status::Error,re};
+                    return {};
+                },
+                [&](int64_t want) -> Result {
+                    std::string re;
+                    // The stock read_back path returns only the borrowed
+                    // windows (read_release({}, false, e)), rather than
+                    // clearing another owner's reading claim.
+                    if (!read_back(b,want,re)) return {kv_short ? Status::Refused : Status::Error,re};
+                    return {};
+                },
+                [&](int64_t want) { return ensure_slot_backed(b,want); });
             const auto after = cudaPeekAtLastError();
             zero_trace("zero_after_back",-1,inspect(0).fixed_cells,after);
             if (!backed.ok()) return backed;
