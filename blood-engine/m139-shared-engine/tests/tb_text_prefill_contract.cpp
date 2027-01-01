@@ -108,7 +108,7 @@ int main() {
     struct Slot {
         int state=1;
         bool in_prefill=true;
-        ReadState stock_text_read;
+        ReadState stock_text_read, vision_read;
         std::vector<int32_t> ring{7,8};
     };
     std::vector<int32_t> longids(1026); std::iota(longids.begin(),longids.end(),700);
@@ -148,6 +148,38 @@ int main() {
     check(terminalize(quit_session,quit_slot,quitting,3));
     check(!terminalize(quit_session,quit_slot,quitting,3));
     check(quit_session.ends==1 && quitting==0 && quit_slot.state==3 && !quit_slot.stock_text_read.open);
+    // Vision loan uses the same terminal lifecycle, including cancel after
+    // GENI was cleared and true errors vs per-slot room refusal.
+    for(int terminal:{3,4,5}) {
+        Slot image_slot;
+        MockSession image_session; std::atomic<int> image_active{1};
+        image_slot.vision_read.open=true;
+        check(terminalize(image_session,image_slot,image_active,terminal));
+        check(image_active==0 && image_slot.state==terminal && !image_slot.vision_read.open &&
+              !image_slot.in_prefill && image_session.ends==1);
+        check(!terminalize(image_session,image_slot,image_active,terminal) && image_session.ends==1);
+        check(image_slot.ring==std::vector<int32_t>({7,8}));
+    }
+    // Actual producer code, full 4096 ring no byte overwrite even on quit;
+    // after a drain it writes exactly one token in the freed wraparound cell.
+    struct Ring { int ring_head=13, ring_count=4096; int32_t ring[4096]; } ring;
+    std::fill(std::begin(ring.ring),std::end(ring.ring),123);
+    const auto original=std::vector<int32_t>(std::begin(ring.ring),std::end(ring.ring));
+    check(publish_ring(ring,4096,456,false)==RingAction::Wait && ring.ring_count==4096);
+    check(publish_ring(ring,4096,456,true)==RingAction::Quit && ring.ring_count==4096);
+    check(std::equal(original.begin(),original.end(),std::begin(ring.ring)));
+    ring.ring_head=14; ring.ring_count=4095;
+    check(publish_ring(ring,4096,456,false)==RingAction::Published && ring.ring_count==4096 && ring.ring[13]==456);
+    auto after=std::vector<int32_t>(std::begin(ring.ring),std::end(ring.ring));
+    check(std::count(after.begin(),after.end(),456)==1);
+    ring.ring_count=4097;
+    check(publish_ring(ring,4096,999,false)==RingAction::Invalid && ring.ring_count==4097);
+    check(std::equal(after.begin(),after.end(),std::begin(ring.ring)));
+    ring.ring_count=4095;
+    check(publish_ring(ring,4096,999,true)==RingAction::Quit && ring.ring_count==4095);
+    check(std::equal(after.begin(),after.end(),std::begin(ring.ring)));
+    ring.ring_head=-1;
+    check(publish_ring(ring,4096,999,false)==RingAction::Invalid && ring.ring_count==4095);
     std::vector<int32_t> ids={1,2,3};
     for(int mode=0;mode<4;++mode) {
         int64_t pos=mode==0?-1:0,rem=mode==1?3:2,cap=mode==2?0:1024;

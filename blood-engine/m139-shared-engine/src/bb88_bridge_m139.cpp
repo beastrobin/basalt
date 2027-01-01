@@ -360,7 +360,7 @@ struct bb88_bridge {
         int32_t prev = 0;
         std::vector<int32_t> gen;
         bool in_prefill = true;
-        bb88_tb_text::ReadState stock_text_read;
+        bb88_tb_text::ReadState stock_text_read, vision_read;
         int64_t geni_gen = 0;             // M205/M176: the slot's GENI generation, advancing on every (re)bind
     };
     std::vector<std::unique_ptr<cb_slot>> slots;
@@ -1846,14 +1846,18 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                         // tensor batch); N slots interleave, each carrying its own images, never a
                         // shared global inbox. The text slots' reading windows + every decode window
                         // still ride the ONE batched decode_batch pass below.
-                        std::string vfail;
+                        basalt::model::Result vr{};
+                        bool vcancel = false;
                         if (sl.remaining > 0) {
                             const int64_t chunk = std::min(b->prefill_chunk, sl.remaining);
                             basalt::model::PrefillRequest pr;
                             pr.tokens = sl.req.tokens.data() + sl.pos;
                             pr.n_tokens = (int) chunk; pr.pos = sl.pos;
                             pr.total_tokens = (int) sl.remaining; pr.more = sl.remaining > chunk;
-                            pr.stop = [&sl] { return sl.cancel.load(std::memory_order_acquire) != 0; };
+                            pr.stop = [&] {
+                                return sl.cancel.load(std::memory_order_acquire) != 0 ||
+                                       b->quit.load(std::memory_order_acquire);
+                            };
                             // the slot's OWN records whose image_pad run intersects [sl.pos, sl.pos+chunk)
                             std::vector<basalt::model::PrefillImageSpan> m205_spans;
                             const int64_t v_end = sl.pos + chunk;
@@ -1873,16 +1877,23 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                                 m205_spans.push_back(span);
                             }
                             if (!m205_spans.empty()) { pr.images = m205_spans.data(); pr.n_images = (int) m205_spans.size(); }
-                            const auto vr = session.prefill_chunk(pr);
-                            if (!vr.ok()) vfail = "prefill_chunk: " + vr.message;
-                            else { sl.pos += chunk; sl.remaining -= chunk; }
+                            // Existing vision input/geometry unchanged. Track the actual prompt
+                            // lifetime even when cancel clears the per-slot GENI bytes.
+                            sl.vision_read.open = true;
+                            vr = session.prefill_chunk(pr);
+                            vcancel = pr.stop();
+                            if (vr.ok() && !vcancel) { sl.pos += chunk; sl.remaining -= chunk; }
                         }
-                        if (vfail.empty() && sl.remaining <= 0) { session.end_prompt(); sl.in_prefill = false; }
-                        if (!vfail.empty()) {
-                            // b->m is already held here - set b->err directly (bb88_set_err would
-                            // double-lock the non-recursive mutex and fastfail the worker).
-                            b->err = "tb slot " + std::to_string(s) + " (req " + std::to_string(sl.req_id) + "): " + vfail;
-                            sl.state = 2; b->cb_active.fetch_sub(1);
+                        if (vcancel) {
+                            bb88_tb_text::terminalize(session, sl, b->cb_active, 3);
+                        } else if (!vr.ok()) {
+                            const bool refused = vr.status == basalt::model::Status::Refused;
+                            bb88_tb_text::terminalize(session, sl, b->cb_active, refused ? 4 : 5);
+                            bb88_set_err_locked(b, "tb vision prefill: " + vr.message);
+                            if (!refused) { tb_fail = b->err; break; }
+                        } else if (sl.remaining <= 0) {
+                            bb88_tb_text::close(session, sl.vision_read);
+                            sl.in_prefill = false;
                         }
                     } else {
                         // M172: a TEXT slot's prompt chunk joins THIS round's batch as a stock reading
@@ -1989,9 +2000,20 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                                 sl.pos += chunks[i]; sl.remaining -= chunks[i];
                                 if (sl.remaining <= 0) { sessions[(size_t) slot_of[i]]->end_prompt(); sl.in_prefill = false; }
                             } else {
-                                while (sl.ring_count == kRingCap && !b->quit.load(std::memory_order_acquire)) b->cv.wait(g);
-                                sl.ring[(sl.ring_head + sl.ring_count) % kRingCap] = outs[(size_t) slot_of[i]];
-                                sl.ring_count++;
+                                const int32_t token = outs[(size_t) slot_of[i]];
+                                auto publication = bb88_tb_text::publish_ring(sl, kRingCap, token,
+                                    b->quit.load(std::memory_order_acquire));
+                                while (publication == bb88_tb_text::RingAction::Wait) {
+                                    b->cv.wait(g);
+                                    publication = bb88_tb_text::publish_ring(sl, kRingCap, token,
+                                        b->quit.load(std::memory_order_acquire));
+                                }
+                                if (publication == bb88_tb_text::RingAction::Quit) break;
+                                if (publication != bb88_tb_text::RingAction::Published) {
+                                    bb88_set_err_locked(b, "tb invalid output ring state");
+                                    tb_fail = b->err;
+                                    break;
+                                }
                                 b->stats.emitted++;
                                 sl.gen.push_back(outs[(size_t) slot_of[i]]);
                                 if (b->tb_trace && sl.produced == 0) std::fprintf(stderr,
@@ -4105,7 +4127,7 @@ extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, 
     sl.cancel.store(0);
     const int64_t nn = (int64_t) n;
     sl.pos = 0; sl.remaining = nn - 1; sl.p = nn - 1; sl.prev = sl.req.tokens[(size_t)(nn - 1)];
-    sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true; sl.stock_text_read.open = false;
+    sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true; sl.stock_text_read.open = false; sl.vision_read.open = false;
     // M205/M176: a bare enqueue is a fresh text-only request on this slot - the slot's previous GENI
     // inbox (if any) is cleared, so the slot's prefill carries no stale image spans.
     sl.req.geni_blob.clear(); sl.req.geni_recs.clear(); sl.req.geni_runs.clear();
@@ -4156,7 +4178,7 @@ extern "C" int bb88_tb_enqueue_embeds(bb88_bridge* b, int slot, const int32_t* t
     sl.cancel.store(0);
     const int64_t nn = (int64_t) n;
     sl.pos = 0; sl.remaining = nn - 1; sl.p = nn - 1; sl.prev = sl.req.tokens[(size_t)(nn - 1)];
-    sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true; sl.stock_text_read.open = false;
+    sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true; sl.stock_text_read.open = false; sl.vision_read.open = false;
     // M205/M176: the slot's OWN GENI inbox - the validated records/runs/starts, the pad id, the
     // slot's generation (geni_gen advances; the inbox is only valid for THIS request).
     sl.req.geni_blob.assign(geni_blob, geni_blob + blob_len);

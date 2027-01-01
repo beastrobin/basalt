@@ -102,11 +102,32 @@ StepResult step(Session& session, ReadState& state, const std::vector<int32_t>& 
 template<class Session, class Slot, class Active>
 bool terminalize(Session& session, Slot& slot, Active& active, int terminal) {
     if (slot.state != 1) return false;
-    close(session, slot.stock_text_read);
+    // A slot can own one prompt-path loan (text or image). Clear both flags
+    // before returning it; even an invalid simultaneous flag cannot double-end.
+    if (slot.stock_text_read.open || slot.vision_read.open) {
+        slot.stock_text_read.open = false;
+        slot.vision_read.open = false;
+        session.end_prompt();
+    }
     slot.in_prefill = false;
     slot.state = terminal;
     active.fetch_sub(1);
     return true;
+}
+
+enum class RingAction { Published, Wait, Quit, Invalid };
+// Same helper is used for the actual TB producer and the CPU lifecycle
+// contract. Caller owns the pass lock; a full ring never writes a byte.
+template<class Slot>
+RingAction publish_ring(Slot& slot, int cap, int32_t token, bool quit) {
+    if (quit) return RingAction::Quit;
+    if (cap <= 0 || slot.ring_count < 0 || slot.ring_count > cap ||
+        slot.ring_head < 0 || slot.ring_head >= cap) return RingAction::Invalid;
+    if (slot.ring_count == cap) return RingAction::Wait;
+    const size_t at = (size_t)(((int64_t)slot.ring_head + slot.ring_count) % cap);
+    slot.ring[at] = token;
+    ++slot.ring_count;
+    return RingAction::Published;
 }
 
 inline uint64_t token_hash(const std::vector<int32_t>& ids) {
