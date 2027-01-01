@@ -116,7 +116,7 @@ fn nm_monitor_snapshot(m:NmMonitor,alias:str,serial:bool)->str{
     while i>0u64{i-=1u64;if n>0u64{m85_push(mut out,",");};m85_push(mut out,nm_monitor_row(m.records[i].clone(),alias));n+=1u64;}
     let active=nm_monitor_active(m);let cap=NM_MONITOR_CAP;
     let supported="[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/completions\",\"/v1/messages\"]";
-    let unsupported="[]";let variants=if serial{",\"x_blood_serial_untracked_variants\":[\"chat_tools\",\"chat_image\",\"chat_video\",\"responses_tools\"]"}else{""};
+    let unsupported="[]";let variants=if serial{",\"x_blood_serial_untracked_variants\":[\"chat_tools\",\"chat_image\",\"chat_video\",\"responses_tools\",\"responses_image\"]"}else{""};
     m85_push(mut out,"],\"in_flight\":$active,\"capacity\":$cap,\"x_blood_scope\":\"admitted_metadata_only\",\"x_blood_clock\":\"admission_epoch_plus_monotonic_elapsed\",\"x_blood_terminal_scope\":\"owner_not_http_delivery\",\"x_blood_supported_paths\":$supported,\"x_blood_unsupported_paths\":$unsupported$variants}");m85_bytes(out)
 }
 fn nm_monitor_detail(m:NmMonitor,alias:str,id:str)->Option<str>{

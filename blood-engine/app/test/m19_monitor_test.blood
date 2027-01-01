@@ -20,5 +20,9 @@ fn m19_monitor_test() needs {std.sys.Stdio} fails {std.sys.IoError}{
     m=nm_serial_commit(m,ok,3u64,"/v1/chat/completions",true,2500000000u64,"length");
     m=nm_serial_commit(m,ok,3u64,"/v1/chat/completions",true,2500000000u64,"length");
     let b=m.monitor.records.len()==2u64&&m.monitor.records[1u64].generated==4u64&&m.monitor.records[1u64].finish_reason=="length";
-    std.sys.Stdio.write_out(if no_fake&&a&&b{"M19_MONITOR_TEST_OK\n"}else{"M19_MONITOR_TEST_FAIL\n"})?;
+    let serial=nm_monitor_snapshot(m.monitor.clone(),m.model,true);
+    let tb=nm_monitor_snapshot(m.monitor.clone(),m.model,false);
+    let expected="\"x_blood_serial_untracked_variants\":[\"chat_tools\",\"chat_image\",\"chat_video\",\"responses_tools\",\"responses_image\"]";
+    let scope=serial.contains(expected)&&!tb.contains("x_blood_serial_untracked_variants");
+    std.sys.Stdio.write_out(if no_fake&&a&&b&&scope{"M19_MONITOR_TEST_OK\n"}else{"M19_MONITOR_TEST_FAIL\n"})?;
 }
