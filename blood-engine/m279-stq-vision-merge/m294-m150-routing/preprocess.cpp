@@ -11,6 +11,23 @@
 #include <memory>
 #include <stdexcept>
 
+#include <cstdio>
+#include <cstdlib>
+
+// Preserve stb's normal assert/NDEBUG behavior without embedding the
+// developer's absolute source path in the binary's wide assert literal.
+#ifndef STBI_ASSERT
+#ifndef NDEBUG
+static void bb_stbi_assert_failure(const char* expr, int line) {
+    std::fprintf(stderr, "stb_image.h:%d: assertion failed: %s\n", line, expr);
+    std::abort();
+}
+#define STBI_ASSERT(x) ((x) ? (void)0 : bb_stbi_assert_failure(#x, __LINE__))
+#else
+#define STBI_ASSERT(x) ((void)0)
+#endif
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
