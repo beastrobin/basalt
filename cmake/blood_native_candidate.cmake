@@ -82,7 +82,8 @@ set(_b2_sources
   src/core/m321_blood_loader_staging.cpp
   src/core/m322_blood_filedreads_consumer.cpp
   src/core/m323_blood_loader_task_dispatch.cpp
-  src/core/m325_blood_staged_batch.cpp)
+  src/core/m325_blood_staged_batch.cpp
+  src/core/sol_filereads_buffered.cpp)
 foreach(_src IN LISTS _b2_sources)
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" OR _src IN_LIST _b2_prior)
     message(FATAL_ERROR "Missing or duplicate B2 loader unit: ${_src}")
@@ -91,7 +92,7 @@ endforeach()
 target_sources(core PRIVATE ${_b2_sources})
 target_compile_definitions(core PRIVATE BLOOD_M318_DIRECT_READ=1 BLOOD_M319_LOADER_READ=1
   BLOOD_M320_LOADER_FILE_OPEN=1 BLOOD_M321_LOADER_STAGING=1
-  BLOOD_M322_FILEREADS_CONSUMER=1 BLOOD_M323_LOADER_TASK_DISPATCH=1 BLOOD_M325_STAGED_BATCH=1)
+  BLOOD_M322_FILEREADS_CONSUMER=1 BLOOD_M323_LOADER_TASK_DISPATCH=1 BLOOD_M325_STAGED_BATCH=1 BLOOD_SOL_FILEREADS_BUFFERED=1)
 target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION=1
   BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE=1)
 target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE=1 BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1)

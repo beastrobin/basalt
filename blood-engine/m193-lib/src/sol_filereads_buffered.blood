@@ -1,0 +1,48 @@
+namespace bbm5a
+// Whole-file cached batch decision, no pointer, IO or mutable native owner.
+@export("sol_filereads_buffered_v1_abi")
+pub fn sol_filereads_buffered_v1_abi()->u32{1u32}
+@export("sol_filereads_buffered_plan_v1")
+pub fn sol_filereads_buffered_plan_v1(mut inp:[u8],mut out:[u8],mut err:[u8])->u64{
+    if inp.len()!=16416u64||out.len()!=20528u64{return 1u64;}
+    let n=m306_rd(inp,8u64);let direct=m306_rd(inp,16u64);
+    if m306_rd(inp,0u64)!=1u64||n>512u64||direct>1u64||m306_rd(inp,24u64)!=0u64{return 2u64;}
+    let used=if direct==1u64{0u64}else{n};
+    let i=0u64;
+    while i<used{
+        let p=(4u64+4u64*i)*8u64;
+        if m306_rd(inp,p+16u64)>1u64||m306_rd(inp,p+24u64)>1u64{return 2u64;}
+        i+=1u64;
+    }
+    i=4u64+4u64*used;while i<2052u64{if m306_rd(inp,i*8u64)!=0u64{return 2u64;};i+=1u64;}
+    i=0u64;while i<20528u64{m306_wr(mut out,i,0u64);i+=8u64;}
+    m306_wr(mut out,8u64,1u64);m306_wr(mut out,16u64,900103u64);
+    m306_wr(mut out,24u64,direct);m306_wr(mut out,32u64,n);m306_wr(mut out,40u64,used);
+    i=0u64;
+    while i<used{
+        let p=(4u64+4u64*i)*8u64;let q=(6u64+5u64*i)*8u64;
+        let off=m306_rd(inp,p);let bytes=m306_rd(inp,p+8u64);let dst=m306_rd(inp,p+16u64);
+        let op=if bytes==0u64{0u64}else if dst==0u64||off>9223372036854775807u64{2u64}
+            else if bytes>9223372036854775807u64-off{2u64}else{1u64};
+        m306_wr(mut out,q,i);m306_wr(mut out,q+8u64,off);m306_wr(mut out,q+16u64,bytes);
+        m306_wr(mut out,q+24u64,op);m306_wr(mut out,q+32u64,m306_rd(inp,p+24u64));
+        i+=1u64;
+    }
+    0u64
+}
+@export("sol_filereads_buffered_finish_v1")
+pub fn sol_filereads_buffered_finish_v1(mut inp:[u8],mut out:[u8],mut err:[u8])->u64{
+    if inp.len()!=4128u64||out.len()!=48u64{return 1u64;}
+    let n=m306_rd(inp,8u64);
+    if m306_rd(inp,0u64)!=1u64||n>512u64||m306_rd(inp,16u64)!=0u64||m306_rd(inp,24u64)!=0u64{return 2u64;}
+    let ok=1u64;let i=0u64;
+    while i<n{
+        let v=m306_rd(inp,(4u64+i)*8u64);
+        if v>1u64{return 2u64;};
+        if v==0u64{ok=0u64;};i+=1u64;
+    }
+    i=4u64+n;while i<516u64{if m306_rd(inp,i*8u64)!=0u64{return 2u64;};i+=1u64;}
+    m306_wr(mut out,0u64,0u64);m306_wr(mut out,8u64,1u64);m306_wr(mut out,16u64,900103u64);
+    m306_wr(mut out,24u64,n);m306_wr(mut out,32u64,ok);m306_wr(mut out,40u64,0u64);
+    0u64
+}

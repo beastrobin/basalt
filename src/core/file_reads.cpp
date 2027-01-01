@@ -7,6 +7,7 @@
 #include "basalt/core/m318_blood_direct_read.hpp"
 #include "basalt/core/m322_blood_filedreads_consumer.hpp"
 #include "basalt/core/m325_blood_staged_batch.hpp"
+#include "basalt/core/sol_filereads_buffered.hpp"
 
 #include <algorithm>
 #include <array>
@@ -179,7 +180,47 @@ void FileReads::run() {
         if (quit_) return;
         ready_ = false;
         lk.unlock();
-        const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+        const bool direct_open=direct_.is_open();
+        bool ok;
+#if defined(BLOOD_SOL_FILEREADS_BUFFERED) && BLOOD_SOL_FILEREADS_BUFFERED
+        // Native snapshot is the actual batch, not a reconstructed piece loop.
+        // If the checked plan is unavailable, choose from this same snapshot.
+        namespace sb=sol_buffered;
+        if(sb::enabled()&&batch_.size()<=sb::max_blobs){
+            sb::BatchInput input{};sb::BatchOutput plan{};
+            input[0]=sb::version;input[1]=batch_.size();input[2]=direct_open?1:0;
+            if(!direct_open){
+                for(size_t i=0;i<batch_.size();++i){
+                    const Blob& b=batch_[i];input[4+4*i]=b.off;input[5+4*i]=b.bytes;
+                    input[6+4*i]=b.dst?1:0;input[7+4*i]=b.state?1:0;
+                }
+            }
+            const bool planned=sb::batch(input,plan);
+            if(planned&&plan[3]==0){
+                // Order and all spans/indices were validated before executing any.
+                // A failed read publishes Failed and does not prevent later reads.
+                sb::FinishInput actual{};actual[0]=sb::version;actual[1]=plan[5];
+                bool stock_ok=true;
+                for(size_t i=0;i<plan[5];++i){
+                    const auto q=6+5*i;const Blob& b=batch_[size_t(plan[q])];
+                    const auto op=static_cast<sb::Action>(plan[q+3]);
+                    const bool landed=op==sb::Action::ZeroReady||
+                        (op==sb::Action::Read&&platform::pread_all(fd_,b.dst,plan[q+2],plan[q+1]));
+                    if(plan[q+4])complete(b,landed);
+                    actual[4+i]=landed?1:0;stock_ok=stock_ok&&landed;
+                }
+                sb::note_plan_consumed();
+                // Aggregate only actual landed outcomes. Failure of this second
+                // ABI must never repeat IO or publish any completion a second time.
+                sb::FinishOutput done{};
+                if(sb::finish(actual,done)){ok=done[4]!=0;sb::note_finish_consumed();}
+                else ok=stock_ok;
+            }else if(planned){
+                ok=read_direct(batch_);sb::note_plan_consumed();
+            }else ok=direct_open?read_direct(batch_):read_buffered(batch_);
+        }else
+#endif
+        {ok=direct_open?read_direct(batch_):read_buffered(batch_);}
         lk.lock();
         ok_ = ok;
         done_ = true;
@@ -190,7 +231,10 @@ void FileReads::run() {
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     bool ok = true;
     for (const Blob& b : blobs) {
-        const bool landed = b.bytes == 0 || platform::pread_all(fd_, b.dst, b.bytes, b.off);
+        // Preserve legal stock reads; reject impossible signed file spans
+        // before native I/O, but still complete the rest of the batch.
+        const bool landed = b.bytes == 0 || (sol_buffered::valid_span(b.off,b.bytes,b.dst!=nullptr)
+            && platform::pread_all(fd_, b.dst, b.bytes, b.off));
         complete(b, landed);
         ok = ok && landed;
     }
