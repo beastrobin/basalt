@@ -1,6 +1,6 @@
 namespace bbm5a
-// M136: the Blood HTTP layer that replaces m85_transport.c's C framing in the app service path.
-// nt_read_request does what bb_m85_read + m85_frame_size did, entirely in Blood: the request line,
+// M136: the Blood HTTP layer - the app service path's HTTP framing.
+// nt_read_request does the request framing entirely in Blood: the request line,
 // Host (exactly one, 127.0.0.1:<port>), the optional Origin (when present it must match
 // http://127.0.0.1:<port>, else 403 - the m85 rule), Content-Length (digits only, over the cap ->
 // 413), Content-Type (required with a body, application/json, else 415), Connection, Expect ->
@@ -138,83 +138,8 @@ fn nt_raw_header(header_bytes: [u8], name_l: [u8]) -> Vec<u8> {
     Vec.new()
 }
 
-// Auth-only raw span parser. The request header/body delimiter is excluded from
-// hlen, so the last header's value ends at hlen rather than a visible CRLF.
-// Never turn auth bytes into str/Bytes/Vec or silently cap an unclosed value.
-fn nt_auth_span(raw: [u8], hlen: u64, name: [u8]) -> (i32, u64, u64) {
-    let pos = 0u64;
-    let first = true;
-    let found = false;
-    let from = 0u64;
-    let to = 0u64;
-    let n = name.len();
-    while pos < hlen {
-        let end = pos;
-        while end < hlen {
-            let c = raw[end];
-            if c == 13u8 {
-                if end + 1u64 >= hlen || raw[end + 1u64] != 10u8 { return (-1, 0u64, 0u64); }
-                break;
-            }
-            if c == 10u8 || c == 0u8 { return (-1, 0u64, 0u64); }
-            end += 1u64;
-        }
-        // The first line is the request line, not a header.
-        if !first && end - pos > n && raw[pos + n] == 58u8 && nt_ci_at(raw, pos, name) {
-            // Two copies of an authentication header are ambiguous: refuse, never accept a prefix.
-            if found { return (-1, 0u64, 0u64); }
-            from = pos + n + 1u64;
-            while from < end && (raw[from] == 32u8 || raw[from] == 9u8) { from += 1u64; }
-            let i = from;
-            while i < end {
-                // Obs-text stays byte-exact; dismiss illegal control bytes inside a credential.
-                let c = raw[i];
-                if c < 32u8 || c == 127u8 { return (-1, 0u64, 0u64); }
-                i += 1u64;
-            }
-            to = end;
-            found = true;
-        }
-        first = false;
-        if end == hlen { break; }
-        pos = end + 2u64;
-    }
-    if found { (1, from, to) } else { (0, 0u64, 0u64) }
-}
-
-fn nt_auth_matches(raw: [u8], hlen: u64, key: [u8], key_n: i64) -> bool {
-    // Stock semantics: unset or deliberately empty disables auth. Every other
-    // negative return is a read/parameter error; an oversized value is refused.
-    if key_n == -1i64 || key_n == 0i64 { return true; }
-    if key_n < 0i64 || key_n > 1024i64 || hlen > raw.len() { return false; }
-    let kl = key_n.to_u64();
-    if kl > key.len() { return false; }
-    let auth = std.bytes.of_str("authorization");
-    let xkey = std.bytes.of_str("x-api-key");
-    let bearer = std.bytes.of_str("bearer ");
-    let (ac, avs, ae) = nt_auth_span(raw, hlen, auth.view_of());
-    let (xc, xs, xe) = nt_auth_span(raw, hlen, xkey.view_of());
-    if ac < 0 || xc < 0 { return false; }
-    let from = 0u64;
-    let to = 0u64;
-    // Preserve stock preference: nonempty Authorization (bare or Bearer)
-    // precedes x-api-key, with a case-insensitive scheme and exact token bytes.
-    if ac == 1 && ae > avs {
-        from = avs;
-        to = ae;
-        if to - from >= 7u64 && nt_ci_at(raw, from, bearer.view_of()) { from += 7u64; }
-    } else if xc == 1 && xe > xs {
-        from = xs;
-        to = xe;
-    } else { return false; }
-    if to - from != kl { return false; }
-    // Full length equality checked above; constant-time comparison over every
-    // byte of the actual span. No credential or raw header diagnostics.
-    let diff = 0u8;
-    let i = 0u64;
-    while i < kl { diff = diff | (raw[from + i] ^ key[i]); i += 1u64; }
-    diff == 0u8
-}
+// The auth decision (header-span parse + Bearer strip + constant-time compare) lives in C as
+// nt_auth_decide (nt_transport.c), called from nt_parse_head - a temporary host-language boundary.
 
 const M136_HEAD_TIMEOUT_MS: u64 = 30000
 const M136_PENDING_MAX: u64 = 16
@@ -289,11 +214,11 @@ fn nt_parse_head(buf: Vec<u8>, head_end: u64, port: u64, max_body: u64) -> (i32,
     }
     if code != 0 { return (code, empty, 0u64); }
     if hosts != 1u64 { return (400, empty, 0u64); }
-    // Auth is checked on the actual received bytes before reading the body.
+    // Auth is checked on the actual received bytes before reading the body; the whole decision is
+    // one C call (nt_auth_decide), a temporary host-language boundary.
     let key_name = std.bytes.of_str("BLOOD_M89_API_KEY");
-    let key_out = Vec.filled<u8>(1024u64, 0u8);
-    let key_n = NatTransport.get_env(key_name.view_of(), mut key_out.items.slice_mut(0u64, 1024u64));
-    if !nt_auth_matches(buf.view_of(), head_end, key_out.items.view_of(), key_n) {
+    let auth_ok = NatTransport.auth_decide(buf.view_of(), head_end, key_name.view_of());
+    if auth_ok != 1i32 {
         return (401, empty, 0u64);
     }
     if content_length > max_body { return (413, empty, 0u64); }
@@ -416,8 +341,8 @@ fn nt_405(client: u64, allow: str, keep: bool) needs { NatTransport } {
     }
 }
 
-// The m85 port resolution, in Blood: BLOOD_M89_PORT (an integer 1024-65535), default 18770;
-// an invalid value is 0 and the service fails loudly (bb_m85_listen returned 0 the same way).
+// The port resolution, in Blood: BLOOD_M89_PORT (an integer 1024-65535), default 18770;
+// an invalid value is 0 and the service fails loudly (a failed listen returns 0).
 fn m136_resolve_port() -> u32 needs { std.sys.Env } {
     let v = std.sys.Env.var("BLOOD_M89_PORT");
     let s = v.unwrap_or("");

@@ -1,7 +1,7 @@
 namespace bbm5a
 
 const CHAT_MODEL: str = "qwen4-nvfp4-blood-chat"
-const CHAT_HTTP_BUFFER: u64 = 540673   // M96: header (8192) + the raw fixture body ceiling (524288) + margin; bb_m85_read requires capacity >= M85_MAX_HEADER+M85_MAX_BODY+1
+const CHAT_HTTP_BUFFER: u64 = 540673   // M96: header (8192) + the raw fixture body ceiling (524288) + margin; nt_read_request requires capacity >= header cap + body cap + 1
 const CHAT_MAX_MESSAGES: u64 = 64u64       // M126: realistic multi-turn chat (was 16)
 const CHAT_MAX_CONTENT: u64 = 131072u64    // M126: a large single message / document (was 4096 chars)
 const CHAT_DEFAULT_MAX_NEW: u64 = 16u64
@@ -9,9 +9,8 @@ const M85_STUB_TEXT: str = "浣犲ソ锛屼笘鐣岋紒Hello again. 娴佸紡娴
 const M85_BAD_REQUEST_HINT: str = "expected the prototype model id, plain system/user/assistant text messages, greedy sampling (temperature 0 if given), stream true/false and max_tokens 1-32"
 
 extern service ChatHttp {
-    // M136: the Blood HTTP layer (m136_http.blood) replaces the C framing of m85_transport.c;
-    // ChatHttp is now the raw Winsock face (nt_* in app/src/nt_transport.c). bb_m85_* stays
-    // linked but unused by the service path.
+    // M136: the Blood HTTP layer (m136_http.blood) is the app's HTTP framing;
+    // ChatHttp is the raw Winsock face (nt_* in app/src/nt_transport.c).
     fn listen(port: u32) -> u64 = "nt_listen";
     fn accept(server: u64, timeout_ms: u32) -> u64 = "nt_accept";
     fn monotonic_ms() -> u64 = "nt_now_ms";

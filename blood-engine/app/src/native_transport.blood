@@ -18,4 +18,5 @@ extern service NatTransport {
     fn epoch() -> u64 = "nt_epoch";
     fn set_env(key: [u8], value: [u8]) -> i32 = "nt_set_env";
     fn get_env(key: [u8], mut out: [u8]) -> i64 = "nt_get_env";
+    fn auth_decide(raw: [u8], hlen: u64, key_name: [u8]) -> i32 = "nt_auth_decide";
 }

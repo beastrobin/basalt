@@ -10,6 +10,103 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* M136 API-key auth decision, parked in C as a temporary host-language boundary: the Blood-side
+ * env-read/compare sequence is unreliable under --release --opt 1, so the whole decision (getenv +
+ * header-span parse + Bearer strip + exact-length constant-time compare) is one C call. Stock
+ * semantics (M309 rule): unset or empty configured key disables auth; a nonempty Authorization
+ * header (bare or case-insensitive Bearer) is preferred over x-api-key; duplicate auth headers,
+ * control bytes inside a credential and an oversized configured key are refused. */
+
+/* case-insensitive match of a lowercase name at raw[pos] */
+static int nt_auth_ci(const uint8_t *raw, uint64_t pos, const uint8_t *name, uint64_t n) {
+    for (uint64_t k = 0; k < n; k++) {
+        uint8_t a = raw[pos + k];
+        uint8_t b = name[k];
+        uint8_t aa = (a >= 65u && a <= 90u) ? (uint8_t)(a + 32u) : a;
+        uint8_t bb = (b >= 65u && b <= 90u) ? (uint8_t)(b + 32u) : b;
+        if (aa != bb) return 0;
+    }
+    return 1;
+}
+
+/* Extract a header's value span from raw[0..hlen]. Returns 1 found (*pfrom/*pto set),
+ * 0 absent, -1 malformed (bad CRLF, bare LF, NUL, control byte in the credential, duplicate). */
+static int64_t nt_auth_span_c(const uint8_t *raw, uint64_t hlen, const uint8_t *name, uint64_t n,
+                              uint64_t *pfrom, uint64_t *pto) {
+    uint64_t pos = 0, from = 0, to = 0;
+    int first = 1, found = 0;
+    while (pos < hlen) {
+        uint64_t end = pos;
+        while (end < hlen) {
+            uint8_t c = raw[end];
+            if (c == 13u) {
+                if (end + 1u >= hlen || raw[end + 1u] != 10u) return -1;
+                break;
+            }
+            if (c == 10u || c == 0u) return -1;
+            end += 1u;
+        }
+        /* The first line is the request line, not a header. */
+        if (!first && end - pos > n && raw[pos + n] == 58u && nt_auth_ci(raw, pos, name, n)) {
+            if (found) return -1; /* two copies of an auth header: refuse */
+            from = pos + n + 1u;
+            while (from < end && (raw[from] == 32u || raw[from] == 9u)) from += 1u;
+            for (uint64_t i = from; i < end; i++) {
+                uint8_t c = raw[i];
+                if (c < 32u || c == 127u) return -1;
+            }
+            to = end;
+            found = 1;
+        }
+        first = 0;
+        if (end == hlen) break;
+        pos = end + 2u;
+    }
+    if (found) { *pfrom = from; *pto = to; return 1; }
+    *pfrom = 0; *pto = 0; return 0;
+}
+
+/* Returns 1 = auth OK (no/empty configured key, or the presented key matches), 0 = refuse.
+ * raw = request buffer, raw_len = its length, hlen = header end offset,
+ * key_name = the configured-key env var name. */
+int32_t nt_auth_decide(const uint8_t *raw, uint64_t raw_len, uint64_t hlen,
+                       const uint8_t *key_name, uint64_t key_name_len) {
+    if (raw == 0 || key_name == 0 || key_name_len == 0 || key_name_len >= 512) return 0;
+    if (hlen > raw_len) return 0;
+    char kname[512];
+    memcpy(kname, key_name, (size_t)key_name_len); kname[key_name_len] = 0;
+    const char *v = getenv(kname);
+    if (v == 0) return 1;                       /* unset -> auth disabled (stock rule) */
+    uint64_t n = (uint64_t)strlen(v);
+    if (n == 0) return 1;                       /* deliberately empty -> disabled */
+    if (n > 1024) return 0;                     /* oversized configured key -> refuse */
+    const uint8_t *key = (const uint8_t *)v;
+    uint64_t kl = n;
+
+    static const uint8_t nm_auth[]   = { 'a','u','t','h','o','r','i','z','a','t','i','o','n' };
+    static const uint8_t nm_xkey[]   = { 'x','-','a','p','i','-','k','e','y' };
+    static const uint8_t nm_bearer[] = { 'b','e','a','r','e','r',' ' };
+
+    uint64_t avs = 0, ae = 0, xs = 0, xe = 0;
+    int64_t ac = nt_auth_span_c(raw, hlen, nm_auth, sizeof(nm_auth), &avs, &ae);
+    int64_t xc = nt_auth_span_c(raw, hlen, nm_xkey, sizeof(nm_xkey), &xs, &xe);
+    if (ac < 0 || xc < 0) return 0;
+    uint64_t from = 0, to = 0;
+    /* Stock preference: nonempty Authorization (bare or Bearer) precedes x-api-key. */
+    if (ac == 1 && ae > avs) {
+        from = avs; to = ae;
+        if (to - from >= 7u && nt_auth_ci(raw, from, nm_bearer, 7u)) from += 7u;
+    } else if (xc == 1 && xe > xs) {
+        from = xs; to = xe;
+    } else {
+        return 0;
+    }
+    if (to - from != kl) return 0;
+    uint8_t diff = 0;
+    for (uint64_t i = 0; i < kl; i++) diff |= (uint8_t)(raw[from + i] ^ key[i]);
+    return diff == 0 ? 1 : 0;
+}
+
 static int nt_wsa_done = 0;
 
 uint64_t nt_listen(uint32_t port) {
