@@ -284,6 +284,7 @@ public:
     void note_filled(int64_t n) { fills_.fetch_add(n); }
 
 private:
+    void retire_to(int64_t new_live);   // called after actual mapped-prefix observation
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();

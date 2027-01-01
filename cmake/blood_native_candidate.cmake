@@ -15,6 +15,7 @@ set(_blood_candidate_sources
   src/core/sol_slot_kv.cpp
   src/core/m306_blood_restore.cpp
   src/core/m309_blood_expert_cache.cpp
+  src/core/m312_blood_expert_cache_admit.cpp
   src/core/m310_blood_tier_reclaim.cpp
   src/core/m311_blood_fetch_scratch.cpp
   src/core/mf35_deepseek41_session_host_orchestration.cpp
@@ -40,7 +41,8 @@ target_compile_definitions(core_host PUBLIC BLOOD_M306_RESTORE_PREDICATES=1 BLOO
 target_compile_definitions(core_host PRIVATE BLOOD_B3_CONVERSATION_POLICY=1 BLOOD_M311_FETCH_SCRATCH=1
   BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1 BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING=1
   BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META=1 BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
-target_compile_definitions(tiers PRIVATE BLOOD_M309_EXPERT_CACHE=1)
+target_compile_definitions(core_host PRIVATE BLOOD_M312_EXPERT_CACHE_ADMIT=1)
+target_compile_definitions(tiers PRIVATE BLOOD_M309_EXPERT_CACHE=1 BLOOD_M312_EXPERT_CACHE_ADMIT=1)
 target_compile_definitions(expert_tier PRIVATE BLOOD_M310_TIER_RECLAIM=1 BLOOD_M311_FETCH_SCRATCH=1 BLOOD_M315_DIRECT_LOAD=1)
 # These five wrappers have exactly one owner in the ordinary target graph.
 # Their runtime consumers are compiled in the SAME respective targets.

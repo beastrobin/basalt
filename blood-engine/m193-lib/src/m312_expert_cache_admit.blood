@@ -1,0 +1,74 @@
+namespace bbm5a
+// M312 v3: fixed checked scalar admission and bounded retire chunks. No owner or device writes.
+@export("m312_expert_cache_admit_plan_v3_abi")
+pub fn m312_expert_cache_admit_plan_v3_abi()->u32 {3u32}
+@export("m312_expert_cache_admit_plan_v3")
+pub fn m312_expert_cache_admit_plan_v3(mut inp:[u8],mut out:[u8],mut err:[u8])->u64{
+    if inp.len()!=608u64||out.len()!=576u64{return 1u64;}
+    let mode=m306_rd(inp,8u64);
+    if m306_rd(inp,0u64)!=3u64||mode>3u64{return 2u64;}
+    let none=0xFFFFFFFFFFFFFFFFu64;let max_slot=2147483647u64;let max_count=9223372036854775807u64;
+    let a=m306_rd(inp,16u64);let b=m306_rd(inp,24u64);let c=m306_rd(inp,32u64);
+    let d=m306_rd(inp,40u64);let e=m306_rd(inp,48u64);let f=m306_rd(inp,56u64);
+    let g=m306_rd(inp,64u64);let h=m306_rd(inp,72u64);let k=m306_rd(inp,80u64);
+    let result=0u64;let next=0u64;let admitted=0u64;let cursor=0u64;let write=0u64;
+    let end=0u64;let n=0u64;
+    if mode==0u64{
+        end=5u64;
+        if a==0u64||a>max_slot||b==0u64||b>max_slot||c>=b{return 2u64;}
+        let q=a/b;result=c*q;next=if c==b-1u64{a}else{(c+1u64)*q};
+    }else if mode==1u64{
+        end=11u64;cursor=f;next=h;admitted=k;result=g;
+        if a==0u64||a>max_slot||b>a||c==0u64||c>max_slot||d>=c||e>1u64||
+           (g!=none&&g>=a)||next>a||admitted>max_count||
+           (e==0u64&&cursor!=none)||(e==1u64&&cursor!=none&&cursor>a){return 2u64;}
+        if g==none{
+            if e==1u64{
+                let q=a/c;let hi=if d==c-1u64{a}else{(d+1u64)*q};
+                if hi>b{hi=b;}
+                if cursor!=none&&cursor<hi{
+                    if admitted==max_count{return 2u64;}
+                    result=cursor;cursor+=1u64;admitted+=1u64;write=1u64;
+                }
+            }else if next<b{result=next;next+=1u64;write=1u64;}
+        }
+    }else if mode==2u64{
+        end=7u64;admitted=e;
+        if a==0u64||a>max_slot||b>a||c>=b||(d!=none&&d>=a)||admitted>max_count{return 2u64;}
+        if d==none{
+            if admitted==max_count{return 2u64;}
+            admitted+=1u64;
+        }
+        result=c;write=1u64;
+    }else{
+        end=5u64;admitted=b;n=c;
+        if a>max_slot||admitted>max_count||n==0u64||n>64u64{return 2u64;}
+        let i=0u64;while i<n{
+            let s=m306_rd(inp,(12u64+i)*8u64);
+            if s!=none&&s>max_slot{return 2u64;}
+            i+=1u64;
+        }
+    }
+    let j=end;while j<12u64{
+        if m306_rd(inp,j*8u64)!=0u64{return 2u64;}
+        j+=1u64;
+    }
+    j=n;while j<64u64{
+        if m306_rd(inp,(12u64+j)*8u64)!=0u64{return 2u64;}
+        j+=1u64;
+    }
+    let i=0u64;while i<64u64{
+        let v=0u64;
+        if i<n{
+            let s=m306_rd(inp,(12u64+i)*8u64);v=s;
+            if s!=none&&s>=a{
+                v=none;result+=1u64;
+                if admitted>0u64{admitted-=1u64;}
+            }
+        }
+        m306_wr(mut out,(8u64+i)*8u64,v);i+=1u64;
+    }
+    m306_wr(mut out,0u64,0u64);m306_wr(mut out,8u64,3u64);m306_wr(mut out,16u64,31203u64);
+    m306_wr(mut out,24u64,result);m306_wr(mut out,32u64,next);m306_wr(mut out,40u64,admitted);
+    m306_wr(mut out,48u64,cursor);m306_wr(mut out,56u64,write);return 0u64;
+}

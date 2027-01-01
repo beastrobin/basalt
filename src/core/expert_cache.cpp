@@ -3,6 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/m309_blood_expert_cache.hpp"
+#include "basalt/core/m312_blood_expert_cache_admit.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -341,12 +342,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
                 // unmapped then seg3 fails) it is the slots within the segments actually still mapped
                 // (prefix 4), not the planned keep count (1). Resident tenants below the new live_slots_ and
                 // admitted_ are preserved by the same slot >= live_slots_ rule stock uses.
-                live_slots_ = slots_within(mapped_bytes());
-                for (int32_t& slot : residency_)
-                    if (slot >= live_slots_) {
-                        slot = kNotResident;
-                        if (admitted_ > 0) --admitted_;
-                    }
+                retire_to(slots_within(mapped_bytes()));
             };
             for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
                 if (!vmm::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
@@ -373,12 +369,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     // The residency table follows the mapped prefix: a slot the shrink took holds no address any more, so it
     // cannot remain a hit for the token path (its caller also removes it from its own host table).
     auto retire = [&] {
-        live_slots_ = slots_within(mapped_bytes());
-        for (int32_t& slot : residency_)
-            if (slot >= live_slots_) {
-                slot = kNotResident;
-                if (admitted_ > 0) --admitted_;
-            }
+        retire_to(slots_within(mapped_bytes()));
     };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         if (!vmm::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
@@ -598,6 +589,13 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
     lo = 0;
     hi = 0;
     if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
+#if defined(BLOOD_M312_EXPERT_CACHE_ADMIT) && BLOOD_M312_EXPERT_CACHE_ADMIT
+    m312::Plan plan;
+    if (m312::blood_enabled() && m312::resolve(m312::request(m312::Mode::Range,
+        {uint64_t(slots_),uint64_t(n_layers_),uint64_t(layer)}),plan)) {
+        lo=int64_t(plan.result);hi=int64_t(plan.next);return;
+    }
+#endif
     const int64_t q = slots_ / n_layers_;
     lo = layer * q;
     hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
@@ -606,6 +604,13 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 bool ExpertCache::restore(int64_t layer, int64_t expert, int32_t slot) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ || slot < 0 || slot >= slots()) return false;
     int32_t& at = residency_[(size_t) (layer * n_expert_ + expert)];
+#if defined(BLOOD_M312_EXPERT_CACHE_ADMIT) && BLOOD_M312_EXPERT_CACHE_ADMIT
+    m312::Plan plan;
+    if(m312::blood_enabled() && m312::resolve(m312::request(m312::Mode::Restore,
+        {uint64_t(slots_),uint64_t(live_slots_),uint64_t(slot),m312::pack(at),uint64_t(admitted_)}),plan)) {
+        at=m312::unpack(plan.result);admitted_=int64_t(plan.admitted);return true;
+    }
+#endif
     if (at == kNotResident) ++admitted_;   // the shrink's retirement counted it out
     at = slot;
     return true;
@@ -619,6 +624,23 @@ int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
+#if defined(BLOOD_M312_EXPERT_CACHE_ADMIT) && BLOOD_M312_EXPERT_CACHE_ADMIT
+    if(m312::blood_enabled() && (!per_layer_ || layer_next_.empty() ||
+        (size_t(layer)<layer_next_.size() && layer_next_[size_t(layer)]>=0))) {
+        const uint64_t cursor=per_layer_&&!layer_next_.empty()?m312::pack(layer_next_[size_t(layer)]):m312::none;
+        m312::Plan plan;
+        if(m312::resolve(m312::request(m312::Mode::Admit,
+            {uint64_t(slots_),uint64_t(live_slots_),uint64_t(n_layers_),uint64_t(layer),uint64_t(per_layer_),
+             cursor,m312::pack(residency_[at]),uint64_t(next_free_),uint64_t(admitted_)}),plan)) {
+            if(plan.write) {
+                residency_[at]=m312::unpack(plan.result);
+                next_free_=int64_t(plan.next);admitted_=int64_t(plan.admitted);
+                if(per_layer_)layer_next_[size_t(layer)]=m312::unpack(plan.cursor);
+            }
+            return m312::unpack(plan.result);
+        }
+    }
+#endif
     if (residency_[at] != kNotResident) return residency_[at];
     // THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
     // than one counter shared by all layers, which would confine hits to the first few layers.
@@ -635,6 +657,34 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (next_free_ >= slots()) return kNotResident;   // full, or a shrunk tail: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
+}
+
+// The caller has already observed the ACTUAL mapped prefix, including partial unmap failure.
+// Apply bounded plans in original order. Failure leaves this chunk unmodified and runs its stock loop.
+void ExpertCache::retire_to(int64_t new_live) {
+    live_slots_=new_live;
+    size_t first=0;
+#if defined(BLOOD_M312_EXPERT_CACHE_ADMIT) && BLOOD_M312_EXPERT_CACHE_ADMIT
+    if(m312::blood_enabled()) {
+        while(first<residency_.size()) {
+            const size_t n=std::min(m312::chunk,residency_.size()-first);
+            auto in=m312::request(m312::Mode::Retire,{uint64_t(live_slots_),uint64_t(admitted_),uint64_t(n)});
+            for(size_t j=0;j<n;++j)in[m312::in_data+j]=m312::pack(residency_[first+j]);
+            m312::Plan plan;
+            if(!m312::resolve(in,plan)) break; // remaining suffix still has stock ownership
+            for(size_t j=0;j<n;++j)residency_[first+j]=m312::unpack(plan.slots[j]);
+            admitted_=int64_t(plan.admitted);
+            first+=n;
+        }
+    }
+#endif
+    for(;first<residency_.size();++first) {
+        auto& slot=residency_[first];
+        if(slot>=live_slots_) {
+            slot=kNotResident;
+            if(admitted_>0)--admitted_;
+        }
+    }
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {

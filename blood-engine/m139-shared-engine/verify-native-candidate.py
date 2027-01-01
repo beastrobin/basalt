@@ -64,7 +64,7 @@ for item in cc:
     commands.setdefault(rel,[]).append(item["command"])
 units=[
 "b3_conversation_policy","sol_slot_kv",
-"m306_blood_restore","m309_blood_expert_cache","m310_blood_tier_reclaim","m311_blood_fetch_scratch",
+"m306_blood_restore","m309_blood_expert_cache","m312_blood_expert_cache_admit","m310_blood_tier_reclaim","m311_blood_fetch_scratch",
 "mf35_deepseek41_session_host_orchestration","mf36_mistral5_session_host_lifecycle",
 "mf37_glm5next_host_scheduling_metadata","mf38_deepseek41_session_step_host_lifecycle",
 "mf39_mistral5_work_layout_batch_scratch_prompt_routing","mf40_gemma4_session_batch_adapter_planning",
@@ -86,7 +86,7 @@ NATIVE_LATE={
     "m324_blood_merges_parse":("tokenizer","BLOOD_M324_MERGES_PARSE"),
     "m325_blood_staged_batch":("core","BLOOD_M325_STAGED_BATCH"),
 }
-STRICT_FLAGS={MF39,MF40,"BLOOD_B3_CONVERSATION_POLICY","BLOOD_SOL_QWEN_SLOT_KV"}|{v[1] for v in NATIVE_LATE.values()}
+STRICT_FLAGS={MF39,MF40,"BLOOD_M312_EXPERT_CACHE_ADMIT","BLOOD_B3_CONVERSATION_POLICY","BLOOD_SOL_QWEN_SLOT_KV"}|{v[1] for v in NATIVE_LATE.values()}
 def command_ok(rel,target,flags=()):
     rows=commands.get(rel,[])
     if len(rows)!=1:errors.append(f"{rel} expected once, got {len(rows)}");return
@@ -109,6 +109,7 @@ for u in units:
     if u=="b3_conversation_policy":f=["BLOOD_B3_CONVERSATION_POLICY"]
     if u=="sol_slot_kv":f=["BLOOD_SOL_QWEN_SLOT_KV"]
     if u.startswith("m306"):f=["BLOOD_M306_RESTORE_PREDICATES"]
+    if u.startswith("m312"):f=["BLOOD_M312_EXPERT_CACHE_ADMIT"]
     if u.startswith("m311"):f=["BLOOD_M311_FETCH_SCRATCH"]
     if u.startswith("mf39"):f=[MF39]
     if u.startswith("mf40"):f=[MF40]
@@ -123,7 +124,7 @@ consumers=[
 ("core/conversation_cache.cpp","core_host","BLOOD_B3_CONVERSATION_POLICY"),
 ("core/conversation_memory.cpp","core_host","BLOOD_B3_CONVERSATION_POLICY"),
 ("models/qwen4exp/serve/slots.cpp","model_qwen4exp","BLOOD_SOL_QWEN_SLOT_KV"),
-("core/expert_cache.cpp","tiers","BLOOD_M309_EXPERT_CACHE"),
+("core/expert_cache.cpp","tiers","BLOOD_M309_EXPERT_CACHE BLOOD_M312_EXPERT_CACHE_ADMIT"),
 ("core/expert_tier_lend.cpp","expert_tier","BLOOD_M306_RESTORE_PREDICATES BLOOD_M310_TIER_RECLAIM"),
 ("core/expert_tier_restore.cpp","expert_tier","BLOOD_M306_RESTORE_PREDICATES"),
 ("core/expert_tier_promo_stage.cpp","expert_tier","BLOOD_M311_FETCH_SCRATCH"),
