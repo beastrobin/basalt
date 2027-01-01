@@ -231,6 +231,154 @@ int main() {
         check(wait_for_progress(cv,g,[]{return true;}) && g.owns_lock());
         check(!wait_for_progress(cv,g,[]{return false;}) && g.owns_lock());
     }
+    // Actual shared native host-lock/handoff protocol. The owner below runs
+    // single-row passes with no artificial sleep: three queued real threads
+    // must be admitted before the first short request is exhausted.
+    {
+        std::mutex m; std::condition_variable cv; HostHandoff h;
+        std::atomic<bool> quit{false}, launch{false};
+        std::atomic<int> ready{0}, bad{0}, active{1};
+        int global=1;
+        struct FastSlot {
+            int state=0, ring_head=0, ring_count=0, produced=0;
+            bool in_prefill=false, cancelled=false;
+            ReadState stock_text_read,vision_read;
+            int32_t ring[256]{};
+        };
+        FastSlot slots[4]; MockSession sessions[4];
+        slots[0].state=1;
+        {
+            HostLock unblocked(m,cv,&h);
+            check(unblocked.owns_lock() && h.announced.load()==0 && h.completed.load()==0);
+            unblocked.unlock();
+            check(!unblocked.owns_lock() && h.completed.load()==0);
+        }
+        // Actual readiness is read under this same mutex before each admission.
+        std::thread clients[3];
+        for(int i=1;i<4;++i)clients[i-1]=std::thread([&,i]{
+            {
+                HostLock read(m,cv,&h);
+                if(global!=1||!read.owns_lock())++bad;
+            }
+            ++ready;
+            while(!launch.load(std::memory_order_acquire))std::this_thread::yield();
+            HostLock enqueue(m,cv,&h);
+            if(global!=1||slots[i].state!=0)++bad;
+            else{slots[i].state=1;++active;}
+        });
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        while(ready.load()!=3&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+        check(ready==3&&bad==0);
+        std::unique_lock<std::mutex> g(m);
+        const uint64_t base=h.announced.load();
+        launch.store(true,std::memory_order_release);
+        while(h.announced.load()<base+3&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+        check(h.announced.load()==base+3);
+        int width_max=0,passes=0; bool publish_ok=true;
+        for(;passes<32;++passes){
+            h.before_pass(cv,g,[&]{return quit.load();});
+            int width=0;
+            for(int i=0;i<4;++i)if(slots[i].state==1){
+                ++width;
+                publish_ok=publish_ok && publish_ring(slots[i],256,1000*i+slots[i].produced,false)==RingAction::Published;
+                ++slots[i].produced;
+            }
+            width_max=std::max(width_max,width);
+            if(width_max==4)break;
+            g.unlock();g.lock(); // same native pass ownership boundary
+        }
+        check(publish_ok&&width_max==4&&passes<32&&active==4);
+        g.unlock();for(auto& c:clients)c.join();g.lock();
+        check(bad==0&&h.announced.load()==h.completed.load());
+        // A true contended cancel operation gets ownership between passes.
+        auto before=h.announced.load();
+        std::thread cancel([&]{
+            HostLock op(m,cv,&h);
+            slots[1].cancelled=true;
+        });
+        while(h.announced.load()==before&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+        check(h.announced.load()>before);
+        h.before_pass(cv,g,[&]{return quit.load();});
+        check(slots[1].cancelled&&terminalize(sessions[1],slots[1],active,3)&&active==3);
+        g.unlock();cancel.join();g.lock();
+        for(int i:{0,2,3}){
+            check(publish_ring(slots[i],256,1000*i+slots[i].produced,false)==RingAction::Published);
+            ++slots[i].produced;
+        }
+        // Poll and replacement both take the actual mailbox lock; ring must
+        // be drained and previously terminal before the slot can be rebound.
+        before=h.announced.load();
+        std::thread replacement([&]{
+            {
+                HostLock poll(m,cv,&h);
+                if(slots[1].state!=3||slots[1].ring_count<=0)++bad;
+                for(int j=0;j<slots[1].ring_count;++j)if(slots[1].ring[j]!=1000+j)++bad;
+                slots[1].ring_count=0;slots[1].ring_head=0;
+            }
+            {
+                HostLock enqueue(m,cv,&h);
+                if(global!=1||slots[1].state!=3||slots[1].ring_count!=0)++bad;
+                else{slots[1].state=1;slots[1].produced=0;slots[1].cancelled=false;++active;}
+            }
+        });
+        while(h.announced.load()==before&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+        check(h.announced.load()>before);
+        h.before_pass(cv,g,[&]{return quit.load();});
+        g.unlock();replacement.join();g.lock();
+        check(bad==0&&active==4&&slots[1].state==1);
+        // Fatal state is published under the owner lock before a queued
+        // readiness/admission operation gets access. No live slot is stranded.
+        before=h.announced.load();
+        std::atomic<int> rejected{0};
+        std::thread refused([&]{
+            HostLock access(m,cv,&h);
+            if(global!=1)++rejected;else ++bad;
+        });
+        while(h.announced.load()==before&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+        check(h.announced.load()>before);
+        global=5;
+        for(int i=0;i<4;++i)terminalize(sessions[i],slots[i],active,5);
+        h.before_pass(cv,g,[&]{return quit.load();});
+        g.unlock();refused.join();g.lock();
+        check(active==0&&rejected==1&&bad==0);
+        check(h.announced.load()==h.completed.load());
+        for(auto& sl:slots)check(sl.state==5);
+        // Shutdown can occur while an actual host operation is queued. The
+        // stop predicate allows the owner out even before that host finishes.
+        before=h.announced.load();
+        std::thread late([&]{
+            HostLock access(m,cv,&h);
+            if(quit.load()&&global!=1)++rejected;else ++bad;
+        });
+        while(h.announced.load()==before&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+        check(h.announced.load()>before);
+        quit.store(true,std::memory_order_release);cv.notify_all();
+        check(h.before_pass(cv,g,[&]{return quit.load();})&&g.owns_lock());
+        g.unlock();late.join();
+        check(rejected==2&&bad==0&&active==0&&h.announced.load()==h.completed.load());
+    }
+    // A continually replenished set of real host readers must not starve the
+    // simulated device owner: one completed operation is sufficient per pass.
+    {
+        std::mutex m; std::condition_variable cv; HostHandoff h;
+        std::atomic<bool> stop{false};std::atomic<int> reads{0};
+        std::thread pollers[4];
+        for(auto& t:pollers)t=std::thread([&]{
+            while(!stop.load(std::memory_order_acquire)){
+                HostLock op(m,cv,&h);++reads;
+            }
+        });
+        int passes=0;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while(reads.load()==0&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
+        for(;passes<64&&std::chrono::steady_clock::now()<deadline;++passes){
+            std::unique_lock<std::mutex> g(m);
+            h.before_pass(cv,g,[&]{return stop.load();});
+        }
+        stop.store(true,std::memory_order_release);cv.notify_all();
+        for(auto& t:pollers)t.join();
+        check(passes==64&&reads>0&&h.announced.load()==h.completed.load());
+    }
     std::vector<int32_t> ids={1,2,3};
     for(int mode=0;mode<4;++mode) {
         int64_t pos=mode==0?-1:0,rem=mode==1?3:2,cap=mode==2?0:1024;

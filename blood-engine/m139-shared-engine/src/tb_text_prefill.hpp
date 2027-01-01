@@ -2,6 +2,7 @@
 
 #include "basalt/model/adapter.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -128,6 +129,59 @@ bool wait_for_progress(std::condition_variable& cv, std::unique_lock<std::mutex>
                        Ready ready) {
     return cv.wait_for(lock, std::chrono::milliseconds(20), ready);
 }
+
+// Native TB performs GPU passes while owning the pass mutex. std::mutex
+// does not guarantee fair reacquisition; without a handoff a fast producer
+// can starve actual HTTP admission/poll until a whole request has ended.
+// Only real contention announces an operation. One completed host operation
+// is enough at a pass boundary: do not wait for an endlessly replenished
+// queue of pollers. The existing bounded wait covers asynchronous quit and
+// a notification racing the predicate.
+struct HostHandoff {
+    std::atomic<uint64_t> announced{0}, completed{0};
+    template<class Stop>
+    bool before_pass(std::condition_variable& cv, std::unique_lock<std::mutex>& lock, Stop stop) {
+        const uint64_t done = completed.load(std::memory_order_acquire);
+        if (announced.load(std::memory_order_acquire) == done) return false;
+        return wait_for_progress(cv, lock, [&] {
+            return completed.load(std::memory_order_acquire) != done || stop();
+        });
+    }
+};
+
+// Same mailbox mutex, same ownership. Announce only after a failed try_lock;
+// publish completion after releasing the lock, including early returns.
+// A null handoff retains the ordinary blocking lock (serial/M174).
+class HostLock {
+    std::unique_lock<std::mutex> lock_;
+    std::condition_variable& cv_;
+    HostHandoff* handoff_;
+    bool announced_ = false;
+    void complete() noexcept {
+        if (!announced_) return;
+        announced_ = false;
+        handoff_->completed.fetch_add(1, std::memory_order_release);
+        cv_.notify_all();
+    }
+public:
+    HostLock(std::mutex& m, std::condition_variable& cv, HostHandoff* handoff)
+        : lock_(m, std::defer_lock), cv_(cv), handoff_(handoff) {
+        if (!handoff_) { lock_.lock(); return; }
+        if (lock_.try_lock()) return;
+        handoff_->announced.fetch_add(1, std::memory_order_release);
+        announced_ = true;
+        try { lock_.lock(); }
+        catch (...) { complete(); throw; }
+    }
+    HostLock(const HostLock&) = delete;
+    HostLock& operator=(const HostLock&) = delete;
+    ~HostLock() { unlock(); }
+    void unlock() {
+        if (lock_.owns_lock()) lock_.unlock();
+        complete();
+    }
+    bool owns_lock() const noexcept { return lock_.owns_lock(); }
+};
 
 enum class RingAction { Published, Wait, Quit, Invalid };
 // Same helper is used for the actual TB producer and the CPU lifecycle

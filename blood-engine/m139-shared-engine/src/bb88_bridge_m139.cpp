@@ -346,6 +346,7 @@ struct bb88_bridge {
     // quit - Blood drives every pass through bb88_tb_exec / bb88_tb_begin / bb88_tb_end_prompt.
     bool tb_blood = false;
     bool tb_stock_text = false, tb_trace = false;
+    bb88_tb_text::HostHandoff tb_handoff;
     int64_t tb_short_read = 64, tb_text_cap = 1024;
     int tb_mock_step[8] = {};                                  // the mock exec's per-slot step
     std::vector<std::unique_ptr<qserve::Session>> tb_own_sessions;
@@ -369,6 +370,14 @@ struct bb88_bridge {
     std::thread worker;
     bool worker_started = false;
 };
+
+// Device-owner TB passes use the same mutex as all these host calls.
+// Serial, synthetic and Blood-driven M174 lanes retain ordinary locking.
+static bb88_tb_text::HostLock bb88_tb_host_lock(bb88_bridge* b) {
+    auto* handoff = b->mode == BB88_MODE_REAL && b->tb_n > 1 && !b->tb_blood
+        ? &b->tb_handoff : nullptr;
+    return bb88_tb_text::HostLock(b->m, b->cv, handoff);
+}
 
 static std::atomic<int> g_busy{0};   // one bridge at a time: the engine's tables are process-wide (bb87's rule)
 // M138 mode-aware gate: the CPU-mock bridge is PURE HOST (no engine tables, no weights, no CUDA, no
@@ -1793,6 +1802,9 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
         bool any_busy = false;
         {
             std::unique_lock<std::mutex> g(b->m);
+            b->tb_handoff.before_pass(b->cv, g, [&] {
+                return b->quit.load(std::memory_order_acquire);
+            });
             std::vector<basalt::model::ModelSession*> ss;
             std::vector<basalt::model::DecodeRequest> rq;
             std::vector<int> slot_of;
@@ -4003,7 +4015,7 @@ extern "C" int bb88_poll(bb88_bridge* b, int32_t* out, int cap, int* out_n, int*
     if (b == nullptr || out_n == nullptr || state == nullptr) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;   // M139: a proxy's op runs on the keep-alive server
     *out_n = 0;
-    std::unique_lock<std::mutex> g(b->m);
+    auto g = bb88_tb_host_lock(b);
     const int take = std::min(cap, b->ring_count);
     for (int i = 0; i < take; ++i) {
         out[i] = b->ring[(b->ring_head + i) % kRingCap];
@@ -4120,7 +4132,7 @@ extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, 
     if (slot >= b->tb_n) return BB88_RC_ERR;
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
-    std::lock_guard<std::mutex> g(b->m);
+    auto g = bb88_tb_host_lock(b);
     if (b->state.load() != BB88_STATE_IDLE || b->quit.load(std::memory_order_acquire)) return BB88_RC_ERR;
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     if (sl.state == 1) return BB88_RC_BUSY;                       // the slot still runs its request
@@ -4159,7 +4171,7 @@ extern "C" int bb88_tb_enqueue_embeds(bb88_bridge* b, int slot, const int32_t* t
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
     int vocab_now;
     {
-        std::lock_guard<std::mutex> g(b->m);
+        auto g = bb88_tb_host_lock(b);
         vocab_now = (int) b->vocab;
     }
     std::vector<bb88_geni_rec> recs;
@@ -4168,11 +4180,11 @@ extern "C" int bb88_tb_enqueue_embeds(bb88_bridge* b, int slot, const int32_t* t
     int vrc = bb88_geni_validate(tokens, n, pad_id, geni_blob, blob_len, vocab_now, recs, runs, starts, verr);
     if (vrc != 0) {
         // fail-closed: the slot is untouched (state/ring/inbox stay), the reason is named.
-        std::lock_guard<std::mutex> g(b->m);
+        auto g = bb88_tb_host_lock(b);
         b->err = "bb88_tb_enqueue_embeds slot " + std::to_string(slot) + ": " + verr;
         return BB88_RC_LIMIT;
     }
-    std::lock_guard<std::mutex> g(b->m);
+    auto g = bb88_tb_host_lock(b);
     if (b->state.load() != BB88_STATE_IDLE || b->quit.load(std::memory_order_acquire)) return BB88_RC_ERR;
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     if (sl.state == 1) return BB88_RC_BUSY;
@@ -4209,7 +4221,7 @@ extern "C" int bb88_tb_geni_layout(bb88_bridge* b, int slot, int64_t* out, int c
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
     if (b->tb_n <= 1 || slot >= b->tb_n) return BB88_RC_ERR;
     *out_n = 0;
-    std::lock_guard<std::mutex> g(b->m);
+    auto g = bb88_tb_host_lock(b);
     const bb88_bridge::cb_slot& sl = *b->slots[slot];
     int nrec = (int) sl.req.geni_recs.size();
     if (nrec == 0) return BB88_RC_OK;
@@ -4232,7 +4244,7 @@ extern "C" int bb88_tb_embeds_of(bb88_bridge* b, int slot, uint8_t* out, int64_t
     if (b == nullptr || got == nullptr || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
     if (b->tb_n <= 1 || slot >= b->tb_n) return BB88_RC_ERR;
-    std::lock_guard<std::mutex> g(b->m);
+    auto g = bb88_tb_host_lock(b);
     const bb88_bridge::cb_slot& sl = *b->slots[slot];
     if (sl.req.geni_blob.empty()) { *got = 0; return BB88_RC_ERR; }
     int64_t n = cap < (int64_t) sl.req.geni_blob.size() ? cap : (int64_t) sl.req.geni_blob.size();
@@ -4245,7 +4257,7 @@ extern "C" int bb88_tb_poll(bb88_bridge* b, int slot, int32_t* out, int cap, int
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
     if (b->tb_n <= 1 || slot >= b->tb_n) return BB88_RC_ERR;
     *out_n = 0;
-    std::lock_guard<std::mutex> g(b->m);
+    auto g = bb88_tb_host_lock(b);
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     const int take = std::min(cap, sl.ring_count);
     for (int i = 0; i < take; ++i) out[i] = sl.ring[(sl.ring_head + i) % kRingCap];
@@ -4260,7 +4272,7 @@ extern "C" int bb88_tb_cancel(bb88_bridge* b, int slot) {
     if (b == nullptr || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
     if (b->tb_n <= 1 || slot >= b->tb_n) return BB88_RC_ERR;
-    std::lock_guard<std::mutex> g(b->m);
+    auto g = bb88_tb_host_lock(b);
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     sl.cancel.store(1);
     // M205/M176: a cancelled slot's GENI inbox is cleared - the reuse starts fresh.
@@ -4273,7 +4285,7 @@ extern "C" int bb88_tb_state(bb88_bridge* b, int slot) {
     if (b == nullptr || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
     if (b->tb_n <= 1 || slot >= b->tb_n) return BB88_RC_ERR;
-    std::lock_guard<std::mutex> g(b->m);
+    auto g = bb88_tb_host_lock(b);
     return b->slots[slot]->state;
 }
 
@@ -4283,6 +4295,7 @@ extern "C" int bb88_tb_state(bb88_bridge* b, int slot) {
 extern "C" int bb88_tb_stats(bb88_bridge* b, uint64_t* out) {
     if (b == nullptr || out == nullptr) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    auto g = bb88_tb_host_lock(b);
     out[0] = b->tb_passes; out[1] = b->tb_width_sum; out[2] = b->tb_width_max;
     return BB88_RC_OK;
 }
