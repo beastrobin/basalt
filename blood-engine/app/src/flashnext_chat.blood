@@ -176,7 +176,7 @@ fn flash_generate(h:u64,prompt:Vec<u64>,req:FlashReq,tok:u64,client:u64,tag:u64,
         m85_json_response(client,"200 OK","{\"id\":\"chatcmpl-flash-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj},\"finish_reason\":$fin}],\"usage\":$usage,\"x_blood\":{\"mock\":$mock,\"arch\":\"qwen4exp\",\"prompt_ids\":$pj,\"generated_ids\":$gj,\"load_ms\":$load_ms}}");
     }
 }
-fn flash_turn(h:u64,client:u64,body:str,tok:u64,tag:u64,alias:str,load_ms:u64,path:str,real:bool)->u64 needs {FlashTok,ChatHttp,BB88Bridge} {
+fn flash_turn(h:u64,client:u64,body:str,tok:u64,tag:u64,alias:str,load_ms:u64,path:str,real:bool)->u64 needs {FlashTok,ChatHttp,BB88Bridge,std.sys.Env} {
     let .Some(req)=flash_parse(tok,body,alias) else {m85_error(client,"400 Bad Request","Flash-Next explicit no-thinking plain text subset only");return h;};
     let prompt=flash_encode(tok,req.prompt) catch {Invalid{..}=>{m85_error(client,"400 Bad Request","Flash-Next prompt encoding refused");return h;}};
     if prompt.len()+req.max_new>FLASH_CONTEXT {m85_error(client,"400 Bad Request","Flash-Next context limit");return h;}
@@ -200,7 +200,7 @@ fn flash_open_real(path:str)->(u64,u64) needs {FlashTok,BB88Bridge,ChatHttp,std.
     if !flash_real_requested() {fail Invalid {reason:"flashnext_real_admission_not_qualified"};}
     let t=ChatHttp.monotonic_ms();
     if BB88Bridge.load(1u64)!=0 {fail Invalid {reason:"flashnext_real_bridge_load"};}
-    if BB88Bridge.open_real(std.bytes.of_str(path),FLASH_CONTEXT,FLASH_MAX,92160u64,0u64,1024u64,12288u64)!=0 {
+    if BB88Bridge.open_real(std.bytes.of_str(path),FLASH_CONTEXT,FLASH_MAX,92160u64,0u64,1024u64,m89_expert_cache(12288u64))!=0 {
         fail Invalid {reason:"flashnext_real_bridge_open"};
     }
     let h=BB88Bridge.handle();

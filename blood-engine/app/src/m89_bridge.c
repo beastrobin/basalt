@@ -403,19 +403,10 @@ int bb_m89_open_real(const uint8_t* pack, uint64_t pack_len, int64_t max_context
     lim.spec = (int)spec;
     lim.prefill_chunk = prefill_chunk;
     lim.expert_cache = (int)expert_cache;
-    /* M90: the explicit expert-cache override. Upstream semantics (verified in the pinned source,
-     * adapter.hpp:104 + expert_tier.cpp:161): expert_cache is the TOTAL VRAM expert-slot count over
-     * all layers; 0 (the default Blood passes) = the upstream adaptive sizing from free memory.
-     * BLOOD_M89_EXPERT_CACHE=<n> (n > 0) replaces the 0 with a fixed slot count.
-     * Unset or non-positive preserves the upstream adaptive default. */
-    {
-        const char* ec = getenv("BLOOD_M89_EXPERT_CACHE");
-        if (ec && ec[0]) {
-            char* end = NULL;
-            const long v = strtol(ec, &end, 10);
-            if (end && end != ec && *end == 0 && v > 0 && v <= 1000000) lim.expert_cache = (int)v;
-        }
-    }
+    /* M90: the expert-cache launch strategy is resolved on the Blood side (m89_expert_cache in
+     * m89_chat.blood - the single interpretation point for BLOOD_M89_EXPERT_CACHE and every
+     * caller's default). The shim passes the resolved value through unchanged: 0 is the upstream
+     * adaptive sizing from free memory, a positive n a fixed total VRAM expert-slot count. */
     lim.expert_profile = NULL;   /* resolved by the pack's own key under the install roots */
     lim.gpu_uuid = g_pin_uuid;
     lim.gpu_pci = g_pin_pci;

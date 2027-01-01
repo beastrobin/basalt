@@ -305,7 +305,7 @@ fn ns157_slots_open(n_handles: u64, max_context: u64, max_new_cap: u64, queue_ma
     let failed = 0i32;
     while i < n_handles && failed == 0 {
         let orc = if real {
-            BB88Bridge.open_real(pathb, max_context, max_new_cap, 22000u64, 5u64, 1024u64, 0u64)
+            BB88Bridge.open_real(pathb, max_context, max_new_cap, 22000u64, 5u64, 1024u64, m89_expert_cache(0u64))
         } else {
             BB88Bridge.open_mock(max_context, max_new_cap)
         };
