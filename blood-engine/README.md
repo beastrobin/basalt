@@ -1,6 +1,6 @@
 # Blood Basalt Engine (experimental, Windows / Blackwell)
 
-> **Current source preview:** [B.6 scope and validation](B6-PREVIEW.md), following [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
+> **Current source preview:** [B.7 scope and validation](B7-PREVIEW.md), following [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
 > [B.3](B3-PREVIEW.md), [B.2](B2-PREVIEW.md) and [B.1](B1-PREVIEW.md). See [all releases](https://github.com/beastrobin/basalt/releases).
 > The old serial build instructions below are historical; use the current-source
 > build procedure instead. This is a source-only experimental release.
@@ -12,9 +12,9 @@ Build from the current clean committed checkout in a Windows x64 Visual Studio
 13.3, LLVM, CMake, Ninja, Git, Python, Blood 0.0.21 and matching standard store.
 Use the [native + media build and strict portable assembly procedure](B1-PREVIEW.md#reproducible-native-build-and-assembly)
 with the current checkout for a complete fresh build, not the older `build.ps1`
-archive workflow. The measured B.6 package instead used a separately audited
-frontend-only assembly with the exact unchanged B.5 native/media artifacts;
-see [B.6](B6-PREVIEW.md) for its two source identities. The
+archive workflow. The measured B.7 package uses the ordinary strict assembly
+with matching native, frontend and media source identities; B.6 was a separate
+frontend-only historical assembly. See [B.7](B7-PREVIEW.md). The
 current native build verifies the actual committed tokenizer source closure
 ([B.2](B2-PREVIEW.md)); install the external runtime dependencies separately.
 Run the appropriate model-free CPU checks before any real inference. The
@@ -25,7 +25,9 @@ and `m89real` modes are bounded serial routes; `m170cb` is the Qwen4 concurrent
 route, with actual four-way short text in [B.1](B1-PREVIEW.md) and
 [B.3](B3-PREVIEW.md). [B.6](B6-PREVIEW.md) expands the bounded single-flat-function
 tool-choice acceptance (`auto`, `none`, `required`, named; JSON/SSE and
-forced continuation as tested). The concurrent Responses route
+forced continuation as tested). [B.7](B7-PREVIEW.md) validates bounded HTTP
+intake isolation and disconnect cleanup for the tested real Qwen4 route.
+The concurrent Responses route
 is text-only. For `m170cb`, `BLOOD_M170_TENSOR_BATCH=4` selects the tested width;
 `BLOOD_M157_REAL=1` explicitly selects real mode. Real mode also requires
 `BLOOD_BB88_REAL_AUTH=1`, the full `BLOOD_GPU_UUID`, `BLOOD_GPU_PCI` and
