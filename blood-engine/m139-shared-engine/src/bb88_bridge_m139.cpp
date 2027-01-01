@@ -864,7 +864,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                              const std::function<void()>& reset_hook,
                              const std::function<void(const int32_t*, int)>& note_prompt_fn,
                              const char* hostdiag_family=nullptr) {
-    b->dynamic_image_ready=hostdiag_family==nullptr && b->mode==BB88_MODE_REAL && b->shared_role==0;
+    b->dynamic_image_ready=hostdiag_family==nullptr && b->mode==BB88_MODE_REAL && b->shared_role==0 && b->batch_n==1 && b->tb_n==1;
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     while (true) {
@@ -1899,7 +1899,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
 #else
     constexpr bool b3_trace = false;
 #endif
-    b->dynamic_image_ready=b->mode==BB88_MODE_REAL && b->shared_role==0 && !b->tb_blood;
+    b->dynamic_image_ready=b->mode==BB88_MODE_REAL && b->shared_role==0 && b->batch_n==1 && !b->tb_blood;
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     const int N = b->tb_n;
@@ -4012,7 +4012,7 @@ extern "C" int bb88_encode_image_v1(bb88_bridge* b,uint64_t version,const uint8_
         {
             auto lock=bb88_tb_host_lock(b);
             auto& box=b->vision_box;
-            if(b->mode!=BB88_MODE_REAL||!b->dynamic_image_ready||b->shared_role!=0||b->quit.load()||b->state.load()==BB88_STATE_FAILED)return BB88_RC_ERR;
+            if(b->mode!=BB88_MODE_REAL||!b->dynamic_image_ready||b->shared_role!=0||b->batch_n!=1||b->tb_blood||b->quit.load()||b->state.load()==BB88_STATE_FAILED)return BB88_RC_ERR;
             if(box.reserved()||b->pending_ready||b->ring_count!=0||b->state.load()==BB88_STATE_RUNNING||b->cb_active.load()!=0)return BB88_RC_BUSY;
             if(b->state.load()!=BB88_STATE_IDLE&&b->state.load()!=BB88_STATE_DONE&&b->state.load()!=BB88_STATE_CANCELLED)return BB88_RC_BUSY;
             if(!idle_slots(b->slots)||!box.submit(input,n,cap))return BB88_RC_BUSY;
@@ -4258,11 +4258,13 @@ extern "C" int bb88_m164_batch_n(const bb88_bridge* b) {
 extern "C" int bb88_m164_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, int n, int max_new) {
     if (b == nullptr || tokens == nullptr || n < 1 || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
-    if (b->batch_n <= 1) return BB88_RC_LIMIT;   // cb mode only (BLOOD_M164_BATCH>1)
+    if (b->batch_n <= 1 || b->tb_n > 1) return BB88_RC_LIMIT;   // only the actual legacy CB owner
     if (slot >= b->batch_n) return BB88_RC_ERR;
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
     std::lock_guard<std::mutex> g(b->m);
+    if ((size_t)slot>=b->slots.size() || !b->slots[(size_t)slot]) return BB88_RC_ERR;
+    if(b->vision_box.reserved())return BB88_RC_BUSY;
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     if (sl.state == 1) return BB88_RC_BUSY;                       // the slot still runs its request
     if (sl.state == 2 && sl.ring_count > 0) return BB88_RC_BUSY;  // drain the finished ring first
@@ -4284,9 +4286,10 @@ extern "C" int bb88_m164_enqueue(bb88_bridge* b, int slot, const int32_t* tokens
 extern "C" int bb88_m164_poll(bb88_bridge* b, int slot, int32_t* out, int cap, int* out_n, int* slot_state) {
     if (b == nullptr || out_n == nullptr || slot_state == nullptr || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
-    if (b->batch_n <= 1 || slot >= b->batch_n) return BB88_RC_ERR;
+    if (b->batch_n <= 1 || b->tb_n > 1 || slot >= b->batch_n) return BB88_RC_ERR;
     *out_n = 0;
     std::lock_guard<std::mutex> g(b->m);
+    if ((size_t)slot>=b->slots.size() || !b->slots[(size_t)slot]) return BB88_RC_ERR;
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     const int take = std::min(cap, sl.ring_count);
     for (int i = 0; i < take; ++i) out[i] = sl.ring[(sl.ring_head + i) % kRingCap];
@@ -4300,8 +4303,9 @@ extern "C" int bb88_m164_poll(bb88_bridge* b, int slot, int32_t* out, int cap, i
 extern "C" int bb88_m164_cancel(bb88_bridge* b, int slot) {
     if (b == nullptr || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
-    if (b->batch_n <= 1 || slot >= b->batch_n) return BB88_RC_ERR;
+    if (b->batch_n <= 1 || b->tb_n > 1 || slot >= b->batch_n) return BB88_RC_ERR;
     std::lock_guard<std::mutex> g(b->m);
+    if ((size_t)slot>=b->slots.size() || !b->slots[(size_t)slot]) return BB88_RC_ERR;
     b->slots[slot]->cancel.store(1);
     b->cv.notify_all();
     return BB88_RC_OK;
@@ -4309,8 +4313,9 @@ extern "C" int bb88_m164_cancel(bb88_bridge* b, int slot) {
 extern "C" int bb88_m164_state(bb88_bridge* b, int slot) {
     if (b == nullptr || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
-    if (b->batch_n <= 1 || slot >= b->batch_n) return BB88_RC_ERR;
+    if (b->batch_n <= 1 || b->tb_n > 1 || slot >= b->batch_n) return BB88_RC_ERR;
     std::lock_guard<std::mutex> g(b->m);
+    if ((size_t)slot>=b->slots.size() || !b->slots[(size_t)slot]) return BB88_RC_ERR;
     return b->slots[slot]->state;
 }
 
@@ -4546,6 +4551,7 @@ extern "C" int bb88_tb_exec(bb88_bridge* b, const int* slots, const int32_t* fla
     if (b == nullptr || slots == nullptr || flat == nullptr || offs == nullptr || lens == nullptr ||
         pos == nullptr || seeds == nullptr || phases == nullptr || out == nullptr || n < 1 || n > 64) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    if(b->mode==BB88_MODE_REAL && !b->tb_blood)return BB88_RC_LIMIT; // M174 only, never the native worker
     if (b->tb_n <= 1) return BB88_RC_LIMIT;
     for (int i = 0; i < n; ++i) if (slots[i] < 0 || slots[i] >= b->tb_n || lens[i] < 1 ||
                                     (phases[i] != 0 && phases[i] != 1)) return BB88_RC_ERR;
@@ -4595,6 +4601,7 @@ extern "C" int bb88_tb_exec(bb88_bridge* b, const int* slots, const int32_t* fla
 extern "C" int bb88_tb_begin(bb88_bridge* b, int slot) {
     if (b == nullptr || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    if(b->mode==BB88_MODE_REAL && !b->tb_blood)return BB88_RC_LIMIT; // M174 only, never the native worker
     if (b->tb_n <= 1 || slot >= b->tb_n) return BB88_RC_ERR;
     b->tb_mock_step[slot] = 0;
     if (b->mode == BB88_MODE_REAL && !b->tb_own_sessions.empty()) b->tb_own_sessions[(size_t) slot]->reset();
@@ -4605,6 +4612,7 @@ extern "C" int bb88_tb_begin(bb88_bridge* b, int slot) {
 extern "C" int bb88_tb_end_prompt(bb88_bridge* b, int slot) {
     if (b == nullptr || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    if(b->mode==BB88_MODE_REAL && !b->tb_blood)return BB88_RC_LIMIT; // M174 only, never the native worker
     if (b->tb_n <= 1 || slot >= b->tb_n) return BB88_RC_ERR;
     if (b->mode == BB88_MODE_REAL && !b->tb_own_sessions.empty()) b->tb_own_sessions[(size_t) slot]->end_prompt();
     return BB88_RC_OK;
