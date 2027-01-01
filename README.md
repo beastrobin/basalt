@@ -6,7 +6,7 @@
 
 An independent, source-first experiment exploring where [Blood](https://github.com/anomalyco/blood) fits into a local LLM stack. It deliberately reuses the mature [Basalt](https://github.com/jesdga95/basalt) C/C++/CUDA implementation rather than claiming to rewrite GPU kernels.
 
-Current engine preview: [B.3 scope and validation](blood-engine/B3-PREVIEW.md), following [B.2](blood-engine/B2-PREVIEW.md) and [B.1](blood-engine/B1-PREVIEW.md).
+Current engine preview: [B.4 scope and validation](blood-engine/B4-PREVIEW.md), following [B.3](blood-engine/B3-PREVIEW.md), [B.2](blood-engine/B2-PREVIEW.md) and [B.1](blood-engine/B1-PREVIEW.md).
 
 ## Three components, one local stack
 
