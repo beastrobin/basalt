@@ -251,8 +251,8 @@ fn m89_open_bridge(path: str, real: bool, max_context: u64, max_new_cap: u64) ->
     while true {
         let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
         if packed < 0 { let _rel = BB88Bridge.release(h); fail Invalid { reason: "m89_poll_rc=$packed" }; }
-        let packed_u = packed.to_u64();
-        let state = packed_u / 1000000u64;
+        // M134-SERIAL: the one poll interpretation point (n + state*1000000).
+        let (state, _n) = m89_slot_unpack(packed);
         if state == 1u64 { return (h, ChatHttp.monotonic_ms() - t_open); }
         if state == 5u64 {
             let ebuf = Vec.filled<u8>(512, 0u8);
@@ -266,48 +266,11 @@ fn m89_open_bridge(path: str, real: bool, max_context: u64, max_new_cap: u64) ->
     (h, ChatHttp.monotonic_ms() - t_open)
 }
 
-// Serial lanes own one mailbox and one request at a time. cancel() asks the
-// worker to stop asynchronously; returning the handle immediately lets the
-// next enqueue race a still-RUNNING request or its undrained token ring.
-fn m89_serial_settle_cancel(h: u64, real: bool) -> bool needs { ChatHttp, BB88Bridge } {
-    if h == 0u64 { return false; }
-    let buf = Vec.filled<u32>(64u64, 0u32);
-    let start = ChatHttp.monotonic_ms();
-    let last_cancel = start;
-    let requested = false;
-    let limit = if real { 120000u64 } else { 30000u64 };
-    while ChatHttp.monotonic_ms() - start <= limit {
-        let packed = BB88Bridge.poll(h, mut buf.items.slice_mut(0u64, 64u64));
-        if packed < 0 { return false; }
-        let pu = packed.to_u64();
-        let state = pu / 1000000u64;
-        let n = pu - state * 1000000u64;
-        if n > 64u64 || state == 0u64 || state >= 5u64 { return false; }
-        if state == 1u64 || state == 3u64 || state == 4u64 {
-            if n == 0u64 { return true; }
-        } else if state == 2u64 {
-            let now = ChatHttp.monotonic_ms();
-            if !requested || now - last_cancel >= 10u64 {
-                if BB88Bridge.cancel(h) != 0 { return false; }
-                requested = true;
-                last_cancel = now;
-            }
-        }
-    }
-    false
-}
-
-// On an unsettled mailbox take the established release/reopen failure lane;
-// never hand back an old released pointer or report it healthy.
-fn m89_serial_after_client_gone(h: u64, path: str, real: bool, context: u64, max_new: u64) -> (u64, bool)
-    needs { ChatHttp, BB88Bridge, std.sys.Env } {
-    if m89_serial_settle_cancel(h, real) { return (h, true); }
-    if h != 0u64 { let _rel = BB88Bridge.release(h); }
-    let (new_h, _load) = m89_open_bridge(path, real, context, max_new) catch {
-        Invalid { .. } => { return (0u64, false); }
-    };
-    (new_h, true)
-}
+// M134-SERIAL P1: the serial settle-cancel / reopen lane moved to
+// m89_serial_slot.blood (m89_serial_settle_cancel / m89_serial_after_client_gone /
+// m89_serial_reopen) - one owner for the settle/reopen policy, shared by every
+// serial lane. The cadence (10ms re-send) and limits (120s real / 30s mock) are
+// unchanged.
 
 
 // Match the Qwen adapter's exact two stop token names rather than the
@@ -332,11 +295,19 @@ fn m89_is_stop(stop: (u64, u64), tid: u64) -> bool {
 // recovers by releasing and reopening).
 fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
                      created: u64, stream: bool, include_usage: bool, eos: u64, load_ms: u64, tools_present: bool,
-                     tool_names: Vec<str>, alias: str, embed_blob: Vec<u8>, embed_pad:u64, move metrics: NmMetrics, mut receipt:NmSerialReceipt) -> (u64, u64, str, NmMetrics, u64)
+                     tool_names: Vec<str>, alias: str, embed_blob: Vec<u8>, embed_pad:u64, move metrics: NmMetrics, mut receipt:NmSerialReceipt, move slot: M89SerialSlot) -> (u64, u64, str, NmMetrics, u64, M89SerialSlot)
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     let chat_context = m126_chat_context();
     if prompt.len() == 0u64 || prompt.len() + ngen > chat_context { fail Invalid { reason: "m89_prompt_context" }; }
     if ngen == 0u64 || ngen > M126_CHAT_MAX_NEW { fail Invalid { reason: "m89_ngen" }; }
+    // M134-SERIAL: the single-slot request record. queue depth 0 - an occupied
+    // slot is the busy refusal (the C++ RC_BUSY mirror); the C++ enqueue below
+    // stays the authoritative gate.
+    if m89_serial_enabled() {
+        let (s2, ok) = m89_slot_open(slot, tag, "/v1/chat/completions", prompt.len(), ngen);
+        slot = s2;
+        if !ok { fail Invalid { reason: "m89_slot_busy" }; }
+    }
     // M135: resolve the stop ids once per request; the decode loop compares plain u64s.
     let stop_ids = m89_stop_ids(reg, tok)?;
     if stream {
@@ -375,6 +346,8 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
         BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen)
     };
     if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
+    // M134-SERIAL: the record moves to ACTIVE once the bridge took the request.
+    if m89_serial_enabled() { slot = m89_slot_enqueued(slot); }
     if embed_blob.len()==0u64 && !tools_present {
         nm_serial_admitted(mut receipt,ChatHttp.epoch(),ChatHttp.monotonic_ms()*1_000_000u64,prompt.len(),ngen);
     }
@@ -410,9 +383,13 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     while !settled {
         let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
         if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
-        let packed_u = packed.to_u64();
-        let state = packed_u / 1000000u64;
-        let n = packed_u - state * 1000000u64;
+        // M134-SERIAL: the one poll interpretation point; the slot record takes
+        // the drain count and the last state (gated; unset = the old arithmetic).
+        let (state, n) = m89_slot_unpack(packed);
+        if m89_serial_enabled() {
+            let (s2, _st, _nn) = m89_slot_poll(slot, packed);
+            slot = s2;
+        }
         // For the admitted text owner, poll already removed this entire batch
         // from the native ring. Record its validated IDs/count and known owner
         // terminal before any potentially failing socket send or decode.
@@ -454,13 +431,20 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
         if state == 3u64 && n < 64u64 {   // DONE: the budget (or the bridge's eos) ended the request
             settled = true;
             if gen_count > 0u64 && m89_is_stop(stop_ids, gen_ids[gen_count - 1u64]) { finish = "\"stop\""; receipt.terminal = "stop"; } else { receipt.terminal = "length"; }
+            // M134-SERIAL: settle the slot record with the same terminal the receipt carries.
+            if m89_serial_enabled() {
+                let term = if receipt.terminal == "stop" { "stop" } else { "length" };
+                slot = m89_slot_retire(slot, term);
+            }
         } else if state == 4u64 {   // CANCELLED: no HTTP cancel path exists; the tokens so far stand
             settled = true;
             receipt.terminal = "cancel";
+            if m89_serial_enabled() { slot = m89_slot_retire(slot, "cancel"); }
         } else if state == 5u64 {   // FAILED: the bridge's reason is in err
             let ebuf = Vec.filled<u8>(512, 0u8);
             let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
             let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            if m89_serial_enabled() { slot = m89_slot_retire(slot, "error"); }
             fail Invalid { reason: "m89_bridge_failed: $reason" };
         } else if ChatHttp.connected(client) != 1 {
             fail Invalid { reason: "client_gone" };
@@ -513,7 +497,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
                 let err_line = "data: {\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}\n\n";
                 let _e = ChatHttp.send(client, std.bytes.of_str(err_line), M136_SEND_TIMEOUT_MS);
                 let _d = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
-                return (prompt_len, gen_count, finish, metrics_s, end_ns);
+                return (prompt_len, gen_count, finish, metrics_s, end_ns, slot);
             }
             if pre_call.len() > 0u64 {
                 let cj = std.json.encode(pre_call);
@@ -556,7 +540,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
             let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
         }
         let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
-        return (prompt_len, gen_count, finish, metrics_s, end_ns);
+        return (prompt_len, gen_count, finish, metrics_s, end_ns, slot);
     }
     // M124: a tool request decodes with the tool-call boundary specials preserved (the model wrote
     // <tool_call> as a special token); a plain request decodes exactly as before (they stay hidden).
@@ -578,7 +562,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
         if malformed {
             let err_body = "{\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}";
             m85_json_response(client, "502 Bad Gateway", err_body);
-            return (prompt_len, gen_count, finish, metrics_s, end_ns);
+            return (prompt_len, gen_count, finish, metrics_s, end_ns, slot);
         }
         tc_calls = calls;
         pre_call_j = std.json.encode(pre_call);
@@ -594,7 +578,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     let model_j = std.json.encode(alias);
     let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"message\":$message_j,\"finish_reason\":$final_finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$final_finish,\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms,\"stats\":{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}}";
     m85_json_response(client, "200 OK", body);
-    return (prompt_len, gen_count, final_finish, metrics_s, end_ns);
+    return (prompt_len, gen_count, final_finish, metrics_s, end_ns, slot);
 }
 
 // M123 CPU parse fixture: read a JSON request {text, declared:[names], tag} from stdin, run the
@@ -780,7 +764,7 @@ fn m89_stream_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Re
 // call; an error has no successful tail, and disconnect retains the existing
 // cancel/settle/reopen owner contract.
 fn m89_qwen4_tool_generate(reg:[M180Slot],h:u64,client:u64,ids:Vec<u64>,max_new:u64,stream:bool,
-                           ctx:M170ToolCtx,tok:u64,tag:u64,alias:str,move metrics:NmMetrics)->NmMetrics
+                           ctx:M170ToolCtx,tok:u64,tag:u64,alias:str,move metrics:NmMetrics,move slot:M89SerialSlot)->(NmMetrics,M89SerialSlot)
     needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env} fails {Invalid}{
     let stops=m89_stop_ids(reg,tok)?;
     let ib=Vec.filled<u32>(ids.len(),0u32);
@@ -799,8 +783,9 @@ fn m89_qwen4_tool_generate(reg:[M180Slot],h:u64,client:u64,ids:Vec<u64>,max_new:
     let flow=m170_think_start(.Some(ctx.clone()));
     while !done{
         let rc=BB88Bridge.poll(h,mut buf.items.slice_mut(0u64,64u64));
-        let v=if rc<0{0u64}else{rc.to_u64()};
-        let state=v/1000000u64;let n=v-state*1000000u64;
+        // M134-SERIAL: the one poll interpretation point + the slot record.
+        let (state,n)=m89_slot_unpack(rc);
+        if m89_serial_enabled(){let (s2,_st,_nn)=m89_slot_poll(slot,rc);slot=s2;}
         let consumed=if flow.first{flow.native_count}else{gen.len()};
         if rc<0||n>64u64||state<2u64||state>=5u64||consumed>max_new||n>max_new-consumed{
             m170_tools_terminal_error(client,stream,"500 Internal Server Error","serial native tool poll failed");
@@ -833,6 +818,8 @@ fn m89_qwen4_tool_generate(reg:[M180Slot],h:u64,client:u64,ids:Vec<u64>,max_new:
                     m170_tools_terminal_error(client,stream,"500 Internal Server Error","forced thinking STOP failed");
                     fail Invalid{reason:"tool_runtime_sent"};
                 }
+                // M134-SERIAL: the slot record carries the cancel mark.
+                if m89_serial_enabled(){slot=m89_slot_mark_cancel(slot);}
             }
             if state==4u64&&!flow.internal_stop{
                 m170_tools_terminal_error(client,stream,"500 Internal Server Error","forced thinking native pass cancelled");
@@ -846,7 +833,7 @@ fn m89_qwen4_tool_generate(reg:[M180Slot],h:u64,client:u64,ids:Vec<u64>,max_new:
                     let mr=nm_read(metrics,tag,t_req*1_000_000u64);
                     let mf=nm_first_token(mr,tag,first*1_000_000u64);
                     let ended=nm_finish(mf,tag,ChatHttp.monotonic_ms()*1_000_000u64,gen.len(),"error");
-                    return nm_add_prompt_tokens(ended,ids.len());
+                    return (nm_add_prompt_tokens(ended,ids.len()),slot);
                 }
                 if BB88Bridge.enqueue(h,next.view_of(),remain)!=0{
                     m170_tools_terminal_error(client,stream,"500 Internal Server Error","forced continuation enqueue refused");
@@ -879,58 +866,69 @@ fn m89_qwen4_tool_generate(reg:[M180Slot],h:u64,client:u64,ids:Vec<u64>,max_new:
         reason=if o.has_call||stop{"stop"}else{"length"};
     }else{m170_tools_terminal_error(client,stream,"502 Bad Gateway","serial tool output malformed, undeclared or required call missing");}
     let finished=nm_finish(mf,tag,now,gen.len(),reason);
-    nm_add_prompt_tokens(finished,ids.len())
+    // M134-SERIAL: retire the slot record with the same terminal the metrics carry.
+    if m89_serial_enabled(){let term=reason.clone();slot=m89_slot_retire(slot,term);}
+    (nm_add_prompt_tokens(finished,ids.len()),slot)
 }
 
-fn m89_qwen4_tool_turn(reg:[M180Slot],h:u64,client:u64,body:std.json.Value,path:str,real:bool,tok:u64,tag:u64,alias:str,move metrics:NmMetrics)->(u64,bool,NmMetrics)
+fn m89_qwen4_tool_turn(reg:[M180Slot],h:u64,client:u64,body:std.json.Value,path:str,real:bool,tok:u64,tag:u64,alias:str,move metrics:NmMetrics,move slot:M89SerialSlot)->(u64,bool,NmMetrics,M89SerialSlot)
     needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env}{
     let chat_context=m126_chat_context();
     let .Some(tr)=m170_tools_request(body,alias) else{
         m85_error(client,"400 Bad Request",m170_tools_request_error(body));
-        return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"));
+        return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"),slot);
     };
     let max_new=tr.chat.max_new;let stream=tr.chat.stream;
     let (ids,maybe_ctx,err)=m170_tools_prepare(reg,tok,tr);
     let .Some(ctx)=maybe_ctx else{
         m85_error(client,"400 Bad Request",err);
-        return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"));
+        return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"),slot);
     };
     if ids.len()==0u64||ids.len()+max_new>chat_context{
         m85_error(client,"400 Bad Request","tool prompt plus max_tokens exceeds chat context");
         let m=nm_kv_refused_admit(metrics);
-        return (h,true,nm_finish(m,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"));
+        return (h,true,nm_finish(m,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"),slot);
+    }
+    // M134-SERIAL: the single-slot record for the tools lane (route /v1/chat/completions).
+    if m89_serial_enabled(){
+        let (s_opened,_ok)=m89_slot_open(slot,tag,"/v1/chat/completions",ids.len(),max_new);
+        slot=s_opened;
     }
     let mg=metrics.clone();
-    let result=m89_qwen4_tool_generate(reg,h,client,ids,max_new,stream,ctx,tok,tag,alias,mg) catch{
+    let gen_out=m89_qwen4_tool_generate(reg,h,client,ids,max_new,stream,ctx,tok,tag,alias,mg,slot) catch{
         Invalid{reason}=>{
             let m=nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,if reason=="client_gone"{"cancel"}else{"error"});
+            // the record is reconstructed on the fail path (the move died with generate).
+            let (s_err,_o2)=m89_slot_open(m89_slot_idle(),tag,"/v1/chat/completions",ids.len(),max_new);
+            let slot_out=m89_slot_retire(s_err,if reason=="client_gone"{"cancel"}else{"error"});
             if reason=="client_gone"{
                 let (next,alive)=m89_serial_after_client_gone(h,path,real,chat_context,M126_CHAT_MAX_NEW_CAP);
-                return (next,alive,m);
+                return (next,alive,m,slot_out);
             }
             if reason!="tool_runtime_sent"{m85_error(client,"500 Internal Server Error","candidate tool inference failed");}
             let _rel=BB88Bridge.release(h);
-            let (nh,_load)=m89_open_bridge(path,real,chat_context,M126_CHAT_MAX_NEW_CAP) catch{Invalid{..}=>{return (0u64,false,m);}};
-            return (nh,true,m);
+            let (nh,_load)=m89_open_bridge(path,real,chat_context,M126_CHAT_MAX_NEW_CAP) catch{Invalid{..}=>{return (0u64,false,m,slot_out);}};
+            return (nh,true,m,slot_out);
         }
     };
-    (h,true,result)
+    let (r_m,r_s)=gen_out;
+    (h,true,r_m,r_s)
 }
 
 // One chat turn: parse -> encode -> enqueue -> drain. Returns (handle, alive). A failed request
 // never kills the service: the bridge is released and reopened (the same mode); a bridge that
 // will not come back degrades the service to 503.
 fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
-                 eos: u64, load_ms: u64, alias: str, move metrics: NmMetrics) -> (u64, bool, NmMetrics) needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, PackIO, M175Pack, std.sys.Env } {
+                 eos: u64, load_ms: u64, alias: str, move metrics: NmMetrics, move slot: M89SerialSlot) -> (u64, bool, NmMetrics, M89SerialSlot) needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, PackIO, M175Pack, std.sys.Env } {
     let t_arr_ms = ChatHttp.monotonic_ms();
     let metrics = nm_submit(metrics, tag, t_arr_ms * 1_000_000u64);
     let tool_body=std.json.Value.parse(body)??std.json.Value.Null;
     if m170_tools_candidate(tool_body){
         if m170_tools_has_parts(tool_body){
             m85_error(client,"400 Bad Request","tool preview does not support media with tools");
-            return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"));
+            return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"),slot);
         }
-        return m89_qwen4_tool_turn(reg,h,client,tool_body,path,real,tok,tag,alias,metrics);
+        return m89_qwen4_tool_turn(reg,h,client,tool_body,path,real,tok,tag,alias,metrics,slot);
     }
     // M303: the video arm - a "video" part in the body rides the video path (the real m299 frame
     // sampling via m303_sample_frames -> m299v_sample_frames_c + the real m161 image-pipeline encode
@@ -940,12 +938,12 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
     if viscode != 0 {
         m85_error(client, "400 Bad Request", vireason);
         let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
-        return (h, true, m);
+        return (h, true, m, slot);
     }
     if vishas {
         let metrics_v = metrics.clone();
         let (vr_h, vr_ok, vr_m) = try { m303_video_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, metrics_v)? } catch { Invalid { .. } => (h, true, metrics) };
-        return (vr_h, vr_ok, vr_m);
+        return (vr_h, vr_ok, vr_m, slot);
     }
     // M173: the vision arm - image parts in the body ride the GENI embeddings path (the real
     // pipeline: the M169 Blood preprocess (BLOOD_M171_BLOOD_PREPROCESS=1) or the stock C++
@@ -955,21 +953,21 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
     if vcode != 0 {
         m85_error(client, "400 Bad Request", vreason);
         let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
-        return (h, true, m);
+        return (h, true, m, slot);
     }
     if vhas {
         let metrics_v = metrics.clone();
         let (vr_h, vr_ok, vr_m) = try { m161_vision_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, vimages, metrics_v)? } catch { Invalid { .. } => (h, true, metrics) };
-        return (vr_h, vr_ok, vr_m);
+        return (vr_h, vr_ok, vr_m, slot);
     }
     let chat_context = m126_chat_context();
     let parsed = m85_parse_request(body, M126_CHAT_MAX_NEW, alias);
     if parsed is .None {
         m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT);
         let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
-        return (h, true, m);
+        return (h, true, m, slot);
     }
-    let .Some(req) = parsed else { return (h, true, metrics); };
+    let .Some(req) = parsed else { return (h, true, metrics, slot); };
     // Native Qwen4 v0.12 encoder inserts an effort system turn even in off
     // mode; preserve that prompt contract on the supported plain-text lane. The tools lane instead
     // carries the official chat_template.jinja reasoning_instructions inside its tool system block
@@ -992,25 +990,28 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
     if prefix_err != "" || enc_err != "" {
         m85_error(client, "500 Internal Server Error", "tokenizer encode failed");
         let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
-        return (h, true, m);
+        return (h, true, m, slot);
     }
     if prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > chat_context {
         m85_error(client, "400 Bad Request", "prompt plus max_tokens exceeds the M126 chat context ($chat_context)");
         let m2 = nm_kv_refused_admit(metrics);
         let m = nm_finish(m2, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
-        return (h, true, m);
+        return (h, true, m, slot);
     }
     let created = ChatHttp.epoch();
     let metrics_in = metrics.clone();
     let receipt=nm_serial_receipt();
-    let r = m89_bb88_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, req.include_usage, eos, load_ms, req.has_tools, req.tool_names.clone(), alias, Vec.new(), M161_IMAGE_PAD, metrics_in, mut receipt) catch {
+    let r = m89_bb88_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, req.include_usage, eos, load_ms, req.has_tools, req.tool_names.clone(), alias, Vec.new(), M161_IMAGE_PAD, metrics_in, mut receipt, slot) catch {
         Invalid { reason } => {
             let now_ns = ChatHttp.monotonic_ms() * 1_000_000u64;
+            // M134-SERIAL: the record is reconstructed on the fail path (the move died with generate).
+            let (s_err, _o_err) = m89_slot_open(m89_slot_idle(), tag, "/v1/chat/completions", prompt_ids.len(), req.max_new);
+            let slot_out = m89_slot_retire(s_err, if reason == "client_gone" { "cancel" } else { "error" });
             if reason == "client_gone" {
                 let (next_h, alive) = m89_serial_after_client_gone(h, path, real, chat_context, M126_CHAT_MAX_NEW_CAP);
                 let m = nm_finish(metrics, tag, now_ns, 0u64, "cancel");
                 let m=nm_serial_commit(m,receipt,tag,"/v1/chat/completions",req.stream,ChatHttp.monotonic_ms()*1_000_000u64,if receipt.terminal==""{"cancel"}else{receipt.terminal});
-                return (next_h, alive, m);
+                return (next_h, alive, m, slot_out);
             }
             let m = nm_finish(metrics, tag, now_ns, 0u64, "error");
             let m=nm_serial_commit(m,receipt,tag,"/v1/chat/completions",req.stream,ChatHttp.monotonic_ms()*1_000_000u64,"error");
@@ -1020,19 +1021,19 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
             // recover: release the bridge, reopen the same mode, wait for IDLE
             let _rel = BB88Bridge.release(h);
             let (new_h, _new_load) = m89_open_bridge(path, real, chat_context, M126_CHAT_MAX_NEW_CAP) catch {
-                Invalid { reason: _r2 } => { return (0u64, false, m); }
+                Invalid { reason: _r2 } => { return (0u64, false, m, slot_out); }
             };
-            return (new_h, true, m);
+            return (new_h, true, m, slot_out);
         }
     };
-    let (_pt, _ct, _fin, metrics_g, end_ns) = r;
+    let (_pt, _ct, _fin, metrics_g, end_ns, slot_out) = r;
     // M142: the finish reason in Basalt's wire words. The mock emits no EOS, so a completed
     // generation is "length"; a stop-token hit or a tool-call completion is "stop".
     let reason = if _fin == "\"stop\"" { "stop" } else if _fin == "\"tool_calls\"" { "stop" } else { "length" };
     let m2 = nm_finish(metrics_g, tag, end_ns, _ct, reason);
     let m3 = nm_add_prompt_tokens(m2, _pt);
     let m4=nm_serial_commit(m3,receipt,tag,"/v1/chat/completions",req.stream,end_ns,receipt.terminal);
-    return (h, true, m4);
+    return (h, true, m4, slot_out);
 }
 
 // ============================ M325: the OpenAI Responses API (/v1/responses) ============================
@@ -1762,7 +1763,7 @@ fn m89_responses_failed(client: u64, seq: u64, tag: u64, created: u64, model_j: 
 // Returns (handle, alive). Safe cancellation rides the existing native handle: a mid-stream client
 // hangup fails client_gone and the serve loop's settle-cancel retires the session.
 fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesRequest, path: str, real: bool,
-                      tok: u64, tag: u64, eos: u64, load_ms: u64, alias: str, image_ids:Vec<u64>, image_blob:Vec<u8>, move metrics: NmMetrics, mut receipt:NmSerialReceipt) -> (u64, bool, NmMetrics)
+                      tok: u64, tag: u64, eos: u64, load_ms: u64, alias: str, image_ids:Vec<u64>, image_blob:Vec<u8>, move metrics: NmMetrics, mut receipt:NmSerialReceipt, move slot: M89SerialSlot) -> (u64, bool, NmMetrics, M89SerialSlot)
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     let chat_context = m126_chat_context();
     let created_at = ChatHttp.epoch();
@@ -1772,7 +1773,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     let req_messages = std.json.Value.parse(req.messages_j) ?? std.json.Value.Null;
     let req_tools = std.json.Value.parse(req.template_tools_j) ?? std.json.Value.Null;
     let rendered = if req.has_tools { m85_render_tools(req_messages, req_tools, req.enable_thinking, req.reasoning_effort) } else { m85_render_messages(req_messages) };
-    if rendered is .None { m85_error(client, "400 Bad Request", "the conversation could not be rendered into the chat template"); return (h, true, metrics); }
+    if rendered is .None { m85_error(client, "400 Bad Request", "the conversation could not be rendered into the chat template"); return (h, true, metrics, slot); }
     let segs = rendered.unwrap_or(Vec.with_capacity(0u64));
     if !req.has_tools {
         segs.push(("<|im_start|>assistant\n", true));
@@ -1781,19 +1782,24 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     }
     m85_try_encode_segments(M180_FAM_QWEN4, reg, tok, segs)
     };
-    if enc_err != "" { m85_error(client, "500 Internal Server Error", "tokenizer encode failed"); return (h, true, metrics); }
+    if enc_err != "" { m85_error(client, "500 Internal Server Error", "tokenizer encode failed"); return (h, true, metrics, slot); }
     if prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > chat_context {
         let e: Vec<u8> = Vec.with_capacity(96u64);
         m85_push(mut e, "prompt plus max_output_tokens exceeds the chat context (");
         m85_push(mut e, std.json.encode(chat_context));
         m85_push(mut e, ")");
         m85_error(client, "400 Bad Request", m85_bytes(e));
-        return (h, true, metrics);
+        return (h, true, metrics, slot);
     }
     let stop_ids = m89_stop_ids(reg, tok) catch { Invalid { .. } => {
         m85_error(client, "500 Internal Server Error", "tokenizer stop-id lookup failed");
-        return (h, true, metrics);
+        return (h, true, metrics, slot);
     } };
+    // M134-SERIAL: the single-slot record for the Responses lane.
+    if m89_serial_enabled() {
+        let (s_opened, _ok) = m89_slot_open(slot, tag, "/v1/responses", prompt_ids.len(), req.max_new);
+        slot = s_opened;
+    }
     let stream = req.stream;
     let seq = 0u64;
     if stream {
@@ -1834,9 +1840,12 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
 
         let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
         if packed < 0 { gen_error = "bridge poll failed"; break; }
-        let packed_u = packed.to_u64();
-        let state = packed_u / 1000000u64;
-        let n = packed_u - state * 1000000u64;
+        // M134-SERIAL: the one poll interpretation point + the slot record.
+        let (state, n) = m89_slot_unpack(packed);
+        if m89_serial_enabled() {
+            let (s2, _st, _nn) = m89_slot_poll(slot, packed);
+            slot = s2;
+        }
         if n > 64u64 || gen_ids.len() + n > req.max_new { gen_error = "invalid bridge token count"; break; }
         if receipt.admitted {
             if state<2u64 || state>5u64 {gen_error="invalid bridge state";break;}
@@ -1892,6 +1901,11 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     }
     if !gen_error.is_empty() {
         receipt.terminal=if gen_error=="bridge generation cancelled"{"cancel"}else{"error"};
+        // M134-SERIAL: settle the record on the failure lane too.
+        if m89_serial_enabled() {
+            let term = if receipt.terminal == "cancel" { "cancel" } else { "error" };
+            slot = m89_slot_retire(slot, term);
+        }
         let _err = m89_responses_failed(client, seq, tag, created_at, model_j.clone(), req, stream, m85_bytes(emitted), msg_open, gen_error);
         fail Invalid { reason: "m89_responses_generation_failed" };
     }
@@ -1919,6 +1933,11 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     };
     let finish_length = gen_count == 0u64 || (gen_count > 0u64 && !m89_is_stop(stop_ids, gen_ids[gen_count - 1u64]));
     receipt.terminal=if finish_length{"length"}else{"stop"};
+    // M134-SERIAL: settle the slot record with the terminal the receipt carries.
+    if m89_serial_enabled() {
+        let term = if finish_length { "length" } else { "stop" };
+        slot = m89_slot_retire(slot, term);
+    }
     // parse the tool calls when the request supplied tools
     let calls: Vec<M85ToolCall> = Vec.with_capacity(0u64);
     let pre_call = content.clone();
@@ -1927,7 +1946,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
         if malformed {
             let _err = m89_responses_failed(client, seq, tag, created_at, model_j.clone(), req, stream, "", false,
                 "m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup");
-            return (h, true, metrics);
+            return (h, true, metrics, slot);
         }
         pre_call = pc;
         calls = cl;
@@ -2008,7 +2027,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
         m85_push(mut d, "\"response\":"); m85_push(mut d, obj);
         let ev_kind = if status == "completed" { "response.completed" } else { "response.incomplete" };
         let _done = m89_responses_event(client, seq, ev_kind, m85_bytes(d));
-        return (h, true, metrics);
+        return (h, true, metrics, slot);
     }
     // non-stream: the one response JSON
     let output_items: Vec<u8> = Vec.with_capacity(512u64);
@@ -2030,7 +2049,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     let completed_at_j = if status == "completed" { std.json.encode(ChatHttp.epoch()) } else { "null" };
     let obj = m89_responses_obj(tag, created_at, model_j, req, m85_bytes(output_items), m85_bytes(usage_j), status, completed_at_j, "null");
     m85_json_response(client, "200 OK", obj);
-    return (h, true, metrics);
+    return (h, true, metrics, slot);
 }
 // The serial accept loop over the bridge. The session lives in the DLL (the model loads once);
 // each chat turn is one mailbox request. Returns the process status.
@@ -2041,6 +2060,10 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
     let h = h_in;
     let tag = 0u64;
     let bridge_dead = false;
+    // M134-SERIAL: the serial lane's single-slot request record (BLOOD_M134_SERIAL=1).
+    // serve_loop holds the last settled record for /v1/m134serial/debug; each turn
+    // opens/records/retires its own slot through m89_serial_slot.blood.
+    let serial_slot = m89_slot_idle();
     // M145: the lifecycle state machine. It mirrors the REAL bb88 handle: `loaded` is true exactly
     // while h != 0 (the handle the chat arm enqueues against), `paused` only gates NEW chat requests.
     let loaded = true;
@@ -2131,8 +2154,8 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                     if paused||bridge_dead||h==0u64{
                         m85_error(client,"503 Service Unavailable","raw model unavailable or paused");
                     }else{
-                        let (new_h,alive,m)=q4_raw_serial_turn(reg,h,client,req.body.view_of(),path,real,tok,tag,alias,metrics);
-                        h=new_h;bridge_dead=!alive;metrics=m;
+                        let (new_h,alive,m,slot_raw)=q4_raw_serial_turn(reg,h,client,req.body.view_of(),path,real,tok,tag,alias,metrics,serial_slot);
+                        h=new_h;bridge_dead=!alive;metrics=m;serial_slot=slot_raw;
                     }
                     ChatHttp.close(client);
                 } else if req.method=="POST"&&q4_an_path(req.path){
@@ -2156,11 +2179,12 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                         m85_error(client, "503 Service Unavailable", why);
                         ChatHttp.close(client);
                     } else {
-                        let recovered = m89_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, metrics);
-                        let (new_h, alive, metrics2) = recovered;
+                        let recovered = m89_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, metrics, serial_slot);
+                        let (new_h, alive, metrics2, slot_chat) = recovered;
                         h = new_h;
                         bridge_dead = !alive;
                         metrics = metrics2;
+                        serial_slot = slot_chat;
                         ChatHttp.close(client);
                     }
                 } else if req.method == "POST" && req.path == "/v1/responses" {
@@ -2196,9 +2220,12 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                             let metrics_for_resp = metrics.clone();
                             let receipt=nm_serial_receipt();
                             let resp_stream=rreq.stream;
-                            let turn_result = m89_responses_turn(reg, h, client, rreq, path, real, tok, tag, eos, load_ms, alias,image_ids,image_blob, metrics_for_resp, mut receipt) catch {
+                            let turn_result = m89_responses_turn(reg, h, client, rreq, path, real, tok, tag, eos, load_ms, alias,image_ids,image_blob, metrics_for_resp, mut receipt, serial_slot) catch {
                                 Invalid { reason } => {
                                     if reason=="client_gone" {if receipt.terminal==""{receipt.terminal="cancel";}}else if receipt.terminal!="cancel"{receipt.terminal="error";}
+                                    // M134-SERIAL: the record is reconstructed on the fail path.
+                                    let (s_err,_o_err)=m89_slot_open(m89_slot_idle(),tag,"/v1/responses",0u64,rreq.max_new);
+                                    let slot_out=m89_slot_retire(s_err,if reason=="client_gone"{"cancel"}else{"error"});
                                     let (new_h, alive) = if reason == "client_gone" {
                                         m89_serial_after_client_gone(h, path, real, m126_chat_context(), M126_CHAT_MAX_NEW_CAP)
                                     } else {
@@ -2208,13 +2235,14 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                                         };
                                         (nh, nh != 0u64)
                                     };
-                                    (new_h, alive, metrics)
+                                    (new_h, alive, metrics, slot_out)
                                 }
                             };
-                            let (new_h, alive, metrics_out) = turn_result;
+                            let (new_h, alive, metrics_out, slot_resp) = turn_result;
                             metrics = nm_serial_commit(metrics_out,receipt,tag,"/v1/responses",resp_stream,ChatHttp.monotonic_ms()*1_000_000u64,receipt.terminal);
                             h = new_h;
                             bridge_dead = !alive;
+                            serial_slot = slot_resp;
                             ChatHttp.close(client);
                         }
                     }
@@ -2386,6 +2414,12 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                     || req.path == "/gemma/gen" || req.path == "/mistral/parse" || req.path == "/mistral/render"
                     || req.path == "/mistral/gen" {
                     nt_405(client, "POST", false);
+                    ChatHttp.close(client);
+                } else if req.path == "/v1/m134serial/debug" && m89_serial_enabled() {
+                    // M134-SERIAL: the P1 acceptance witness - the serial lane's single-slot
+                    // record as it stands after the last turn (unset env = this route 404s
+                    // exactly as before, through the fall-through below).
+                    m85_json_response(client, "200 OK", m89_slot_debug_json(serial_slot, true));
                     ChatHttp.close(client);
                 } else {
                     m85_error(client, "404 Not Found", "route unavailable");
@@ -2729,8 +2763,8 @@ fn m89_bench_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, re
                         m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
                         ChatHttp.close(client);
                     } else {
-                        let recovered = m89_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, metrics);
-                        let (new_h, alive, metrics2) = recovered;
+                        let recovered = m89_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, metrics, m89_slot_idle());
+                        let (new_h, alive, metrics2, _slot_bench) = recovered;
                         h = new_h;
                         bridge_dead = !alive;
                         metrics = metrics2;

@@ -1,0 +1,149 @@
+namespace bbm5a
+
+// M134-SERIAL P1: the serial lane's single-slot request record + the one poll
+// interpretation point. The serial mailbox (m89chat/m89real, blocking accept)
+// carries exactly ONE request at a time; queue depth is 0. The C++ bb88_enqueue
+// stays the authoritative busy gate (RC_BUSY -> the lane's refusal); this
+// Blood-side record mirrors the same single slot: tag, route, prompt_len,
+// max_new, tokens drained so far, the last bridge state, cancel marks and the
+// terminal. Enabled by BLOOD_M134_SERIAL=1; unset = the old scattered path
+// (same arithmetic at the same places, no slot record, byte-identical behavior).
+
+// the slot's phase
+const MSS_IDLE: u8 = 0u8       // no request holds the slot
+const MSS_ADMITTED: u8 = 1u8   // record opened (parsed, admitted), not yet enqueued
+const MSS_ACTIVE: u8 = 2u8     // enqueued on the handle; the bridge is generating it
+const MSS_SETTLED: u8 = 3u8    // a terminal bridge state was seen; retire frees the slot
+
+struct M89SerialSlot {
+    tag: u64,
+    route: str,
+    prompt_len: u64,
+    max_new: u64,
+    gen_count: u64,
+    state: u64,          // the last bridge state seen (0-5); 6 = poll failed
+    phase: u8,
+    cancel_sent: bool,
+    cancel_mark: bool,
+    terminal: str,       // "" until settled; then stop/length/cancel/error
+}
+
+fn m89_serial_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_M134_SERIAL").unwrap_or("") == "1"
+}
+
+fn m89_slot_idle() -> M89SerialSlot {
+    M89SerialSlot { tag: 0u64, route: "", prompt_len: 0u64, max_new: 0u64, gen_count: 0u64,
+                    state: 0u64, phase: MSS_IDLE, cancel_sent: false, cancel_mark: false, terminal: "" }
+}
+
+// queue depth 0: the slot holds exactly one request. An occupied slot is a busy
+// refusal (the C++ RC_BUSY mirror); a free slot takes the record.
+fn m89_slot_open(move s: M89SerialSlot, tag: u64, move route: str, prompt_len: u64, max_new: u64) -> (M89SerialSlot, bool) {
+    if s.phase != MSS_IDLE { return (s, false); }
+    (M89SerialSlot { tag: tag, route: route, prompt_len: prompt_len, max_new: max_new, gen_count: 0u64,
+                     state: 0u64, phase: MSS_ADMITTED, cancel_sent: false, cancel_mark: false, terminal: "" }, true)
+}
+
+fn m89_slot_enqueued(move s: M89SerialSlot) -> M89SerialSlot {
+    s.phase = MSS_ACTIVE;
+    s
+}
+
+// THE one poll interpretation: bb88_poll packs n + state*1000000; a negative rc
+// is a poll failure (the state-6 sentinel). Every serial-lane poll site reads
+// through here - the five scattered unpacks are consolidated into this point.
+fn m89_slot_unpack(packed: i32) -> (u64, u64) {
+    if packed < 0 { return (6u64, 0u64); }
+    let pu = packed.to_u64();
+    let state = pu / 1000000u64;
+    (state, pu - state * 1000000u64)
+}
+
+// record one poll's outcome on the slot: the tokens drained, the last state,
+// and the phase move when a terminal bridge state (DONE/CANCELLED/FAILED) shows.
+fn m89_slot_poll(move s: M89SerialSlot, packed: i32) -> (M89SerialSlot, u64, u64) {
+    let (state, n) = m89_slot_unpack(packed);
+    s.gen_count += n;
+    s.state = state;
+    if state == 3u64 || state == 4u64 || state == 5u64 { s.phase = MSS_SETTLED; }
+    (s, state, n)
+}
+
+fn m89_slot_mark_cancel(move s: M89SerialSlot) -> M89SerialSlot {
+    s.cancel_sent = true;
+    s.cancel_mark = true;
+    s
+}
+
+// settle the record and free the slot for the next request.
+fn m89_slot_retire(move s: M89SerialSlot, move terminal: str) -> M89SerialSlot {
+    s.terminal = terminal;
+    s.phase = MSS_IDLE;
+    s
+}
+
+// The serial lanes own one mailbox and one request at a time. cancel() asks the
+// worker to stop asynchronously; returning the handle immediately lets the
+// next enqueue race a still-RUNNING request or its undrained token ring. The
+// 10ms re-send cadence and the 120s/30s limits are unchanged; the poll reads
+// through the one unpack point.
+fn m89_serial_settle_cancel(h: u64, real: bool) -> bool needs { ChatHttp, BB88Bridge } {
+    if h == 0u64 { return false; }
+    let buf = Vec.filled<u32>(64u64, 0u32);
+    let start = ChatHttp.monotonic_ms();
+    let last_cancel = start;
+    let requested = false;
+    let limit = if real { 120000u64 } else { 30000u64 };
+    while ChatHttp.monotonic_ms() - start <= limit {
+        let packed = BB88Bridge.poll(h, mut buf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { return false; }
+        let (state, n) = m89_slot_unpack(packed);
+        if n > 64u64 || state == 0u64 || state >= 5u64 { return false; }
+        if state == 1u64 || state == 3u64 || state == 4u64 {
+            if n == 0u64 { return true; }
+        } else if state == 2u64 {
+            let now = ChatHttp.monotonic_ms();
+            if !requested || now - last_cancel >= 10u64 {
+                if BB88Bridge.cancel(h) != 0 { return false; }
+                requested = true;
+                last_cancel = now;
+            }
+        }
+    }
+    false
+}
+
+// On an unsettled mailbox take the established release/reopen failure lane;
+// never hand back an old released pointer or report it healthy.
+fn m89_serial_after_client_gone(h: u64, path: str, real: bool, context: u64, max_new: u64) -> (u64, bool)
+    needs { ChatHttp, BB88Bridge, std.sys.Env } {
+    if m89_serial_settle_cancel(h, real) { return (h, true); }
+    m89_serial_reopen(h, path, real, context, max_new)
+}
+
+// the FAILED-bridge recovery lane in one place: release the dead handle, reopen
+// the same mode, wait for IDLE. (0, false) when the bridge will not come back.
+fn m89_serial_reopen(h: u64, path: str, real: bool, context: u64, max_new: u64) -> (u64, bool)
+    needs { ChatHttp, BB88Bridge, std.sys.Env } {
+    if h != 0u64 { let _rel = BB88Bridge.release(h); }
+    let (new_h, _load) = m89_open_bridge(path, real, context, max_new) catch {
+        Invalid { .. } => { return (0u64, false); }
+    };
+    (new_h, true)
+}
+
+// the slot record as JSON for /v1/m134serial/debug - the P1 acceptance witness
+// (the slot state is real and observable, not a comment).
+fn m89_slot_debug_json(s: M89SerialSlot, enabled: bool) -> str {
+    let tag_l = s.tag;
+    let route_j = std.json.encode(s.route);
+    let prompt_l = s.prompt_len;
+    let max_new_l = s.max_new;
+    let gen_l = s.gen_count;
+    let state_l = s.state;
+    let terminal_j = std.json.encode(s.terminal);
+    let cancel_s = if s.cancel_sent { "true" } else { "false" };
+    let phase_s = if s.phase == MSS_IDLE { "idle" } else if s.phase == MSS_ADMITTED { "admitted" } else if s.phase == MSS_ACTIVE { "active" } else { "settled" };
+    "{\"object\":\"m134.serial.slot\",\"enabled\":$enabled,\"queue_max\":0,\"max_running\":1,\"tag\":$tag_l,\"route\":$route_j,\"prompt_len\":$prompt_l,\"max_new\":$max_new_l,\"gen_count\":$gen_l,\"state\":$state_l,\"phase\":\"$phase_s\",\"cancel_sent\":$cancel_s,\"terminal\":$terminal_j}"
+}

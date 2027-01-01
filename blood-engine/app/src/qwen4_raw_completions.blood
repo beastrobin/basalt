@@ -227,25 +227,37 @@ fn q4_raw_finish(mut st:Q4RawState,client:u64,tag:u64,created:u64,alias:str,np:u
 
 // Qwen4 one-mailbox route: internal text stop is separate from socket loss.
 // A successful terminal empty poll is required before returning the handle.
-fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:bool,tok:u64,tag:u64,alias:str,move metrics:NmMetrics)->(u64,bool,NmMetrics)
+fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:bool,tok:u64,tag:u64,alias:str,move metrics:NmMetrics,move slot:M89SerialSlot)->(u64,bool,NmMetrics,M89SerialSlot)
     needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env}{
     let ctx=m126_chat_context();
     let body=std.text.from_utf8_slice(raw)??"";
     let .Some(req)=q4_raw_parse(body,alias) else{
-        m85_error(client,"400 Bad Request","unsupported raw completion; bounded text, greedy, n=1 and max_tokens 1..256");return(h,true,metrics);
+        m85_error(client,"400 Bad Request","unsupported raw completion; bounded text, greedy, n=1 and max_tokens 1..256");return(h,true,metrics,slot);
     };
     let (ids,err)=q4_raw_ids(reg,tok,req,ctx);
-    if !err.is_empty(){m85_error(client,"400 Bad Request",err);return(h,true,metrics);}
-    let stop_ids=m89_stop_ids(reg,tok) catch{Invalid{..}=>{m85_error(client,"500 Internal Server Error","raw stop tokenizer unavailable");return(h,true,metrics);}};
+    if !err.is_empty(){m85_error(client,"400 Bad Request",err);return(h,true,metrics,slot);}
+    let stop_ids=m89_stop_ids(reg,tok) catch{Invalid{..}=>{m85_error(client,"500 Internal Server Error","raw stop tokenizer unavailable");return(h,true,metrics,slot);}};
     let resident=if m180_native(M180_FAM_QWEN4){
         let (r,e)=m180_get(M180_FAM_QWEN4, reg,tok);
-        if !e.is_empty(){m85_error(client,"500 Internal Server Error","raw tokenizer unavailable");return(h,true,metrics);}
+        if !e.is_empty(){m85_error(client,"500 Internal Server Error","raw tokenizer unavailable");return(h,true,metrics,slot);}
         r
     }else{m131_empty_tok()};
     let ib=Vec.with_capacity<u32>(ids.len());for id in ids{ib.push(id.to_u32());}
-    if ChatHttp.connected(client)!=1{return(h,true,metrics);}
+    if ChatHttp.connected(client)!=1{return(h,true,metrics,slot);}
     let t_req=ChatHttp.monotonic_ms()*1_000_000u64;
-    if BB88Bridge.enqueue(h,ib.view_of(),req.max_new)!=0{m85_error(client,"503 Service Unavailable","raw native enqueue refused");return(h,true,metrics);}
+    // M134-SERIAL: the single-slot record for the raw lane (route /v1/completions).
+    if m89_serial_enabled(){
+        let (s_opened,_ok)=m89_slot_open(slot,tag,"/v1/completions",ids.len(),req.max_new);
+        slot=s_opened;
+    }
+    if BB88Bridge.enqueue(h,ib.view_of(),req.max_new)!=0{
+        if m89_serial_enabled(){
+            let (s_err,_o2)=m89_slot_open(m89_slot_idle(),tag,"/v1/completions",ids.len(),req.max_new);
+            slot=m89_slot_retire(s_err,"error");
+        }
+        m85_error(client,"503 Service Unavailable","raw native enqueue refused");return(h,true,metrics,slot);
+    }
+    if m89_serial_enabled(){slot=m89_slot_enqueued(slot);}
     metrics=nm_submit(metrics,tag,t_req);
     let created=ChatHttp.epoch();let st=q4_raw_state(req,ChatHttp.monotonic_ms());
     metrics=nm_monitor_admit(metrics,tag,"/v1/completions","openai",0u64,req.stream,created,t_req,ids.len(),req.max_new);
@@ -256,7 +268,9 @@ fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:boo
         if ChatHttp.connected(client)!=1{gone=true;break;}
         let rc=BB88Bridge.poll(h,mut scratch.items.slice_mut(0u64,64u64));
         if rc<0{failed=true;break;}
-        let pu=rc.to_u64();let state=pu/1000000u64;let n=pu%1000000u64;
+        // M134-SERIAL: the one poll interpretation point + the slot record.
+        let (state,n)=m89_slot_unpack(rc);
+        if m89_serial_enabled(){let (s2,_st,_nn)=m89_slot_poll(slot,rc);slot=s2;}
         if n>64u64||native_n>req.max_new||n>req.max_new-native_n||state<2u64||state>4u64{failed=true;break;}
         if n>0u64{progress=ChatHttp.monotonic_ms();if first==0u64{first=progress*1_000_000u64;}}
         if ChatHttp.monotonic_ms()-progress>120000u64{failed=true;break;}
@@ -271,6 +285,8 @@ fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:boo
         if st.stopped&&state==2u64&&!st.cancel_sent{
             if BB88Bridge.cancel(h)!=0{failed=true;break;}
             st.cancel_sent=true;
+            // M134-SERIAL: the slot record carries the cancel mark.
+            if m89_serial_enabled(){slot=m89_slot_mark_cancel(slot);}
         }
         if (state==3u64||state==4u64)&&n==0u64{
             drained=true;
@@ -284,11 +300,13 @@ fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:boo
     if !gone&&!failed&&drained{
         if !q4_raw_finish(mut st,client,tag,created,alias,ids.len()){reason="cancel";}
     }else if !gone{m170_tools_terminal_error(client,req.stream,"502 Bad Gateway","raw native operation failed");}
+    // M134-SERIAL: retire the slot record with the terminal the metrics carry.
+    if m89_serial_enabled(){let term=reason.clone();slot=m89_slot_retire(slot,term);}
     metrics=nm_read(metrics,tag,t_req);metrics=nm_first_token(metrics,tag,first);
     metrics=nm_monitor_note(metrics,tag,first,st.count,failed);
     metrics=nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,st.count,reason);
     metrics=nm_add_prompt_tokens(metrics,ids.len());
-    if drained{return(h,true,metrics);}
+    if drained{return(h,true,metrics,slot);}
     let (nh,alive)=m89_serial_after_client_gone(h,path,real,ctx,M126_CHAT_MAX_NEW_CAP);
-    (nh,alive,metrics)
+    (nh,alive,metrics,slot)
 }

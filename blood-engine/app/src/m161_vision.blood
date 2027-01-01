@@ -496,7 +496,7 @@ fn m161_vision_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, 
     // the mainline generate returns (prompt_len, gen_count, finish, metrics, end_ns) - the first
     // element is NOT the handle; the serve loop's h stays the one passed in.
     let untracked_receipt=nm_serial_receipt();
-    let (_pl, _gc, _fin, gm, _end) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, false, eos, load_ms, false, Vec.new(), alias, blob, M161_IMAGE_PAD, metrics.clone(), mut untracked_receipt) catch {
+    let (_pl, _gc, _fin, gm, _end, _slot_v) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, false, eos, load_ms, false, Vec.new(), alias, blob, M161_IMAGE_PAD, metrics.clone(), mut untracked_receipt, m89_slot_idle()) catch {
         Invalid { reason } => {
             if reason == "client_gone" { return (h, true, metrics); }
             if !stream { m85_error(client, "500 Internal Server Error", "candidate inference failed: $reason"); }
