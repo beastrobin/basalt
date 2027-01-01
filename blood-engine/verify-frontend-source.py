@@ -40,7 +40,9 @@ def tokenizer_source(repo, commit, snap, nm):
     symbols = sh(nm, "--defined-only", lib).decode(errors="replace")
     for rule in ("m316_calls","m317_calls","m324_calls","bb_qwen_tok_new",
                  "pretok_glm4","bb_glm_template_supported","bb_glm_tok_new",
-                 "bb_glm_text_safe","bb_glm_tok_vocab"):
+                 "bb_glm_text_safe","bb_glm_tok_vocab",
+                 "bb_flash_template_supported","bb_flash_tok_new","bb_flash_text_safe",
+                 "bb_flash_tok_vocab","bb_flash_tok_kind","bb_flash_profile_part","bb_flash_approval"):
         if not any(re.search(r"\bT\s+.*"+re.escape(rule),line) for line in symbols.splitlines()):
             raise RuntimeError("tokenizer actual linked object symbol absent: "+rule)
     return files, proof
@@ -86,6 +88,10 @@ def main():
     glm_header=(snap/"src/glm_template_literal.hpp").read_bytes().replace(b"\r\n", b"\n")
     if glm_header.split(b'R"glmref(',1)[1].split(b')glmref";',1)[0] != glm_ref:
         raise RuntimeError("GLM template fixture differs from embedded reference")
+    flash_ref=sh("git", "-C", repo, "show", commit+":serve/chat_template.jinja").replace(b"\r\n", b"\n")
+    flash_header=(snap/"src/flash_template_literal.hpp").read_bytes().replace(b"\r\n", b"\n")
+    if flash_header.split(b'R"flashref(',1)[1].split(b')flashref";',1)[0] != flash_ref:
+        raise RuntimeError("Flash-Next template fixture differs from embedded reference")
     token_files, token_build = tokenizer_source(repo, commit, snap, p.llvm_nm)
     native={}
     for stem in ["bb_qwen_tokenizer"]+(["m299_video"] if '"m299_video"' in package else []):

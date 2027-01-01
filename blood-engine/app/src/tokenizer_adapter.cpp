@@ -2,6 +2,8 @@
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "glm_template_literal.hpp"
+#include "flash_template_literal.hpp"
+#include "basalt/core/flashnext_profile.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "pretok_cased.hpp"
 #include "basalt/core/m316_blood_merge_table.hpp"
@@ -392,3 +394,62 @@ extern "C" int32_t bb_glm_text_safe(uint64_t h,const char* p,size_t n) {
 }
 
 extern "C" uint64_t bb_glm_tok_vocab(uint64_t h) { return h ? reinterpret_cast<Tokenizer*>(uintptr_t(h))->vocab_size() : 0; }
+
+// Flash-Next is not the compact Qwen4 profile. Stock qwen4exp adapter uses
+// the same split with merges ENABLED for pre=qwen35. Keep the old constructor.
+extern "C" int32_t bb_flash_template_supported(const char* p, size_t n) {
+    if (!p || n > 65536) return 0;
+    try { std::string s; s.reserve(n);
+        for(size_t i=0;i<n;++i) {
+            if(p[i]=='\r' && i+1<n && p[i+1]=='\n') continue;
+            s.push_back(p[i]);
+        }
+        return s==flash_stock_template ? 1 : 0;
+    } catch(...) {return 0;}
+}
+extern "C" uint64_t bb_flash_tok_new(const char* v,size_t vn,const char* m,size_t mn,const char* t,size_t tn) {
+    if(!v || !m || !t || !vn || !mn || !tn || vn>16777216 || mn>16777216 || tn>2097152) return 0;
+    try {
+        auto tok=std::make_unique<Tokenizer>(); std::string err;
+        tok->set_pretokenize(basalt::program::tokenizer::pretok_qwen35);
+        tok->set_ignore_merges(false);
+        if(!tok->load({v,vn},{m,mn},{t,tn},err)) return 0;
+        std::vector<int32_t> seen;
+        for(auto s:{"<|im_start|>","<|im_end|>","<|endoftext|>","<think>","</think>"}) {
+            std::vector<int32_t> ids;
+            if(!tok->encode(s,true,{},{},ids,err) || ids.size()!=1 || !tok->is_special(ids[0])) return 0;
+            for(auto id:seen) if(id==ids[0]) return 0;
+            seen.push_back(ids[0]);
+        }
+        return (uint64_t)(uintptr_t)tok.release();
+    } catch(...) {return 0;}
+}
+extern "C" uint64_t bb_flash_tok_vocab(uint64_t h) {
+    return h?reinterpret_cast<Tokenizer*>(uintptr_t(h))->vocab_size():0;
+}
+extern "C" int32_t bb_flash_text_safe(uint64_t h,const char* p,size_t n) {
+    if(!h || n>16384) return 0;
+    if(!n) return 1;
+    if(!p) return 0;
+    try {
+        auto* tok=reinterpret_cast<Tokenizer*>(uintptr_t(h));std::string err;std::vector<int32_t> ids;
+        if(!tok->encode({p,n},true,{},{},ids,err)) return 0;
+        for(auto id:ids) if(tok->is_special(id)) return 0;
+        return 1;
+    } catch(...) {return 0;}
+}
+extern "C" int32_t bb_flash_tok_kind(uint64_t h,uint32_t id) {
+    if(!h) return -1;
+    auto* tok=reinterpret_cast<Tokenizer*>(uintptr_t(h));
+    if(id>=tok->vocab_size()) return -1;
+    if(!tok->is_special(id)) return 0;
+    const auto& s=tok->token_bytes((int32_t)id);
+    return s=="<|endoftext|>" || s=="<|im_end|>" ? 1 : -1;
+}
+
+extern "C" int32_t bb_flash_profile_part(uint32_t part,const char* bytes,size_t n) {
+    return basalt::flash_profile::match(part,bytes,n)?1:0;
+}
+extern "C" int32_t bb_flash_approval() {
+    std::string proof;return basalt::flash_profile::approval(proof)?1:0;
+}

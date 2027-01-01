@@ -62,6 +62,12 @@ fn check_meta(meta: std.json.Value) -> bool {
 }
 
 fn inspect(id: u64) -> Pack needs { PackIO } fails { Invalid } {
+    inspect_chat_mode(id,false,false,false)?
+}
+
+// This switch is called exclusively by the serial Chat entry. Existing pack
+// inspection, decode/bench/m170 remain unchanged.
+fn inspect_chat_mode(id:u64,flash_chat:bool,real:bool,real_approved:bool)->Pack needs {PackIO} fails {Invalid} {
     let file_size = PackIO.size(id);
     let buffer = range(id, 0u64, HEADER)?;
     let h = buffer.view_of();
@@ -113,6 +119,28 @@ fn inspect(id: u64) -> Pack needs { PackIO } fails { Invalid } {
     let arch = "";
     if meta_value.get_view("gguf_kv") is .Some(kv) {
         if kv.get_view("general.architecture") is .Some(a) { arch = a.as_str() ?? ""; }
+    }
+    if flash_chat && flash_shape(meta_value) {
+        if real {
+            if !real_approved {fail Invalid {reason:"flashnext_real_admission_not_qualified"};}
+            // A separate scoped owner verifies every pinned metadata range before
+            // tokenizer/native load. This is not a generic qwen4exp exception.
+            if file_size!=132367747589u64 || sections.len()!=18u64 {fail Invalid {reason:"flashnext_real_header"};}
+            let experts=section(sections.view_of(),"experts")?;
+            if experts.bytes!=67948118016u64 {fail Invalid {reason:"flashnext_real_layout"};}
+            return Pack {version,experts,sections,meta:meta_value};
+        }
+        // Mock admits metadata+tokenizer ONLY. No expert layout exception for
+        // any actual weight section, including a deceptive Flash-shaped pack.
+        let tensors=meta_value.get_view("tensors") ?? std.json.Value.Null;
+        if !tensors.is_object() || tensors.len()!=0u64 || sections.len()!=6u64 {fail Invalid {reason:"flashnext_mock_tokenizer_only"};}
+        for e in sections {
+            if e.name!="meta" && e.name!="tokenizer/chat_template.jinja" && e.name!="tokenizer/tokenizer.json" &&
+               e.name!="tokenizer/vocab.json" && e.name!="tokenizer/merges.txt" && e.name!="tokenizer/token_type.json" {
+                fail Invalid {reason:"flashnext_mock_tokenizer_only"};
+            }
+        }
+        return Pack {version,experts:Section {name:"experts",offset:0u64,bytes:0u64},sections,meta:meta_value};
     }
     if arch == "qwen4exp" {
         let experts = section(sections.view_of(), "experts")?;
