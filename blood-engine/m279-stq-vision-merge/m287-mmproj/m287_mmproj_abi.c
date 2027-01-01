@@ -33,6 +33,7 @@ static uint64_t g_m287_tensors[2048][9];  /* 0=name_off 1=name_len 2=rank 3=dims
                                            6=elems 7=bytes 8=data_ptr */
 static uint64_t g_m287_n_tensors = 0;
 static int64_t g_m287_rc = -1;
+static __thread int g_m287_active;
 
 __declspec(dllexport) void m287_set_input(uint64_t ptr, uint64_t len) {
     g_m287_input = (const uint8_t*)(uintptr_t)ptr;
@@ -43,7 +44,7 @@ __declspec(dllexport) void m287_set_proj(uint64_t ptr, uint64_t len) {
 }
 /* the accessors for the Blood code */
 __declspec(dllexport) uint64_t m287_input_ptr() { return (uint64_t)(uintptr_t)g_m287_input; }
-__declspec(dllexport) uint64_t m287_input_len() { return g_m287_input_len; }
+__declspec(dllexport) uint64_t m287_input_len() { return g_m287_active ? g_m287_input_len : UINT64_MAX; }
 __declspec(dllexport) uint64_t m287_g_proj(int which) { return which == 0 ? g_m287_proj_ptr : g_m287_proj_len; }
 
 /* the bounds-checked LE byte readers (the raw memory reads stay in C; off is absolute into the input) */
@@ -86,15 +87,26 @@ __declspec(dllexport) void m287_set_n_tensors(uint64_t n) { g_m287_n_tensors = n
 __declspec(dllexport) uint64_t m287_get_n_tensors() { return g_m287_n_tensors; }
 __declspec(dllexport) void m287_set_rc(int64_t r) { g_m287_rc = r; }
 
-/* the entry dispatch (the Blood entry symbol, aliased; ENTRY_HASH replaced by the build) */
-void m287_mmproj_dispatch(void) __asm__("blood$bbm287p_bbm287p.main$ENTRY_HASH");
+/* Stable Blood owner entry. */
+extern uint8_t m287_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
 
 __declspec(dllexport) int64_t m287_mmproj_parse() {
+    if (g_m287_active) return -1;
     g_m287_rc = -1;
     g_m287_n_tensors = 0;
     for (int i = 0; i < 24; i++) g_m287_hp[i] = 0;
     for (int t = 0; t < 2048; t++) for (int f = 0; f < 9; f++) g_m287_tensors[t][f] = 0;
-    m287_mmproj_dispatch();
+    if (blood_thread_enter() != 0) { g_m287_input = 0; g_m287_input_len = 0; return -1; }
+    g_m287_active = 1;
+    const uint8_t rc = m287_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    g_m287_active = 0;
+    blood_thread_leave();
+    if (rc != 0 || trap != 0) { g_m287_rc = -1; g_m287_n_tensors = 0; }
+
     if (getenv("BLOOD_M287_DEBUG")) {
         fprintf(stderr, "[M287 debug] rc=%lld n_tensors=%llu base_len=%llu\n",
                 (long long)g_m287_rc, (unsigned long long)g_m287_n_tensors, (unsigned long long)g_m287_input_len);
@@ -110,5 +122,6 @@ __declspec(dllexport) int64_t m287_mmproj_parse() {
                 (unsigned long long)g_m287_hp[20], (unsigned long long)g_m287_hp[21],
                 (unsigned long long)g_m287_hp[22], (unsigned long long)g_m287_hp[23]);
     }
+    g_m287_input = 0; g_m287_input_len = 0;
     return g_m287_rc;
 }

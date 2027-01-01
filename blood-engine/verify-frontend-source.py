@@ -47,6 +47,7 @@ def main():
     a=argparse.ArgumentParser()
     for name in ("repo","commit","snapshot","out"): a.add_argument("--"+name, required=True)
     a.add_argument("--before")
+    a.add_argument("--blood-exe")
     a.add_argument("--llvm-readobj")
     a.add_argument("--llvm-nm", required=True)
     p=a.parse_args()
@@ -86,6 +87,21 @@ def main():
         if not f.is_file(): raise RuntimeError("missing source-built app native dependency: "+stem)
         native[f.name]={"sha256":sha(f),"bytes":f.stat().st_size}
     result={"status":"SOURCE_SNAPSHOT_MATCH","commit":commit,"source_files":files,"native_lib_identity":native,"tokenizer_pin":commit,"tokenizer_source_files":token_files,"tokenizer_build":token_build,"scope":"frontend source snapshot and exact native library identity; not proof of native library provenance, compiler invocation or actual execution"}
+    # Compiler 0.0.30 may emit split string constants. Bind the exact
+    # compiler and original source route strings before using a versioned PE
+    # marker heuristic; actual loopback HTTP remains the behavior proof.
+    routes=["/v1/models","/v1/chat/completions"]
+    actual_route_source=(snap/"src/m170cb.blood").read_text(encoding="utf-8-sig")
+    if not all('"' + route + '"' in actual_route_source for route in routes):
+        raise RuntimeError("actual frontend route source absent")
+    modern=False
+    if p.blood_exe:
+        blood=pathlib.Path(p.blood_exe).resolve()
+        version=sh(blood,"--version").decode().strip()
+        modern=bool(re.match(r"^blood 0\.0\.30\b",version))
+        if not modern and not re.match(r"^blood 0\.0\.21\b",version):
+            raise RuntimeError("unexpected Blood compiler version")
+        result["blood_toolchain"]={"version":version,"sha256":sha(blood)}
     exe=snap/"blood-basalt.exe"
     if not p.before:
         if exe.exists() or (snap/"blood-store").exists() or (snap/".blood").exists():
@@ -94,6 +110,7 @@ def main():
         pre=json.loads(pathlib.Path(p.before).read_text(encoding="utf-8-sig"))
         for key in ("commit","source_files","native_lib_identity","tokenizer_pin","tokenizer_source_files","tokenizer_build"):
             if result[key]!=pre[key]: raise RuntimeError("pre/post input changed: "+key)
+        if result.get("blood_toolchain")!=pre.get("blood_toolchain"): raise RuntimeError("Blood compiler changed")
         if pre.get("status")!="SOURCE_SNAPSHOT_MATCH": raise RuntimeError("pre receipt invalid")
         if not exe.is_file() or not p.llvm_readobj: raise RuntimeError("post-build EXE and llvm-readobj required")
         raw=exe.read_bytes()
@@ -101,10 +118,14 @@ def main():
         imports=[m.group(1).lower() for m in re.finditer(r"(?m)^  Name: ([^\r\n]+\.dll)\s*$",coff,re.I)]
         required_imports=["ws2_32.dll"]+(["m299_video.dll"] if '"m299_video"' in package else [])
         markers=[b"m89chat",b"m170cb",b"/v1/models",b"/v1/chat/completions",b"m89real"]
+        if modern:
+            # Exact routes are established above from the source snapshot,
+            # not inferred from disjoint machine-code constant fragments.
+            markers=[b"m89chat",b"m170cb",b"/models",b"/v1/chat",b"completions",b"m89real"]
         bad=[m.decode() for m in markers if m not in raw]
         if "IMAGE_FILE_MACHINE_AMD64" not in coff or not all(x in imports for x in required_imports) or bad:
             raise RuntimeError("not Blood frontend PE: missing strings="+repr(bad)+" imports="+repr(imports))
-        result.update(status="FRONTEND_STATIC_MATCH",before_sha256=sha(pathlib.Path(p.before)),exe_identity={"sha256":sha(exe),"bytes":len(raw),"imports":imports,"route_markers":[m.decode() for m in markers]},scope="snapshot unchanged, exact app native library identity unchanged, plausible PE with actual route markers/imports; build log/toolchain identity/native lib provenance and isolated actual CPU HTTP smoke still mandatory")
+        result.update(status="FRONTEND_STATIC_MATCH",before_sha256=sha(pathlib.Path(p.before)),exe_identity={"sha256":sha(exe),"bytes":len(raw),"imports":imports,"route_markers":[m.decode() for m in markers],"route_marker_mode":"split compiler 0.0.30 constants" if modern else "literal PE","source_routes":routes},scope="snapshot unchanged, exact app native library identity unchanged, plausible PE with actual route markers/imports; build log/toolchain identity/native lib provenance and isolated actual CPU HTTP smoke still mandatory")
     out.write_text(json.dumps(result,indent=2,ensure_ascii=False)+"\n",encoding="utf-8")
     print(result["status"],len(files),"source files",out)
 if __name__=="__main__":

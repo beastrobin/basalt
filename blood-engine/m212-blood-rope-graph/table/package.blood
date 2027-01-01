@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm212table.main"
     ffi: Ffi {
-        symbols: ["m212_n", "m212_gx", "m212_ts", "m212_write_rc", "m212_write_rs"]
+        symbols: ["m212_n", "m212_gx", "m212_ts", "m212_write_rc", "m212_write_rs", "m212table_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m212_table_abi.c"],

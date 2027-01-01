@@ -30,10 +30,12 @@ extern service M202GELUReq {
 // the thread_local C slots, runs the pure-Blood gelu_exact (the stock tanh approximation), and writes
 // y back through m202gelu_write_y. The read counts are checked: a short read leaves y unwritten (the C
 // side's completeness check turns it into the named partial-copy error 5).
+@export("m202gelu_blood_dispatch")
 pub fn main() -> u8 {
     provide { M202GELUReq } {
         let rows = M202GELUReq.m202gelu_rows();
         let C = M202GELUReq.m202gelu_C();
+        if rows == 0u64 || C == 0u64 {return 1u8;}
         let nx = rows * C;
         // copy the encoder's x (the ffn tensor) + b (the up-projection bias, broadcast per column) out
         let xbuf = Vec.filled<f32>(nx, 0.0f32);

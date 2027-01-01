@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm202gelu.main"
     ffi: Ffi {
-        symbols: ["m202gelu_read_x", "m202gelu_read_b", "m202gelu_write_y", "m202gelu_rows", "m202gelu_C", "m202gelu_last_error"]
+        symbols: ["m202gelu_read_x", "m202gelu_read_b", "m202gelu_write_y", "m202gelu_rows", "m202gelu_C", "m202gelu_last_error", "m202gelu_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m202_gelu_abi.c"],

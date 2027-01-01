@@ -12,7 +12,7 @@
  * Blood wrote the full rc/rs.
  *
  * Error codes (returned by m212_table): 0 ok; 1 a null pointer; 2 n/gx <= 0; 3 over the bound;
- * 4 n*36 overflows; 5 Blood did not write the full rc/rs.
+ * 4 n*36 overflows; 7 runtime failure; 5 Blood did not write the full rc/rs.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -48,14 +48,19 @@ uint64_t m212_write_rs(const float* src, uint64_t srclen) {
     return n;
 }
 
-/* The Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. The name carries $
- * and . (invalid in C identifiers), so it is reached through an asm-renamed alias. ENTRY_HASH is
- * replaced by the two-pass build. */
-void m212_dispatch(void) __asm__("blood$bbm212table_bbm212table.main$ENTRY_HASH");
+/* Blood 0.0.30 generated header: stable dispatcher and foreign-thread lifecycle. */
+extern uint8_t m212table_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+static void clear_request(void) {
+    g_n = 0; g_gx = 0; g_ts = 0.0f; g_rc = NULL; g_rs = NULL;
+    g_rc_written = 0; g_rs_written = 0;
+}
 
 __declspec(dllexport)
 int m212_table(int n, int gx, float ts, float* rc, float* rs) {
-    if (n <= 0 || gx <= 0) return 2;
+    if (n <= 0 || gx < 2) return 2;
     if (!rc || !rs) return 1;
     uint64_t nelem = (uint64_t) n * 36u;
     if (nelem > M212TABLE_MAX_PATCHES * 36u) return 3;
@@ -63,10 +68,13 @@ int m212_table(int n, int gx, float ts, float* rc, float* rs) {
     g_err = 0;
     g_rc_written = 0;
     g_rs_written = 0;
-    m212_dispatch();
+    if (blood_thread_enter() != 0) { clear_request(); return 7; }
+    const uint8_t dispatch_rc = m212table_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
     int rc_local = (int) g_err;
-    if (rc_local == 0 && (g_rc_written != (int64_t) nelem || g_rs_written != (int64_t) nelem)) rc_local = 5;
-    /* clear the slot after the dispatch (the M195 review fix: no stale request after the call) */
-    g_n = 0; g_gx = 0; g_ts = 0.0f; g_rc = NULL; g_rs = NULL;
+    if (trap != 0 || (dispatch_rc != 0)) rc_local = 7;
+    else if (rc_local == 0 && ((g_rc_written != (int64_t) nelem || g_rs_written != (int64_t) nelem))) rc_local = 5;
+    clear_request();
     return rc_local;
 }

@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm223mrg.main"
     ffi: Ffi {
-        symbols: ["m223_read_out", "m223_read_bm2", "m223_write_y", "m223_m", "m223_P"]
+        symbols: ["m223_read_out", "m223_read_bm2", "m223_write_y", "m223_m", "m223_P", "m223mrg_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m223_mrg_abi.c"],

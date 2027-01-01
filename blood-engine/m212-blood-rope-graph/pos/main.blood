@@ -20,6 +20,7 @@ extern service M212PosReq {
     fn m212_gy() -> u64 = "m212_gy";
     fn m212_S() -> u64 = "m212_S";
 }
+@export("m212pos_blood_dispatch")
 pub fn main() -> u8 {
     provide { M212PosReq } {
         let n = M212PosReq.m212_n();

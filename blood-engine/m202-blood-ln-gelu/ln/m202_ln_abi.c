@@ -71,15 +71,18 @@ uint64_t m202ln_n(void) { return g_n; }
 float m202ln_eps(void) { return g_eps; }
 int m202ln_last_error(void) { return g_err; }
 
-// the Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. The name carries $
-// and . (invalid in C identifiers), so it is reached through an asm-renamed alias. ENTRY_HASH is
-// injected by build-m202ln.ps1 after the first build.
-void m202ln_dispatch(void) __asm__("blood$bbm202ln_bbm202ln.main$ENTRY_HASH");
+// Stable C export declared by the Blood 0.0.30 generated header. Every
+// foreign-thread call is bracketed, and traps are observed before leaving.
+extern uint8_t m202ln_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
 
 // the C ABI callback the encoder calls (the whole tensor at once). Returns 0 ok, else a named error
 // code (the C++ side fail-closes on non-zero, it does not silently fall back to stock):
 //   1 null x/w/b/y; 2 rows/n <= 0; 3 rows/n over the bound; 4 the rows*n product overflows;
-//   5 the Blood side did not write the full y (partial copy); 6 eps not finite.
+//   5 the Blood side did not write the full y (partial copy); 6 eps not finite;
+//   7 runtime entry/dispatch failure or trap.
 __declspec(dllexport)
 int m202_ln(const float* x, const float* w, const float* b, float* y, int rows, int n, float eps) {
     g_err = 0;
@@ -95,9 +98,15 @@ int m202_ln(const float* x, const float* w, const float* b, float* y, int rows, 
     // set this thread's slots, dispatch to the Blood entry (the same thread)
     g_x = x; g_w = w; g_b = b; g_y = y;
     g_rows = ur; g_n = un; g_eps = eps;
-    m202ln_dispatch();
-    // completeness: the Blood side must have written the FULL y (no silent partial copy)
-    if (g_y_written != need) { g_err = 5; }
+    if (blood_thread_enter() != 0) {
+        g_err = 7; m202ln_clear(); return g_err;
+    }
+    const uint8_t rc = m202ln_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
+    // Runtime failures take precedence over completeness, including a trap after writing output.
+    if (rc != 0 || trap != 0) { g_err = 7; }
+    else if (g_y_written != need) { g_err = 5; }
     // clear the TLS slots (no stale pointers linger after the return)
     m202ln_clear();
     return g_err;

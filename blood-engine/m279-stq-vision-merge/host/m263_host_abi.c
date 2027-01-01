@@ -22,9 +22,12 @@ struct M263Ctx {
     int64_t result;
 };
 static __thread struct M263Ctx g_c263;
+static __thread int g_active263;
+static __thread int g_ready263;
 
 __declspec(dllexport) void m263_set_geni(uint64_t emb_ptr, uint64_t emb_n, uint64_t rows, uint64_t cw32,
                                          uint64_t ch32, uint64_t proj, uint64_t out_ptr, uint64_t cap) {
+    g_ready263 = 1;
     g_c263.mode = 0;
     g_c263.emb_ptr = emb_ptr; g_c263.emb_n = emb_n; g_c263.rows = rows;
     g_c263.cw32 = cw32; g_c263.ch32 = ch32; g_c263.proj = proj;
@@ -33,13 +36,14 @@ __declspec(dllexport) void m263_set_geni(uint64_t emb_ptr, uint64_t emb_n, uint6
 
 __declspec(dllexport) void m263_set_ctx(uint64_t n, uint64_t D, uint64_t hy4, uint64_t edge,
                                         uint64_t proj, uint64_t ctx_out_ptr) {
+    g_ready263 = 1;
     g_c263.mode = 1;
     g_c263.n = n; g_c263.D = D; g_c263.hy4 = hy4; g_c263.edge = edge;
     g_c263.proj = proj; g_c263.ctx_out_ptr = ctx_out_ptr;
 }
 
 /* the accessors for the Blood code */
-__declspec(dllexport) uint64_t m263_mode() { return (uint64_t)g_c263.mode; }
+__declspec(dllexport) uint64_t m263_mode() { return g_active263 ? (uint64_t)g_c263.mode : 2; }
 __declspec(dllexport) uint64_t m263_g(int which) {
     switch (which) {
         case 0: return g_c263.emb_ptr;
@@ -75,17 +79,27 @@ __declspec(dllexport) void m263_memcpy(uint64_t dst, uint64_t src, uint64_t n) {
     memcpy((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, (size_t)n);
 }
 
-/* the entry dispatch (the Blood entry symbol, aliased; ENTRY_HASH replaced by the build) */
-void m263_host_dispatch(void) __asm__("blood$bbm263h_bbm263h.main$ENTRY_HASH");
+/* Stable Blood export: only the native owner opens the dispatch interval. */
+extern uint8_t m263_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
 
-__declspec(dllexport) int64_t m263_geni_marshal() {
+static int64_t m263_run(int mode) {
+    if (g_active263 || !g_ready263 || g_c263.mode != mode) return -1;
+    g_ready263 = 0;
+    if (blood_thread_enter() != 0) {
+        memset(&g_c263, 0, sizeof(g_c263)); return -1;
+    }
     g_c263.result = -1;
-    m263_host_dispatch();
-    return g_c263.result;
+    g_active263 = 1;
+    const uint8_t rc = m263_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    g_active263 = 0;
+    blood_thread_leave();
+    const int64_t result = g_c263.result;
+    memset(&g_c263, 0, sizeof(g_c263));
+    return rc != 0 || trap != 0 ? -1 : result;
 }
-
-__declspec(dllexport) int64_t m263_ctx_dims() {
-    g_c263.result = 0;
-    m263_host_dispatch();
-    return g_c263.result;
-}
+__declspec(dllexport) int64_t m263_geni_marshal() { return m263_run(0); }
+__declspec(dllexport) int64_t m263_ctx_dims() { return m263_run(1); }

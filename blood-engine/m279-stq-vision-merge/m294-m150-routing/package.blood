@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm294m.main"
     ffi: Ffi {
-        symbols: ["m294_m150_run_c", "m294_set_args", "m294_arg", "m294_set_run_rc", "m294_run_rc", "m294_open", "m294_close", "m294_handle_reset", "m294_set_budget", "m294_image_count", "m294_max_images", "m294_max_image_bytes", "m294_image_dimensions", "m294_last_w", "m294_last_h", "m294_decode_image", "m294_dec_rgb_ptr", "m294_slot_push", "m294_slot_field", "m294_slot_rgb_ptr", "m294_seq_push_image", "m294_seq_push_tokens", "m294_seq_count", "m294_seq_get", "m294_fit_size", "m294_canvas_w", "m294_canvas_h", "m294_to_canvas", "m294_canvas_rgb_ptr", "m294_normalize_planar", "m294_planar_ptr", "m294_patchify", "m294_patches_ptr", "m294_patch_count", "m294_copy_patches", "m294_sniff_fmt", "m294_write_u64", "m294_read_u64"]
+        symbols: ["m294_m150_run_c", "m294_set_args", "m294_arg", "m294_set_run_rc", "m294_run_rc", "m294_open", "m294_close", "m294_handle_reset", "m294_set_budget", "m294_image_count", "m294_max_images", "m294_max_image_bytes", "m294_image_dimensions", "m294_last_w", "m294_last_h", "m294_decode_image", "m294_dec_rgb_ptr", "m294_slot_push", "m294_slot_field", "m294_slot_rgb_ptr", "m294_seq_push_image", "m294_seq_push_tokens", "m294_seq_count", "m294_seq_get", "m294_fit_size", "m294_canvas_w", "m294_canvas_h", "m294_to_canvas", "m294_canvas_rgb_ptr", "m294_normalize_planar", "m294_planar_ptr", "m294_patchify", "m294_patches_ptr", "m294_patch_count", "m294_copy_patches", "m294_sniff_fmt", "m294_write_u64", "m294_read_u64", "m294_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m294_m150_abi.cpp", "src/preprocess.cpp", "src/preprocess_avx2.cpp"],

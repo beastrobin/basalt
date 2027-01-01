@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm217sm.main"
     ffi: Ffi {
-        symbols: ["m217_read_s", "m217_write_y", "m217_rows", "m217_n", "m217_kq"]
+        symbols: ["m217_read_s", "m217_write_y", "m217_rows", "m217_n", "m217_kq", "m217sm_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m217_sm_abi.c"],

@@ -18,6 +18,7 @@ extern service M235QgReq {
     fn m235_D() -> u64 = "m235_D";
     fn m235_E() -> u64 = "m235_E";
 }
+@export("m235qg_blood_dispatch")
 pub fn main() -> u8 {
     provide { M235QgReq } {
         let rows = M235QgReq.m235_rows();

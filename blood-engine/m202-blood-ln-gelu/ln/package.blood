@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm202ln.main"
     ffi: Ffi {
-        symbols: ["m202ln_read_x", "m202ln_read_w", "m202ln_read_b", "m202ln_write_y", "m202ln_rows", "m202ln_n", "m202ln_eps", "m202ln_last_error"]
+        symbols: ["m202ln_read_x", "m202ln_read_w", "m202ln_read_b", "m202ln_write_y", "m202ln_rows", "m202ln_n", "m202ln_eps", "m202ln_last_error", "m202ln_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m202_ln_abi.c"],

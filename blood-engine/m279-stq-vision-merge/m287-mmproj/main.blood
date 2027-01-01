@@ -99,9 +99,11 @@ fn m287_f32_finite(bits: u64) -> bool {
     return e != 0xFFu64;
 }
 
+@export("m287_blood_dispatch")
 pub fn main() -> u8 {
     provide { bbm287p.M287Abi } {
     let base_len = M287Abi.m287_input_len();
+    if base_len == 18446744073709551615u64 { return 1u8; }
     // ---- the GGUF header ----
     if base_len < 4u64 { M287Abi.m287_set_rc(1i64); return 0u8; }
     let magic = M287Abi.m287_read_u32(0u64);

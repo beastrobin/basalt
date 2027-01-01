@@ -1,4 +1,5 @@
 // src/models/museglimmer/vision/preprocess.cpp - see vision.hpp.
+#include <stdexcept>
 #include "models/museglimmer/vision/vision.hpp"
 
 #include "basalt/model/pack_json.hpp"
@@ -248,6 +249,7 @@ void window_order(int gh, int gw, int window, std::vector<int32_t>& order, std::
     const int64_t on = m299v_window_order_c(gh, gw, window, (int64_t)(uintptr_t)order_buf.data(), ocap,
                                             (int64_t)(uintptr_t)windows_buf.data(), wcap);
     const int64_t wn = m299v_windows_n();
+    if (on < 0 || on > ocap || wn < 0 || wn > wcap) throw std::runtime_error("Blood video window routing failed");
     order.assign(order_buf.data(), order_buf.data() + on);
     windows.assign(windows_buf.data(), windows_buf.data() + wn);
 }
@@ -263,6 +265,7 @@ std::vector<int64_t> sample_frames(int64_t total, double src_fps, double fps, in
     std::vector<int64_t> idx_buf((size_t)cap, 0);
     const int64_t n = m299v_sample_frames_c(total, src_fps, fps, max_frames, temporal,
                                             (int64_t)(uintptr_t)idx_buf.data(), cap);
+    if (n < 0 || n > cap) throw std::runtime_error("Blood video frame routing failed");
     return std::vector<int64_t>(idx_buf.data(), idx_buf.data() + n);
 }
 

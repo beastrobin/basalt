@@ -35,11 +35,14 @@ extern service M202LNReq {
 // f64 sum/sq accumulation, f32 mean/scale, f32 elementwise), and writes y back through m202ln_write_y.
 // The read counts are checked: a short read leaves y unwritten (g_y_written stays 0), which the C
 // side's completeness check turns into the named partial-copy error (5) - no silent garbage.
+@export("m202ln_blood_dispatch")
 pub fn main() -> u8 {
     provide { M202LNReq } {
         let rows = M202LNReq.m202ln_rows();
         let n = M202LNReq.m202ln_n();
         let eps = M202LNReq.m202ln_eps();
+        // A direct native export invocation without a checked C request owns no slots.
+        if rows == 0u64 || n == 0u64 {return 1u8;}
         let nx = rows * n;
         // copy the encoder's x / w / b out (the whole tensor, one call each); check the counts
         let xbuf = Vec.filled<f32>(nx, 0.0f32);

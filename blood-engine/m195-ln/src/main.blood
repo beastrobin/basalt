@@ -35,10 +35,12 @@ extern service M195Req {
 // f64 sum/sq accumulation, f32 mean/scale, f32 elementwise), and writes y back through m195_write_y.
 // The read counts are checked: a short read leaves y unwritten (g_y_written stays 0), which the C
 // side's completeness check turns into the named partial-copy error (5) - no silent garbage.
+@export("m195_blood_dispatch")
 pub fn main() -> u8 {
     provide { M195Req } {
         let rows = M195Req.m195_rows();
         let n = M195Req.m195_n();
+        if rows == 0u64 || n == 0u64 {return 1u8;}
         let eps = M195Req.m195_eps();
         let nx = rows * n;
         // copy the encoder's x / w / b out (the whole tensor, one call each); check the counts

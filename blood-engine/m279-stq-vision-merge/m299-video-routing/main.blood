@@ -31,9 +31,11 @@ extern service M299VAbi {
     fn m299v_set_rc(rc: i64) = "m299v_set_rc";
 }
 
+@export("m299v_blood_dispatch")
 pub fn main() -> u8 {
     provide { bbm299v.M299VAbi } {
     let cmd = M299VAbi.m299v_arg(0i64);
+    if cmd < 0i64 || cmd > 1i64 {return 1u8;}
 
     // ---- cmd 0: window_order(gh, gw, window, order, windows) ----
     if cmd == 0i64 {

@@ -68,6 +68,7 @@ struct M244Ctx {
 };
 static __thread struct M244Ctx g_c244;
 static __thread int g_err244 = 0;
+static __thread int g_active244 = 0;
 
 #define M244_F32(u) (*(const float*)&(u))
 
@@ -162,6 +163,7 @@ __declspec(dllexport) uint64_t m244_lwt(int layer, int which) {
 }
 /* the dims: 0=n 1=E 2=F 3=H 4=D 5=gx 6=gy 7=layers 8=m 9=P 10=T 11=S 12=QB 13=nqb */
 __declspec(dllexport) uint64_t m244_dim(int which) {
+    if (!g_active244) return 0;
     switch (which) {
         case 0: return (uint64_t)g_c244.n; case 1: return (uint64_t)g_c244.E; case 2: return (uint64_t)g_c244.F;
         case 3: return (uint64_t)g_c244.H; case 4: return (uint64_t)g_c244.D; case 5: return (uint64_t)g_c244.gx;
@@ -225,11 +227,23 @@ __declspec(dllexport) int m244_qkv_bias(uint64_t qkv, uint64_t bqkv, uint64_t n,
     ++c244_qkv_bias; return r;
 }
 
-/* the Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. */
-void m244_graph_dispatch(void) __asm__("blood$bbm244g_bbm244g.main$ENTRY_HASH");
+/* Stable Blood export: only the native owner opens the dispatch interval. */
+extern uint8_t m244_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
 
 /* run the Blood-orchestrated encode (the whole graph orchestration in Blood) */
 __declspec(dllexport) int m244_run_encode() {
-    m244_graph_dispatch();
-    return g_err244;
+    if (g_active244 || g_c244.n <= 0) return -1;
+    if (blood_thread_enter() != 0) {
+        memset(&g_c244, 0, sizeof(g_c244)); return -1;
+    }
+    g_active244 = 1;
+    const uint8_t rc = m244_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    g_active244 = 0;
+    blood_thread_leave();
+    memset(&g_c244, 0, sizeof(g_c244));
+    return rc != 0 || trap != 0 ? -1 : g_err244;
 }

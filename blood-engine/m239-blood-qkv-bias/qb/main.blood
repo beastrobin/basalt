@@ -15,6 +15,7 @@ extern service M239QbReq {
     fn m239_n() -> u64 = "m239_n";
     fn m239_E() -> u64 = "m239_E";
 }
+@export("m239qb_blood_dispatch")
 pub fn main() -> u8 {
     provide { M239QbReq } {
         let n = M239QbReq.m239_n();

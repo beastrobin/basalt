@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$RoutingDll,[Parameter(Mandatory=$true)][string]$RoutingLib,[Parameter(Mandatory=$true)][string]$Output,[string]$BloodExe='blood.exe',[string]$Clang='clang.exe',[string]$Clangxx='clang++.exe',[string]$Nm='llvm-nm.exe')
+param([Parameter(Mandatory=$true)][string]$RoutingDll,[Parameter(Mandatory=$true)][string]$RoutingLib,[Parameter(Mandatory=$true)][string]$Output,[string]$BloodExe='blood.exe',[string]$Clang='clang.exe',[string]$Clangxx='clang++.exe',[string]$Readobj='llvm-readobj.exe',[string]$BloodStdStore=$env:BLOOD_STD_STORE)
 # Isolated test-only build of current M171 Blood source, actual C/native owner,
 # existing routing DLL and real tiny GENI marshaller; deterministic synthetic encoder.
 # This output must never be assembled into a portable runtime package.
@@ -8,6 +8,14 @@ New-Item -ItemType Directory $Output|Out-Null;$Output=(Resolve-Path $Output).Pat
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $RoutingDll=(Resolve-Path -LiteralPath $RoutingDll).Path;$RoutingLib=(Resolve-Path -LiteralPath $RoutingLib).Path
 $env:CUDA_VISIBLE_DEVICES='-1';$env:BLOOD_CC=$Clang
+if(!$BloodStdStore -or !(Test-Path -LiteralPath $BloodStdStore -PathType Container)){throw 'Specify matching BloodStdStore.'}
+$env:BLOOD_STD_STORE=(Resolve-Path -LiteralPath $BloodStdStore).Path
+$version=& $BloodExe --version
+if($LASTEXITCODE -ne 0 -or $version -notmatch '^blood 0\.0\.30\b'){throw 'Expected Blood 0.0.30'}
+$env:BLOOD_TOOLCHAIN='local';$env:BLOOD_TOOLCHAIN_AUTO='0';$env:BLOOD_OFFLINE='1'
+$cacheRoot=Join-Path ([IO.Path]::GetTempPath()) ('blood-m171-'+[guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $cacheRoot|Out-Null
+$env:BLOOD_CACHE_DIR=Join-Path $cacheRoot 'compiler-cache';$env:BLOOD_PKG_CACHE=Join-Path $cacheRoot 'package-cache'
 @('LAYERNORM','GELU','SOFTMAX','ROPE_TABLE','ROPE_ROTATION','POS_INTERP','RESIDUAL','MERGE','LAYOUT','HEAD_SCATTER','Q_GATHER','QKV_BIAS','INJECT_NAN') | ForEach-Object {[Environment]::SetEnvironmentVariable("BLOOD_M263_$_",$null,'Process')}
 [Environment]::SetEnvironmentVariable('BLOOD_M244_GRAPH',$null,'Process')
 function ck {if($LASTEXITCODE){throw "command failed $LASTEXITCODE"}}
@@ -15,26 +23,15 @@ $stage=Join-Path $Output 'host';$run=Join-Path $Output 'run';$shim=Join-Path $Ou
 New-Item -ItemType Directory "$stage/src","$run/src",$shim -Force | Out-Null
 Copy-Item -LiteralPath "$PSScriptRoot/host/package.blood" -Destination "$stage/package.blood"
 Copy-Item -LiteralPath "$PSScriptRoot/host/main.blood","$PSScriptRoot/host/m263_host_abi.c" -Destination "$stage/src"
-# Same two-pass host entry binding as build-media-closure, only the tiny host module.
+# Single-pass stable host entry, with genuine generated C ABI declaration.
 Push-Location $stage
 try {
-    $savedPreference=$ErrorActionPreference
-    try {
-        $ErrorActionPreference='Continue'
-        & $BloodExe build --release --emit cdylib -o m263_host.dll > "$stage/first-pass.log" 2>&1
-        $rc=$LASTEXITCODE
-    } finally {$ErrorActionPreference=$savedPreference}
-    $first=Get-Content -LiteralPath "$stage/first-pass.log" -Raw
-    if($rc -eq 0 -or $first -notmatch 'ENTRY_HASH'){throw 'unexpected host first pass'}
-    $hashes=[Collections.Generic.HashSet[string]]::new()
-    foreach($f in (Get-ChildItem -LiteralPath "$stage/.blood" -Recurse -Force -File -Filter '*.o')){
-        foreach($line in (& $Nm --defined-only $f.FullName 2>$null)){
-            if($line -match 'blood\$bbm263h_bbm263h\.main\$([0-9a-fA-F]+)'){$null=$hashes.Add($Matches[1])}
-        }
-    }
-    if($hashes.Count -ne 1){throw "host entry count $($hashes.Count)"}
-    $abi="$stage/src/m263_host_abi.c";[IO.File]::WriteAllText($abi,([IO.File]::ReadAllText($abi)).Replace('ENTRY_HASH',@($hashes)[0]))
-    & $BloodExe build --release --emit cdylib -o m263_host.dll;ck
+    & $BloodExe --frozen --db "$stage/store" check --all-errors;ck
+    & $BloodExe --frozen --db "$stage/store" build --release --emit cdylib --emit-header "$stage/m263_host.h" -o m263_host.dll;ck
+    $decl=Get-Content -LiteralPath "$stage/m263_host.h" -Raw
+    if(!$decl.Contains('extern uint8_t m263_blood_dispatch(void);')){throw 'host generated ABI mismatch'}
+    $exports=@(& $Readobj --coff-exports "$stage/m263_host.dll");ck
+    if(!($exports -match '^\s*Name:\s*m263_blood_dispatch\s*$')){throw 'host stable export missing'}
 } finally {Pop-Location}
 Copy-Item -LiteralPath $RoutingDll -Destination "$run/m294_m150.dll"
 Copy-Item -LiteralPath $RoutingLib -Destination "$run/m294_m150.lib"
@@ -62,8 +59,8 @@ Package {
 "@ | Set-Content -Encoding UTF8 "$run/package.blood"
 Push-Location $run
 try {
-    & $BloodExe --db "$run/store" check --all-errors;ck
-    & $BloodExe --db "$run/store" build bbm5a.main --release --opt 1 -o "$run/test.exe";ck
+    & $BloodExe --frozen --db "$run/store" check --all-errors;ck
+    & $BloodExe --frozen --db "$run/store" build bbm5a.main --release --opt 1 -o "$run/test.exe";ck
     & "$run/test.exe";ck
 } finally {Pop-Location}
 # Test first-use missing/partial export/concurrent retries in a separate process.

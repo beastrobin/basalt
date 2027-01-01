@@ -11,7 +11,7 @@
  * the full att scatter.
  *
  * Error codes (returned by m229_head_scatter): 0 ok; 1 a null pointer; 2 rows/D/E <= 0; 3 over the
- * bound; 4 rows*D overflows; 5 Blood did not write the full att scatter.
+ * bound; 4 rows*D overflows; 7 runtime failure; 5 Blood did not write the full att scatter.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -39,7 +39,7 @@ uint64_t m229_read_oc(float* out, uint64_t outlen) {
 uint64_t m229_write_att(const float* src, uint64_t srclen) {
     if (!g_att || !src || srclen == 0) return 0;
     uint64_t need = (uint64_t) g_rows * (uint64_t) g_D;
-    if (need > srclen) need = srclen;
+    if (need > srclen) { g_att_written = 0; return 0; }  /* no partial scatter */
     uint64_t wrote = 0;
     for (int64_t r = 0; r < g_rows; ++r)
         for (int64_t i = 0; i < g_D; ++i) {
@@ -55,24 +55,37 @@ uint64_t m229_rows() { return (uint64_t) g_rows; }
 uint64_t m229_D() { return (uint64_t) g_D; }
 uint64_t m229_E() { return (uint64_t) g_E; }
 
-/* The Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. */
-void m229hs_dispatch(void) __asm__("blood$bbm229hs_bbm229hs.main$ENTRY_HASH");
+/* Blood 0.0.30 generated header: stable dispatcher and foreign-thread lifecycle. */
+extern uint8_t m229hs_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+static void clear_request(void) {
+    g_oc = NULL; g_att = NULL;
+    g_q0 = 0; g_hd = 0; g_rows = 0; g_D = 0; g_E = 0; g_att_written = 0;
+}
 
 __declspec(dllexport)
 int m229_head_scatter(const float* oc, float* att, int q0, int hd, int rows, int D, int E) {
-    if (rows <= 0 || D <= 0 || E <= 0) return 2;
+    if (rows <= 0 || D <= 0 || E <= 0 || q0 < 0 || hd < 0) return 2;
     if (!oc || !att) return 1;
+    // The caller owns the full tensor. Reject impossible head spans and address arithmetic before touching it.
+    if (((uint64_t) hd + 1u) * (uint64_t) D > (uint64_t) E) return 3;
+    const uint64_t stride = (uint64_t) E;
+    if ((uint64_t) q0 + (uint64_t) rows > (SIZE_MAX / sizeof(float)) / stride) return 3;
     uint64_t nelem = (uint64_t) rows * (uint64_t) D;
     if (nelem > M229HS_MAX_ELEMS) return 3;
     g_oc = oc; g_att = att;
     g_q0 = q0; g_hd = hd; g_rows = rows; g_D = D; g_E = E;
     g_err = 0;
     g_att_written = 0;
-    m229hs_dispatch();
+    if (blood_thread_enter() != 0) { clear_request(); return 7; }
+    const uint8_t dispatch_rc = m229hs_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
     int rc_local = (int) g_err;
-    if (rc_local == 0 && g_att_written != (int64_t) nelem) rc_local = 5;
-    /* clear the slot after the dispatch (the M195 review fix: no stale request after the call) */
-    g_oc = NULL; g_att = NULL;
-    g_q0 = 0; g_hd = 0; g_rows = 0; g_D = 0; g_E = 0;
+    if (trap != 0 || (dispatch_rc != 0 && dispatch_rc != 200)) rc_local = 7;
+    else if (rc_local == 0 && (g_att_written != (int64_t) nelem || dispatch_rc == 200)) rc_local = 5;
+    clear_request();
     return rc_local;
 }

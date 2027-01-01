@@ -18,6 +18,7 @@ extern service M229HsReq {
     fn m229_D() -> u64 = "m229_D";
     fn m229_E() -> u64 = "m229_E";
 }
+@export("m229hs_blood_dispatch")
 pub fn main() -> u8 {
     provide { M229HsReq } {
         let rows = M229HsReq.m229_rows();

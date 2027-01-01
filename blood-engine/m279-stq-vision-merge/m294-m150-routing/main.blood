@@ -50,9 +50,11 @@ extern service M294Abi {
     fn m294_write_u64(ptr: u64, index: u64, val: u64) = "m294_write_u64";
 }
 
+@export("m294_blood_dispatch")
 pub fn main() -> u8 {
     provide { bbm294m.M294Abi } {
     let cmd = M294Abi.m294_arg(0u64).to_u64();
+    if cmd > 8u64 {return 1u8;}
     let h = M294Abi.m294_arg(1u64).to_u64();
     let slot = M294Abi.m294_arg(2u64).to_u64();
     let a = M294Abi.m294_arg(3u64).to_u64();

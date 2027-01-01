@@ -1,4 +1,4 @@
-// M227: the pure-Blood TENSOR LAYOUT (张量布局) - the attend_all qkv [n][3E] -> k [H][n][D] + v
+// M227: the pure-Blood TENSOR LAYOUT (寮犻噺甯冨眬) - the attend_all qkv [n][3E] -> k [H][n][D] + v
 // [H][D][n] (transposed) split + transpose (the layout transformation that prepares kh/vt for the
 // attention gemm), src/vision/encoder_cpu.cpp:110-117. NOT a re-wrapped add - it is the tensor layout
 // orchestration (the split + the per-head reshape + the v transpose). The stock encoder, per layer, in
@@ -17,6 +17,7 @@ extern service M227LayReq {
     fn m227_H() -> u64 = "m227_H";
     fn m227_D() -> u64 = "m227_D";
 }
+@export("m227lay_blood_dispatch")
 pub fn main() -> u8 {
     provide { M227LayReq } {
         let n = M227LayReq.m227_n();

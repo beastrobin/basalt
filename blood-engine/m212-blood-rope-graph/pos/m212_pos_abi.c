@@ -13,7 +13,7 @@
  * that Blood wrote the full x.
  *
  * Error codes (returned by m212_pos): 0 ok; 1 a null pointer; 2 n/E/gx/gy/S <= 0; 3 over the bound;
- * 4 n*E overflows; 5 Blood did not write the full x.
+ * 4 n*E overflows; 7 runtime failure; 5 Blood did not write the full x.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -66,28 +66,36 @@ uint64_t m212_gx() { return (uint64_t) g_gx; }
 uint64_t m212_gy() { return (uint64_t) g_gy; }
 uint64_t m212_S() { return (uint64_t) g_S; }
 
-/* The Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. The name carries $
- * and . (invalid in C identifiers), so it is reached through an asm-renamed alias. ENTRY_HASH is
- * replaced by the two-pass build. */
-void m212pos_dispatch(void) __asm__("blood$bbm212pos_bbm212pos.main$ENTRY_HASH");
+/* Blood 0.0.30 generated header: stable dispatcher and foreign-thread lifecycle. */
+extern uint8_t m212pos_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+static void clear_request(void) {
+    g_x = NULL; g_pos = NULL; g_bpatch = NULL;
+    g_n = 0; g_E = 0; g_gx = 0; g_gy = 0; g_S = 0; g_y_written = 0;
+}
 
 __declspec(dllexport)
 int m212_pos(float* x, const float* pos, const float* bpatch,
              int n, int E, int gx, int gy, int S) {
-    if (n <= 0 || E <= 0 || gx <= 0 || gy <= 0 || S <= 0) return 2;
+    if (n <= 0 || E <= 0 || gx < 2 || gy <= 0 || S <= 0) return 2;
     if (!x || !pos || !bpatch) return 1;
     uint64_t nelem_x = (uint64_t) n * (uint64_t) E;
+    if ((uint64_t) S > M212POS_MAX_ELEMS / (uint64_t) E / (uint64_t) S) return 3;
     uint64_t nelem_pos = (uint64_t) S * (uint64_t) S * (uint64_t) E;
     if (nelem_x > M212POS_MAX_ELEMS || nelem_pos > M212POS_MAX_ELEMS) return 3;
     g_x = x; g_pos = pos; g_bpatch = bpatch;
     g_n = n; g_E = E; g_gx = gx; g_gy = gy; g_S = S;
     g_err = 0;
     g_y_written = 0;
-    m212pos_dispatch();
+    if (blood_thread_enter() != 0) { clear_request(); return 7; }
+    const uint8_t dispatch_rc = m212pos_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
     int rc_local = (int) g_err;
-    if (rc_local == 0 && g_y_written != (int64_t) nelem_x) rc_local = 5;
-    /* clear the slot after the dispatch (the M195 review fix: no stale request after the call) */
-    g_x = NULL; g_pos = NULL; g_bpatch = NULL;
-    g_n = 0; g_E = 0; g_gx = 0; g_gy = 0; g_S = 0;
+    if (trap != 0 || (dispatch_rc != 0 && dispatch_rc != 200)) rc_local = 7;
+    else if (rc_local == 0 && (g_y_written != (int64_t) nelem_x || dispatch_rc == 200)) rc_local = 5;
+    clear_request();
     return rc_local;
 }

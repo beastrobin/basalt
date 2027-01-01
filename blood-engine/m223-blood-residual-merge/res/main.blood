@@ -14,6 +14,7 @@ extern service M223ResReq {
     fn m223_n() -> u64 = "m223_n";
     fn m223_E() -> u64 = "m223_E";
 }
+@export("m223res_blood_dispatch")
 pub fn main() -> u8 {
     provide { M223ResReq } {
         let n = M223ResReq.m223_n();

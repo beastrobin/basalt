@@ -5,6 +5,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$OutputDir,
     [string]$BloodExe,
+    [string]$BloodStdStore=$env:BLOOD_STD_STORE,
     [string]$LlvmRoot,
     [string]$BasaltRoot
 )
@@ -20,6 +21,8 @@ if (!$LlvmRoot) {
     else { $LlvmRoot=Join-Path $env:ProgramFiles 'LLVM/bin' }
 }
 $BloodExe=(Resolve-Path -LiteralPath $BloodExe).Path
+if(!$BloodStdStore -or !(Test-Path -LiteralPath $BloodStdStore -PathType Container)){throw 'Specify the matching BloodStdStore.'}
+$BloodStdStore=(Resolve-Path -LiteralPath $BloodStdStore).Path
 $LlvmRoot=(Resolve-Path -LiteralPath $LlvmRoot).Path
 $clangxx=Join-Path $LlvmRoot 'clang++.exe'
 $clang=Join-Path $LlvmRoot 'clang.exe'
@@ -27,7 +30,7 @@ $nm=Join-Path $LlvmRoot 'llvm-nm.exe'
 $readobj=Join-Path $LlvmRoot 'llvm-readobj.exe'
 foreach ($t in @($clangxx,$clang,$nm,$readobj)) { if (!(Test-Path -LiteralPath $t -PathType Leaf)) { throw "Missing required LLVM tool: $(Split-Path -Leaf $t)" } }
 $version=& $BloodExe --version
-if ($LASTEXITCODE -ne 0 -or $version -notmatch '^blood 0\.0\.21') { throw 'Expected Blood 0.0.21' }
+if ($LASTEXITCODE -ne 0 -or $version -notmatch '^blood 0\.0\.30') { throw 'Expected Blood 0.0.30' }
 $llvmVersion=& $clangxx --version
 if ($LASTEXITCODE -ne 0 -or (($llvmVersion -join "\n") -notmatch 'x86_64-pc-windows-msvc')) { throw 'Expected x64 Windows MSVC-target LLVM toolchain' }
 $out=[IO.Path]::GetFullPath($OutputDir)
@@ -38,7 +41,7 @@ $generated=Join-Path $out 'generated'
 $modules=Join-Path $out 'modules'
 foreach ($d in @($out,$runtime,$objects,$generated,$modules)) { New-Item -ItemType Directory -Path $d -Force|Out-Null }
 
-$manifest=[ordered]@{schema=1;status='building';scope='Windows-x64 CPU media modules only; no weights or CUDA';blood=($version -join ' ');llvm=$llvmVersion[0];source_files=[ordered]@{};artifacts=[ordered]@{};modules=[ordered]@{};generated=[ordered]@{}}
+$manifest=[ordered]@{schema=2;status='building';scope='Windows-x64 CPU media modules only; no weights or CUDA';blood=($version -join ' ');llvm=$llvmVersion[0];source_files=[ordered]@{};artifacts=[ordered]@{};modules=[ordered]@{};generated=[ordered]@{}}
 function Save-Manifest { $manifest|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $out 'media-closure.json') -Encoding utf8 }
 function Need-Source([string]$root,[string]$rel,[string]$role) {
     $f=Join-Path $root $rel
@@ -67,23 +70,23 @@ function Assert-Exports([string]$dll,[string[]]$symbols) {
 # Original package sources; m217 uses its nested src, all others use root
 # main.blood/ABI. m294 includes its own frozen preprocessing sources/headers.
 $catalog=@(
- @{id='m202_ln';dir='m202-blood-ln-gelu/ln';pkg='bbm202ln';abi='m202_ln_abi.c';exports=@('m202_ln')},
- @{id='m202_gelu';dir='m202-blood-ln-gelu/gelu';pkg='bbm202gelu';abi='m202_gelu_abi.c';exports=@('m202_gelu')},
- @{id='m212_table';dir='m212-blood-rope-graph/table';pkg='bbm212table';abi='m212_table_abi.c';exports=@('m212_table')},
- @{id='m212_rotation';dir='m212-blood-rope-graph/rot';pkg='bbm212rot';abi='m212_rot_abi.c';exports=@('m212_rot')},
- @{id='m212_pos';dir='m212-blood-rope-graph/pos';pkg='bbm212pos';abi='m212_pos_abi.c';exports=@('m212_pos')},
- @{id='m217_sm';dir='m217-blood-softmax';src='src/';pkg='bbm217sm';abi='m217_sm_abi.c';exports=@('m217_softmax')},
- @{id='m223_residual';dir='m223-blood-residual-merge/res';pkg='bbm223res';abi='m223_res_abi.c';exports=@('m223_residual')},
- @{id='m223_merge';dir='m223-blood-residual-merge/mrg';pkg='bbm223mrg';abi='m223_mrg_abi.c';exports=@('m223_merge')},
- @{id='m227_layout';dir='m227-blood-tensor-layout/lay';pkg='bbm227lay';abi='m227_lay_abi.c';exports=@('m227_layout')},
- @{id='m229_hs';dir='m229-blood-head-transpose/hs';pkg='bbm229hs';abi='m229_hs_abi.c';exports=@('m229_head_scatter')},
- @{id='m235_qg';dir='m235-blood-q-gather/qg';pkg='bbm235qg';abi='m235_qg_abi.c';exports=@('m235_q_gather')},
- @{id='m239_qb';dir='m239-blood-qkv-bias/qb';pkg='bbm239qb';abi='m239_qb_abi.c';exports=@('m239_qkv_bias')},
- @{id='m244_graph';dir='m279-stq-vision-merge/graph';pkg='bbm244g';abi='m244_graph_abi.c';exports=@('m244_run_encode','m244_set_context','m244_set_ophooks','m244_set_gemm')},
- @{id='m263_host';dir='m279-stq-vision-merge/host';pkg='bbm263h';abi='m263_host_abi.c';exports=@('m263_geni_marshal','m263_ctx_dims','m263_set_geni','m263_set_ctx')},
- @{id='m287_mmproj';dir='m279-stq-vision-merge/m287-mmproj';pkg='bbm287p';abi='m287_mmproj_abi.c';exports=@('m287_mmproj_parse')},
- @{id='m294_m150';dir='m279-stq-vision-merge/m294-m150-routing';pkg='bbm294m';abi='m294_m150_abi.cpp';extras=@('preprocess.cpp','preprocess_avx2.cpp','preprocess_internal.hpp','stb_image.h','basalt/vision/preprocess.hpp','basalt/platform/compiler.hpp');exports=@('m294_open','m294_close','m294_handle_reset','m294_set_budget','m294_m150_run_c','m294_image_count','m294_max_images','m294_max_image_bytes','m294_seq_count','m294_seq_get')},
- @{id='m299_video';dir='m279-stq-vision-merge/m299-video-routing';pkg='bbm299v';abi='m299_video_abi.cpp';exports=@('m299v_window_order_c','m299v_sample_frames_c','m299v_windows_n')}
+ @{id='m202_ln';dir='m202-blood-ln-gelu/ln';entry='m202ln_blood_dispatch';abi='m202_ln_abi.c';exports=@('m202_ln')},
+ @{id='m202_gelu';dir='m202-blood-ln-gelu/gelu';entry='m202gelu_blood_dispatch';abi='m202_gelu_abi.c';exports=@('m202_gelu')},
+ @{id='m212_table';dir='m212-blood-rope-graph/table';entry='m212table_blood_dispatch';abi='m212_table_abi.c';exports=@('m212_table')},
+ @{id='m212_rotation';dir='m212-blood-rope-graph/rot';entry='m212rot_blood_dispatch';abi='m212_rot_abi.c';exports=@('m212_rot')},
+ @{id='m212_pos';dir='m212-blood-rope-graph/pos';entry='m212pos_blood_dispatch';abi='m212_pos_abi.c';exports=@('m212_pos')},
+ @{id='m217_sm';dir='m217-blood-softmax';src='src/';entry='m217sm_blood_dispatch';abi='m217_sm_abi.c';exports=@('m217_softmax')},
+ @{id='m223_residual';dir='m223-blood-residual-merge/res';entry='m223res_blood_dispatch';abi='m223_res_abi.c';exports=@('m223_residual')},
+ @{id='m223_merge';dir='m223-blood-residual-merge/mrg';entry='m223mrg_blood_dispatch';abi='m223_mrg_abi.c';exports=@('m223_merge')},
+ @{id='m227_layout';dir='m227-blood-tensor-layout/lay';entry='m227lay_blood_dispatch';abi='m227_lay_abi.c';exports=@('m227_layout')},
+ @{id='m229_hs';dir='m229-blood-head-transpose/hs';entry='m229hs_blood_dispatch';abi='m229_hs_abi.c';exports=@('m229_head_scatter')},
+ @{id='m235_qg';dir='m235-blood-q-gather/qg';entry='m235qg_blood_dispatch';abi='m235_qg_abi.c';exports=@('m235_q_gather')},
+ @{id='m239_qb';dir='m239-blood-qkv-bias/qb';entry='m239qb_blood_dispatch';abi='m239_qb_abi.c';exports=@('m239_qkv_bias')},
+ @{id='m244_graph';dir='m279-stq-vision-merge/graph';entry='m244_blood_dispatch';abi='m244_graph_abi.c';exports=@('m244_run_encode','m244_set_context','m244_set_ophooks','m244_set_gemm')},
+ @{id='m263_host';dir='m279-stq-vision-merge/host';entry='m263_blood_dispatch';abi='m263_host_abi.c';exports=@('m263_geni_marshal','m263_ctx_dims','m263_set_geni','m263_set_ctx')},
+ @{id='m287_mmproj';dir='m279-stq-vision-merge/m287-mmproj';entry='m287_blood_dispatch';abi='m287_mmproj_abi.c';exports=@('m287_mmproj_parse')},
+ @{id='m294_m150';dir='m279-stq-vision-merge/m294-m150-routing';entry='m294_blood_dispatch';abi='m294_m150_abi.cpp';extras=@('preprocess.cpp','preprocess_avx2.cpp','preprocess_internal.hpp','stb_image.h','basalt/vision/preprocess.hpp','basalt/platform/compiler.hpp');exports=@('m294_open','m294_close','m294_handle_reset','m294_set_budget','m294_m150_run_c','m294_image_count','m294_max_images','m294_max_image_bytes','m294_seq_count','m294_seq_get')},
+ @{id='m299_video';dir='m279-stq-vision-merge/m299-video-routing';entry='m299v_blood_dispatch';abi='m299_video_abi.cpp';exports=@('m299v_window_order_c','m299v_sample_frames_c','m299v_windows_n')}
 )
 $commonBasalt=@('src/vision/preprocess.cpp','src/vision/preprocess_avx2.cpp','src/vision/gemm_cpu.cpp','src/vision/mmproj.cpp','src/vision/cpu_pool.cpp','src/core/model_file.cpp','src/platform/file.cpp','src/platform/mapped_file.cpp','src/platform/cpu.cpp','src/platform/memory.cpp','src/platform/memory_advise.cpp','src/platform/log.cpp','src/platform/direct_file.cpp','src/artifact/gguf_file.cpp','src/artifact/gguf_split.cpp','src/artifact/dequant.cpp','src/models/builtin.cpp','src/models/registry_table.cpp')
 $commonCp=@('m279-stq-vision-merge/src/m263_encoder_cpu.cpp','m150-vision-bridge/src/m150_bridge.cpp','m152-vision-encoder/src/m152_stubs.cpp')
@@ -136,39 +139,25 @@ function Build-Module($m) {
         $to=Join-Path $src $f;New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to)|Out-Null
         Copy-Item -LiteralPath (Need-Source $cp "$($m.dir)/$f" 'blood-engine') -Destination $to
     }
-    $abi=Join-Path $src $m.abi
-    $original=[IO.File]::ReadAllText($abi)
-    if (!$original.Contains('ENTRY_HASH')) { throw "MEDIA_UNSUPPORTED_ABI_PLACEHOLDER_MISSING: $name" }
+    $header=Join-Path $stage "$name.h"
     Push-Location $stage
     try {
-        # Phase one deliberately produces the unresolved placeholder. The
-        # fresh compiler objects must reveal exactly one real entry symbol.
-        $first=@(& $BloodExe build --release --emit cdylib -o "$name.dll" 2>&1)
-        $firstCode=$LASTEXITCODE
-        $first|Set-Content -LiteralPath (Join-Path $stage 'first-pass.log') -Encoding utf8
-        if ($firstCode -eq 0 -or ($first -join "`n") -notmatch 'ENTRY_HASH') { throw "MEDIA_UNSUPPORTED_FIRST_PASS: $name ($firstCode)" }
-        $pattern=[regex]::Escape('blood$'+$m.pkg+'_'+$m.pkg+'.main$')+'([0-9a-fA-F]+)'
-        $hashes=[Collections.Generic.HashSet[string]]::new()
-        $objroot=Join-Path $stage '.blood'
-        if (!(Test-Path -LiteralPath $objroot)) { throw "MEDIA_UNSUPPORTED_OBJECT_STORE: $name" }
-        foreach ($f in (Get-ChildItem -LiteralPath $objroot -Recurse -Force -File -Filter '*.o')) {
-            foreach ($ln in (& $nm --defined-only $f.FullName 2>$null)) {
-                if ($ln -match $pattern) { $null=$hashes.Add($Matches[1]) }
-            }
+        Invoke-Checked $BloodExe @('--frozen','--db',(Join-Path $stage 'blood-store'),'check','--all-errors') "$name Blood check"
+        Invoke-Checked $BloodExe @('--frozen','--db',(Join-Path $stage 'blood-store'),'build','--release','--emit','cdylib','--emit-header',$header,'-o',"$name.dll") "$name stable Blood build"
+        $decl=[IO.File]::ReadAllText($header)
+        foreach ($row in @("extern uint8_t $($m.entry)(void);",'extern int32_t blood_thread_enter(void);','extern void blood_thread_leave(void);','extern int32_t blood_last_trap_code(void);')) {
+            if (!$decl.Contains($row)) { throw "MEDIA_UNSUPPORTED_HEADER: $name $row" }
         }
-        if ($hashes.Count -ne 1) { throw "MEDIA_UNSUPPORTED_ENTRY_SYMBOL: $name ($($hashes.Count) unique)" }
-        $hash=@($hashes)[0]
-        [IO.File]::WriteAllText($abi,$original.Replace('ENTRY_HASH',$hash))
-        Invoke-Checked $BloodExe @('build','--release','--emit','cdylib','-o',"$name.dll") "$name final Blood build"
     } finally { Pop-Location }
     $dll=Join-Path $stage "$name.dll";$lib=Join-Path $stage "$name.lib"
-    $exports=Assert-Exports $dll $m.exports
+    $required=@($m.exports)+@($m.entry)
+    $exports=Assert-Exports $dll $required
     foreach ($file in @($dll,$lib)) {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "MEDIA_UNSUPPORTED_IMPORT_LIB: $name" }
         Copy-Item -LiteralPath $file -Destination $runtime
         Record-Artifact (Join-Path $runtime (Split-Path -Leaf $file))
     }
-    $manifest.modules[$name]=[ordered]@{entry_hash=$hash;required_exports=@($m.exports);actual_exports=@($exports);abi_source=$m.abi;build='fresh two-pass'}
+    $manifest.modules[$name]=[ordered]@{stable_entry=$m.entry;header_sha256=(Get-FileHash -LiteralPath $header).Hash;required_exports=$required;actual_exports=@($exports);abi_source=$m.abi;build='fresh stable export'}
     Save-Manifest
     Write-Output "Built media module $name"
 }
@@ -176,6 +165,11 @@ $oldPath=$env:Path;$oldCc=$env:BLOOD_CC;$oldCuda=$env:CUDA_VISIBLE_DEVICES
 try {
     $env:Path="$env:SystemRoot/System32;$LlvmRoot;$oldPath"
     $env:BLOOD_CC=$clang
+    $env:BLOOD_STD_STORE=$BloodStdStore
+    $env:BLOOD_TOOLCHAIN='local';$env:BLOOD_TOOLCHAIN_AUTO='0';$env:BLOOD_OFFLINE='1'
+    $cacheRoot=Join-Path ([IO.Path]::GetTempPath()) ('blood-media-'+[guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $cacheRoot|Out-Null
+    $env:BLOOD_CACHE_DIR=Join-Path $cacheRoot 'compiler-cache';$env:BLOOD_PKG_CACHE=Join-Path $cacheRoot 'package-cache'
     $env:CUDA_VISIBLE_DEVICES='-1'
     foreach ($m in $catalog) { Build-Module $m }
     # Common C++ CPU objects, compiled once and linked to both endpoints.

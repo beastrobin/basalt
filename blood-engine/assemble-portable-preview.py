@@ -219,7 +219,7 @@ def main():
 
     mm_path = media / 'media-closure.json'
     mm = load(mm_path)
-    require(mm.get('schema') == 1 and mm.get('status') == 'built' and set(mm['artifacts']) == MEDIA
+    require(mm.get('schema') == 2 and mm.get('status') == 'built' and set(mm['artifacts']) == MEDIA
             and set(mm['modules']) == set(MODULES), 'incomplete fresh media source closure')
     require(set(x.name for x in (media / 'runtime').iterdir()) == MEDIA,
             'unexpected/missing media runtime artifact')
@@ -229,7 +229,9 @@ def main():
     require(all(isinstance(mm['modules'][m].get('actual_exports'), list)
                 and mm['modules'][m].get('required_exports')
                 and set(mm['modules'][m]['required_exports']) <= set(mm['modules'][m]['actual_exports'])
-                and mm['modules'][m].get('build') == 'fresh two-pass' for m in MODULES),
+                and mm['modules'][m].get('build') == 'fresh stable export'
+                and mm['modules'][m].get('stable_entry') in mm['modules'][m]['required_exports']
+                and len(mm['modules'][m].get('header_sha256', '')) == 64 for m in MODULES),
             'media export/build proof incomplete')
     require(mm['pipeline_exports'].get('required') and set(mm['pipeline_exports']['required'])
             <= set(mm['pipeline_exports']['actual']), 'pipeline export proof incomplete')
@@ -251,7 +253,9 @@ def main():
     require(pre.get('status') == 'SOURCE_SNAPSHOT_MATCH' and post.get('status') == 'FRONTEND_STATIC_MATCH'
             and post.get('before_sha256') == digest(before)
             and all(pre.get(k) == post.get(k) for k in ('commit', 'source_files', 'native_lib_identity', 'tokenizer_pin', 'tokenizer_source_files', 'tokenizer_build'))
-            and post.get('tokenizer_pin') == fc, 'frontend pre/post source identity mismatch')
+            and post.get('tokenizer_pin') == fc
+            and pre.get('blood_toolchain') == post.get('blood_toolchain')
+            and post.get('blood_toolchain',{}).get('version','').startswith('blood 0.0.30 '), 'frontend pre/post source identity mismatch')
     verify_tokenizer(repo, fc, front, post)
     if args.frontend_build:
         fi = load(front / 'frontend-only-identity.json')

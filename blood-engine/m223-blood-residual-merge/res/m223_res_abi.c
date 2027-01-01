@@ -10,7 +10,7 @@
  * x.
  *
  * Error codes (returned by m223_residual): 0 ok; 1 a null pointer; 2 n/E <= 0; 3 over the bound;
- * 4 n*E overflows; 5 Blood did not write the full x.
+ * 4 n*E overflows; 7 runtime failure; 5 Blood did not write the full x.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -57,8 +57,14 @@ uint64_t m223_write_y(const float* src, uint64_t srclen) {
 uint64_t m223_n() { return (uint64_t) g_n; }
 uint64_t m223_E() { return (uint64_t) g_E; }
 
-/* The Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. */
-void m223res_dispatch(void) __asm__("blood$bbm223res_bbm223res.main$ENTRY_HASH");
+/* Blood 0.0.30 generated header: stable dispatcher and foreign-thread lifecycle. */
+extern uint8_t m223res_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+static void clear_request(void) {
+    g_x = NULL; g_tmp = NULL; g_b = NULL; g_n = 0; g_E = 0; g_y_written = 0;
+}
 
 __declspec(dllexport)
 int m223_residual(float* x, const float* tmp, const float* b, int n, int E) {
@@ -70,11 +76,13 @@ int m223_residual(float* x, const float* tmp, const float* b, int n, int E) {
     g_n = n; g_E = E;
     g_err = 0;
     g_y_written = 0;
-    m223res_dispatch();
+    if (blood_thread_enter() != 0) { clear_request(); return 7; }
+    const uint8_t dispatch_rc = m223res_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
     int rc_local = (int) g_err;
-    if (rc_local == 0 && g_y_written != (int64_t) nelem) rc_local = 5;
-    /* clear the slot after the dispatch (the M195 review fix: no stale request after the call) */
-    g_x = NULL; g_tmp = NULL; g_b = NULL;
-    g_n = 0; g_E = 0;
+    if (trap != 0 || (dispatch_rc != 0 && dispatch_rc != 200)) rc_local = 7;
+    else if (rc_local == 0 && (g_y_written != (int64_t) nelem || dispatch_rc == 200)) rc_local = 5;
+    clear_request();
     return rc_local;
 }

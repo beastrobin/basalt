@@ -11,7 +11,7 @@
  * (the pointer + length pair) and writes y back through write_y.
  *
  * Error codes (returned by m212_rot): 0 ok; 1 a null pointer; 2 rows/E/H/D <= 0; 3 over the bound;
- * 4 rows*3*E overflows; 5 Blood did not write the full y.
+ * 4 rows*3*E overflows; 7 runtime failure; 5 Blood did not write the full y.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -64,15 +64,22 @@ uint64_t m212_H(void) { return (uint64_t) g_H; }
 uint64_t m212_D(void) { return (uint64_t) g_D; }
 uint64_t m212_last_error(void) { return (uint64_t) g_err; }
 
-/* The Blood entry, built by the cdylib build. The name carries $ and . (invalid in C identifiers),
- * so it is reached through an asm-renamed alias. ENTRY_HASH is replaced by the two-pass build. */
-void m212_dispatch(void) __asm__("blood$bbm212rot_bbm212rot.main$ENTRY_HASH");
+/* Blood 0.0.30 generated header: stable dispatcher and foreign-thread lifecycle. */
+extern uint8_t m212rot_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+static void clear_request(void) {
+    g_x = NULL; g_rc = NULL; g_rs = NULL; g_y = NULL;
+    g_rows = 0; g_E = 0; g_H = 0; g_D = 0; g_y_written = 0;
+}
 
 __declspec(dllexport)
 int m212_rot(const float* x, const float* rc, const float* rs, float* y,
               int rows, int E, int H, int D) {
     if (rows <= 0 || E <= 0 || H <= 0 || D <= 0) return 2;
     if (!x || !rc || !rs || !y) return 1;
+    if ((uint64_t) H * (uint64_t) D > (uint64_t) E || D / 2 > 36) return 3;
     uint64_t nelem_x = (uint64_t) rows * 3u * (uint64_t) E;
     uint64_t nelem_rc = (uint64_t) rows * 36u;
     if (nelem_x > M212ROT_MAX_ELEMS || nelem_rc > M212ROT_MAX_ELEMS) return 3;
@@ -80,10 +87,13 @@ int m212_rot(const float* x, const float* rc, const float* rs, float* y,
     g_rows = rows; g_E = E; g_H = H; g_D = D;
     g_err = 0;
     g_y_written = 0;
-    m212_dispatch();
+    if (blood_thread_enter() != 0) { clear_request(); return 7; }
+    const uint8_t dispatch_rc = m212rot_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
     int rc_local = (int) g_err;
-    if (rc_local == 0 && g_y_written != (int64_t) nelem_x) rc_local = 5;
-    /* clear the slot after the dispatch (the M195 review fix: no stale request after the call) */
-    g_x = NULL; g_rc = NULL; g_rs = NULL; g_y = NULL;
+    if (trap != 0 || (dispatch_rc != 0)) rc_local = 7;
+    else if (rc_local == 0 && (g_y_written != (int64_t) nelem_x)) rc_local = 5;
+    clear_request();
     return rc_local;
 }

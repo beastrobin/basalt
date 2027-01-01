@@ -35,9 +35,11 @@ extern service M244GraphReq {
     fn m244_q_gather(qkv: u64, qc: u64, q0: u64, hd: u64, rows: u64, D: u64, E: u64) -> i32 = "m244_q_gather";
     fn m244_qkv_bias(qkv: u64, bqkv: u64, n: u64, E: u64) -> i32 = "m244_qkv_bias";
 }
+@export("m244_blood_dispatch")
 pub fn main() -> u8 {
     provide { M244GraphReq } {
         let n = M244GraphReq.m244_dim(0);
+        if n == 0u64 {return 1u8;}
         let E = M244GraphReq.m244_dim(1);
         let F = M244GraphReq.m244_dim(2);
         let H = M244GraphReq.m244_dim(3);
@@ -81,11 +83,11 @@ pub fn main() -> u8 {
         let wm2 = M244GraphReq.m244_gwt(8);
 
         // ---- the embed step: the patch embedding gemm (stock C++) + the bilinear position embed (Blood hook) ----
-        M244GraphReq.m244_gemm_f32w(p16, wpatch, x, n, E, 768u64, T);
-        M244GraphReq.m244_pos(x, pos, bpatch, n, E, gx, gy, S);
+        if M244GraphReq.m244_gemm_f32w(p16, wpatch, x, n, E, 768u64, T) != 0i32 {return 1u8;}
+        if M244GraphReq.m244_pos(x, pos, bpatch, n, E, gx, gy, S) != 0i32 {return 1u8;}
 
         // ---- the RoPE table (Blood hook) ----
-        M244GraphReq.m244_table(n, gx, ts, rc, rs);
+        if M244GraphReq.m244_table(n, gx, ts, rc, rs) != 0i32 {return 1u8;}
 
         // ---- the layer loop (the layers, each attention -> FFN with Blood scheduling) ----
         let l = 0u64;
@@ -103,46 +105,46 @@ pub fn main() -> u8 {
             let wdown = M244GraphReq.m244_lwt(l, 10);
             let bdown = M244GraphReq.m244_lwt(l, 11);
             // ---- attention ----
-            M244GraphReq.m244_ln(x, ln1w, ln1b, h, n, E, eps);
-            M244GraphReq.m244_gemm_bf16w(h, wqkv, qkv, n, 3u64 * E, E, T);
-            M244GraphReq.m244_qkv_bias(qkv, bqkv, n, E);
-            M244GraphReq.m244_rot(qkv, rc, rs, qkv, n, E, H, D);
+            if M244GraphReq.m244_ln(x, ln1w, ln1b, h, n, E, eps) != 0i32 {return 1u8;}
+            if M244GraphReq.m244_gemm_bf16w(h, wqkv, qkv, n, 3u64 * E, E, T) != 0i32 {return 1u8;}
+            if M244GraphReq.m244_qkv_bias(qkv, bqkv, n, E) != 0i32 {return 1u8;}
+            if M244GraphReq.m244_rot(qkv, rc, rs, qkv, n, E, H, D) != 0i32 {return 1u8;}
             // attend_all: the k/v layout (Blood hook) + the per-(head, block) q gather + q*k^T gemm +
             // softmax + *v gemm + att scatter. The (head, block) loop is single-threaded in Blood.
-            M244GraphReq.m244_layout(qkv, kh, vt, n, E, H, D);
+            if M244GraphReq.m244_layout(qkv, kh, vt, n, E, H, D) != 0i32 {return 1u8;}
             let a = 0u64;
             while a < H * nqb {
                 let hd = a / nqb;
                 let q0 = (a % nqb) * QB;
                 let rows = if QB < n - q0 { QB } else { n - q0 };
-                M244GraphReq.m244_q_gather(qkv, qc, q0, hd, rows, D, E);
+                if M244GraphReq.m244_q_gather(qkv, qc, q0, hd, rows, D, E) != 0i32 {return 1u8;}
                 // the q*k^T gemm: sc[rows][n] = qc[rows][D] * kh[hd][n][D]^T (the kh offset hd*n*D floats)
                 let kh_off = kh + hd * n * D * 4u64;
-                M244GraphReq.m244_gemm_f32w(qc, kh_off, sc, rows, n, D, 1u64);
-                M244GraphReq.m244_softmax(sc, rows, n, kq);
+                if M244GraphReq.m244_gemm_f32w(qc, kh_off, sc, rows, n, D, 1u64) != 0i32 {return 1u8;}
+                if M244GraphReq.m244_softmax(sc, rows, n, kq) != 0i32 {return 1u8;}
                 // the *v gemm: oc[rows][D] = sc[rows][n] * vt[hd][D][n] (the vt offset hd*D*n floats)
                 let vt_off = vt + hd * D * n * 4u64;
-                M244GraphReq.m244_gemm_f32w(sc, vt_off, oc, rows, D, n, 1u64);
-                M244GraphReq.m244_head_scatter(oc, att, q0, hd, rows, D, E);
+                if M244GraphReq.m244_gemm_f32w(sc, vt_off, oc, rows, D, n, 1u64) != 0i32 {return 1u8;}
+                if M244GraphReq.m244_head_scatter(oc, att, q0, hd, rows, D, E) != 0i32 {return 1u8;}
                 a += 1u64;
             }
-            M244GraphReq.m244_gemm_bf16w(att, wo, tmp, n, E, E, T);
-            M244GraphReq.m244_residual(x, tmp, bo, n, E);
+            if M244GraphReq.m244_gemm_bf16w(att, wo, tmp, n, E, E, T) != 0i32 {return 1u8;}
+            if M244GraphReq.m244_residual(x, tmp, bo, n, E) != 0i32 {return 1u8;}
             // ---- FFN ----
-            M244GraphReq.m244_ln(x, ln2w, ln2b, h, n, E, eps);
-            M244GraphReq.m244_gemm_bf16w(h, wup, ffn, n, F, E, T);
-            M244GraphReq.m244_gelu(ffn, bup, ffn, n, F);
-            M244GraphReq.m244_gemm_bf16w(ffn, wdown, tmp, n, E, F, T);
-            M244GraphReq.m244_residual(x, tmp, bdown, n, E);
+            if M244GraphReq.m244_ln(x, ln2w, ln2b, h, n, E, eps) != 0i32 {return 1u8;}
+            if M244GraphReq.m244_gemm_bf16w(h, wup, ffn, n, F, E, T) != 0i32 {return 1u8;}
+            if M244GraphReq.m244_gelu(ffn, bup, ffn, n, F) != 0i32 {return 1u8;}
+            if M244GraphReq.m244_gemm_bf16w(ffn, wdown, tmp, n, E, F, T) != 0i32 {return 1u8;}
+            if M244GraphReq.m244_residual(x, tmp, bdown, n, E) != 0i32 {return 1u8;}
             l += 1u64;
         }
 
         // ---- the merge step: the post_ln + the wm0 gemm + the merge gelu + the wm2 gemm + the merge output bias ----
-        M244GraphReq.m244_ln(x, postw, postb, h, n, E, eps);
-        M244GraphReq.m244_gemm_bf16w(h, wm0, mid, m, 4u64 * E, 4u64 * E, T);
-        M244GraphReq.m244_gelu(mid, bm0, mid, m, 4u64 * E);
-        M244GraphReq.m244_gemm_bf16w(mid, wm2, out, m, P, 4u64 * E, T);
-        M244GraphReq.m244_merge(out, bm2, m, P);
+        if M244GraphReq.m244_ln(x, postw, postb, h, n, E, eps) != 0i32 {return 1u8;}
+        if M244GraphReq.m244_gemm_bf16w(h, wm0, mid, m, 4u64 * E, 4u64 * E, T) != 0i32 {return 1u8;}
+        if M244GraphReq.m244_gelu(mid, bm0, mid, m, 4u64 * E) != 0i32 {return 1u8;}
+        if M244GraphReq.m244_gemm_bf16w(mid, wm2, out, m, P, 4u64 * E, T) != 0i32 {return 1u8;}
+        if M244GraphReq.m244_merge(out, bm2, m, P) != 0i32 {return 1u8;}
         return 0u8;
     }
 }

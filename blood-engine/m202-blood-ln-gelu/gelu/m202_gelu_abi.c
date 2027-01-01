@@ -61,14 +61,17 @@ uint64_t m202gelu_rows(void) { return g_rows; }
 uint64_t m202gelu_C(void) { return g_C; }
 int m202gelu_last_error(void) { return g_err; }
 
-// the Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>, asm-renamed. ENTRY_HASH
-// is injected by build-m202gelu.ps1 after the first build.
-void m202gelu_dispatch(void) __asm__("blood$bbm202gelu_bbm202gelu.main$ENTRY_HASH");
+// Stable C export declared by the generated Blood header.
+extern uint8_t m202gelu_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
 
 // the C ABI callback the encoder calls (the whole ffn tensor at once, gelu(x + b)). Returns 0 ok,
 // else a named error code (the C++ side fail-closes on non-zero, no silent stock fallback):
 //   1 null x/b/y; 2 rows/C <= 0; 3 rows/C over the bound; 4 the rows*C product overflows;
 //   5 the Blood side did not write the full y (partial copy).
+// 7 runtime entry/dispatch failure or trap.
 __declspec(dllexport)
 int m202_gelu(const float* x, const float* b, float* y, int rows, int C) {
     g_err = 0;
@@ -83,9 +86,15 @@ int m202_gelu(const float* x, const float* b, float* y, int rows, int C) {
     // set this thread's slots, dispatch to the Blood entry (the same thread)
     g_x = x; g_b = b; g_y = y;
     g_rows = ur; g_C = uc;
-    m202gelu_dispatch();
+    if (blood_thread_enter() != 0) {
+        g_err = 7; m202gelu_clear(); return g_err;
+    }
+    const uint8_t rc = m202gelu_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
+    if (rc != 0 || trap != 0) { g_err = 7; }
     // completeness: the Blood side must have written the FULL y (no silent partial copy)
-    if (g_y_written != need) { g_err = 5; }
+    else if (g_y_written != need) { g_err = 5; }
     // clear the TLS slots (no stale pointers linger after the return)
     m202gelu_clear();
     return g_err;

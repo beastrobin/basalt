@@ -381,7 +381,7 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
         // memory write stays in C (m263_write_u64_le / m263_write_f32).
         uint64_t ctx_dims[8] = {0};
         m263_set_ctx((uint64_t)n, (uint64_t)D, (uint64_t)(hy4_ ? 1 : 0), (uint64_t)edge_, (uint64_t)hp.proj, (uint64_t)ctx_dims);
-        m263_ctx_dims();
+        if (m263_ctx_dims() != 0) return false;
         const int m = (int)ctx_dims[0], P = (int)ctx_dims[1], QBg = (int)ctx_dims[2], nqbg = (int)ctx_dims[3];
         const float kqg = *(const float*)&ctx_dims[4];
         const float tsg = *(const float*)((const char*)&ctx_dims[4] + 4);
@@ -400,7 +400,7 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
                          layers_.data(), n, E, F, H, D, gx, gy, hp.layers, m, P, T, Sg, QBg, nqbg,
                          hp.eps, kqg, tsg, round_);
         ++g_m244_graph_entry_calls;
-        m244_run_encode();
+        if (m244_run_encode() != 0) return false;
         out.assign(outv.begin(), outv.end());
         if (tap) tap("out", out.data(), out.size());
         return true;

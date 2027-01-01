@@ -16,9 +16,11 @@ extern service M263HostReq {
     fn m263_write_f32(ptr: u64, val: f32) = "m263_write_f32";
     fn m263_memcpy(dst: u64, src: u64, n: u64) = "m263_memcpy";
 }
+@export("m263_blood_dispatch")
 pub fn main() -> u8 {
     provide { M263HostReq } {
         let mode = M263HostReq.m263_mode();
+        if mode > 1u64 {return 1u8;}
         if mode == 0u64 {
             // ---- the GENI marshal: the 20-byte header (5 int32 LE) + the embedding bytes marshalling ----
             let emb_ptr = M263HostReq.m263_g(0u64);

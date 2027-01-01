@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm195.main"
     ffi: Ffi {
-        symbols: ["m195_read_x", "m195_read_w", "m195_read_b", "m195_write_y", "m195_rows", "m195_n", "m195_eps", "m195_last_error"]
+        symbols: ["m195_read_x", "m195_read_w", "m195_read_b", "m195_write_y", "m195_rows", "m195_n", "m195_eps", "m195_last_error", "m195_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m195_abi.c"],

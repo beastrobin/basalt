@@ -14,7 +14,7 @@
  * block.
  *
  * Error codes (returned by m217_softmax): 0 ok; 1 a null pointer; 2 rows/n <= 0; 3 over the bound;
- * 4 rows*n overflows; 5 Blood did not write the full block.
+ * 4 rows*n overflows; 7 runtime failure; 5 Blood did not write the full block.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -47,8 +47,14 @@ uint64_t m217_rows() { return (uint64_t) g_rows; }
 uint64_t m217_n() { return (uint64_t) g_n; }
 float m217_kq() { return g_kq; }
 
-/* The Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. */
-void m217sm_dispatch(void) __asm__("blood$bbm217sm_bbm217sm.main$ENTRY_HASH");
+/* Blood 0.0.30 generated header: stable dispatcher and foreign-thread lifecycle. */
+extern uint8_t m217sm_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+static void clear_request(void) {
+    g_s = NULL; g_rows = 0; g_n = 0; g_kq = 0.0f; g_y_written = 0;
+}
 
 __declspec(dllexport)
 int m217_softmax(float* s, int rows, int n, float kq) {
@@ -59,10 +65,13 @@ int m217_softmax(float* s, int rows, int n, float kq) {
     g_s = s; g_rows = rows; g_n = n; g_kq = kq;
     g_err = 0;
     g_y_written = 0;
-    m217sm_dispatch();
+    if (blood_thread_enter() != 0) { clear_request(); return 7; }
+    const uint8_t dispatch_rc = m217sm_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
     int rc_local = (int) g_err;
-    if (rc_local == 0 && g_y_written != (int64_t) nelem) rc_local = 5;
-    /* clear the slot after the dispatch (the M195 review fix: no stale request after the call) */
-    g_s = NULL; g_rows = 0; g_n = 0; g_kq = 0.0f;
+    if (trap != 0 || (dispatch_rc != 0 && dispatch_rc != 200)) rc_local = 7;
+    else if (rc_local == 0 && (g_y_written != (int64_t) nelem || dispatch_rc == 200)) rc_local = 5;
+    clear_request();
     return rc_local;
 }

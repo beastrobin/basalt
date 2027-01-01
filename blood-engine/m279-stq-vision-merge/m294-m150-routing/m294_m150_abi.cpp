@@ -60,6 +60,7 @@ thread_local std::vector<float>   g_m294_patches;     // the patchify output (n_
 thread_local uint64_t g_m294_last_w = 0, g_m294_last_h = 0;     // the image_dimensions header result
 thread_local uint64_t g_m294_canvas_w = 0, g_m294_canvas_h = 0; // the fit_size canvas result
 thread_local int64_t  g_m294_args[6] = {0, 0, 0, 0, 0, 0};      // the run-args channel
+thread_local bool g_m294_active = false;
 thread_local int64_t  g_m294_run_rc = 0;                         // the run result
 
 extern "C" {
@@ -282,19 +283,22 @@ M294_EXPORT void m294_set_args(int64_t cmd, int64_t h, int64_t slot, int64_t a, 
     g_m294_args[3] = a; g_m294_args[4] = b; g_m294_args[5] = c;
 }
 M294_EXPORT int64_t m294_arg(int64_t i) {
-    return (i >= 0 && i < 6) ? g_m294_args[i] : 0;
+    return g_m294_active && i >= 0 && i < 6 ? g_m294_args[i] : -1;
 }
 M294_EXPORT void m294_set_run_rc(int64_t rc) { g_m294_run_rc = rc; }
 M294_EXPORT int64_t m294_run_rc() { return g_m294_run_rc; }
 
-/* the entry dispatch (the Blood entry symbol, aliased; ENTRY_HASH replaced by the build) */
-void m294_m150_dispatch(void) __asm__("blood$bbm294m_bbm294m.main$ENTRY_HASH");
+/* Stable Blood owner entry. */
+extern uint8_t m294_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
 
 /* the C ABI wrapper the m161_vision_encode stock route calls: it passes cmd/h/slot/a/b/c via the
  * args channel, calls the Blood entry (the command dispatch), and returns the result. */
 M294_EXPORT int64_t m294_m150_run_c(int64_t cmd, int64_t h, int64_t slot, int64_t a, int64_t b, int64_t c) {
     std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
-    auto* hd=m294_live(h); if(!hd)return -1;
+    auto* hd=m294_live(h); if(!hd || g_m294_active)return -1;
     if(cmd<0 || cmd>8)return 99;
     if(cmd>=1 && cmd<=3 && (slot<0 || (uint64_t)slot>=hd->slots.size() || !a))return -1;
     if(cmd==0 && (!a || b<=0 || b>INT32_MAX || !c))return 1;
@@ -302,6 +306,14 @@ M294_EXPORT int64_t m294_m150_run_c(int64_t cmd, int64_t h, int64_t slot, int64_
     if(cmd==4 && a<0)return -1;
     if(cmd==5 && (!a || b<0))return -1;
     if(cmd==8 && !a)return -1;
+    const auto old_slots=hd->slots.size(), old_seq=hd->seq.size();
+    const auto old_max_images=hd->max_images, old_max_bytes=hd->max_image_bytes;
+    bool entered=false;
+    auto rollback=[&] {
+        // Undo append-only changes; reset is deliberately not reversible.
+        if(cmd==0 || cmd==4) { hd->slots.resize(old_slots); hd->seq.resize(old_seq); }
+        if(cmd==7) { hd->max_images=old_max_images; hd->max_image_bytes=old_max_bytes; }
+    };
     try {
         // Reserve sequence storage before Blood pushes the slot/alignment. If
         // allocation fails, no slot/sequence state was committed.
@@ -311,9 +323,27 @@ M294_EXPORT int64_t m294_m150_run_c(int64_t cmd, int64_t h, int64_t slot, int64_
         } else if(cmd==4) hd->seq.reserve(hd->seq.size()+1);
         m294_set_args(cmd,h,slot,a,b,c);
         m294_set_run_rc(-1);
-        m294_m150_dispatch();
+        if (blood_thread_enter() != 0) { memset(g_m294_args,0,sizeof(g_m294_args)); return -1; }
+        entered=true;
+        g_m294_active=true;
+        const uint8_t rc=m294_blood_dispatch();
+        const int32_t trap=blood_last_trap_code();
+        g_m294_active=false;
+        entered=false;
+        blood_thread_leave();
+        memset(g_m294_args,0,sizeof(g_m294_args));
+        if(rc != 0 || trap != 0) {
+            rollback();
+            return -1;
+        }
         return m294_run_rc();
-    } catch (...) { return -1; }
+    } catch (...) {
+        g_m294_active=false;
+        if(entered) blood_thread_leave();
+        memset(g_m294_args,0,sizeof(g_m294_args));
+        rollback();
+        return -1;
+    }
 }
 
 }  // extern "C"

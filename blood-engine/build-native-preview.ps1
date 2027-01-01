@@ -3,6 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$BuildRoot,
+    [string]$ExternalBuildParent,
     [string]$CMakeExe='cmake', [string]$NinjaExe='ninja', [string]$PythonExe='python',
     [string]$BloodExe, [string]$BloodStdStore, [string]$LLVMRoot,
     [ValidateRange(1,32)][int]$Jobs=4,
@@ -13,16 +14,70 @@ param(
 )
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$root=[IO.Path]::GetFullPath($BuildRoot)
-$prefix=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'build'))+[IO.Path]::DirectorySeparatorChar
-if(!$root.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $root)){
-    throw 'BuildRoot must be a nonexistent directory below blood-engine/build.'
+# Source-local builds retain the original default. External builds require a
+# caller-selected existing ordinary local parent and a new direct child.
+function Resolve-BloodBuildRoot([string]$Requested,[string]$Source,[string]$DefaultParent,[string]$ExternalParent){
+    $prefix=[IO.Path]::GetFullPath($DefaultParent)+[IO.Path]::DirectorySeparatorChar
+    if(!$ExternalParent){
+        $root=[IO.Path]::GetFullPath($Requested)
+        if(!$root.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $root)){
+            throw 'BuildRoot must be a nonexistent directory below blood-engine/build.'
+        }
+        return $root
+    }
+    # Disallow relative, drive-relative, device and UNC forms before
+    # normalization. Only a fixed local Windows drive is supported.
+    if($Requested -notmatch '^[A-Za-z]:[\\/]' -or $ExternalParent -notmatch '^[A-Za-z]:[\\/]'){
+        throw 'External build paths must be absolute local drive paths.'
+    }
+    $leaf=[IO.Path]::GetFileName($Requested)
+    if(!$leaf -or $leaf.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
+        $leaf.EndsWith('.') -or $leaf.EndsWith(' ') -or
+        $leaf -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)'){
+        throw 'External build directory name is not an ordinary file name.'
+    }
+    $root=[IO.Path]::GetFullPath($Requested)
+    $parent=[IO.Path]::GetFullPath($ExternalParent)
+    $drive=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($parent))
+    if($drive.DriveType -ne [IO.DriveType]::Fixed){throw 'External build parent must be on a fixed local drive.'}
+    $dir=Get-Item -LiteralPath $parent -Force -ErrorAction Stop
+    if(!$dir.PSIsContainer){throw 'External build parent must be an existing directory.'}
+    # Every ancestor must be ordinary, so a junction/symlink cannot silently
+    # redirect source manifests or bulk output to another volume.
+    for($d=$dir;$null -ne $d;$d=$d.Parent){
+        if(($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){
+            throw 'External build parent or ancestor is a reparse point.'
+        }
+    }
+    $parent=$dir.FullName.TrimEnd([char[]]'\/')
+    $sourceFull=[IO.Path]::GetFullPath($Source).TrimEnd([char[]]'\/')
+    $rootParentRaw=[IO.Path]::GetDirectoryName($root)
+    if(!$rootParentRaw){throw 'External BuildRoot must be a direct child of ExternalBuildParent.'}
+    $rootParent=$rootParentRaw.TrimEnd([char[]]'\/')
+    if(![string]::Equals($rootParent,$parent,[StringComparison]::OrdinalIgnoreCase)){
+        throw 'External BuildRoot must be a direct child of ExternalBuildParent.'
+    }
+    $sep=[IO.Path]::DirectorySeparatorChar
+    if([string]::Equals($parent,$sourceFull,[StringComparison]::OrdinalIgnoreCase) -or
+        $parent.StartsWith($sourceFull+$sep,[StringComparison]::OrdinalIgnoreCase) -or
+        $sourceFull.StartsWith($parent+$sep,[StringComparison]::OrdinalIgnoreCase)){
+        throw 'External build parent must not overlap the source checkout.'
+    }
+    # Enumerate the immediate parent to recognize even a dangling reparse
+    # point at the requested output name; never reuse any existing entry.
+    if(@(Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction Stop |
+        Where-Object {[string]::Equals($_.Name,$leaf,[StringComparison]::OrdinalIgnoreCase)}).Count -ne 0){
+        throw 'External BuildRoot must not already exist.'
+    }
+    return $root
 }
+$root=Resolve-BloodBuildRoot $BuildRoot $repo (Join-Path $PSScriptRoot 'build') $ExternalBuildParent
 if($BuildBridge -and !$BuildCpuArtifacts){throw 'BuildBridge requires fresh BuildCpuArtifacts.'}
 Get-ChildItem Env: | Where-Object Name -like 'BLOOD_*' | ForEach-Object {
     [Environment]::SetEnvironmentVariable($_.Name,$null,'Process')
 }
 $env:CUDA_VISIBLE_DEVICES='-1'
+$env:BLOOD_TOOLCHAIN='local';$env:BLOOD_TOOLCHAIN_AUTO='0';$env:BLOOD_OFFLINE='1'
 function Checked([string]$exe,[string[]]$argv){
     & $exe @argv
     if($LASTEXITCODE -ne 0){throw "Build command failed ($LASTEXITCODE): $exe"}
@@ -66,8 +121,17 @@ if($BuildCpuArtifacts){
     $llvm=@($llvmCandidates)[0]
     $nm=Join-Path $llvm 'llvm-nm.exe'
     $bloodVersion=(& $blood --version)
-    if($LASTEXITCODE -ne 0 -or $bloodVersion -notmatch '^blood 0\.0\.21\b'){throw 'Expected Blood 0.0.21.'}
+    if($LASTEXITCODE -ne 0 -or $bloodVersion -notmatch '^blood 0\.0\.30\b'){throw 'Expected Blood 0.0.30.'}
     Checked $git @('-C',$repo,'cat-file','-e',"$head^{commit}")
+}
+if($ExternalBuildParent){
+    # Revalidate just before creation, not only before toolchain discovery.
+    # Create the exact new child without -Force rather than reuse a raced path.
+    $root=Resolve-BloodBuildRoot $BuildRoot $repo (Join-Path $PSScriptRoot 'build') $ExternalBuildParent
+    $created=New-Item -ItemType Directory -Path $root -ErrorAction Stop
+    if(!$created.PSIsContainer -or ($created.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){
+        throw 'External BuildRoot creation did not produce an ordinary directory.'
+    }
 }
 $native=Join-Path $root 'native'
 $sidecars=Join-Path $native 'blood-sidecars'
@@ -110,6 +174,10 @@ $env:BLOOD_CC=Join-Path $llvm 'clang.exe'
 $env:Path="$llvm;$developerPath"
 $components=Join-Path $root 'components'
 NewBuildDirectory $components
+$cacheRoot=Join-Path ([IO.Path]::GetTempPath()) ('blood-preview-'+[guid]::NewGuid().ToString('N'))
+NewBuildDirectory $cacheRoot
+$env:BLOOD_CACHE_DIR=Join-Path $cacheRoot 'compiler-cache'
+$env:BLOOD_PKG_CACHE=Join-Path $cacheRoot 'package-cache'
 function BuildSidecar([string]$name,[string]$package,[string]$entry,[string[]]$files,[string]$abi,[bool]$import){
     $dst=Join-Path $components $name
     NewBuildDirectory (Join-Path $dst 'src')
@@ -119,23 +187,17 @@ function BuildSidecar([string]$name,[string]$package,[string]$entry,[string[]]$f
         NewBuildDirectory (Split-Path $out -Parent)
         CopyBuildFile (Join-Path $package $f) $out
     }
-    $abiPath=Join-Path (Join-Path $dst 'src') $abi
-    $text=[IO.File]::ReadAllText($abiPath)
-    if(!$text.Contains('ENTRY_HASH')){throw "Missing entry placeholder: $name"}
     Push-Location $dst
     try {
-        # First link can fail at the placeholder, but entry symbol must exist.
-        $prior=$ErrorActionPreference
-        $ErrorActionPreference='Continue'
-        try { & $blood build --release --emit cdylib -o "$name.dll" *> (Join-Path $dst 'pass1.log') }
-        finally {$ErrorActionPreference=$prior}
-        $pattern='T blood\$'+[Regex]::Escape($entry)+'\$([0-9a-fA-F]+)'
-        $hashes=@(Get-ChildItem -LiteralPath (Join-Path $dst '.blood') -Recurse -File -Filter '*.o' |
-            ForEach-Object { & $nm $_.FullName 2>$null } |
-            ForEach-Object {if($_ -match $pattern){$Matches[1]}} | Sort-Object -Unique)
-        if($hashes.Count -ne 1){throw "Expected one defined Blood entry: $name"}
-        [IO.File]::WriteAllText($abiPath,$text.Replace('ENTRY_HASH',$hashes[0]))
-        Checked $blood @('build','--release','--emit','cdylib','-o',"$name.dll")
+        $header=Join-Path $dst "$name.h"
+        Checked $blood @('--frozen','--db',(Join-Path $dst 'blood-store'),'check','--all-errors')
+        Checked $blood @('--frozen','--db',(Join-Path $dst 'blood-store'),'build','--release','--emit','cdylib','--emit-header',$header,'-o',"$name.dll")
+        $decl=[IO.File]::ReadAllText($header)
+        foreach($row in @("extern uint8_t ${entry}(void);",'extern int32_t blood_thread_enter(void);','extern void blood_thread_leave(void);','extern int32_t blood_last_trap_code(void);')){
+            if(!$decl.Contains($row)){throw "Generated ABI header differs: $name $row"}
+        }
+        $exports=@(& (Join-Path $llvm 'llvm-readobj.exe') --coff-exports "$name.dll")
+        if($LASTEXITCODE -ne 0 -or !($exports -match ('^\s*Name:\s*'+[Regex]::Escape($entry)+'\s*$'))){throw "Missing stable export: $name"}
     } finally {Pop-Location}
     CopyBuildFile (Join-Path $dst "$name.dll") (Join-Path $app "$name.dll")
     if($import){
@@ -144,16 +206,16 @@ function BuildSidecar([string]$name,[string]$package,[string]$entry,[string[]]$f
     }
 }
 $vision=Join-Path $PSScriptRoot 'm279-stq-vision-merge'
-BuildSidecar 'm287_mmproj' (Join-Path $vision 'm287-mmproj') 'bbm287p_bbm287p.main' @('main.blood','m287_mmproj_abi.c') 'm287_mmproj_abi.c' $true
-BuildSidecar 'm299_video' (Join-Path $vision 'm299-video-routing') 'bbm299v_bbm299v.main' @('main.blood','m299_video_abi.cpp') 'm299_video_abi.cpp' $true
+BuildSidecar 'm287_mmproj' (Join-Path $vision 'm287-mmproj') 'm287_blood_dispatch' @('main.blood','m287_mmproj_abi.c') 'm287_mmproj_abi.c' $true
+BuildSidecar 'm299_video' (Join-Path $vision 'm299-video-routing') 'm299v_blood_dispatch' @('main.blood','m299_video_abi.cpp') 'm299_video_abi.cpp' $true
 $files294=@('main.blood','m294_m150_abi.cpp','preprocess.cpp','preprocess_avx2.cpp','preprocess_internal.hpp','stb_image.h','basalt/vision/preprocess.hpp','basalt/platform/compiler.hpp')
-BuildSidecar 'm294_m150' (Join-Path $vision 'm294-m150-routing') 'bbm294m_bbm294m.main' $files294 'm294_m150_abi.cpp' $true
+BuildSidecar 'm294_m150' (Join-Path $vision 'm294-m150-routing') 'm294_blood_dispatch' $files294 'm294_m150_abi.cpp' $true
 $m195=Join-Path $components 'm195-input'
 NewBuildDirectory $m195
 CopyBuildFile (Join-Path $PSScriptRoot 'm195-ln/package.blood') (Join-Path $m195 'package.blood')
 CopyBuildFile (Join-Path $PSScriptRoot 'm195-ln/src/main.blood') (Join-Path $m195 'main.blood')
 CopyBuildFile (Join-Path $PSScriptRoot 'm195-ln/src/m195_abi.c') (Join-Path $m195 'm195_abi.c')
-BuildSidecar 'm195' $m195 'bbm195_bbm195.main' @('main.blood','m195_abi.c') 'm195_abi.c' $false
+BuildSidecar 'm195' $m195 'm195_blood_dispatch' @('main.blood','m195_abi.c') 'm195_abi.c' $false
 $m193=Join-Path $components 'm193'
 NewBuildDirectory (Join-Path $m193 'src')
 CopyBuildFile (Join-Path $PSScriptRoot 'm193-lib/package.blood') (Join-Path $m193 'package.blood')
@@ -161,9 +223,12 @@ Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'm193-lib/src') -File -Filte
     ForEach-Object { CopyBuildFile $_.FullName (Join-Path (Join-Path $m193 'src') $_.Name) }
 Push-Location $m193
 try {
-    Checked $blood @('--db',(Join-Path $m193 'blood-store'),'check','--all-errors')
-    Checked $blood @('--db',(Join-Path $m193 'blood-store'),'build','bbm5a.main','--emit','cdylib','--emit-header',(Join-Path $m193 'm193.h'),'--release','--opt','1','-o',(Join-Path $m193 'blood_m193.dll'))
+    Checked $blood @('--frozen','--db',(Join-Path $m193 'blood-store'),'check','--all-errors')
+    Checked $blood @('--frozen','--db',(Join-Path $m193 'blood-store'),'build','bbm5a.main','--emit','cdylib','--emit-header',(Join-Path $m193 'm193.h'),'--release','--opt','1','-o',(Join-Path $m193 'blood_m193.dll'))
 } finally {Pop-Location}
+$expectedHeader=([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'm193-lib/m193.h'))).Replace("`r`n","`n")
+$generatedHeader=([IO.File]::ReadAllText((Join-Path $m193 'm193.h'))).Replace("`r`n","`n")
+if($expectedHeader -cne $generatedHeader){throw 'M193 generated ABI header differs from committed C declarations.'}
 CopyBuildFile (Join-Path $m193 'blood_m193.dll') (Join-Path $app 'blood_m193.dll')
 # Build the current committed B.2 tokenizer and its accepted Blood ABI wrappers.
 # The original Qwen ignore_merges encoding mode stays in the adapter.
@@ -199,13 +264,13 @@ Checked $lib (@('/nologo',"/OUT:$appNative/bb_qwen_tokenizer.lib")+$objs)
 CopyBuildFile (Join-Path $sidecars 'm299_video.lib') (Join-Path $appNative 'm299_video.lib')
 $verifyFrontend=Join-Path $PSScriptRoot 'verify-frontend-source.py'
 $frontendPre=Join-Path $root 'frontend-source-pre.json'
-Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--llvm-nm',$nm,'--out',$frontendPre)
+Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--blood-exe',$blood,'--llvm-nm',$nm,'--out',$frontendPre)
 Push-Location $app
 try {
-    Checked $blood @('--db',(Join-Path $app 'blood-store'),'check')
-    Checked $blood @('--db',(Join-Path $app 'blood-store'),'build','bbm5a.main','--release','--opt','1','-o',(Join-Path $app 'blood-basalt.exe'))
+    Checked $blood @('--frozen','--db',(Join-Path $app 'blood-store'),'check')
+    Checked $blood @('--frozen','--db',(Join-Path $app 'blood-store'),'build','bbm5a.main','--release','--opt','1','-o',(Join-Path $app 'blood-basalt.exe'))
 } finally {Pop-Location}
-Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--llvm-nm',$nm,'--before',$frontendPre,'--llvm-readobj',(Join-Path $llvm 'llvm-readobj.exe'),'--out',(Join-Path $root 'frontend-source-post.json'))
+Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--blood-exe',$blood,'--llvm-nm',$nm,'--before',$frontendPre,'--llvm-readobj',(Join-Path $llvm 'llvm-readobj.exe'),'--out',(Join-Path $root 'frontend-source-post.json'))
 Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--require-sidecars','--out',(Join-Path $root 'source-provenance-with-sidecars.json'))
 if($BuildBridge){
     $env:Path=$developerPath

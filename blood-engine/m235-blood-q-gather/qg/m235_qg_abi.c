@@ -10,7 +10,7 @@
  * error codes), m235qg_dispatch runs the Blood entry, and the host checks that Blood wrote the full qc.
  *
  * Error codes (returned by m235_q_gather): 0 ok; 1 a null pointer; 2 rows/D/E <= 0; 3 over the bound;
- * 4 rows*D overflows; 5 Blood did not write the full qc.
+ * 4 rows*D overflows; 7 runtime failure; 5 Blood did not write the full qc.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -32,7 +32,7 @@ static __thread int64_t g_qc_written = 0;
 uint64_t m235_read_qblock(float* out, uint64_t outlen) {
     if (!g_qkv || !out || outlen == 0) return 0;
     uint64_t need = (uint64_t) g_rows * (uint64_t) g_D;
-    if (need > outlen) need = outlen;
+    if (need > outlen) return 0;  /* no out-of-range gather */
     uint64_t wrote = 0;
     for (int64_t r = 0; r < g_rows; ++r)
         for (int64_t i = 0; i < g_D; ++i) {
@@ -55,24 +55,37 @@ uint64_t m235_rows() { return (uint64_t) g_rows; }
 uint64_t m235_D() { return (uint64_t) g_D; }
 uint64_t m235_E() { return (uint64_t) g_E; }
 
-/* The Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. */
-void m235qg_dispatch(void) __asm__("blood$bbm235qg_bbm235qg.main$ENTRY_HASH");
+/* Blood 0.0.30 generated header: stable dispatcher and foreign-thread lifecycle. */
+extern uint8_t m235qg_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+static void clear_request(void) {
+    g_qkv = NULL; g_qc = NULL;
+    g_q0 = 0; g_hd = 0; g_rows = 0; g_D = 0; g_E = 0; g_qc_written = 0;
+}
 
 __declspec(dllexport)
 int m235_q_gather(const float* qkv, float* qc, int q0, int hd, int rows, int D, int E) {
-    if (rows <= 0 || D <= 0 || E <= 0) return 2;
+    if (rows <= 0 || D <= 0 || E <= 0 || q0 < 0 || hd < 0) return 2;
     if (!qkv || !qc) return 1;
+    // The caller owns the full tensor. Reject impossible head spans and address arithmetic before touching it.
+    if (((uint64_t) hd + 1u) * (uint64_t) D > (uint64_t) E) return 3;
+    const uint64_t stride = 3u * (uint64_t) E;
+    if ((uint64_t) q0 + (uint64_t) rows > (SIZE_MAX / sizeof(float)) / stride) return 3;
     uint64_t nelem = (uint64_t) rows * (uint64_t) D;
     if (nelem > M235QG_MAX_ELEMS) return 3;
     g_qkv = qkv; g_qc = qc;
     g_q0 = q0; g_hd = hd; g_rows = rows; g_D = D; g_E = E;
     g_err = 0;
     g_qc_written = 0;
-    m235qg_dispatch();
+    if (blood_thread_enter() != 0) { clear_request(); return 7; }
+    const uint8_t dispatch_rc = m235qg_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
     int rc_local = (int) g_err;
-    if (rc_local == 0 && g_qc_written != (int64_t) nelem) rc_local = 5;
-    /* clear the slot after the dispatch (the M195 review fix: no stale request after the call) */
-    g_qkv = NULL; g_qc = NULL;
-    g_q0 = 0; g_hd = 0; g_rows = 0; g_D = 0; g_E = 0;
+    if (trap != 0 || (dispatch_rc != 0 && dispatch_rc != 200)) rc_local = 7;
+    else if (rc_local == 0 && (g_qc_written != (int64_t) nelem || dispatch_rc == 200)) rc_local = 5;
+    clear_request();
     return rc_local;
 }

@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm263h.main"
     ffi: Ffi {
-        symbols: ["m263_geni_marshal", "m263_ctx_dims", "m263_set_geni", "m263_set_ctx", "m263_mode", "m263_g", "m263_set_result", "m263_write_u32_le", "m263_write_u64_le", "m263_write_f32", "m263_memcpy"]
+        symbols: ["m263_geni_marshal", "m263_ctx_dims", "m263_set_geni", "m263_set_ctx", "m263_mode", "m263_g", "m263_set_result", "m263_write_u32_le", "m263_write_u64_le", "m263_write_f32", "m263_memcpy", "m263_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m263_host_abi.c"],

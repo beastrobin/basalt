@@ -9,7 +9,7 @@
  * out.
  *
  * Error codes (returned by m223_merge): 0 ok; 1 a null pointer; 2 m/P <= 0; 3 over the bound;
- * 4 m*P overflows; 5 Blood did not write the full out.
+ * 4 m*P overflows; 7 runtime failure; 5 Blood did not write the full out.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -48,8 +48,14 @@ uint64_t m223_write_y(const float* src, uint64_t srclen) {
 uint64_t m223_m() { return (uint64_t) g_m; }
 uint64_t m223_P() { return (uint64_t) g_P; }
 
-/* The Blood entry symbol (main, the dispatcher): blood$<ns>_<pkg>.main$<hash>. */
-void m223mrg_dispatch(void) __asm__("blood$bbm223mrg_bbm223mrg.main$ENTRY_HASH");
+/* Blood 0.0.30 generated header: stable dispatcher and foreign-thread lifecycle. */
+extern uint8_t m223mrg_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+static void clear_request(void) {
+    g_out = NULL; g_bm2 = NULL; g_m = 0; g_P = 0; g_y_written = 0;
+}
 
 __declspec(dllexport)
 int m223_merge(float* out, const float* bm2, int m, int P) {
@@ -61,11 +67,13 @@ int m223_merge(float* out, const float* bm2, int m, int P) {
     g_m = m; g_P = P;
     g_err = 0;
     g_y_written = 0;
-    m223mrg_dispatch();
+    if (blood_thread_enter() != 0) { clear_request(); return 7; }
+    const uint8_t dispatch_rc = m223mrg_blood_dispatch();
+    const int32_t trap = blood_last_trap_code();
+    blood_thread_leave();
     int rc_local = (int) g_err;
-    if (rc_local == 0 && g_y_written != (int64_t) nelem) rc_local = 5;
-    /* clear the slot after the dispatch (the M195 review fix: no stale request after the call) */
-    g_out = NULL; g_bm2 = NULL;
-    g_m = 0; g_P = 0;
+    if (trap != 0 || (dispatch_rc != 0 && dispatch_rc != 200)) rc_local = 7;
+    else if (rc_local == 0 && (g_y_written != (int64_t) nelem || dispatch_rc == 200)) rc_local = 5;
+    clear_request();
     return rc_local;
 }

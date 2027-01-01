@@ -28,6 +28,7 @@ thread_local std::vector<int64_t> g_m299v_idx;
 /* the run-args channel + rc (thread_local) */
 thread_local int64_t g_m299v_args[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 thread_local int64_t g_m299v_rc = 0;
+thread_local bool g_m299v_active = false;
 
 extern "C" {
 
@@ -79,12 +80,29 @@ M299V_EXPORT void m299v_set_args(int64_t cmd, int64_t a, int64_t b, int64_t c, i
     g_m299v_args[0] = cmd; g_m299v_args[1] = a; g_m299v_args[2] = b; g_m299v_args[3] = c;
     g_m299v_args[4] = d; g_m299v_args[5] = e; g_m299v_args[6] = f; g_m299v_args[7] = g;
 }
-M299V_EXPORT int64_t m299v_arg(int64_t i) { return (i >= 0 && i < 8) ? g_m299v_args[i] : 0; }
+M299V_EXPORT int64_t m299v_arg(int64_t i) { return g_m299v_active && i >= 0 && i < 8 ? g_m299v_args[i] : -1; }
 M299V_EXPORT void m299v_set_rc(int64_t rc) { g_m299v_rc = rc; }
 M299V_EXPORT int64_t m299v_rc() { return g_m299v_rc; }
 
-/* the entry dispatch (the Blood entry symbol, aliased; ENTRY_HASH replaced by the build) */
-void m299v_dispatch(void) __asm__("blood$bbm299v_bbm299v.main$ENTRY_HASH");
+/* Stable Blood owner entry. */
+extern uint8_t m299v_blood_dispatch(void);
+extern int32_t blood_thread_enter(void);
+extern void blood_thread_leave(void);
+extern int32_t blood_last_trap_code(void);
+
+static bool m299v_run() {
+    if(g_m299v_active || blood_thread_enter()!=0) {
+        memset(g_m299v_args,0,sizeof(g_m299v_args)); return false;
+    }
+    g_m299v_active=true;
+    g_m299v_rc=-1;
+    const uint8_t rc=m299v_blood_dispatch();
+    const int32_t trap=blood_last_trap_code();
+    g_m299v_active=false;
+    blood_thread_leave();
+    memset(g_m299v_args,0,sizeof(g_m299v_args));
+    return rc==0 && trap==0 && g_m299v_rc==0;
+}
 
 /* ---- the entries (the C++ wrappers the Muse Glimmer callers use) ---- */
 /* window_order: sets up the state, runs the Blood entry (the command dispatch), copies the order +
@@ -92,17 +110,19 @@ void m299v_dispatch(void) __asm__("blood$bbm299v_bbm299v.main$ENTRY_HASH");
 M299V_EXPORT int64_t m299v_window_order_c(int64_t gh, int64_t gw, int64_t window,
                                           int64_t order_ptr, int64_t order_cap,
                                           int64_t windows_ptr, int64_t windows_cap) {
+    if(g_m299v_active) return -1;
     m299v_window_setup(gh, gw, window);
     m299v_set_args(0, gh, gw, window, order_ptr, order_cap, windows_ptr, windows_cap);
-    m299v_dispatch();
+    if(!m299v_run()) { g_m299v_order.clear(); g_m299v_windows.clear(); return -1; }
     return m299v_window_order_out(order_ptr, order_cap, windows_ptr, windows_cap);
 }
 /* sample_frames: sets up the state, runs the Blood entry, copies the idx out. Returns the idx count. */
 M299V_EXPORT int64_t m299v_sample_frames_c(int64_t total, double src_fps, double fps, int64_t max_frames,
                                            int64_t temporal, int64_t idx_ptr, int64_t idx_cap) {
+    if(g_m299v_active) return -1;
     m299v_sample_setup(total, src_fps, fps, max_frames, temporal);
     m299v_set_args(1, total, 0, 0, max_frames, temporal, 0, 0);
-    m299v_dispatch();
+    if(!m299v_run()) { g_m299v_idx.clear(); return -1; }
     return m299v_sample_out(idx_ptr, idx_cap);
 }
 

@@ -15,6 +15,7 @@ extern service M212TableReq {
     fn m212_write_rc(src: [f32]) -> u64 = "m212_write_rc";
     fn m212_write_rs(src: [f32]) -> u64 = "m212_write_rs";
 }
+@export("m212table_blood_dispatch")
 pub fn main() -> u8 {
     provide { M212TableReq } {
         let n = M212TableReq.m212_n();

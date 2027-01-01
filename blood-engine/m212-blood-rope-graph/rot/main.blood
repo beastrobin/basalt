@@ -21,12 +21,14 @@ extern service M212RotReq {
     fn m212_H() -> u64 = "m212_H";
     fn m212_D() -> u64 = "m212_D";
 }
+@export("m212rot_blood_dispatch")
 pub fn main() -> u8 {
     provide { M212RotReq } {
         let rows = M212RotReq.m212_rows();
         let E = M212RotReq.m212_E();
         let H = M212RotReq.m212_H();
         let D = M212RotReq.m212_D();
+        if rows == 0u64 || E == 0u64 || H == 0u64 || D == 0u64 { return 2u8; }
         let nelem_x = rows * 3u64 * E;
         let nelem_rc = rows * 36u64;
         // copy the encoder's qkv / rc / rs out (the whole tensor, one call each); check the counts

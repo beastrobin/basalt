@@ -16,6 +16,7 @@ extern service M217SmReq {
     fn m217_n() -> u64 = "m217_n";
     fn m217_kq() -> f32 = "m217_kq";
 }
+@export("m217sm_blood_dispatch")
 pub fn main() -> u8 {
     provide { M217SmReq } {
         let rows = M217SmReq.m217_rows();

@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm299v.main"
     ffi: Ffi {
-        symbols: ["m299v_window_order_c", "m299v_sample_frames_c", "m299v_window_setup", "m299v_gh", "m299v_gw", "m299v_window", "m299v_order_push", "m299v_windows_push", "m299v_order_n", "m299v_windows_n", "m299v_window_order_out", "m299v_sample_setup", "m299v_total", "m299v_src_fps", "m299v_fps", "m299v_max_frames", "m299v_temporal", "m299v_idx_push", "m299v_idx_n", "m299v_sample_out", "m299v_set_args", "m299v_arg", "m299v_set_rc", "m299v_rc"]
+        symbols: ["m299v_window_order_c", "m299v_sample_frames_c", "m299v_window_setup", "m299v_gh", "m299v_gw", "m299v_window", "m299v_order_push", "m299v_windows_push", "m299v_order_n", "m299v_windows_n", "m299v_window_order_out", "m299v_sample_setup", "m299v_total", "m299v_src_fps", "m299v_fps", "m299v_max_frames", "m299v_temporal", "m299v_idx_push", "m299v_idx_n", "m299v_sample_out", "m299v_set_args", "m299v_arg", "m299v_set_rc", "m299v_rc", "m299v_blood_dispatch"]
         windows: Link {
             libs: [],
             c_sources: ["src/m299_video_abi.cpp"],
