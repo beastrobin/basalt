@@ -1,6 +1,6 @@
 # Blood Basalt Engine (experimental, Windows / Blackwell)
 
-> **Current source preview:** [B.22 scope and validation](B22-PREVIEW.md), following [B.21](B21-PREVIEW.md), [B.20](B20-PREVIEW.md), [B.19](B19-PREVIEW.md), [B.18](B18-PREVIEW.md), [B.17](B17-PREVIEW.md), [B.16](B16-PREVIEW.md), [B.15](B15-PREVIEW.md), [B.14](B14-PREVIEW.md), [B.13](B13-PREVIEW.md), [B.12](B12-PREVIEW.md), [B.11](B11-PREVIEW.md), [B.10](B10-PREVIEW.md), [B.9](B9-PREVIEW.md), [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
+> **Current source preview:** [B.23 scope and validation](B23-PREVIEW.md), following [B.22](B22-PREVIEW.md), [B.21](B21-PREVIEW.md), [B.20](B20-PREVIEW.md), [B.19](B19-PREVIEW.md), [B.18](B18-PREVIEW.md), [B.17](B17-PREVIEW.md), [B.16](B16-PREVIEW.md), [B.15](B15-PREVIEW.md), [B.14](B14-PREVIEW.md), [B.13](B13-PREVIEW.md), [B.12](B12-PREVIEW.md), [B.11](B11-PREVIEW.md), [B.10](B10-PREVIEW.md), [B.9](B9-PREVIEW.md), [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
 > [B.3](B3-PREVIEW.md), [B.2](B2-PREVIEW.md) and [B.1](B1-PREVIEW.md). See [all releases](https://github.com/beastrobin/basalt/releases).
 > The old serial build instructions below are historical; use the current-source
 > build procedure instead. This is a source-only experimental release.
@@ -13,9 +13,9 @@ Build from the current clean committed checkout in a Windows x64 Visual Studio
 Use the [native + media build and strict portable assembly procedure](B1-PREVIEW.md#reproducible-native-build-and-assembly)
 with the current checkout and the 0.0.30 executable/matching store instead
 of B.1's historical version, for a complete fresh build, not the older `build.ps1`
-archive workflow. The measured B.22 package uses the ordinary strict assembly
+archive workflow. The measured B.23 package uses the ordinary strict assembly
 with matching native, frontend and media source identities; B.6 was a separate
-frontend-only historical assembly. See [B.22](B22-PREVIEW.md). The
+frontend-only historical assembly. See [B.23](B23-PREVIEW.md). The
 current native build verifies the actual committed tokenizer source closure
 ([B.2](B2-PREVIEW.md)); install the external runtime dependencies separately.
 Run the appropriate model-free CPU checks before any real inference. The
@@ -58,6 +58,7 @@ separate from offline verification of saved real JSON/SSE outputs.
 [B.21](B21-PREVIEW.md) validates bounded Flash-Next serial greedy text
 with the tested pack and partial-RAM admission profile.
 [B.22](B22-PREVIEW.md) validates bounded Qwen4 metadata-only request progress, authenticated monitor clear and disconnect cleanup.
+[B.23](B23-PREVIEW.md) validates bounded Inkling2 serial greedy plain text with the tested pack and admission profile; SSE is buffered.
 For `m170cb`, `BLOOD_M170_TENSOR_BATCH=4` selects the tested width;
 `BLOOD_M157_REAL=1` explicitly selects real mode. Real mode also requires
 `BLOOD_BB88_REAL_AUTH=1`, the full `BLOOD_GPU_UUID`, `BLOOD_GPU_PCI` and
