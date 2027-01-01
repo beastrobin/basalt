@@ -2,6 +2,9 @@
 
 #include "basalt/model/adapter.hpp"
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -113,6 +116,17 @@ bool terminalize(Session& session, Slot& slot, Active& active, int terminal) {
     slot.state = terminal;
     active.fetch_sub(1);
     return true;
+}
+
+// Release deliberately sets the asynchronous quit atomic without taking the
+// pass lock, so a notify can land after the predicate observed false but before
+// the condition variable actually waits. Bound both TB waits: recheck the
+// predicate even if that notify was lost, while real ring/admission changes
+// still wake immediately under the mailbox lock.
+template<class Ready>
+bool wait_for_progress(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
+                       Ready ready) {
+    return cv.wait_for(lock, std::chrono::milliseconds(20), ready);
 }
 
 enum class RingAction { Published, Wait, Quit, Invalid };

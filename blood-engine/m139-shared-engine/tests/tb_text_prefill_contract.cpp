@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <numeric>
 #include <atomic>
+#include <thread>
 using namespace bb88_tb_text;
 namespace qwen = basalt::models::qwen4exp;
 static int checks=0;
@@ -180,6 +181,56 @@ int main() {
     check(std::equal(after.begin(),after.end(),std::begin(ring.ring)));
     ring.ring_head=-1;
     check(publish_ring(ring,4096,999,false)==RingAction::Invalid && ring.ring_count==4095);
+    // Deterministically lose the exact quit notify: the predicate observes
+    // false, a concurrent closer stores quit and notifies while the worker
+    // still holds its pass lock, then the stale predicate returns false. The
+    // same actual bounded wait used by both loop branches must return anyway.
+    for(int mode:{0,1}) {
+        std::mutex lock;
+        std::condition_variable cv;
+        std::atomic<int> phase{0};
+        std::atomic<bool> quit{false};
+        std::atomic<int> active_slots{0};
+        ring.ring_head=14; ring.ring_count=4096;
+        check(mode==0 || publish_ring(ring,4096,999,false)==RingAction::Wait);
+        std::thread closer([&] {
+            while(phase.load(std::memory_order_acquire)!=1) std::this_thread::yield();
+            quit.store(true,std::memory_order_release);
+            cv.notify_all(); // deliberately no acquisition of lock, matching release
+            phase.store(2,std::memory_order_release);
+        });
+        std::unique_lock<std::mutex> g(lock);
+        bool first=true;
+        int predicates=0;
+        auto begin=std::chrono::steady_clock::now();
+        bool ready=wait_for_progress(cv,g,[&] {
+            ++predicates;
+            const bool observed=quit.load(std::memory_order_acquire) ||
+                                (mode==0 ? active_slots.load()>0 : ring.ring_count!=4096);
+            if(first) {
+                first=false;
+                check(!observed);
+                phase.store(1,std::memory_order_release);
+                while(phase.load(std::memory_order_acquire)!=2) std::this_thread::yield();
+            }
+            return observed; // deliberately stale false on first invocation
+        });
+        auto elapsed=std::chrono::steady_clock::now()-begin;
+        closer.join();
+        check(ready && predicates>=2 && quit.load() && g.owns_lock());
+        check(elapsed<std::chrono::seconds(2));
+        if(mode==1) {
+            check(publish_ring(ring,4096,999,quit.load())==RingAction::Quit && ring.ring_count==4096);
+            check(std::equal(after.begin(),after.end(),std::begin(ring.ring)));
+        }
+    }
+    // Ordinary readiness already present remains immediate (no forced sleep).
+    {
+        std::mutex lock; std::condition_variable cv;
+        std::unique_lock<std::mutex> g(lock);
+        check(wait_for_progress(cv,g,[]{return true;}) && g.owns_lock());
+        check(!wait_for_progress(cv,g,[]{return false;}) && g.owns_lock());
+    }
     std::vector<int32_t> ids={1,2,3};
     for(int mode=0;mode<4;++mode) {
         int64_t pos=mode==0?-1:0,rem=mode==1?3:2,cap=mode==2?0:1024;

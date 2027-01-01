@@ -2004,7 +2004,10 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                                 auto publication = bb88_tb_text::publish_ring(sl, kRingCap, token,
                                     b->quit.load(std::memory_order_acquire));
                                 while (publication == bb88_tb_text::RingAction::Wait) {
-                                    b->cv.wait(g);
+                                    bb88_tb_text::wait_for_progress(b->cv, g, [&] {
+                                        return sl.ring_count != kRingCap ||
+                                               b->quit.load(std::memory_order_acquire);
+                                    });
                                     publication = bb88_tb_text::publish_ring(sl, kRingCap, token,
                                         b->quit.load(std::memory_order_acquire));
                                 }
@@ -2053,7 +2056,10 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
         }
         if (!any_busy) {
             std::unique_lock<std::mutex> g(b->m);
-            b->cv.wait(g, [&] { return b->cb_active.load(std::memory_order_acquire) > 0 || b->quit.load(std::memory_order_acquire); });
+            bb88_tb_text::wait_for_progress(b->cv, g, [&] {
+                return b->cb_active.load(std::memory_order_acquire) > 0 ||
+                       b->quit.load(std::memory_order_acquire);
+            });
             if (b->quit.load(std::memory_order_acquire)) {
                 for (int s = 0; s < N; ++s)
                     bb88_tb_text::terminalize(*sessions[s], *b->slots[s], b->cb_active, 3);
