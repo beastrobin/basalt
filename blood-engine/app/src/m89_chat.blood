@@ -94,6 +94,9 @@ extern service BB88Bridge {
     fn adapter_names(mut out: [u8]) -> i32 = "bb_m89_adapter_names";   // M104
     fn release(h: u64) -> i32 = "bb_m89_release";
     fn today(mut out: [u8]) -> i32 = "bb_m89_today";   // M105: the stock serve's session_date
+    fn image_submit_v1(h:u64,img:[u8],cap:u64,mut ticket:[u64])->i32 = "bb_m89_image_submit_v1";
+    fn image_poll_v1(h:u64,ticket:u64,mut out:[u8],mut got:[u64])->i32 = "bb_m89_image_poll_v1";
+    fn image_abandon_v1(h:u64,ticket:u64)->i32 = "bb_m89_image_abandon_v1";
     fn encode_image_v1(h:u64,img:[u8],mut out:[u8],mut got:[u64])->i32 = "bb_m89_encode_image_v1";
     fn enqueue_embeds(h: u64, tokens: [u32], max_new: u64, pad_id: u64, blob: [u8], blob_len: u64) -> i32 = "bb_m89_enqueue_embeds";   // M173/M161: the GENI embeddings enqueue
     fn embeds_of(h: u64, mut out: [u8], cap: u64, mut got: [u64]) -> i32 = "bb_m89_embeds_of";   // M173/M161: the owned-blob readback

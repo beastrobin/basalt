@@ -23,6 +23,9 @@ bb88_tb_begin
 bb88_tb_end_prompt
 bb88_tb_enqueue_embeds
 bb88_encode_image_v1
+bb88_image_submit_v1
+bb88_image_poll_v1
+bb88_image_abandon_v1
 bb88_tb_geni_layout
 bb88_tb_embeds_of
 bb88_enqueue_embeds

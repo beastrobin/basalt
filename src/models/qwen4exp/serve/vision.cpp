@@ -821,6 +821,29 @@ void Session::images_done() {
     e_.vis_kv_holds.clear();
 }
 
+// The native async image owner runs only between complete decode passes.
+// Settle existing stock work; never end an in-progress prompt to borrow its loan.
+Result Session::image_peer_boundary() {
+    if(!e_.reading_claims.empty())return {Status::Refused,"active prompt read owns the image boundary"};
+    std::string err;
+    if(!e_.commit_settle(err)||!e_.ver.wait_commit(err)||!e_.finish_loan_return(true,err)||
+       !e_.prompt_loan_return(err)||!e_.vis_loan_return(err))return {Status::Error,err};
+    for(const auto& part:e_.pf_parts)if(!part.lent.empty())return {Status::Error,"expert loan still owned at image boundary"};
+    return {};
+}
+
+Result Session::images_done_checked() {
+    images_done(); // exact stock detach/hold clear; it logs a failed refill
+    std::string err;
+    // A logged stock refill failure is not success for active peers: retry the
+    // same actual stock restore and refuse resume if the loan remains owed.
+    if(e_.aux_vis_failed||e_.aux_vis_buf!=nullptr||e_.vis_attached_tokens!=0||
+       !e_.vis_loan_return(err)||!e_.finish_loan_return(true,err)||!e_.ver.wait_commit(err))
+        return {Status::Error,err.empty()?"image loan cleanup failed":err};
+    for(const auto& part:e_.pf_parts)if(!part.lent.empty())return {Status::Error,"image expert loan still owned"};
+    return {};
+}
+
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
                                    const basalt::model::PrefillCallbacks&) {
     clear_drawn();

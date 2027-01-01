@@ -47,6 +47,9 @@ typedef int (*fn_cancel)(bb88_bridge*);
 typedef int (*fn_stats_of)(bb88_bridge*, uint64_t*);
 typedef int (*fn_spec_stats_of)(bb88_bridge*, int64_t*, int);   /* M99: the length-checked draft-counter getter */
 typedef int (*fn_prefill_stats_of)(bb88_bridge*, int64_t*, int); /* M101: the length-checked prompt-read-plan getter */
+typedef int (*fn_image_submit_v1)(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint64_t,uint64_t*);
+typedef int (*fn_image_poll_v1)(bb88_bridge*,uint64_t,uint64_t,uint8_t*,uint64_t,uint64_t*);
+typedef int (*fn_image_abandon_v1)(bb88_bridge*,uint64_t,uint64_t);
 typedef int (*fn_encode_image_v1)(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint8_t*,uint64_t,uint64_t*);
  typedef int (*fn_enqueue_embeds)(bb88_bridge*, const int32_t*, int, int32_t, const uint8_t*, int64_t, int);   /* M173/M161: optional */
 typedef int (*fn_embeds_of)(bb88_bridge*, uint8_t*, int64_t, int64_t*);             /* M173/M161: optional */
@@ -102,6 +105,9 @@ static fn_m170tb_poll g_m170tb_poll = NULL;
 static fn_m170tb_cancel g_m170tb_cancel = NULL;
 static fn_m170tb_state g_m170tb_state = NULL;
 static fn_encode_image_v1 g_encode_image_v1 = NULL;
+static fn_image_submit_v1 g_image_submit_v1=NULL;
+static fn_image_poll_v1 g_image_poll_v1=NULL;
+static fn_image_abandon_v1 g_image_abandon_v1=NULL;
 static fn_enqueue_embeds g_enqueue_embeds = NULL;   /* M173/M161: optional */
 static fn_embeds_of g_embeds_of = NULL;             /* M173/M161: optional */
 static fn_geni_layout g_geni_layout = NULL;          /* M173/M161: optional */
@@ -332,6 +338,9 @@ int bb_m89_load(uint64_t real) {
     g_m170tb_cancel = (fn_m170tb_cancel)GetProcAddress(mod, "bb88_tb_cancel");
     g_m170tb_state = (fn_m170tb_state)GetProcAddress(mod, "bb88_tb_state");
     g_encode_image_v1 = (fn_encode_image_v1)GetProcAddress(mod,"bb88_encode_image_v1");
+    g_image_submit_v1=(fn_image_submit_v1)GetProcAddress(mod,"bb88_image_submit_v1");
+    g_image_poll_v1=(fn_image_poll_v1)GetProcAddress(mod,"bb88_image_poll_v1");
+    g_image_abandon_v1=(fn_image_abandon_v1)GetProcAddress(mod,"bb88_image_abandon_v1");
     g_enqueue_embeds = (fn_enqueue_embeds)GetProcAddress(mod, "bb88_enqueue_embeds");   /* M173/M161: optional */
     g_embeds_of = (fn_embeds_of)GetProcAddress(mod, "bb88_embeds_of");                   /* M173/M161: optional */
     g_geni_layout = (fn_geni_layout)GetProcAddress(mod, "bb88_geni_layout");          /* M173/M161: optional */
@@ -550,6 +559,19 @@ int bb_m170tb_enqueue(uint64_t h, uint64_t slot, const uint32_t* tokens, uint64_
 /* M201/M195: the per-slot GENI tb enqueue - binds the slot to its prompt AND sets the bridge-level
  * GENI inbox (the tb mode readback). pad_id + the owned GENI blob ride along. */
 /* Additive optional worker-owned dynamic image route; lengths come from Blood slices. */
+int bb_m89_image_submit_v1(uint64_t h,const uint8_t* img,uint64_t n,uint64_t cap,uint64_t* ticket,uint64_t tn){
+    bb88_bridge* b=m138_b(h);if(!ticket||tn!=1)return 1;*ticket=0;
+    if(!g_image_submit_v1||!g_image_poll_v1||!g_image_abandon_v1||!b||!img||n>337500||cap>33554452)return 1;
+    return g_image_submit_v1(b,1,img,n,cap,ticket);
+}
+int bb_m89_image_poll_v1(uint64_t h,uint64_t ticket,uint8_t* out,uint64_t cap,uint64_t* got,uint64_t gn){
+    bb88_bridge* b=m138_b(h);if(!got||gn!=1)return 1;*got=0;
+    if(!g_image_poll_v1||!b||!out||cap>33554452)return 1;
+    return g_image_poll_v1(b,1,ticket,out,cap,got);
+}
+int bb_m89_image_abandon_v1(uint64_t h,uint64_t ticket){
+    bb88_bridge* b=m138_b(h);return g_image_abandon_v1&&b?g_image_abandon_v1(b,1,ticket):1;
+}
 int bb_m89_encode_image_v1(uint64_t h,const uint8_t* img,uint64_t n,uint8_t* out,uint64_t cap,uint64_t* got,uint64_t got_n) {
     bb88_bridge* b=m138_b(h);
     if(!got||got_n!=1)return 1;*got=0;

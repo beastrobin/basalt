@@ -37,6 +37,7 @@ struct M170Client {
     gen_sent: u64,
     status_path:str,
     status_injected:u64,
+    image_peer_safe:bool, // plain peer, no tool continuation or media owner
     active: bool,
     prompt_tokens: u64,
     prompt_ids: Vec<u64>,
@@ -56,6 +57,10 @@ struct M170Client {
     raw_ctx: Option<Q4RawState>,
     an_ctx: Option<Q4AnState>,
 }
+
+// One bounded pre-admission image. It owns only its HTTP socket/ticket;
+// native slots and monitor accounting begin after the actual GENI enqueue.
+struct M170PendingImage {sock:u64,tag:u64,ticket:u64,request:ResponsesRequest,chat:str,base_len:u64,max_rows:u64,started_ms:u64}
 
 // An already-started SSE connection gets one error event, no success finish
 // or [DONE]. An unopened/nonstream socket gets a typed HTTP error.
@@ -322,12 +327,62 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
     let raw_resident=m131_empty_tok();let raw_ready=false;
     let an_resident=m131_empty_tok();let an_ready=false;
     let pending: Vec<NtIntake> = Vec.new();
+    let image_pending:Option<M170PendingImage>=.None;
+    let image_out:Vec<u8>=Vec.new();
+    let active_images=std.sys.Env.var("BLOOD_Q4_RESPONSES_IMAGE_ACTIVE_PEERS").unwrap_or("")=="1"&&std.sys.Env.var("BLOOD_Q4_RESPONSES_IMAGE_CPU").unwrap_or("")!="1";
     let slot_busy: Vec<bool> = Vec.with_capacity(batch_n);
     let bi = 0u64;
     while bi < batch_n { slot_busy.push(false); bi += 1u64; }
     let tag_ctr = 0u64;
     let status = 0u8;
     while true {
+        // Nonblocking image ticket: keep every peer intake/ring serviced while
+        // the same native worker owns the stock image encoder.
+        if image_pending is .Some(ip_view){
+            let ip=ip_view.clone();
+            let expired=ChatHttp.monotonic_ms()-ip.started_ms>120000u64;
+            let connected=ChatHttp.connected(ip.sock)==1;
+            let live=0u64;for peer in clients.view_of(){if peer.active{live+=1u64;}}
+            let quarantined=m170_status_quarantine(slot_busy.view_of(),live)>0u64;
+            if !connected||expired||quarantined{
+                let _a=BB88Bridge.image_abandon_v1(h,ip.ticket);
+                if connected{m85_error(ip.sock,"503 Service Unavailable",if quarantined{"dynamic image peer ownership uncertain"}else{"dynamic image encoder timeout"});ChatHttp.close(ip.sock);}else{NatTransport.abort(ip.sock);}
+                image_pending=.None;image_out=Vec.new();
+            }else{
+                let got=Vec.filled<u64>(1u64,0u64);
+                let rc=BB88Bridge.image_poll_v1(h,ip.ticket,mut image_out.items.slice_mut(0u64,image_out.len()),mut got.items.slice_mut(0u64,1u64));
+                if rc!=2{
+                    image_pending=.None;
+                    if rc!=0||got[0]<20u64||got[0]>image_out.len(){
+                        let _a=BB88Bridge.image_abandon_v1(h,ip.ticket);
+                        m85_error(ip.sock,if rc==5{"400 Bad Request"}else{"503 Service Unavailable"},"dynamic image encoder refused");ChatHttp.close(ip.sock);
+                    }else if ChatHttp.connected(ip.sock)!=1{NatTransport.abort(ip.sock);}else{
+                        let blob=Vec.with_capacity<u8>(got[0]);for j in 0u64..got[0]{blob.push(image_out[j]);}
+                        let rows=Vec.filled<u64>(1u64,m171_u32(blob.view_of(),4u64));
+                        let(ids,geni,err)=q4_ri_finish(reg,tok,ip.chat,chat_context,ip.request.max_new,ip.base_len,ip.max_rows,move blob,rows);
+                        if !err.is_empty(){m85_error(ip.sock,"400 Bad Request",err);ChatHttp.close(ip.sock);}
+                        else if ChatHttp.connected(ip.sock)!=1{NatTransport.abort(ip.sock);}
+                        else{
+                            let ids32=Vec.with_capacity<u32>(ids.len());for id in ids{ids32.push(id.to_u32());}
+                            let bound=18446744073709551615u64;let si=0u64;
+                            while si<batch_n&&bound==18446744073709551615u64{
+                                if !slot_busy[si]&&BB88Bridge.m170tb_enqueue_embeds(h,si,ids32.view_of(),M161_IMAGE_PAD,geni.view_of(),ip.request.max_new)==0{slot_busy[si]=true;bound=si;}
+                                si+=1u64;
+                            }
+                            if bound==18446744073709551615u64{metrics=nm_queue_refused_full(metrics);m85_error(ip.sock,"503 Service Unavailable","image generation admission refused");ChatHttp.close(ip.sock);}
+                            else{
+                                let created=ChatHttp.epoch();let t_req=ChatHttp.monotonic_ms()*1_000_000u64;
+                                metrics=nm_submit(metrics,ip.tag,t_req);metrics=nm_monitor_admit(metrics,ip.tag,"/v1/responses","openai",bound,ip.request.stream,created,t_req,ids.len(),ip.request.max_new);
+                                let sock=ip.sock;
+                                if ip.request.stream&&!m170_responses_begin(sock,ip.tag,created,alias,ip.request){let _c=BB88Bridge.m170tb_cancel(h,bound);ChatHttp.close(sock);sock=0u64;}
+                                clients.push(M170Client{sock,slot:bound,tag:ip.tag,created,stream:ip.request.stream,gen_sent:0u64,status_path:"/v1/responses",status_injected:0u64,image_peer_safe:false,active:true,prompt_tokens:ids.len(),prompt_ids:ids,gen:Vec.new(),pending:std.bytes.Bytes.new(),t_req_ns:t_req,t_first_ns:0u64,max_new:ip.request.max_new,response_mode:true,response_req:ip.request,response_multi:.None,response_seq:2u64,response_open:false,response_text:Vec.new(),tool_ctx:.None,think_flow:m170_think_start(.None),raw_ctx:.None,an_ctx:.None});
+                            }
+                        }
+                    }
+                    image_out=Vec.new();
+                }
+            }
+        }
         // A partial request owns only a bounded intake record, never a generation slot.
         // Accept one, visit each pending reader once, then service every native ring.
         if pending.len() < M136_PENDING_MAX {
@@ -562,6 +617,8 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 let resp = "{\"object\":\"m170cb.debug\",\"m195_calls\":$m195_calls,\"m195_err\":$m195_err,\"m263_ln_calls\":$m263_ln_calls,\"m263_gelu_calls\":$m263_gelu_calls,\"m263_sm_calls\":$m263_sm_calls,\"m263_table_calls\":$m263_table_calls,\"m263_rot_calls\":$m263_rot_calls,\"m263_pos_calls\":$m263_pos_calls,\"m263_residual_calls\":$m263_residual_calls,\"m263_merge_calls\":$m263_merge_calls,\"m263_layout_calls\":$m263_layout_calls,\"m263_head_scatter_calls\":$m263_head_scatter_calls,\"m263_q_gather_calls\":$m263_q_gather_calls,\"m263_qkv_bias_calls\":$m263_qkv_bias_calls,\"m263_graph_entry_calls\":$m263_graph_entry_calls,\"m263_prep_patchify_calls\":$m263_prep_patchify_calls,\"m263_err\":$m263_err,\"bridge_err\":\"$bridge_err\",\"load_blood\":{\"m204\":$ls_m204,\"m203\":$ls_m203,\"m193\":$ls_m193,\"m197\":$ls_m197,\"m200\":$ls_m200,\"m210\":$ls_m210,\"m213_blood\":$ls_m213b,\"m213_stock\":$ls_m213s,\"m216\":$ls_m216,\"m218\":$ls_m218,\"m222\":$ls_m222,\"m220\":$ls_m220,\"m225\":$ls_m225,\"m228\":$ls_m228,\"m248\":$ls_m248,\"m230\":$ls_m230,\"m233\":$ls_m233,\"m236\":$ls_m236,\"m237\":$ls_m237,\"m241\":$ls_m241,\"m243\":$ls_m243,\"m245\":$ls_m245,\"m247\":$ls_m247,\"m249\":$ls_m249,\"m253\":$ls_m253,\"m258\":$ls_m258,\"m261\":$ls_m261,\"m264\":$ls_m264,\"m267\":$ls_m267,\"m272\":$ls_m272},\"slots\":[{\"slot\":0,\"nrec\":$s0n_v,\"blob_len\":$s0b_v,\"r0start\":$s0r0,\"r0len\":$s0r1},{\"slot\":1,\"nrec\":$s1n_v,\"blob_len\":$s1b_v,\"r0start\":$s1r0,\"r0len\":$s1r1},{\"slot\":2,\"nrec\":$s2n_v,\"blob_len\":$s2b_v,\"r0start\":$s2r0,\"r0len\":$s2r1},{\"slot\":3,\"nrec\":$s3n_v,\"blob_len\":$s3b_v,\"r0start\":$s3r0,\"r0len\":$s3r1}]}";
                 nt_json(ac, "200 OK", resp, req.keep_alive);
                 ChatHttp.close(ac);
+            } else if image_pending is .Some(_) && req.method=="POST" && (req.path=="/v1/responses"||req.path=="/v1/chat/completions"||req.path=="/v1/completions"||(q4_an_path(req.path)&&!req.path.ends_with("/count_tokens"))) {
+                m85_error(ac,"503 Service Unavailable","dynamic image preparation is reserved");ChatHttp.close(ac);
             } else if q4_util_route(req.path) {
                 if req.method != "POST" { nt_405(ac, "POST", false); }
                 else { q4_util_turn(reg, tok, ac, req.path, req.body.view_of(), alias); }
@@ -597,7 +654,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                 metrics=nm_submit(metrics,tag,t_req);metrics=nm_monitor_admit(metrics,tag,req.path.clone(),"anthropic",bound,rr.stream,ChatHttp.epoch(),ChatHttp.monotonic_ms()*1_000_000u64,ids.len(),rr.max_new);let sock=ac;
                                 if rr.stream&&!q4_an_begin(ac,tag,created,alias,ids.len()){let _c=BB88Bridge.m170tb_cancel(h,bound);ChatHttp.close(ac);sock=0u64;}
                                 let state=q4_an_state(rr.stream,ChatHttp.monotonic_ms());
-                                clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,status_path:req.path.clone(),status_injected:0u64,active:true,prompt_tokens:ids.len(),prompt_ids:ids,
+                                clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,status_path:req.path.clone(),status_injected:0u64,image_peer_safe:true,active:true,prompt_tokens:ids.len(),prompt_ids:ids,
                                     gen:Vec.new(),pending:std.bytes.Bytes.new(),t_req_ns:t_req,t_first_ns:0u64,max_new:rr.max_new,response_mode:false,
                                     response_req:m89_responses_empty(alias),response_multi:.None,response_seq:0u64,response_open:false,response_text:Vec.new(),
                                     tool_ctx:.None,think_flow:m170_think_start(.None),an_ctx:.Some(state),raw_ctx:.None});
@@ -640,7 +697,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                 let _c=BB88Bridge.m170tb_cancel(h,bound);ChatHttp.close(ac);sock=0u64;
                             }
                             let raw_ctx=q4_raw_state(rr,ChatHttp.monotonic_ms());
-                            clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,status_path:req.path.clone(),status_injected:0u64,active:true,
+                            clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,status_path:req.path.clone(),status_injected:0u64,image_peer_safe:true,active:true,
                                 prompt_tokens:ids.len(),prompt_ids:ids,gen:Vec.new(),pending:std.bytes.Bytes.new(),t_req_ns:t_req,t_first_ns:0u64,
                                 max_new:rr.max_new,response_mode:false,response_req:m89_responses_empty(alias),response_multi:.None,
                                 response_seq:0u64,response_open:false,response_text:Vec.new(),tool_ctx:.None,think_flow:m170_think_start(.None),raw_ctx:.Some(raw_ctx),an_ctx:.None});
@@ -665,6 +722,24 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 } else {
                     let no_tc:Option<M170ToolCtx>=.None;let no_mc:Option<M170ResponseMultiCtx>=.None;
                     if is_image&&ChatHttp.connected(ac)!=1{NatTransport.abort(ac);continue;}
+                    if is_image&&active_images{
+                        // This first profile allows plain active peers only;
+                        // never block a same-slot forced-tool continuation.
+                        let unsafe=false;let live=0u64;for peer in clients.view_of(){if peer.active{live+=1u64;if !peer.image_peer_safe{unsafe=true;}}}
+                        let free=false;for used in slot_busy.view_of(){if !used{free=true;}}
+                        if unsafe||!free||m170_status_quarantine(slot_busy.view_of(),live)>0u64{m85_error(ac,"503 Service Unavailable","dynamic image peer profile requires a free slot and plain peers");ChatHttp.close(ac);continue;}
+                        let(imgs,base_len,max_rows,pre_err)=q4_ri_plan(reg,tok,image_chat,chat_context,rr.max_new);
+                        if !pre_err.is_empty(){m85_error(ac,"400 Bad Request",pre_err);ChatHttp.close(ac);continue;}
+                        if ChatHttp.connected(ac)!=1{NatTransport.abort(ac);continue;}
+                        let cap=20u64+max_rows*2048u64*4u64;
+                        let ticket=Vec.filled<u64>(1u64,0u64);
+                        // Allocate the bounded host result before publishing a native ticket.
+                        image_out=Vec.filled<u8>(cap,0u8);
+                        let rc=BB88Bridge.image_submit_v1(h,imgs[0u64].view_of(),cap,mut ticket.items.slice_mut(0u64,1u64));
+                        if rc!=0||ticket[0u64]==0u64{image_out=Vec.new();m85_error(ac,if rc==5{"400 Bad Request"}else{"503 Service Unavailable"},"dynamic image preparation refused");ChatHttp.close(ac);continue;}
+                        image_pending=.Some(M170PendingImage{sock:ac,tag,ticket:ticket[0u64],request:rr,chat:image_chat,base_len,max_rows,started_ms:ChatHttp.monotonic_ms()});
+                        continue;
+                    }
                     let empty_image=Vec.with_capacity<u8>(0u64);
                     let (ids,tool_ctx,multi_ctx,image_blob,enc_err)=if is_image{
                         let (p,blob,e)=q4_ri_prepare(reg,tok,h,path,image_chat,chat_context,rr.max_new);(p,no_tc,no_mc,blob,e)
@@ -711,7 +786,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                 let _crc = BB88Bridge.m170tb_cancel(h, bound);
                                 ChatHttp.close(ac); sock = 0u64;
                             }
-                            let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, status_path:req.path.clone(),status_injected:0u64,active: true,
+                            let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, status_path:req.path.clone(),status_injected:0u64,image_peer_safe:!is_image&&!rr.has_tools,active: true,
                                 prompt_tokens: ids.len(), prompt_ids: ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req, t_first_ns: 0u64,
                                 max_new: rr.max_new, response_mode: true, response_req: rr, response_multi: multi_ctx, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_response_think_start(multi_ctx),raw_ctx:.None,an_ctx:.None };
                             clients.push(cl);
@@ -979,7 +1054,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                     }
                                 }
                             }
-                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, status_path:req.path.clone(),status_injected:0u64,active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_multi: .None, response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx),raw_ctx:.None,an_ctx:.None };
+                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, status_path:req.path.clone(),status_injected:0u64,image_peer_safe:!vis_any&&!tool_candidate,active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_multi: .None, response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx),raw_ctx:.None,an_ctx:.None };
                             clients.push(cl);
                         }
                     }

@@ -271,6 +271,7 @@ struct bb88_bridge {
     bb88_request pending;
     bool pending_ready = false;
     bb88_dynamic_image::Box vision_box;
+    uint64_t vision_async_id=0, vision_async_next=0; // one ticket, under the admission mutex
     int dynamic_host_calls=0; // accepted synchronous caller lifetime, under m
     std::atomic<bool> dynamic_image_ready{false}; // published by the actual Qwen4 device worker only
     int64_t dynamic_serial_hold=0; // conservative prior committed prompt/decode positions
@@ -853,22 +854,41 @@ struct Bb88HostGateDiag {
 };
 
 // Called under the same admission lock, ONLY by the existing device worker.
-template<class Session>
-static bool bb88_dynamic_image_run(bb88_bridge* b, Session& session,
-    std::unique_lock<std::mutex>& lock,
-    const std::vector<basalt::model::ModelSession::ImageKvHold>& holds) {
+template<class Encode>
+static bool bb88_dynamic_image_run_with(bb88_bridge* b,
+    std::unique_lock<std::mutex>& lock, Encode encode, bb88_dynamic_image::ActiveProof* proof=nullptr) {
     using namespace bb88_dynamic_image;
     auto& box=b->vision_box;
     if(box.phase!=Phase::Queued)return true;
     const auto cap=box.cap;auto input=box.take();
+    if(proof)proof_event("begin",proof->ticket,proof->active,proof->mask,proof->produced);
     lock.unlock();
     Result result;
-    try{result=encode(session,holds,input,cap);}catch(...){result.fatal=true;}
+    try{result=encode(input,cap);}catch(...){result.fatal=true;}
     lock.lock();
     if(result.fatal){b->state.store(BB88_STATE_FAILED);b->err="dynamic image encoder cleanup or execution failed";}
+    const auto before=box.phase;const auto bytes=result.blob.size();
     box.complete(std::move(result.blob),result.rc,b->quit.load());
+    if(proof)proof_done(*proof,result.rc,result.fatal,bytes,before,box.phase);
     b->cv.notify_all();
     return !result.fatal;
+}
+
+template<class Session>
+static bool bb88_dynamic_image_run(bb88_bridge* b,Session& session,std::unique_lock<std::mutex>& lock,
+    const std::vector<basalt::model::ModelSession::ImageKvHold>& holds) {
+    return bb88_dynamic_image_run_with(b,lock,[&](const auto& input,uint64_t cap){return bb88_dynamic_image::encode(session,holds,input,cap);});
+}
+
+// The actual device worker owns every live slot until terminalized, including
+// a quit observed before an asynchronous queued image has taken the box.
+template<class Sessions>
+static void bb88_dynamic_image_quit(bb88_bridge* b,Sessions& sessions) {
+    for(size_t i=0;i<sessions.size();++i)bb88_tb_text::terminalize(*sessions[i],*b->slots[i],b->cb_active,3);
+    const auto ticket=b->vision_async_id;
+    b->vision_box.clear();b->vision_async_id=0;
+    bb88_dynamic_image::proof_event("queued_quit",ticket,0,0,0);
+    b->cv.notify_all();
 }
 
 static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& session,
@@ -1943,12 +1963,26 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
             b->tb_handoff.before_pass(b->cv, g, [&] {
                 return b->quit.load(std::memory_order_acquire);
             });
-            if(b->vision_box.phase==bb88_dynamic_image::Phase::Queued){
-                if(b->quit.load()){b->vision_box.clear();b->cv.notify_all();return 0;}
+            if(b->vision_box.phase==bb88_dynamic_image::Phase::Queued &&
+               (!b->vision_async_id||bb88_dynamic_image::decode_boundary(b->slots))){
+                if(b->quit.load()){bb88_dynamic_image_quit(b,sessions);return 0;}
                 std::vector<basalt::model::ModelSession::ImageKvHold> holds;
                 for(int i=0;i<N;++i){const auto& sl=*b->slots[i];
-                    holds.push_back({std::max({(int64_t)sl.req.tokens.size(),sl.pos,sl.p}),false});}
-                if(!bb88_dynamic_image_run(b,*sessions[0],g,holds))return 1;
+                    holds.push_back({std::max({(int64_t)sl.req.tokens.size(),sl.pos,sl.p}),sl.state==1});}
+                bb88_dynamic_image::ActiveProof trace;
+                auto* proof=bb88_dynamic_image::proof_enabled(b->vision_async_id)?&trace:nullptr;
+                if(proof){
+                    proof->ticket=b->vision_async_id;
+                    for(int i=0;i<N;++i)if(holds[(size_t)i].active){
+                        ++proof->active;proof->mask|=1ull<<i;
+                        proof->produced+=(uint64_t)b->slots[(size_t)i]->produced;
+                    }
+                }
+                const bool ok=b->vision_async_id
+                    ?bb88_dynamic_image_run_with(b,g,[&](const auto& input,uint64_t cap){return bb88_dynamic_image::encode_active(*sessions[0],holds,input,cap,proof);},proof)
+                    :bb88_dynamic_image_run(b,*sessions[0],g,holds);
+                if(!ok){for(int i=0;i<N;++i)bb88_tb_text::terminalize(*sessions[i],*b->slots[i],b->cb_active,5);
+                    b->state.store(BB88_STATE_FAILED);b->cv.notify_all();return 1;}
                 continue;
             }
             std::vector<basalt::model::ModelSession*> ss;
@@ -4303,6 +4337,64 @@ extern "C" int bb88_encode_image_v1(bb88_bridge* b,uint64_t version,const uint8_
         const int rc=box.consume(out,cap,*got,b->quit.load()||b->state.load()==BB88_STATE_FAILED);
         b->cv.notify_all();return rc;
     }catch(...){if(call.active){std::lock_guard<std::mutex> lock(b->m);b->vision_box.abandon();b->cv.notify_all();}return BB88_RC_ERR;}
+}
+
+// Async active-peer image profile: one copied request/ticket; host continues
+// polling every peer ring. All new admissions remain reserved until consume or
+// abandon; a running abandon keeps the reservation until actual cleanup.
+extern "C" int bb88_image_submit_v1(bb88_bridge* b,uint64_t version,const uint8_t* input,uint64_t n,
+    uint64_t cap,uint64_t* ticket) {
+    using namespace bb88_dynamic_image;
+    if(!ticket)return BB88_RC_ERR;*ticket=0;
+    if(!b||version!=bb88_dynamic_image::version)return BB88_RC_LIMIT;
+    try {
+        if(!bounded_input(input,n,cap))return BB88_RC_LIMIT;
+        auto lock=bb88_tb_host_lock(b);
+        const char* flag=std::getenv("BLOOD_Q4_RESPONSES_IMAGE_ACTIVE_PEERS");
+        if(!flag||std::strcmp(flag,"1")||b->mode!=BB88_MODE_REAL||!b->dynamic_image_ready||
+           b->flash_next_profile||b->inkling_profile||b->ds41_real_profile||b->shared_role!=0||b->batch_n!=1||b->tb_n<=1||b->tb_blood||
+           b->quit.load()||b->state.load()!=BB88_STATE_IDLE||b->slots.size()!=(size_t)b->tb_n)return BB88_RC_ERR;
+        if(b->vision_box.reserved()||b->vision_async_id||b->pending_ready||b->ring_count!=0)return BB88_RC_BUSY;
+        bool vacant=false;int active=0;
+        for(const auto& sl:b->slots){if(!sl)return BB88_RC_ERR;
+            if(sl->state==1){++active;
+                // This bounded first profile has no existing media owner.
+                // Tool continuation remains an application-owner constraint.
+                if(!sl->req.geni_blob.empty()||!sl->req.geni_recs.empty()||
+                   !sl->req.geni_runs.empty()||!sl->req.geni_run_starts.empty())return BB88_RC_BUSY;
+            }
+            else if(sl->stock_text_read.open||sl->vision_read.open)return BB88_RC_ERR;
+            else if(sl->ring_count==0)vacant=true;}
+        if(active!=b->cb_active.load())return BB88_RC_ERR;
+        if(!vacant)return BB88_RC_BUSY;
+        if(b->vision_async_next==UINT64_MAX)return BB88_RC_ERR;
+        if(!b->vision_box.submit(input,n,cap))return BB88_RC_BUSY;
+        b->vision_async_id=++b->vision_async_next;*ticket=b->vision_async_id;
+        proof_event("submit",*ticket,(uint64_t)active,(uint64_t)b->slots.size(),0);
+        b->cv.notify_all();return BB88_RC_OK;
+    }catch(...){return BB88_RC_ERR;}
+}
+extern "C" int bb88_image_poll_v1(bb88_bridge* b,uint64_t version,uint64_t ticket,uint8_t* out,uint64_t cap,uint64_t* got) {
+    using namespace bb88_dynamic_image;
+    if(!got)return BB88_RC_ERR;*got=0;
+    if(!b||!out||version!=bb88_dynamic_image::version||!ticket)return BB88_RC_LIMIT;
+    auto lock=bb88_tb_host_lock(b);auto& box=b->vision_box;
+    if(ticket!=b->vision_async_id||cap!=box.cap)return BB88_RC_LIMIT;
+    if(box.phase==Phase::Queued||box.phase==Phase::Running)return BB88_RC_BUSY;
+    if(box.phase!=Phase::Ready)return BB88_RC_ERR;
+    const int rc=box.consume(out,cap,*got,b->quit.load()||b->state.load()==BB88_STATE_FAILED);
+    b->vision_async_id=0;
+    proof_event("consume",ticket,(uint64_t)rc,*got,(uint64_t)box.phase);
+    b->cv.notify_all();return rc;
+}
+extern "C" int bb88_image_abandon_v1(bb88_bridge* b,uint64_t version,uint64_t ticket) {
+    if(!b||version!=bb88_dynamic_image::version||!ticket)return BB88_RC_LIMIT;
+    auto lock=bb88_tb_host_lock(b);
+    if(ticket!=b->vision_async_id)return BB88_RC_LIMIT;
+    const auto before=b->vision_box.phase;
+    b->vision_box.abandon();b->vision_async_id=0;
+    bb88_dynamic_image::proof_event("abandon",ticket,(uint64_t)before,(uint64_t)b->vision_box.phase,(uint64_t)b->vision_box.reserved());
+    b->cv.notify_all();return BB88_RC_OK;
 }
 
 // ---- M158: the GENI embeddings inbox ----

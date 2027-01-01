@@ -147,6 +147,8 @@ public:
     }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
+    basalt::model::Result image_peer_boundary(); // owner thread, no active prompt read
+    basalt::model::Result images_done_checked(); // explicit loan-return verification before peer resume
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
                                              const basalt::model::PrefillCallbacks&) override;
 

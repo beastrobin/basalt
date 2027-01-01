@@ -152,6 +152,12 @@ typedef struct bb88_bridge bb88_bridge;
  * are tracked through return, even on quit; as with other opaque-handle
  * operations, the caller must not begin a new/unaccepted call during release. */
 int bb88_encode_image_v1(bb88_bridge*,uint64_t version,const uint8_t* input,uint64_t n,uint8_t* out,uint64_t cap,uint64_t* got);
+/* Optional opt-in native TB async image ticket. BUSY poll means pending; one
+ * copied payload and one ticket only. Abandon never frees a running worker's
+ * reservation before actual stock cleanup. No Session call from host. */
+int bb88_image_submit_v1(bb88_bridge*,uint64_t version,const uint8_t*,uint64_t n,uint64_t cap,uint64_t* ticket);
+int bb88_image_poll_v1(bb88_bridge*,uint64_t version,uint64_t ticket,uint8_t*,uint64_t cap,uint64_t* got);
+int bb88_image_abandon_v1(bb88_bridge*,uint64_t version,uint64_t ticket);
 
 
 /* The boundary's identity. */
