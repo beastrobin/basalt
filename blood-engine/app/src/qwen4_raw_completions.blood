@@ -117,11 +117,13 @@ fn q4_raw_state(req:Q4RawRequest,now:u64)->Q4RawState {
 fn q4_raw_ids(reg:[M180Slot],tok:u64,req:Q4RawRequest,ctx:u64)->(Vec<u64>,str)
     needs {TextTok,M135Reg,std.sys.Env}{
     let empty=Vec.with_capacity<u64>(0u64);
-    let (ids,e)=q35_util_encode(reg,tok,req.prompt,true);
-    let (tail,e2)=q35_util_encode(reg,tok,req.suffix,true);
-    if !e.is_empty()||!e2.is_empty()||ids.len()==0u64||ctx<8u64||
-       ids.len()+tail.len()+req.max_new>ctx-8u64{return(empty,"raw prompt plus max_tokens exceeds context or encode failed");}
-    for id in tail{ids.push(id);}
+    // Stock native text PROMPT carries PromptText.text, with no implicit
+    // tail cut. BPE and special recognition must cross the prompt/suffix seam.
+    // Keep the original strings separately in req for echo serialization.
+    let joined="${req.prompt}${req.suffix}";
+    let (ids,e)=q35_util_encode(reg,tok,joined,true);
+    if !e.is_empty()||ids.len()==0u64||ctx<8u64||
+       ids.len()>ctx-8u64||req.max_new>ctx-8u64-ids.len(){return(empty,"raw prompt plus max_tokens exceeds context or encode failed");}
     (ids,"")
 }
 fn q4_raw_at(buf:[u8],off:u64,pat:[u8],n:u64)->bool{
