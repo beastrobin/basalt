@@ -903,7 +903,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     let is_stop = gen_count > 0u64 && m89_is_stop(stop_ids, cl.gen[gen_count - 1u64]);
                     let reason = if state == 3 { "cancel" } else if state == 4 { "admission_room" } else if state == 5 { "admission_error" } else if is_stop { "stop" } else { "length" };
                     if state != 2 {
-                        let err = if state == 3 { "generation cancelled" } else if state == 4 { "admission refused: no KV room" } else { "admission error: kv_back failed" };
+                        let err = if state == 3 { "generation cancelled" } else if state == 4 { "admission refused: insufficient model workspace or KV room" } else { "tensor-batch native operation failed" };
                         if cl.stream {
                             let _e = m89_responses_failed(cl.sock, cl.response_seq, cl.tag, cl.created, std.json.encode(alias), cl.response_req, true, m85_bytes(cl.response_text), cl.response_open, err);
                         } else {
@@ -927,7 +927,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     let reason = "error";
                     if state != 2 {
                         let status_s = if state==4 {"503 Service Unavailable"} else {"500 Internal Server Error"};
-                        let err = if state==3 {"tensor-batch tool generation cancelled"} else if state==4 {"tensor-batch tool admission refused: no KV room"} else {"tensor-batch tool admission error"};
+                        let err = if state==3 {"tensor-batch tool generation cancelled"} else if state==4 {"tensor-batch tool admission refused: insufficient model workspace or KV room"} else {"tensor-batch native tool operation failed"};
                         m170_tools_terminal_error(cl.sock,cl.stream,status_s,err);
                         reason=if state==3 {"cancel"} else if state==4 {"admission_room"} else {"admission_error"};
                     } else if m170_tools_output(reg,tok,tc.spec,tc.marks,cl.gen.view_of(),tc.thinking,stop_ids) is .Some(o) {
@@ -1000,19 +1000,19 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     slot_busy[cl_slot] = false;
                     cl.active = false;
                 }
-                // M337: state4 admission ROOM (kv_back refused, no room) / state5 admission ERROR. state2 (done)
+                // M337: state4 model ROOM refusal / state5 native ERROR. state2 (done)
                 // is the normal HTTP200 length finish (even zero IDs), so the admission refusal/error use
                 // state4/state5, NOT state2 (Luna M337). state4 -> HTTP503 (room) / SSE error event (not a
                 // normal finish_reason length + [DONE]). state5 -> HTTP500 (error) / SSE error event. The slot's
-                // ring is empty at admission refusal/error (no tokens generated), so drain-before-reuse is a
-                // no-op; the active count is decremented once; the metrics finish reason is the admission error.
+                // ring can contain earlier emitted tokens on a native error, so drain-before-reuse is an ownership
+                // requirement; the native active count is decremented once and metrics retain the typed error.
                 else if terminal && (state == 4 || state == 5) {
                     let now = ChatHttp.monotonic_ms() * 1_000_000u64;
                     let gen_count = cl.gen.len();
                     let prompt_len = cl_prompt_tokens;
                     let is_room = state == 4;
                     let reason = if is_room { "admission_room" } else { "admission_error" };
-                    let err_msg = if is_room { "admission refused: no KV room (the tb_loop admission could not back this slot's KV; a progressing peer has not freed room yet)" } else { "admission error: kv_back failed" };
+                    let err_msg = if is_room { "admission refused: insufficient model workspace or KV room" } else { "tensor-batch native operation failed" };
                     if cl_stream {
                         // SSE error event (not a normal finish_reason length + [DONE]).
                         let err_line = "data: {\"error\":{\"message\":\"$err_msg\",\"type\":\"admission\",\"code\":$state}}\n\n";

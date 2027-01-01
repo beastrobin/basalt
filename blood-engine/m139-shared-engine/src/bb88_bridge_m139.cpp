@@ -1807,8 +1807,8 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                 any_busy = true;
                 qserve::Session& session = *sessions[s];
                 if (sl.cancel.load() || b->quit.load(std::memory_order_acquire)) {
-                    bb88_tb_text::close(session, sl.stock_text_read);
-                    sl.state = 3; b->cb_active.fetch_sub(1); continue;
+                    bb88_tb_text::terminalize(session, sl, b->cb_active, 3);
+                    continue;
                 }
                 if (sl.in_prefill && sl.remaining <= 0) { session.end_prompt(); sl.in_prefill = false; }
                 if (sl.in_prefill) {
@@ -1828,11 +1828,15 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                             (long long)sl.remaining, (int)tr.status);
                         if (tr.status == bb88_tb_text::Status::Done) sl.in_prefill = false;
                         else if (tr.status == bb88_tb_text::Status::Cancelled) {
-                            sl.in_prefill = false; sl.state = 3; b->cb_active.fetch_sub(1);
+                            bb88_tb_text::terminalize(session, sl, b->cb_active, 3);
+                        } else if (tr.status == bb88_tb_text::Status::Refused) {
+                            bb88_tb_text::terminalize(session, sl, b->cb_active, 4);
+                            bb88_set_err_locked(b, "tb text prefill refused: " + tr.error);
                         } else if (tr.status == bb88_tb_text::Status::Failed) {
-                            sl.in_prefill = false; sl.state = 2; b->cb_active.fetch_sub(1);
+                            bb88_tb_text::terminalize(session, sl, b->cb_active, 5);
                             bb88_set_err_locked(b, "tb text prefill: " + tr.error);
                             tb_fail = b->err;
+                            break; // no other model operation once the session cannot go on
                         }
                     } else if (!sl.req.geni_blob.empty()) {
                         // M205/M176: a VISION slot's prompt read is its OWN prefill_chunk call carrying
@@ -1949,7 +1953,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                 if (!m331_rb_ok) {
                     std::fprintf(stderr, "m331 tb round_begin FAILED width=%d: %s\n", tb_running, m331_rb.message.c_str());
                     bb88_set_err_locked(b, "tb round_begin: " + m331_rb.message);
-                    for (int s : slot_of) { b->slots[(size_t) s]->state = 2; b->cb_active.fetch_sub(1); }
+                    // Global failure is projected to all active slots under this pass lock below.
                     tb_fail = b->err;
                 }
                 // M238: per-stage logging on the REAL card (root: decode_batch/kept start/error).
@@ -1962,7 +1966,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                     // the mutex: the MSVC EDEADLK throw of m238_double_lock_fixture). The REAL
                     // underlying decode error is kept verbatim in b->err (the EDEADLK masked it).
                     bb88_set_err_locked(b, "tb decode_batch: " + r.message);
-                    for (int s : slot_of) { b->slots[(size_t) s]->state = 2; b->cb_active.fetch_sub(1); }
+                    // Global failure is projected to all active slots under this pass lock below.
                     tb_fail = b->err;   // M238 fail-fast: FAILED + return once the pass lock releases
                 } else if (m331_rb_ok) {
                     std::fprintf(stderr, "m238 tb decode_batch ok\n");
@@ -1972,7 +1976,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                     if (!kr.ok()) {
                         std::fprintf(stderr, "m238 tb decode_kept FAILED: %s\n", kr.message.c_str());
                         bb88_set_err_locked(b, "tb decode_kept: " + kr.message);
-                        for (int s : slot_of) { b->slots[(size_t) s]->state = 2; b->cb_active.fetch_sub(1); }
+                        // Global failure is projected to all active slots under this pass lock below.
                         tb_fail = b->err;
                     } else {
                         std::fprintf(stderr, "m238 tb decode_kept ok\n");
@@ -2001,9 +2005,15 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                     }
                 }
             }
-            if (!tb_fail.empty() || b->quit.load(std::memory_order_acquire)) {
+            if (!tb_fail.empty()) {
                 for (int s = 0; s < N; ++s)
-                    bb88_tb_text::close(*sessions[s], b->slots[s]->stock_text_read);
+                    bb88_tb_text::terminalize(*sessions[s], *b->slots[s], b->cb_active, 5);
+                // No admission can race in between releasing the pass lock and worker exit.
+                b->state.store(BB88_STATE_FAILED);
+                b->cv.notify_all();
+            } else if (b->quit.load(std::memory_order_acquire)) {
+                for (int s = 0; s < N; ++s)
+                    bb88_tb_text::terminalize(*sessions[s], *b->slots[s], b->cb_active, 3);
             }
         }
         // M238 fail-fast: the batch decode failed - the REAL underlying error is in b->err (kept
@@ -2011,14 +2021,22 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
         // (engine.at_exit) instead of limping on with every slot failed and the chat hanging.
         if (!tb_fail.empty()) {
             std::fprintf(stderr, "m238 tb_loop fail-fast: %s\n", tb_fail.c_str());
-            bb88_set_state(b, BB88_STATE_FAILED);   // b->m is free here (the pass lock released)
-            return 1;
+            return 1;  // global failure and all per-slot terminal states already published under b->m
         }
-        if (b->quit.load(std::memory_order_acquire)) return 0;
+        if (b->quit.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> g(b->m);
+            for (int s = 0; s < N; ++s)
+                bb88_tb_text::terminalize(*sessions[s], *b->slots[s], b->cb_active, 3);
+            return 0;
+        }
         if (!any_busy) {
             std::unique_lock<std::mutex> g(b->m);
             b->cv.wait(g, [&] { return b->cb_active.load(std::memory_order_acquire) > 0 || b->quit.load(std::memory_order_acquire); });
-            if (b->quit.load(std::memory_order_acquire)) return 0;
+            if (b->quit.load(std::memory_order_acquire)) {
+                for (int s = 0; s < N; ++s)
+                    bb88_tb_text::terminalize(*sessions[s], *b->slots[s], b->cb_active, 3);
+                return 0;
+            }
         }
     }
 }
@@ -4075,9 +4093,10 @@ extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, 
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
     std::lock_guard<std::mutex> g(b->m);
+    if (b->state.load() != BB88_STATE_IDLE || b->quit.load(std::memory_order_acquire)) return BB88_RC_ERR;
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     if (sl.state == 1) return BB88_RC_BUSY;                       // the slot still runs its request
-    if (sl.state == 2 && sl.ring_count > 0) return BB88_RC_BUSY;  // drain the finished ring first
+    if (sl.ring_count > 0) return BB88_RC_BUSY;  // drain the finished ring first
     // (re)bind the slot to its new request (a done/cancelled/idle slot is reset and reused)
     sl.ring_head = 0; sl.ring_count = 0;
     sl.req.tokens.assign(tokens, tokens + n);
@@ -4126,9 +4145,10 @@ extern "C" int bb88_tb_enqueue_embeds(bb88_bridge* b, int slot, const int32_t* t
         return BB88_RC_LIMIT;
     }
     std::lock_guard<std::mutex> g(b->m);
+    if (b->state.load() != BB88_STATE_IDLE || b->quit.load(std::memory_order_acquire)) return BB88_RC_ERR;
     bb88_bridge::cb_slot& sl = *b->slots[slot];
     if (sl.state == 1) return BB88_RC_BUSY;
-    if (sl.state == 2 && sl.ring_count > 0) return BB88_RC_BUSY;
+    if (sl.ring_count > 0) return BB88_RC_BUSY;
     sl.ring_head = 0; sl.ring_count = 0;
     sl.req.tokens.assign(tokens, tokens + n);
     sl.req.max_new = max_new;

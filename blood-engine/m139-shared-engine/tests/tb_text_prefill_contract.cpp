@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 #include <cstdio>
 #include <numeric>
+#include <atomic>
 using namespace bb88_tb_text;
 namespace qwen = basalt::models::qwen4exp;
 static int checks=0;
@@ -11,7 +12,7 @@ struct MockSession {
     const std::vector<int32_t>* ids{};
     std::vector<int32_t> read;
     int from=0, ends=0, calls=0;
-    bool fault=false, cancel_in_read=false, *cancel=nullptr;
+    bool fault=false, refused=false, cancel_in_read=false, *cancel=nullptr;
     bool expect_others=false;
     void prefill_from(int64_t pos,bool pics) { check(pos==0 && !pics); ++from; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) {
@@ -25,6 +26,7 @@ struct MockSession {
         check(r.tokens[r.total_tokens]==ids->back());
         if(cancel_in_read) { *cancel=true; check(r.stop()); return {}; }
         if(fault) return {basalt::model::Status::Error,"synthetic failure"};
+        if(refused) return {basalt::model::Status::Refused,"synthetic room refusal"};
         read.insert(read.end(), r.tokens,r.tokens+r.n_tokens);
         return {};
     }
@@ -100,6 +102,52 @@ int main() {
         check(step(sess,state,ids,pos,rem,1024,false,[&]{return cancel;}).status==Status::Done);
         check(sess.from==1 && sess.ends==1 && pos==1025 && rem==0);
     }
+    // Exact shared actual state consumer: refusal terminalizes only its owner,
+    // true fatal error terminalizes every remaining running slot once; prior
+    // terminal and undrained owned rings remain byte-identical.
+    struct Slot {
+        int state=1;
+        bool in_prefill=true;
+        ReadState stock_text_read;
+        std::vector<int32_t> ring{7,8};
+    };
+    std::vector<int32_t> longids(1026); std::iota(longids.begin(),longids.end(),700);
+    Slot slots[4]; MockSession sess[4]; std::atomic<int> active{4};
+    for(auto& x:sess) x.ids=&longids;
+    int64_t pos0=0,rem0=1025,pos1=0,rem1=1025;
+    sess[0].refused=true;
+    auto declined=step(sess[0],slots[0].stock_text_read,longids,pos0,rem0,1024,false,[]{return false;});
+    check(declined.status==Status::Refused && pos0==0 && rem0==1025);
+    check(terminalize(sess[0],slots[0],active,4));
+    check(slots[0].state==4 && !slots[0].in_prefill && active==3 && sess[0].ends==1);
+    check(slots[1].state==1 && slots[2].state==1 && slots[3].state==1);
+    // Rebind after the refused terminal is drained (no fatal worker shutdown).
+    slots[0].ring.clear(); slots[0].state=1; slots[0].in_prefill=true; ++active;
+    sess[0].refused=false;
+    check(step(sess[0],slots[0].stock_text_read,longids,pos0,rem0,1024,false,[]{return false;}).status==Status::More);
+    check(step(sess[1],slots[1].stock_text_read,longids,pos1,rem1,1024,false,[]{return false;}).status==Status::More);
+    // A prior normal terminal remains successful; its ring is still drainable.
+    check(terminalize(sess[2],slots[2],active,2));
+    sess[0].fault=true;
+    check(step(sess[0],slots[0].stock_text_read,longids,pos0,rem0,1024,false,[]{return false;}).status==Status::Failed);
+    check(terminalize(sess[0],slots[0],active,5));
+    for(int i=0;i<4;++i) terminalize(sess[i],slots[i],active,5);
+    check(active==0 && slots[0].state==5 && slots[1].state==5 && slots[2].state==2 && slots[3].state==5);
+    check(sess[0].ends==2 && sess[1].ends==1 && sess[2].ends==0 && sess[3].ends==0);
+    for(int i=0;i<4;++i) {
+        check(!terminalize(sess[i],slots[i],active,3));
+        check(!slots[i].stock_text_read.open && !slots[i].in_prefill);
+        check(i==0 ? slots[i].ring.empty() : slots[i].ring==std::vector<int32_t>({7,8}));
+    }
+    check(active==0);
+    // Shutdown racing the pass end: repeatedly terminalizing the same read
+    // cannot return its loan twice or decrement the active count twice.
+    Slot quit_slot; MockSession quit_session; quit_session.ids=&longids; std::atomic<int> quitting{1};
+    int64_t qp=0,qr=1025;
+    check(step(quit_session,quit_slot.stock_text_read,longids,qp,qr,1024,false,[]{return false;}).status==Status::More);
+    check(terminalize(quit_session,quit_slot,quitting,3));
+    check(!terminalize(quit_session,quit_slot,quitting,3));
+    check(quit_session.ends==1 && quitting==0 && quit_slot.state==3 && !quit_slot.stock_text_read.open);
     std::vector<int32_t> ids={1,2,3};
     for(int mode=0;mode<4;++mode) {
         int64_t pos=mode==0?-1:0,rem=mode==1?3:2,cap=mode==2?0:1024;

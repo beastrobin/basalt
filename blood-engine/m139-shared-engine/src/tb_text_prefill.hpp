@@ -36,7 +36,7 @@ inline bool start(bool native_explicit_zero, bool has_images, int active,
     return native_explicit_zero && !has_images && active == 1 &&
            pos == 0 && remaining > short_read;
 }
-enum class Status { More, Done, Cancelled, Failed };
+enum class Status { More, Done, Cancelled, Failed, Refused };
 struct StepResult { Status status; std::string error; };
 template<class Session>
 inline void close(Session& session, ReadState& state) {
@@ -87,13 +87,26 @@ StepResult step(Session& session, ReadState& state, const std::vector<int32_t>& 
     }
     if (!r.ok()) {
         close(session, state);
-        return {Status::Failed, r.message};
+        return {r.status == basalt::model::Status::Refused ? Status::Refused : Status::Failed,
+                r.message};
     }
     pos += chunk;
     remaining -= chunk;
     if (remaining > 0) return {Status::More, {}};
     close(session, state);
     return {Status::Done, {}};
+}
+
+// Called only by the device-owner under the mailbox pass lock. Keep already
+// terminal slots and every ring untouched; active count follows the state edge.
+template<class Session, class Slot, class Active>
+bool terminalize(Session& session, Slot& slot, Active& active, int terminal) {
+    if (slot.state != 1) return false;
+    close(session, slot.stock_text_read);
+    slot.in_prefill = false;
+    slot.state = terminal;
+    active.fetch_sub(1);
+    return true;
 }
 
 inline uint64_t token_hash(const std::vector<int32_t>& ids) {
