@@ -19,6 +19,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -303,6 +305,13 @@ int sessions(Context& context) {
     // whole base out of the expert cache.
     const bool tp_on = context.tp != nullptr && context.tp->active;
     const int64_t kv_floor = elastic_kv_floor(context);
+#if defined(BLOOD_SOL_QWEN_SLOT_KV) && BLOOD_SOL_QWEN_SLOT_KV
+    if (const char* trace = std::getenv("BLOOD_B3_OWNER_TRACE"); trace && std::strcmp(trace,"1")==0) {
+        std::fprintf(stderr,"b3 slot phase=startup floor=%lld context=%lld batch=%d expert_segmented=%d\n",
+            (long long)kv_floor,(long long)o.max_context,o.batch,(int)o.vram_elastic);
+        std::fflush(stderr);
+    }
+#endif
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;

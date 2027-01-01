@@ -13,11 +13,20 @@
 #include "slot_kv_lifecycle.hpp"
 
 #include <vector>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
 using basalt::model::Status;
+#if defined(BLOOD_SOL_QWEN_SLOT_KV) && BLOOD_SOL_QWEN_SLOT_KV
+static bool b3_slot_trace_enabled() {
+    const char* e = std::getenv("BLOOD_B3_OWNER_TRACE");
+    return e && std::strcmp(e,"1")==0;
+}
+#endif
 
 // slot b's state on stage k of a layer split (0: the main card); a start without slots (a KV format whose windows cannot
 // batch) has one conversation: each card's own session
@@ -362,6 +371,21 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
         if (basalt::core::session_kv_mapped_bytes(u) != was) regrow_due_ = true;
     }
     if (std::string re; !remap_fresh_sides(before, basalt::core::slot_state_remap, re)) return rollback(re, false);
+#if defined(BLOOD_SOL_QWEN_SLOT_KV) && BLOOD_SOL_QWEN_SLOT_KV
+    if (b3_slot_trace_enabled()) {
+        for (const auto& side : before) {
+            if (!side.state) continue;
+            const int64_t after = basalt::core::session_kv_cells(*side.state);
+            if (after > side.cells) {
+                std::fprintf(stderr,"b3 slot phase=grow slot=%d floor=%lld positions=%lld minimum=%lld before=%lld after=%lld calls=%llu\n",
+                    b,(long long)kv_floor,(long long)positions,(long long)min_backed_cells,
+                    (long long)side.cells,(long long)after,
+                    (unsigned long long)basalt::core::sol_slot_kv::calls());
+                std::fflush(stderr);
+            }
+        }
+    }
+#endif
     return {};
 }
 
@@ -384,7 +408,17 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     // cells go back to the expert cache then instead of staying backed for a conversation the slot no longer holds.
     bool lent = false;
     for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
-    if (slot_kv_lifecycle::defer_or_clear(trim_due_, b, positions, lent)) return;
+    if (slot_kv_lifecycle::defer_or_clear(trim_due_, b, positions, lent)) {
+#if defined(BLOOD_SOL_QWEN_SLOT_KV) && BLOOD_SOL_QWEN_SLOT_KV
+        if (b3_slot_trace_enabled()) {
+            std::fprintf(stderr,"b3 slot phase=defer slot=%d floor=%lld positions=%lld loan=%d calls=%llu\n",
+                b,(long long)kv_floor,(long long)positions,(int)lent,
+                (unsigned long long)basalt::core::sol_slot_kv::calls());
+            std::fflush(stderr);
+        }
+#endif
+        return;
+    }
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
@@ -395,12 +429,28 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
             continue;
         }
         const int64_t keep = (int64_t)plan.value;
+#if defined(BLOOD_SOL_QWEN_SLOT_KV) && BLOOD_SOL_QWEN_SLOT_KV
+        const bool trace_trim = b3_slot_trace_enabled();
+        const int64_t trace_before = trace_trim ? basalt::core::session_kv_cells(u) : -1;
+#endif
         if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0)) {
             // the string carries its own "elastic KV: " prefix when it has one; errors that never had it - an
             // "expert loan residency:" refusal, say - keep the wrapper's context
             if (e.rfind("elastic KV:", 0) != 0) e.insert(0, "elastic KV: ");
             basalt::log::warn("basalt serve", "%s", e.c_str());
         }
+#if defined(BLOOD_SOL_QWEN_SLOT_KV) && BLOOD_SOL_QWEN_SLOT_KV
+        else if (trace_trim) {
+            const int64_t after = basalt::core::session_kv_cells(u);
+            if (after >= 0 && after < trace_before) {
+                std::fprintf(stderr,"b3 slot phase=trim slot=%d floor=%lld positions=%lld keep=%lld before=%lld after=%lld calls=%llu\n",
+                    b,(long long)kv_floor,(long long)positions,(long long)keep,
+                    (long long)trace_before,(long long)after,
+                    (unsigned long long)basalt::core::sol_slot_kv::calls());
+                std::fflush(stderr);
+            }
+        }
+#endif
     }
     regrow_due_ = true;
 }

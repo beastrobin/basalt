@@ -29,6 +29,12 @@
 //     (session.cpp:800), end_prompt, then one-row decode windows (session.cpp:190, sampling null =
 //     greedy) emitting each token into the bounded ring until the budget or the pack's eos.
 #include "bb88_abi.hpp"
+#if defined(BLOOD_B3_OWNER_TRACE) && BLOOD_B3_OWNER_TRACE
+#include <cstdint>
+namespace basalt::core::sol_slot_kv { uint64_t calls(); }
+namespace basalt::core::b3conv { uint64_t calls(); }
+namespace basalt::core::m312 { uint64_t calls(); }
+#endif
 #include "tb_text_prefill.hpp"
 #include "generic_draft_pack.hpp"
 #include "basalt/core/mf26_mistral5_draft_chain.hpp"
@@ -1826,10 +1832,26 @@ static void bb88_b2_loader_trace(const char* phase) {
     std::fflush(stderr);
 }
 
+#if defined(BLOOD_B3_OWNER_TRACE) && BLOOD_B3_OWNER_TRACE
+static void bb88_b3_owner_trace(const char* phase) {
+    std::fprintf(stderr,"b3 bridge phase=%s slot_calls=%llu conv_calls=%llu expert_calls=%llu\n",
+        phase,(unsigned long long)basalt::core::sol_slot_kv::calls(),
+        (unsigned long long)basalt::core::b3conv::calls(),(unsigned long long)basalt::core::m312::calls());
+    std::fflush(stderr);
+}
+#endif
+
 static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Session>>& sessions) {
     const char* b2_trace_env = std::getenv("BLOOD_B2_LOADER_TRACE");
     const bool b2_trace = b2_trace_env != nullptr && std::strcmp(b2_trace_env, "1") == 0;
     if (b2_trace) bb88_b2_loader_trace("ready");
+#if defined(BLOOD_B3_OWNER_TRACE) && BLOOD_B3_OWNER_TRACE
+    const char* b3_trace_env = std::getenv("BLOOD_B3_OWNER_TRACE");
+    const bool b3_trace = b3_trace_env && std::strcmp(b3_trace_env,"1")==0;
+    if (b3_trace) bb88_b3_owner_trace("ready");
+#else
+    constexpr bool b3_trace = false;
+#endif
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     const int N = b->tb_n;
@@ -2089,11 +2111,14 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                 for (int s = 0; s < N; ++s)
                     bb88_tb_text::terminalize(*sessions[s], *b->slots[s], b->cb_active, 3);
             }
-            b2_drained = b2_trace && active_at_start > 0 &&
+            b2_drained = (b2_trace || b3_trace) && active_at_start > 0 &&
                 b->cb_active.load(std::memory_order_acquire) == 0 && tb_fail.empty() &&
                 !b->quit.load(std::memory_order_acquire);
         }
-        if (b2_drained) bb88_b2_loader_trace("requests_drained");
+        if (b2_drained && b2_trace) bb88_b2_loader_trace("requests_drained");
+#if defined(BLOOD_B3_OWNER_TRACE) && BLOOD_B3_OWNER_TRACE
+        if (b2_drained && b3_trace) bb88_b3_owner_trace("requests_drained");
+#endif
         // M238 fail-fast: the batch decode failed - the REAL underlying error is in b->err (kept
         // verbatim). Mark the bridge FAILED and leave tb_loop so the hook unwinds cleanly
         // (engine.at_exit) instead of limping on with every slot failed and the chat hanging.

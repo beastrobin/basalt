@@ -86,7 +86,7 @@ NATIVE_LATE={
     "m324_blood_merges_parse":("tokenizer","BLOOD_M324_MERGES_PARSE"),
     "m325_blood_staged_batch":("core","BLOOD_M325_STAGED_BATCH"),
 }
-STRICT_FLAGS={MF39,MF40,"BLOOD_M312_EXPERT_CACHE_ADMIT","BLOOD_B3_CONVERSATION_POLICY","BLOOD_SOL_QWEN_SLOT_KV"}|{v[1] for v in NATIVE_LATE.values()}
+STRICT_FLAGS={MF39,MF40,"BLOOD_M312_EXPERT_CACHE_ADMIT","BLOOD_B3_CONVERSATION_POLICY","BLOOD_SOL_QWEN_SLOT_KV","BLOOD_B3_OWNER_TRACE"}|{v[1] for v in NATIVE_LATE.values()}
 def command_ok(rel,target,flags=()):
     rows=commands.get(rel,[])
     if len(rows)!=1:errors.append(f"{rel} expected once, got {len(rows)}");return
@@ -124,6 +124,8 @@ consumers=[
 ("core/conversation_cache.cpp","core_host","BLOOD_B3_CONVERSATION_POLICY"),
 ("core/conversation_memory.cpp","core_host","BLOOD_B3_CONVERSATION_POLICY"),
 ("models/qwen4exp/serve/slots.cpp","model_qwen4exp","BLOOD_SOL_QWEN_SLOT_KV"),
+("models/qwen4exp/load/sessions.cpp","model_qwen4exp","BLOOD_SOL_QWEN_SLOT_KV"),
+("program/serve/protocol.cpp","serve_shared","BLOOD_B3_OWNER_TRACE"),
 ("core/expert_cache.cpp","tiers","BLOOD_M309_EXPERT_CACHE BLOOD_M312_EXPERT_CACHE_ADMIT"),
 ("core/expert_tier_lend.cpp","expert_tier","BLOOD_M306_RESTORE_PREDICATES BLOOD_M310_TIER_RECLAIM"),
 ("core/expert_tier_restore.cpp","expert_tier","BLOOD_M306_RESTORE_PREDICATES"),
@@ -151,7 +153,7 @@ consumers=[
 ("core/file_reads.cpp","core","BLOOD_M318_DIRECT_READ BLOOD_M322_FILEREADS_CONSUMER BLOOD_M325_STAGED_BATCH"),
 ("core/loader.cpp","core","BLOOD_M319_LOADER_READ BLOOD_M320_LOADER_FILE_OPEN BLOOD_M321_LOADER_STAGING BLOOD_M323_LOADER_TASK_DISPATCH")]
 for p,t,flags in consumers:command_ok("src/"+p,t,flags.split())
-command_ok("blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp","bb88_bridge")
+command_ok("blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp","bb88_bridge",["BLOOD_B3_OWNER_TRACE"])
 mf39_compiled = mf40_compiled = False
 for p,rows in commands.items():
     if re.search(r"mf39_",p) or any(re.search(r"(?:-D|/D)BLOOD_MF39_",r) for r in rows):

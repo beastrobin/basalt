@@ -11,6 +11,15 @@
 
 #include <iostream>
 #include <sstream>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <cstdio>
+#if defined(BLOOD_B3_OWNER_TRACE) && BLOOD_B3_OWNER_TRACE
+namespace basalt::core::sol_slot_kv { uint64_t calls(); }
+namespace basalt::core::b3conv { uint64_t calls(); }
+namespace basalt::core::m312 { uint64_t calls(); }
+#endif
 
 namespace basalt::program::serve {
 
@@ -126,6 +135,16 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
                                                                     restored, restored_ms, disk_figures,
                                                                     (long long) (conversations->locked_bytes() >> 20),
                                                                     (long long) (conversations->lock_skipped_bytes() >> 20), &park_figures));
+#if defined(BLOOD_B3_OWNER_TRACE) && BLOOD_B3_OWNER_TRACE
+    if (const char* trace = std::getenv("BLOOD_B3_OWNER_TRACE"); trace && std::strcmp(trace,"1")==0) {
+        std::fprintf(stderr,"b3 stock_conv parked=%llu bytes=%llu retained=%llu evictions=%llu restored=%lld slot_calls=%llu conv_calls=%llu expert_calls=%llu\n",
+            (unsigned long long)conversations->size(),(unsigned long long)conversations->bytes(),
+            (unsigned long long)conversations->retained_bytes(),(unsigned long long)conversations->evictions(),
+            restored,(unsigned long long)basalt::core::sol_slot_kv::calls(),
+            (unsigned long long)basalt::core::b3conv::calls(),(unsigned long long)basalt::core::m312::calls());
+        std::fflush(stderr);
+    }
+#endif
 }
 
 bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict) {
