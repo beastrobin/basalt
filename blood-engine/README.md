@@ -1,6 +1,6 @@
 # Blood Basalt Engine (experimental, Windows / Blackwell)
 
-> **Current source preview:** [B.15 scope and validation](B15-PREVIEW.md), following [B.14](B14-PREVIEW.md), [B.13](B13-PREVIEW.md), [B.12](B12-PREVIEW.md), [B.11](B11-PREVIEW.md), [B.10](B10-PREVIEW.md), [B.9](B9-PREVIEW.md), [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
+> **Current source preview:** [B.16 scope and validation](B16-PREVIEW.md), following [B.15](B15-PREVIEW.md), [B.14](B14-PREVIEW.md), [B.13](B13-PREVIEW.md), [B.12](B12-PREVIEW.md), [B.11](B11-PREVIEW.md), [B.10](B10-PREVIEW.md), [B.9](B9-PREVIEW.md), [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
 > [B.3](B3-PREVIEW.md), [B.2](B2-PREVIEW.md) and [B.1](B1-PREVIEW.md). See [all releases](https://github.com/beastrobin/basalt/releases).
 > The old serial build instructions below are historical; use the current-source
 > build procedure instead. This is a source-only experimental release.
@@ -9,16 +9,21 @@
 
 Build from the current clean committed checkout in a Windows x64 Visual Studio
 2022 developer shell with the supported NVIDIA Blackwell driver / CUDA Toolkit
-13.3, LLVM, CMake, Ninja, Git, Python, Blood 0.0.21 and matching standard store.
+13.3, LLVM, CMake, Ninja, Git, Python, Blood 0.0.30 and matching standard store.
 Use the [native + media build and strict portable assembly procedure](B1-PREVIEW.md#reproducible-native-build-and-assembly)
-with the current checkout for a complete fresh build, not the older `build.ps1`
-archive workflow. The measured B.15 package uses the ordinary strict assembly
+with the current checkout and the 0.0.30 executable/matching store instead
+of B.1's historical version, for a complete fresh build, not the older `build.ps1`
+archive workflow. The measured B.16 package uses the ordinary strict assembly
 with matching native, frontend and media source identities; B.6 was a separate
-frontend-only historical assembly. See [B.15](B15-PREVIEW.md). The
+frontend-only historical assembly. See [B.16](B16-PREVIEW.md). The
 current native build verifies the actual committed tokenizer source closure
 ([B.2](B2-PREVIEW.md)); install the external runtime dependencies separately.
 Run the appropriate model-free CPU checks before any real inference. The
 24 application runtime files are built locally, not downloaded with weights.
+Keep the 13 combined numeric/graph opt-in gates listed in [B.16](B16-PREVIEW.md#numeric-and-graph-opt-in-limitations)
+unset: their combined numerical gate is held. B.16 real paired M171 image/text
+checks cover M171-only inference, not these optional gates. Do not mix older .21 sidecars
+with the new .30 frontend.
 
 Select a validated API route using the current preview's scope. The `m89chat`
 and `m89real` modes are bounded serial routes; `m170cb` is the Qwen4 concurrent
