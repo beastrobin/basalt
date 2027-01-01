@@ -3,6 +3,8 @@
 #include "basalt/log_text.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
+#include "b4_family_trace.hpp"
+#include <cstring>
 
 namespace basalt::program::serve {
 
@@ -173,6 +175,9 @@ Flow Request::complete() {
         emit_err("an adaptive refill failed");
         return Flow::error;
     }
+    if (!ram_out && !cancelled && yielded_at < 0 && runtime_.admit_slot < 0 && produced_n > 0 &&
+        finish && (std::strcmp(finish, "length") == 0 || std::strcmp(finish, "stop") == 0))
+        b4_family_trace("request_drained");
     if (!runtime_.batch_on()) runtime_.stats_peer_slots();
     if (cancelled)
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);

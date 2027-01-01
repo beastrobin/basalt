@@ -88,7 +88,7 @@ NATIVE_LATE={
     "m325_blood_staged_batch":("core","BLOOD_M325_STAGED_BATCH"),
 }
 FAMILY_FLAGS={'mf67_69_glm_host':'BLOOD_MF67_69_GLM_HOST','mf57_glm5next_pack_host': 'BLOOD_MF57_GLM5NEXT_PACK_HOST', 'mf58_glm5next_adapter_host': 'BLOOD_MF58_GLM5NEXT_ADAPTER_HOST', 'mf59_glm5next_prompt_moe_host': 'BLOOD_MF59_GLM5NEXT_PROMPT_MOE_HOST', 'mf60_ernie55_session_host': 'BLOOD_MF60_ERNIE55_SESSION_HOST', 'mf61_ernie55_dspark_host': 'BLOOD_MF61_ERNIE55_DSPARK_HOST', 'mf65_ernie55_session_init_card_host': 'BLOOD_MF65_ERNIE55_SESSION_INIT_CARD_HOST'}
-STRICT_FLAGS=set(FAMILY_FLAGS.values())|{MF39,MF40,"BLOOD_M312_EXPERT_CACHE_ADMIT","BLOOD_B3_CONVERSATION_POLICY","BLOOD_SOL_QWEN_SLOT_KV","BLOOD_B3_OWNER_TRACE"}|{v[1] for v in NATIVE_LATE.values()}
+STRICT_FLAGS=set(FAMILY_FLAGS.values())|{MF39,MF40,"BLOOD_M312_EXPERT_CACHE_ADMIT","BLOOD_B3_CONVERSATION_POLICY","BLOOD_SOL_QWEN_SLOT_KV","BLOOD_B3_OWNER_TRACE","BLOOD_B4_FAMILY_TRACE"}|{v[1] for v in NATIVE_LATE.values()}
 def command_ok(rel,target,flags=()):
     rows=commands.get(rel,[])
     if len(rows)!=1:errors.append(f"{rel} expected once, got {len(rows)}");return
@@ -134,6 +134,8 @@ consumers=[
 ("models/qwen4exp/serve/slots.cpp","model_qwen4exp","BLOOD_SOL_QWEN_SLOT_KV"),
 ("models/qwen4exp/load/sessions.cpp","model_qwen4exp","BLOOD_SOL_QWEN_SLOT_KV"),
 ("program/serve/protocol.cpp","serve_shared","BLOOD_B3_OWNER_TRACE"),
+("program/serve/session_engine.cpp","serve_shared","BLOOD_B4_FAMILY_TRACE"),
+("program/serve/request_finish.cpp","serve_shared","BLOOD_B4_FAMILY_TRACE"),
 ("core/expert_cache.cpp","tiers","BLOOD_M309_EXPERT_CACHE BLOOD_M312_EXPERT_CACHE_ADMIT"),
 ("core/expert_tier_lend.cpp","expert_tier","BLOOD_M306_RESTORE_PREDICATES BLOOD_M310_TIER_RECLAIM"),
 ("core/expert_tier_restore.cpp","expert_tier","BLOOD_M306_RESTORE_PREDICATES"),

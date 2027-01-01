@@ -48,6 +48,7 @@ target_compile_definitions(core_host PRIVATE BLOOD_SOL_QWEN_SLOT_KV=1)
 target_compile_definitions(model_qwen4exp PRIVATE BLOOD_SOL_QWEN_SLOT_KV=1)
 # Optional numeric diagnostics compile only into their two actual owners.
 set_property(SOURCE src/program/serve/protocol.cpp APPEND PROPERTY COMPILE_DEFINITIONS BLOOD_B3_OWNER_TRACE=1)
+set_property(SOURCE src/program/serve/session_engine.cpp src/program/serve/request_finish.cpp APPEND PROPERTY COMPILE_DEFINITIONS BLOOD_B4_FAMILY_TRACE=1)
 set_property(SOURCE blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp APPEND PROPERTY COMPILE_DEFINITIONS BLOOD_B3_OWNER_TRACE=1)
 target_compile_definitions(core_host PRIVATE BLOOD_B3_CONVERSATION_POLICY=1 BLOOD_M311_FETCH_SCRATCH=1
   BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1 BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING=1

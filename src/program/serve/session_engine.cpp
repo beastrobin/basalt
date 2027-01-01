@@ -2,6 +2,7 @@
 // commands, and run_session.
 #include "prompt_window.hpp"
 #include "session_runtime.hpp"
+#include "b4_family_trace.hpp"
 #include "basalt/platform/clock.hpp"
 
 #include <algorithm>
@@ -152,6 +153,7 @@ int SessionRuntime::init_after_input() {
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
     basalt::core::progress_at("idle");
+    b4_family_trace("ready");
     return 0;
 }
 
