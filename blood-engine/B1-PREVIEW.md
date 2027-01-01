@@ -1,79 +1,182 @@
-# Blood Basalt native source candidate — B.1 preparation
+# Blood Basalt v0.12.0-B.1 preview candidate
 
-This is a **source-only local staging checkpoint**, not a published B.1 release.
-It preserves the existing CLI and desktop source and keeps the CUDA kernels
-upstream-derived. The experimental Blood-native host policy, request transport,
-tokenizer/registry integration and runtime glue now have a source-built native
-CMake bridge. New policy paths remain explicitly opt-in.
+This is an experimental **Windows x64/Blackwell source-only preview**. It
+documents how to build and assemble the runtime locally; it does not distribute
+executables or weights. It is not a complete upstream Basalt replacement or a
+production-ready release. It
+preserves the existing CLI and desktop source and reuses upstream-derived CUDA
+kernels. Blood-native host policy, transport, tokenizer/registry integration and
+runtime glue are present; unvalidated host policy paths remain opt-in.
 
-## Evidence and scope
+## What the native service exposes
 
-The preceding native candidate completed a fresh Windows x64/Blackwell build
-(968/968 build actions), and a bounded real Qwen4 NVFP4 greedy correctness test
-on one isolated GPU: two concurrent short requests, 16 generated tokens each,
-with raw IDs, output, usage and finish reasons matching between the default
-and selected policy arms. Ten of the selected host policies recorded actual
-execution; the other selected policies did not fire in that fixture.
-This is implementation-level evidence, **not** validation of a newly rebuilt
-public package, long-context stability, full architecture support, or speed
-relative to upstream. The 95% upstream performance target is not yet claimed.
+The model family and selected server mode matter. An implemented and CPU-tested
+HTTP contract is not evidence of real model quality, latency, or the ability to
+load every upstream model. The following scope is deliberately bounded:
 
-## Reproducible native build preparation
+| Route or capability | Qwen4 `m170cb` concurrent | Qwen4 `m89chat` / `m89real` serial | Qwen35 `m89chat` / `m89real` family dispatch |
+|---|---|---|---|
+| OpenAI chat completions | Text, JSON/SSE per slot; bounded real text smoke on an earlier package | Text, JSON/SSE; CPU fixtures | Text, JSON/SSE; CPU mock |
+| OpenAI Responses | Text-only JSON/SSE per slot; bounded real text smoke on an earlier package | Stateless text and bounded function-tool route, JSON/SSE; CPU fixture | Not exposed (404) |
+| OpenAI chat tool calls | Strict preview: one declared flat function, one generated call; `auto` only; string/integer/boolean fields; CPU fixture plus one real-model matched stock function case | Legacy declared-function markup parser/renderer; CPU fixture, broader schema semantics not verified | Strict bounded flat single-function/call preview; nonstream only; CPU fixture |
+| Tool-call streaming | Buffered until complete validated call, then structured SSE; ordinary text incremental | Legacy tool-bearing chat/Responses buffered, structured tail; CPU fixture | Tool-bearing requests not supported with streaming |
+| Anthropic Messages / count_tokens | Not exposed | Not exposed | Bounded text-only JSON/SSE / token counts; CPU mock |
+| Legacy OpenAI completions | Not exposed | Not exposed | Raw prompt, JSON/SSE via POST `/v1/completions`; `/v1/completions/stream` input sessions explicitly unsupported (501) |
+| Tokenize / detokenize / apply-template | Not exposed | Not exposed | Native tokenizer utilities; CPU mock |
+| Model discovery | Model list | Model list and detail | Model list only |
+| Health / metrics | Exposed | Exposed | No successful health route (GET `/health` returns 405); metrics not exposed |
+| Load/unload, pause/wake | Not exposed | Implemented on serial Qwen4 route; final package GPU acceptance not established | Not exposed |
+| Media | Explicit route/capability checks | Explicit route/capability checks | Explicit video capability checks; no unverified inference claim |
 
-Requirements: Windows x64, NVIDIA CUDA Toolkit 13.3 / Blackwell SM120, a Visual
-Studio 2022 x64 developer shell, CMake/Ninja, Git, Python, LLVM clang/lld-link,
-Blood 0.0.21 and its matching standard store. Native C/C++ and CUDA Toolkit 13.3 executables are explicitly selected from the Visual Studio developer shell. NVCC uses the verified developer-shell MSVC host compiler. LLVM is used for Blood C ABI compilation only. Supply installed tool locations (LLVMRoot may be the installation root or its bin directory);
-no model download and no GPU inference occurs during compilation. The pinned upstream commit must be present in the local Git history (do not use a shallow checkout missing it).
+The `m89chat`/`m89real` entry dispatches by the pack architecture: `qwen4exp`
+uses the Qwen4 serial route, whereas `qwen35` uses the separate Qwen35 family
+route. These are not interchangeable API surfaces. Other family-specific routes
+(including Gemma/Muse) have bounded CPU mock acceptance; no claim is made that
+the Qwen35 or Qwen4 serial routes apply to them.
 
-From the repository root:
+For the new strict concurrent Qwen4 chat-tool preview and Qwen35 single-function
+preview, nested/array schemas, multiple functions/calls, unsupported tool choices,
+parallel calls and media combined with tools are not supported. Qwen35 permits
+an explicit `parallel_tool_calls: false`; the concurrent Qwen4 preview refuses
+that option entirely.
+Qwen4 concurrent Responses does **not** accept tools. In the strict concurrent
+preview, malformed actual tool-control output is an explicit error, not a
+successful raw call; literal markup is not recognized as a generated call.
+The Qwen4 serial lane uses its older markup parser/rendering contract instead;
+its broader schema/multiple-call semantics are not validated by the new strict
+fixture. Serial Responses permits function tools with `auto` or `none` choices,
+not hosted tools or image/video parts. No claim of complete OpenAI/Anthropic
+protocol parity or general coding-agent tool compatibility is made.
 
-    powershell -File blood-engine/build-native-preview.ps1 -BuildRoot blood-engine/build/native-check
+Final source and fresh combined-runtime model-free CPU checks cover JSON/SSE,
+authentication, cancellation/handle ownership, route validation, native
+concurrency fixtures, and tokenizer control IDs. The concurrent Qwen4
+structured-output tests use a deterministic native CPU fixture on the actual
+frontend consumer; the genuine small normal startup pack is Qwen35 metadata.
+No tiny fixture is presented as a real Qwen4 checkpoint. The media builder's
+numeric/ABI/route checks use generated buffers and model-free negative cases.
+They do not demonstrate real image, audio or video inference.
 
-This **configure-only** command creates a new build tree and verifies actual
-native compile/link graph and source identity. It does not build an executable.
+**Real GPU acceptance boundaries:** an earlier isolated Qwen4 NVFP4 normal
+concurrent startup passed mixed chat/Responses JSON and SSE with four active
+slots. Each mixed text output matched its sequential comparison; a client
+cancellation, replacement request and clean GPU teardown also passed. Responses
+was ordinary text only, not Responses tools.
 
-To build the core CPU-side artifacts and frontend, use a different fresh
-build directory and pass the installed tool paths:
+A later isolated real-model Qwen4 `m170cb` acceptance matched the stock reference
+for one declared flat function in JSON and structured SSE: 195 prompt tokens,
+27 completion tokens and the same typed call. This establishes only that
+specific bounded positive tool-call case, not general tool correctness, complex
+schemas, multiple functions, mixed tool/text concurrency or agent compatibility.
+The deterministic controlled CPU structured-call fixture remains a separate,
+model-free check. Earlier package results are not a substitute for exact final
+binary acceptance. Long-context, all-family coverage, real media inference,
+all opt-in policies and comparative performance are not established. No claim of
+95% of upstream speed, broad parity, or production readiness is made.
 
-    powershell -File blood-engine/build-native-preview.ps1 -BuildRoot blood-engine/build/native-cpu -BuildCpuArtifacts -BloodExe <blood.exe> -BloodStdStore <std-store> -LLVMRoot <llvm-bin>
+## Reproducible native build and assembly
 
-The script is intended to regenerate the Blood policy DLL, layer-normalization
-DLL, three media planning sidecars and Blood frontend; the two-pass ABI
-entry-symbol checks must succeed. The frontend pre/post receipts verify the exact package and source snapshot, native library identities, and the compiled PE route/import markers; they are not a substitute for runtime tests. Add -BuildBridge to also compile the native
-bridge from the new source tree; it may take several minutes. All artifacts and
-receipts remain under the ignored build directory. The media source closure is staged separately. From an x64 developer shell with
-the same matching Blood standard store, the source-only media builder is:
+Requirements: Windows x64, compatible NVIDIA driver/CUDA Toolkit 13.3
+(Blackwell SM120), Visual Studio 2022 x64 developer shell, CMake/Ninja, Git,
+Python 3.9+, LLVM clang/lld-link/llvm-readobj, Blood 0.0.21 and its matching
+standard store. Native C/C++ and CUDA compiler discovery uses the x64 developer
+shell; LLVM is used for Blood C ABI compilation. The pinned upstream commit
+must be present in local Git history; do not use a shallow checkout missing it.
+Tools are supplied by the user; there are no model downloads or GPU inference
+in these commands. Use a clean, committed source checkout and distinct new
+build directories. Set `BLOOD_STD_STORE` for the media build to the same store.
 
-    powershell -File blood-engine/m279-stq-vision-merge/build-media-closure.ps1 -OutputDir blood-engine/build/media-check -BloodExe <blood.exe> -LlvmRoot <llvm-bin>
+From the repository root in the developer shell (replace placeholders with
+installed tool paths):
 
-It rebuilds 17 media modules and CPU pipeline/host artifacts from sources,
-including the original host-op ABI wrappers, and records an artifact manifest.
-The legacy statistics alias reads the actual M263 encoder statistics. The
-combined package and updated service-layer compatibility are not yet validated;
-do not claim media capability from the presence of separate source modules.
-No previous DLL is copied in as a substitute. The public model-free CPU acceptance uses only generated numeric, metadata and
-image buffers:
+```powershell
+powershell -File blood-engine/build-native-preview.ps1 `
+  -BuildRoot blood-engine/build/native-check
+```
 
-    python blood-engine/m279-stq-vision-merge/sol_media_closure_cpu.py --build blood-engine/build/media-check --out blood-engine/build/media-test
+Configure-only: produces and checks the native compile/link graph, no executable.
+For a complete core bridge/frontend build:
 
-Tokenizer-only-pack rejection and service-union HTTP acceptance are omitted
-from this public test subset until there is a reproducible fixture recipe.
-No private fixture, hash-only test dependency or media weights are shipped.
+```powershell
+powershell -File blood-engine/build-native-preview.ps1 `
+  -BuildRoot blood-engine/build/native-preview -BuildCpuArtifacts -BuildBridge `
+  -BloodExe <blood.exe> -BloodStdStore <std-store> -LLVMRoot <llvm-root-or-bin>
 
-## Remaining release gates
+$env:BLOOD_STD_STORE = '<std-store>'
+powershell -File blood-engine/m279-stq-vision-merge/build-media-closure.ps1 `
+  -OutputDir blood-engine/build/media-preview -BloodExe <blood.exe> -LlvmRoot <llvm-bin>
+```
 
-- Reconcile the latest corrected service-layer frontend and its complete
-  source provenance; freeze that exact source before packaging.
-- Fresh combined build of every runtime dependency, including the legacy media pipeline
-  if that route is included or exposed. Until then this is not a complete
-  runnable media package.
-- CPU-only contract/HTTP smoke from the exact newly built package.
-- Independently isolated real-GPU packaged smoke on the exact newly built
-  binaries, with actual output/usage comparison and clean teardown.
-- Review every newly added public blob, commit and artifact for credentials,
-  private paths, host identifiers, local test material and unintended binaries.
+The first build creates the native bridge, host policy DLL, normalization DLL,
+three media sidecars, and frontend. The frontend pre/post receipts check the
+source snapshot, native library identities and PE route/import markers. The
+second independently rebuilds 17 media libraries and the CPU pipeline/host
+closure from source, including the legacy statistics alias backed by the
+actual M263 encoder statistics. Both must be complete; no old DLL may substitute
+for missing source or failed build. Build receipts and import libraries remain
+under the build directories.
+
+Assemble the portable **application runtime directory** from the fresh builds:
+
+```powershell
+python -B blood-engine/assemble-portable-preview.py `
+  --native-build blood-engine/build/native-preview `
+  --media-build blood-engine/build/media-preview `
+  --output blood-engine/build/portable-preview `
+  --llvm-readobj <llvm-bin>/llvm-readobj.exe
+```
+
+Assembly verifies manifests and exact source identity in Git, every required
+artifact's SHA-256 and size, full media export proof, frontend pre/post receipts,
+actual Windows x64 PE imports, and **byte-for-byte equality of all three
+shared media DLLs plus their import libraries**. If independent builds produce
+different shared binaries, assembly stops; use the same source/toolchain and
+rebuild rather than substituting one for the other. The pipeline aliases must
+also be identical. The output is a new directory; existing output is refused.
+It contains only the frontend and required DLLs, with a path-free hash manifest.
+The allowlisted application runtime consists of 24 files, excluding the hash
+manifest, model weights, vendor runtime libraries and build/test artifacts.
+The local manifest records the exact sizes and SHA-256 identities produced by
+the verified assembly; binary sizes are not guaranteed deterministic across builds.
+No import/static libraries, test executables, private source receipts, caches,
+weights or stale binary are copied. Assembly does not launch executables.
+The optional `--frontend-build` is solely for an explicitly linked newer
+frontend-only snapshot with its own verified pre/post and identity receipts;
+it refuses changes outside the frontend sources or mismatched shared import libraries. The embedded static tokenizer may be freshly rebuilt only from the same pinned source and unchanged adapter.
+The ordinary clean same-commit build above does not require that option.
+
+Portable here means the application files run from their assembled directory;
+it **does not** mean a standalone offline installer. Windows system DLLs,
+the supported Microsoft VC++ x64 redistributable, NVIDIA driver and compatible
+CUDA runtime libraries (including dynamically loaded CUDA dependencies) must
+be installed separately. An appropriate user-supplied model pack is required
+for inference. Neither weights nor vendor runtime libraries are redistributed
+by this assembler. The compiled runtime itself does not require Python/Blood
+build tools; Python is used for build/assembly checks.
+
+Public model-free CPU media acceptance:
+
+```powershell
+python -B blood-engine/m279-stq-vision-merge/sol_media_closure_cpu.py `
+  --build blood-engine/build/media-preview --out blood-engine/build/media-test
+```
+
+This public subset uses generated numeric, metadata and image buffers only.
+No private startup seam, weight file, hash-only test dependency, prior receipt,
+or private benchmark is included in the release source.
+
+## Release acceptance and safety
+
+- Verify the newly assembled exact binaries with isolated CPU HTTP and media
+  contract smoke, then an independently isolated actual GPU run. Assembly
+  checks are not execution acceptance.
+- Validate real output/usage, cancellation, cleanup and compatibility before
+  wider use; same-model/same-settings speed and resource comparison with stock
+  remain separate tests. Unverified routes or model families remain unsupported.
+- Review public blobs and artifacts for credentials, paths, host identifiers,
+  private tests and unintended binaries. Share only intended artifacts.
 - No automatic publication or production replacement.
 
-Runtime notes: use only an explicitly reserved GPU, complete GPU UUID/PCI/index
-configuration and the exact same CUDA-visible UUID. The loopback interface is
-not a sandbox. No automatic GPU fallback or production takeover is supported.
+Use only an explicitly reserved GPU, complete GPU UUID/PCI/index configuration
+and the exact same CUDA-visible UUID. Loopback is not a sandbox. No automatic
+GPU fallback or production takeover is supported.
