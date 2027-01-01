@@ -99,6 +99,64 @@ def source_hash_matches(blob, expected):
                                 for x in (blob, lf, lf.replace(b'\n', b'\r\n'))}
 
 
+# A deliberately narrow exception for the already-published B5 documentation
+# child of its audited runtime commit. Every executable build input remains
+# unchanged except actual frontend source; no wildcard documentation allowance.
+FRONTEND_PUBLISHED_DOCS = {'README.md', 'README.zh-CN.md', 'blood-engine/README.md', 'blood-engine/B5-PREVIEW.md'}
+FRONTEND_ASSEMBLER = 'blood-engine/assemble-portable-preview.py'
+FRONTEND_PUBLISHED_B5_DOCS_COMMIT = '4c80cb54dd59882b5e86964e4fd087e5c4f42c7f'
+
+
+def changed_paths(repo, old, new):
+    return set(git(repo, 'diff', '--no-renames', '--name-only', '-z', old, new).decode().split('\0')[:-1])
+
+
+def verify_frontend_delta(repo, nc, fc, fi, assembler, expected_docs):
+    git(repo, 'merge-base', '--is-ancestor', nc, fc)
+    changed = changed_paths(repo, nc, fc)
+    declared = fi.get('changed_paths')
+    require(isinstance(declared, list) and all(isinstance(s, str) for s in declared)
+            and len(set(declared)) == len(declared) and set(declared) == changed,
+            'frontend-only changed-path manifest mismatch')
+    non_front = {s for s in changed if not s.startswith('blood-engine/app/src/')}
+    if not non_front:
+        return
+    require(non_front <= FRONTEND_PUBLISHED_DOCS | {FRONTEND_ASSEMBLER}
+            and FRONTEND_ASSEMBLER in non_front,
+            'frontend-only rebuild must preserve all native/runtime source inputs')
+    docs = exact_commit(repo, fi.get('published_docs_commit'))
+    require(docs == expected_docs
+            and git(repo, 'rev-list', '--parents', '-n', '1', docs).decode().split() == [docs, nc],
+            'frontend-only documentation exception requires the exact published B5 docs-only child')
+    git(repo, 'merge-base', '--is-ancestor', docs, fc)
+    pub = changed_paths(repo, nc, docs)
+    require(pub and pub <= FRONTEND_PUBLISHED_DOCS and non_front == pub | {FRONTEND_ASSEMBLER}
+            and not (changed_paths(repo, docs, fc) & FRONTEND_PUBLISHED_DOCS),
+            'published docs paths/blobs changed or unexpected provenance exception')
+    # Every permitted documentation entry is a regular tracked file, not a
+    # symlink, deleted path, submodule or rename into a runtime source.
+    rows = git(repo, 'ls-tree', '-r', '-z', docs, '--', *sorted(pub)).split(b'\0')
+    docs_files = set()
+    for row in rows:
+        if not row:
+            continue
+        header, raw_path = row.split(b'\t', 1)
+        mode, kind, blob = header.decode().split()
+        require(mode in ('100644', '100755') and kind == 'blob', 'nonregular published docs entry')
+        docs_files.add(raw_path.decode())
+    require(docs_files == pub, 'published docs files missing')
+    require(not assembler.is_symlink() and not (repo / FRONTEND_ASSEMBLER).is_symlink(),
+            'assembler provenance requires regular source')
+    assembler = assembler.resolve()
+    require(assembler == (repo / FRONTEND_ASSEMBLER).resolve() and assembler.is_file() and not assembler.is_symlink(),
+            'assembler provenance path mismatch')
+    script_tree = git(repo, 'ls-tree', fc, '--', FRONTEND_ASSEMBLER).decode().split()
+    require(len(script_tree) == 4 and script_tree[0] in ('100644', '100755') and script_tree[1] == 'blob'
+            and script_tree[2] == fi.get('assembler_git_blob') and script_tree[3] == FRONTEND_ASSEMBLER
+            and fi.get('assembler_sha256') == digest(assembler)
+            and source_hash_matches(git(repo, 'cat-file', 'blob', script_tree[2]), digest(assembler)),
+            'assembler must be the exact committed reviewed validation source')
+
 def verify_tokenizer(repo, commit, front, post):
     expected = {}
     for row in git(repo, 'ls-tree', '-r', '-z', commit, '--', *TOKEN_ARCHIVE).split(b'\0'):
@@ -203,10 +261,7 @@ def main():
                 and fi.get('frontend_pre_sha') == digest(before) and fi.get('frontend_post_sha') == digest(after)
                 and fi.get('frontend_sha') == post['exe_identity']['sha256'],
                 'frontend-only identity is not linked to exact fresh native build')
-        git(repo, 'merge-base', '--is-ancestor', nc, fc)
-        changed = git(repo, 'diff', '--name-only', '-z', nc, fc).decode().split('\0')[:-1]
-        require(set(changed) == set(fi['changed_paths']) and all(s.startswith('blood-engine/app/src/') for s in changed),
-                'frontend-only rebuild must change frontend source exclusively')
+        verify_frontend_delta(repo, nc, fc, fi, Path(__file__), FRONTEND_PUBLISHED_B5_DOCS_COMMIT)
     else:
         require(fc == nc, 'frontend source differs from native build')
     source_prefix = 'blood-engine/app/'

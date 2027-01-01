@@ -4,18 +4,62 @@ namespace bbm5a
 // control-ID parsing, with the actual Qwen4 prompt renderer. No socket, mailbox,
 // scheduler or execution here: the per-slot caller owns admission, polling,
 // cancellation and sends. All unsupported tool requests refuse before enqueue.
+const M170_TOOL_AUTO: u64 = 0u64;
+const M170_TOOL_NONE: u64 = 1u64;
+const M170_TOOL_REQUIRED: u64 = 2u64;
+const M170_TOOL_NAMED: u64 = 3u64;
+
 struct M170ToolRequest {
     spec: Q35ToolSpec,
     chat: ChatRequest,
+    mode: u64,
 }
-
+struct M170ToolCtx {
+    spec: Q35ToolSpec,
+    marks: Q35ToolMarkers,
+    thinking: bool,
+    include_usage: bool,
+    mode: u64,
+    // Exactly the IDs appended to the actual enqueue's prompt. These are
+    // never counted as model-generated IDs, only read back by the parser.
+    prefix: Vec<u64>,
+}
+fn m170_tool_choice(v:std.json.Value,name:str)->Option<u64>{
+    if v.is_null(){return .Some(M170_TOOL_AUTO);}
+    if v.as_str() is .Some(s){
+        if s=="auto"{return .Some(M170_TOOL_AUTO);}
+        if s=="none"{return .Some(M170_TOOL_NONE);}
+        if s=="required"&&!name.is_empty(){return .Some(M170_TOOL_REQUIRED);}
+        return .None;
+    }
+    if !v.is_object()||v.len()!=2u64||(v.get_view("type")??std.json.Value.Null).as_str().unwrap_or("")!="function"{return .None;}
+    let f=v.get_view("function")??std.json.Value.Null;
+    if !f.is_object()||f.len()!=1u64||name.is_empty()||(f.get_view("name")??std.json.Value.Null).as_str().unwrap_or("")!=name{return .None;}
+    .Some(M170_TOOL_NAMED)
+}
+fn m170_tool_forced(mode:u64)->bool{mode==M170_TOOL_REQUIRED||mode==M170_TOOL_NAMED}
 fn m170_tools_candidate(body: std.json.Value) -> bool {
-    !(body.get_view("tools") ?? std.json.Value.Null).is_null() || body.get_view("tool_choice") is .Some(_) || body.get_view("parallel_tool_calls") is .Some(_)
+    let tools=body.get_view("tools")??std.json.Value.Null;
+    let declared=!tools.is_null()&&(!tools.is_array()||tools.len()!=0u64);
+    declared||m170_tool_choice(body.get_view("tool_choice")??std.json.Value.Null,"") is .None||body.get_view("parallel_tool_calls") is .Some(_)
+}
+fn m170_tools_has_parts(body:std.json.Value)->bool{
+    let messages=body.get_view("messages")??std.json.Value.Null;
+    for mi in 0u64..messages.len(){
+        let msg=messages.at_view(mi)??std.json.Value.Null;
+        if (msg.get_view("content")??std.json.Value.Null).is_array(){return true;}
+    }
+    false
+}
+fn m170_tools_request_error(_body:std.json.Value)->str{
+    "bounded tool_choice supports one declared flat function, one call, auto/none/required/matching named, typed text history; unsupported tool fields or schema"
 }
 
 // The Qwen4 renderer currently accepts historical arguments as an object.
 // OpenAI supplies a JSON-object string, so normalize ONLY validated historical
-// arguments to their typed object; preserve every other field verbatim as JSON.
+// arguments to their typed object. The validated choice is retained separately;
+// only the legacy metadata validator sees its auto spelling. All other fields
+// remain intact so unknown parameters still refuse.
 fn m170_tools_normalized_body(body:std.json.Value,spec:Q35ToolSpec)->Option<str> {
     let messages=body.get_view("messages")??std.json.Value.Null;
     let out=Vec.with_capacity<u8>(1024u64);
@@ -26,7 +70,8 @@ fn m170_tools_normalized_body(body:std.json.Value,spec:Q35ToolSpec)->Option<str>
                 if i>0u64{m85_push(mut out,",");}
                 let k=keys[i];let kj=std.json.encode(k);
                 m85_push(mut out,"$kj:");
-                if k!="messages"{m85_push(mut out,std.json.encode(values[i]));}
+                if k=="tool_choice"{m85_push(mut out,"\"auto\"");}
+                else if k!="messages"{m85_push(mut out,std.json.encode(values[i]));}
                 else {
                     m85_push(mut out,"[");
                     for j in 0u64..messages.len(){
@@ -66,11 +111,12 @@ fn m170_tools_normalized_body(body:std.json.Value,spec:Q35ToolSpec)->Option<str>
 // Mirror its exact ordered segments for the existing bounded tool subset.
 // Segment boundaries are part of the native BPE contract; data never enables
 // special-token recognition. Strict request/history validation is unchanged.
-fn m170_qwen4_tool_segments(messages:std.json.Value,spec:Q35ToolSpec,thinking:bool,effort:str)->Option<Vec<(str,bool)>> {
+fn m170_qwen4_tool_segments(messages:std.json.Value,spec:Q35ToolSpec,thinking:bool,effort:str,offer:bool)->Option<Vec<(str,bool)>> {
     let segs:Vec<(str,bool)>=Vec.with_capacity(messages.len()*8u64+16u64);
     let level=if !thinking{"off"}else if effort=="low"{"low"}else if effort=="xhigh"{"xhigh"}else{"high"};
     segs.push(("<|im_start|>system\n",true));
     segs.push(("Reasoning effort is set to $level.",false));
+    if offer {
     segs.push(("\n\n",true));
     segs.push(("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",true));
     // OpenAI's stock normalization unwraps the function declaration, then the
@@ -83,6 +129,7 @@ fn m170_qwen4_tool_segments(messages:std.json.Value,spec:Q35ToolSpec,thinking:bo
     segs.push(("<tool_call>\n",true));
     segs.push(("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",false));
     segs.push(("</tool_call>",true));
+    }
     segs.push(("<|im_end|>\n",true));
     for i in 0u64..messages.len(){
         let msg=messages.at_view(i)??std.json.Value.Null;
@@ -140,7 +187,8 @@ fn m170_qwen4_tool_segments(messages:std.json.Value,spec:Q35ToolSpec,thinking:bo
 fn m170_tools_request(body: std.json.Value, alias: str) -> Option<M170ToolRequest> {
     if !body.is_object() { return .None; }
     let .Some(spec) = q35_tool_spec(body.get_view("tools") ?? std.json.Value.Null) else { return .None; };
-    // One declared function; auto only. Strict history has exactly one call per
+    let .Some(mode)=m170_tool_choice(body.get_view("tool_choice")??std.json.Value.Null,spec.name) else{return .None;};
+    // One declared function. Strict history has exactly one call per
     // assistant turn, matched ID/result and typed declared arguments. The
     // Qwen35 helper's rendered bytes are intentionally NOT the Qwen4 prompt.
     let messages = body.get_view("messages") ?? std.json.Value.Null;
@@ -148,7 +196,9 @@ fn m170_tools_request(body: std.json.Value, alias: str) -> Option<M170ToolReques
     let effort_in = (body.get_view("reasoning_effort") ?? std.json.Value.Null).as_str().unwrap_or("high");
     let effort = if effort_in == "high" { "xhigh" } else { effort_in.clone() };
     if q35_tool_render(messages, spec, thinking, effort) is .None { return .None; }
-    // Existing request validator owns fields, tool_choice,
+    // Existing request validator owns fields. The typed choice above is
+    // retained independently; its normalized auto spelling is solely for
+    // legacy metadata/template validation, not the actual native prompt.
     // stream/include_usage, prompt bounds, effort and role/template syntax.
     // It rejects parallel_tool_calls and unsupported sampling/media fields;
     // we do not strip unknown fields to force acceptance.
@@ -158,9 +208,9 @@ fn m170_tools_request(body: std.json.Value, alias: str) -> Option<M170ToolReques
     // m85_parse_request validated HTTP fields, bounds and the legacy subset;
     // never use its Qwen3.5-rendered segments for a Qwen4 concurrent tool turn.
     let native_effort=if effort_in=="xhigh"{"xhigh"}else if effort_in=="low"{"low"}else{"high"};
-    let .Some(segs)=m170_qwen4_tool_segments(messages,spec,thinking,native_effort) else{return .None;};
+    let .Some(segs)=m170_qwen4_tool_segments(messages,spec,thinking,native_effort,mode!=M170_TOOL_NONE) else{return .None;};
     let native_chat=ChatRequest{segments:segs,max_new:chat.max_new,stream:chat.stream,enable_thinking:chat.enable_thinking,has_tools:chat.has_tools,tool_names:chat.tool_names,include_usage:chat.include_usage};
-    .Some(M170ToolRequest{spec, chat:native_chat})
+    .Some(M170ToolRequest{spec, chat:native_chat,mode})
 }
 
 fn m170_tools_markers(reg: [M180Slot], tok: u64) -> Option<Q35ToolMarkers>
@@ -171,23 +221,157 @@ fn m170_tools_markers(reg: [M180Slot], tok: u64) -> Option<Q35ToolMarkers>
     q35_tool_markers(reg,tok)
 }
 
-// A terminal per-slot generation's full ID vector. The final EOS/control stop
-// contributes to usage but not the parser. Reject any earlier stop or oversize,
-// never parse a partially generated tool or reinterpret literal ordinary text.
-fn m170_tools_output(reg: [M180Slot], tok: u64, spec: Q35ToolSpec, marks: Q35ToolMarkers,
-                     ids: [u64], thinking: bool, stop_ids: (u64,u64)) -> Option<Q35ToolOutput>
-    needs {TextTok,M135Reg,std.sys.Env} {
-    if ids.len() > M126_CHAT_MAX_NEW { return .None; }
-    if m89_is_stop(stop_ids,marks.op)||m89_is_stop(stop_ids,marks.cl)||m89_is_stop(stop_ids,marks.th)||m89_is_stop(stop_ids,marks.te){return .None;}
-    let data = Vec.with_capacity<u32>(ids.len());
-    for i in 0u64..ids.len() {
-        let id=ids[i];
-        if id >= EMBED_VOCAB { return .None; }
-        if m89_is_stop(stop_ids,id) {
-            if i+1u64 != ids.len() { return .None; }
-        } else { data.push(id.to_u32()); }
+// Stock Qwen4 ServicePrompt.encode_prompt appends the entire forced
+// opening as a separate parse-special encoding after the thinking-off
+// template. The same owned ID vector is retained by this request alone.
+fn m170_tools_prepare(reg:[M180Slot],tok:u64,tr:M170ToolRequest)->(Vec<u64>,Option<M170ToolCtx>,str)
+    needs {TextTok,M135Reg,std.sys.Env}{
+    let empty=Vec.with_capacity<u64>(0u64);
+    let .Some(marks)=m170_tools_markers(reg,tok) else{return (empty,.None,"model tokenizer lacks distinct Qwen tool controls");};
+    let (ids,err)=m170_encode_prompt(reg,tok,tr.chat);
+    if !err.is_empty()||ids.len()==0u64{return (empty,.None,"native tool prompt tokenizer refused");}
+    let prefix=Vec.with_capacity<u64>(16u64);
+    if m170_tool_forced(tr.mode)&&!tr.chat.enable_thinking{
+        let name=tr.spec.name;
+        let opening="<tool_call>\n<function=$name>\n";
+        let (forced,e)=q35_util_encode(reg,tok,opening,true);
+        if !e.is_empty()||forced.len()<2u64||forced[0]!=marks.op{return (empty,.None,"forced tool opening tokenizer refused");}
+        for i in 0u64..forced.len(){
+            let id=forced[i];
+            if id>=EMBED_VOCAB||(i>0u64&&(id==marks.op||id==marks.cl||id==marks.th||id==marks.te)){
+                return (empty,.None,"forced tool opening has invalid control IDs");
+            }
+            prefix.push(id);ids.push(id);
+        }
     }
-    q35_tool_output(reg,tok,spec,marks,data.view_of(),thinking)
+    (ids,.Some(M170ToolCtx{spec:tr.spec.clone(),marks,thinking:tr.chat.enable_thinking,include_usage:tr.chat.include_usage,mode:tr.mode,prefix}),"")
+}
+
+// Stock Qwen4 when no tools are offered treats call-start controls as text
+// rather than calls. Preserve the literal bytes in the active channel;
+// never return an actionable call under mode none.
+fn m170_tools_none_output(reg:[M180Slot],tok:u64,marks:Q35ToolMarkers,ids:[u32],thinking:bool)->Option<Q35ToolOutput>
+    needs {TextTok,M135Reg,std.sys.Env}{
+    let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
+    let reason=Vec.with_capacity<u8>(256u64);let text=Vec.with_capacity<u8>(256u64);
+    let in_think=thinking;
+    for tid in ids{
+        let id=tid.to_u64();
+        if id==marks.te&&in_think{in_think=false;continue;}
+        let (piece,e)=q35_raw_token(resident,tok,tid);
+        if !e.is_empty()||piece.len()>Q35_UTIL_CAP-reason.len()-text.len(){return .None;}
+        if in_think{for b in piece{reason.push(b);}}else{for b in piece{text.push(b);}}
+    }
+    .Some(Q35ToolOutput{reasoning:m85_bytes(reason),content:m85_bytes(text),has_call:false,arguments:""})
+}
+
+// Terminal generation uses only true tokenizer ID controls. Reconstruct
+// exactly the already-enqueued forced prefix once, independently of billing.
+fn m170_tools_output(reg: [M180Slot], tok:u64, ctx:M170ToolCtx, ids:[u64], stop_ids:(u64,u64))->Option<Q35ToolOutput>
+    needs {TextTok,M135Reg,std.sys.Env}{
+    if ids.len()>M126_CHAT_MAX_NEW{return .None;}
+    let marks=ctx.marks;
+    if m89_is_stop(stop_ids,marks.op)||m89_is_stop(stop_ids,marks.cl)||m89_is_stop(stop_ids,marks.th)||m89_is_stop(stop_ids,marks.te){return .None;}
+    let data=Vec.with_capacity<u32>(ids.len()+ctx.prefix.len());
+    if m170_tool_forced(ctx.mode)&&!ctx.thinking{
+        if ctx.prefix.len()<2u64||ctx.prefix[0]!=marks.op{return .None;}
+        for id in ctx.prefix{if id>=EMBED_VOCAB||m89_is_stop(stop_ids,id){return .None;};data.push(id.to_u32());}
+    }else if ctx.prefix.len()!=0u64{return .None;}
+    for i in 0u64..ids.len(){
+        let id=ids[i];if id>=EMBED_VOCAB{return .None;}
+        if m89_is_stop(stop_ids,id){if i+1u64!=ids.len(){return .None;}}
+        else{data.push(id.to_u32());}
+    }
+    if ctx.mode==M170_TOOL_NONE{return m170_tools_none_output(reg,tok,marks,data.view_of(),ctx.thinking);}
+    let .Some(o)=q35_tool_output(reg,tok,ctx.spec,marks,data.view_of(),ctx.thinking) else{return .None;};
+    if m170_tool_forced(ctx.mode)&&!o.has_call{return .None;}
+    .Some(o)
+}
+
+// A forced-thinking turn has two native passes, but one client-owned
+// logical request. Stage one keeps exactly the consumed reasoning prefix;
+// terminal drain after a service-initiated STOP may contain late tokens.
+// Count them in the native pass bound only, never in the logical reply.
+const M170_BOUNDARY_NONE:u64=0u64;
+const M170_BOUNDARY_CLOSE:u64=1u64;
+const M170_BOUNDARY_EOS:u64=2u64;
+const M170_BOUNDARY_BAD:u64=3u64;
+struct M170ThinkFlow {
+    first:bool,
+    boundary:u64,
+    native_count:u64,
+    internal_stop:bool,
+}
+fn m170_think_start(ctx:Option<M170ToolCtx>)->M170ThinkFlow{
+    let first=if ctx is .Some(t){t.thinking&&m170_tool_forced(t.mode)}else{false};
+    M170ThinkFlow{first,boundary:M170_BOUNDARY_NONE,native_count:0u64,internal_stop:false}
+}
+fn m170_think_token(mut flow:M170ThinkFlow,mut gen:Vec<u64>,tid:u64,marks:Q35ToolMarkers,stops:(u64,u64)){
+    if tid>=EMBED_VOCAB{flow.boundary=M170_BOUNDARY_BAD;return;}
+    if flow.boundary!=M170_BOUNDARY_NONE{return;}
+    if tid==marks.te{gen.push(tid);flow.boundary=M170_BOUNDARY_CLOSE;}
+    else if m89_is_stop(stops,tid){flow.boundary=M170_BOUNDARY_EOS;} // stock drops EOS while thinking
+    else if tid==marks.th||tid==marks.op||tid==marks.cl{
+        // This bounded lane does not settle embedded/quoted calls inside
+        // reasoning or reopened thinking; never fake a clean boundary.
+        flow.boundary=M170_BOUNDARY_BAD;
+    }else{gen.push(tid);}
+}
+fn m170_think_continue(reg:[M180Slot],tok:u64,ctx:M170ToolCtx,flow:M170ThinkFlow,prompt:[u64],logical:[u64],
+                       max_new:u64,chat_context:u64)->(Vec<u32>,Vec<u64>,u64,str)
+    needs {TextTok,M135Reg,std.sys.Env}{
+    let none32=Vec.with_capacity<u32>(0u64);let none64=Vec.with_capacity<u64>(0u64);
+    if !flow.first||!ctx.thinking||!m170_tool_forced(ctx.mode)||ctx.prefix.len()!=0u64{
+        return (none32,none64,0u64,"invalid forced thinking phase");
+    }
+    let natural=flow.boundary==M170_BOUNDARY_CLOSE;
+    if !natural&&flow.boundary!=M170_BOUNDARY_EOS{
+        return (none32,none64,0u64,"forced thinking did not reach a supported clean close before the cap");
+    }
+    if natural&&(logical.len()==0u64||logical[logical.len()-1u64]!=ctx.marks.te){
+        return (none32,none64,0u64,"forced thinking close missing");
+    }
+    // Stock at_text_boundary requires a complete decoded character. Do not
+    // continue a malformed UTF-8 prefix or reinterpret literal text as tags.
+    let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return (none32,none64,0u64,"forced thinking tokenizer unavailable");};t}else{m131_empty_tok()};
+    let text=Vec.with_capacity<u8>(256u64);
+    for i in 0u64..logical.len(){
+        if !natural||i+1u64!=logical.len(){
+            let id=logical[i];if id>=EMBED_VOCAB{return (none32,none64,0u64,"invalid reasoning ID");}
+            let (piece,e)=q35_raw_token(resident,tok,id.to_u32());
+            if !e.is_empty()||piece.len()>Q35_UTIL_CAP-text.len(){return (none32,none64,0u64,"reasoning decode refused");}
+            for b in piece{text.push(b);}
+        }
+    }
+    let utf8_ok=try {let _valid=std.text.from_utf8_slice(text.view_of())?;true} catch{std.Malformed{..}=>false};
+    if !utf8_ok{return (none32,none64,0u64,"reasoning ends inside a UTF-8 character");}
+    let name=ctx.spec.name;
+    // Qwen4 inherits call_newlines=2. At the actual compact </think> marker,
+    // tail ends in the control, not a newline. EOS in thinking instead writes
+    // the stock reasoning_close + force as one special-enabled segment.
+    let opening=if natural{"\n\n<tool_call>\n<function=$name>\n"}else{"</think><tool_call>\n<function=$name>\n"};
+    let (extra,err)=q35_util_encode(reg,tok,opening,true);
+    if !err.is_empty()||extra.len()==0u64||logical.len()>=max_new||extra.len()>=max_new-logical.len(){
+        return (none32,none64,0u64,"insufficient completion room for forced call continuation");
+    }
+    let open_n=0u64;let close_n=0u64;
+    for id in extra{
+        if id>=EMBED_VOCAB||id==ctx.marks.th||id==ctx.marks.cl{return (none32,none64,0u64,"forced continuation control IDs invalid");}
+        if id==ctx.marks.op{open_n+=1u64;}
+        if id==ctx.marks.te{close_n+=1u64;}
+    }
+    if open_n!=1u64||close_n!=if natural{0u64}else{1u64}{return (none32,none64,0u64,"forced continuation markers invalid");}
+    let remain=max_new-logical.len()-extra.len();
+    if prompt.len()>chat_context||logical.len()+extra.len()+remain>chat_context-prompt.len(){
+        return (none32,none64,0u64,"forced continuation exceeds context");
+    }
+    let next=Vec.with_capacity<u32>(prompt.len()+logical.len()+extra.len());
+    for id in prompt{next.push(id.to_u32());}
+    for id in logical{next.push(id.to_u32());}
+    for id in extra{next.push(id.to_u32());}
+    // extra is server-written logical completion, not a native emitted
+    // token. Caller appends it only AFTER the next actual enqueue succeeds.
+    (next,extra,remain,"")
 }
 
 fn m170_tools_chat_json(o:Q35ToolOutput,spec:Q35ToolSpec,tag:u64,created:u64,np:u64,count:u64,stop:bool,alias:str)->str {

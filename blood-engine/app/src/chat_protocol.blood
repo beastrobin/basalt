@@ -410,19 +410,16 @@ fn m85_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Chat
     let max_new = CHAT_DEFAULT_MAX_NEW;
     let has_max_tokens = false;
     let has_max_completion = false;
-    // M123: the optional tool fields, strict. tools is an array of OpenAI tool objects, each
-    // validated as {type:"function", function:{name: non-empty string}}; the declared names are
-    // collected for the generated-call check. tool_choice is accepted ONLY as "auto" (or omitted)
-    // when tools are supplied - required/none/named(object)/malformed are refused (no grammar
-    // enforcement in M123), and tool_choice without tools is refused. reasoning_effort feeds the
-    // template's reasoning instructions.
+    // Legacy metadata/template validation. Declared function names are collected;
+    // actual Qwen4 tool dispatch validates its typed choice separately. Benign
+    // null/auto/none with no declarations use the ordinary text lane.
     let tools = std.json.Value.Null;
     let has_tools = false;
     let tool_names: Vec<str> = Vec.with_capacity(8u64);
     if body.get_view("tools") is .Some(tv) {
         expected += 1u64;
         if !tv.is_null() {
-            if !tv.is_array() || tv.len() == 0u64 { return .None; }
+            if !tv.is_array() { return .None; }
             let nt = tv.len();
             let ti = 0u64;
             while ti < nt {
@@ -439,19 +436,19 @@ fn m85_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Chat
                 ti += 1u64;
             }
             tools = tv.to_owned();
-            has_tools = true;
+            has_tools = nt>0u64;
         }
     }
-    let has_tool_choice = false;
     if body.get_view("tool_choice") is .Some(tcv) {
         expected += 1u64;
-        has_tool_choice = true;
-        // only the string "auto" is tolerated; required/none/named(object)/malformed are refused
-        let tc = tcv.as_str();
-        if tc is .None { return .None; }
-        if (tc.unwrap_or("")) != "auto" { return .None; }
+        // Null/auto/none without declared tools follow the normal text
+        // request. With definitions, typed tool-choice is handled by the
+        // native Qwen4 dispatcher, not this legacy metadata validator.
+        if !tcv.is_null(){
+            let tc=tcv.as_str().unwrap_or("");
+            if tc!="auto"&&(has_tools||tc!="none"){return .None;}
+        }
     }
-    if has_tool_choice && !has_tools { return .None; }   // tool_choice requires tools
     let reasoning_effort: str = "xhigh";
     if body.get_view("reasoning_effort") is .Some(ev) {
         expected += 1u64;

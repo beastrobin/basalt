@@ -713,6 +713,149 @@ fn m89_stream_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Re
     return 0u8;
 }
 
+// Serial Qwen4 uses the same typed tool policy and exact native prompt
+// prefix as m170. The legacy textual parser is not used by this route.
+// Drain the actual mailbox to an empty DONE before validating/sending any
+// call; an error has no successful tail, and disconnect retains the existing
+// cancel/settle/reopen owner contract.
+fn m89_qwen4_tool_generate(reg:[M180Slot],h:u64,client:u64,ids:Vec<u64>,max_new:u64,stream:bool,
+                           ctx:M170ToolCtx,tok:u64,tag:u64,alias:str,move metrics:NmMetrics)->NmMetrics
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env} fails {Invalid}{
+    let stops=m89_stop_ids(reg,tok)?;
+    let ib=Vec.filled<u32>(ids.len(),0u32);
+    for i in 0u64..ids.len(){ib[i]=ids[i].to_u32();}
+    if ChatHttp.connected(client)!=1{fail Invalid{reason:"client_gone"};}
+    if BB88Bridge.enqueue(h,ib.view_of(),max_new)!=0{fail Invalid{reason:"tool_enqueue"};}
+    let t_req=ChatHttp.monotonic_ms();
+    let created=ChatHttp.epoch();
+    if stream{
+        let hdr="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        let role=m170_tools_role_frame(tag,created,alias,ctx.include_usage);
+        if ChatHttp.send(client,std.bytes.of_str(hdr),M136_SEND_TIMEOUT_MS)!=1||ChatHttp.send(client,std.bytes.of_str(role),M136_SEND_TIMEOUT_MS)!=1{fail Invalid{reason:"client_gone"};}
+    }
+    let buf=Vec.filled<u32>(64u64,0u32);let gen=Vec.with_capacity<u64>(max_new);
+    let stop=false;let done=false;let progress=t_req;let first=0u64;
+    let flow=m170_think_start(.Some(ctx.clone()));
+    while !done{
+        let rc=BB88Bridge.poll(h,mut buf.items.slice_mut(0u64,64u64));
+        let v=if rc<0{0u64}else{rc.to_u64()};
+        let state=v/1000000u64;let n=v-state*1000000u64;
+        let consumed=if flow.first{flow.native_count}else{gen.len()};
+        if rc<0||n>64u64||state<2u64||state>=5u64||consumed>max_new||n>max_new-consumed{
+            m170_tools_terminal_error(client,stream,"500 Internal Server Error","serial native tool poll failed");
+            fail Invalid{reason:"tool_runtime_sent"};
+        }
+        if n>0u64{progress=ChatHttp.monotonic_ms();}
+        else if state==2u64&&ChatHttp.monotonic_ms()-progress>120000u64{
+            m170_tools_terminal_error(client,stream,"500 Internal Server Error","serial native tool timeout");
+            fail Invalid{reason:"tool_runtime_sent"};
+        }
+        if flow.first{flow.native_count+=n;}
+        for j in 0u64..n{
+            let tid=buf[j].to_u64();
+            if first==0u64{first=ChatHttp.monotonic_ms();}
+            if flow.first{
+                m170_think_token(mut flow,mut gen,tid,ctx.marks,stops);continue;
+            }
+            if stop||tid>=EMBED_VOCAB{
+                m170_tools_terminal_error(client,stream,"502 Bad Gateway","serial native tool token sequence invalid");
+                fail Invalid{reason:"tool_runtime_sent"};
+            }
+            gen.push(tid);
+            if m89_is_stop(stops,tid){stop=true;}
+        }
+        if ChatHttp.connected(client)!=1{fail Invalid{reason:"client_gone"};}
+        if flow.first{
+            if flow.boundary!=M170_BOUNDARY_NONE&&state==2u64&&!flow.internal_stop{
+                flow.internal_stop=true;
+                if BB88Bridge.cancel(h)!=0{
+                    m170_tools_terminal_error(client,stream,"500 Internal Server Error","forced thinking STOP failed");
+                    fail Invalid{reason:"tool_runtime_sent"};
+                }
+            }
+            if state==4u64&&!flow.internal_stop{
+                m170_tools_terminal_error(client,stream,"500 Internal Server Error","forced thinking native pass cancelled");
+                fail Invalid{reason:"tool_runtime_sent"};
+            }
+            if (state==3u64||state==4u64)&&n==0u64{
+                let (next,extra,remain,err)=m170_think_continue(reg,tok,ctx,flow,ids.view_of(),gen.view_of(),max_new,m126_chat_context());
+                if ChatHttp.connected(client)!=1{fail Invalid{reason:"client_gone"};}
+                if !err.is_empty(){
+                    m170_tools_terminal_error(client,stream,"502 Bad Gateway",err);
+                    let mr=nm_read(metrics,tag,t_req*1_000_000u64);
+                    let mf=nm_first_token(mr,tag,first*1_000_000u64);
+                    let ended=nm_finish(mf,tag,ChatHttp.monotonic_ms()*1_000_000u64,gen.len(),"error");
+                    return nm_add_prompt_tokens(ended,ids.len());
+                }
+                if BB88Bridge.enqueue(h,next.view_of(),remain)!=0{
+                    m170_tools_terminal_error(client,stream,"500 Internal Server Error","forced continuation enqueue refused");
+                    fail Invalid{reason:"tool_runtime_sent"};
+                }
+                for id in extra{gen.push(id);}
+                flow.first=false;progress=ChatHttp.monotonic_ms();stop=false;
+            }
+        }else if state==3u64&&n==0u64{done=true;}
+        else if state==4u64{
+            m170_tools_terminal_error(client,stream,"500 Internal Server Error","serial native tool generation cancelled");
+            fail Invalid{reason:"tool_runtime_sent"};
+        }
+    }
+    if !stop&&gen.len()!=max_new{
+        m170_tools_terminal_error(client,stream,"502 Bad Gateway","serial native tool generation ended early");
+        fail Invalid{reason:"tool_runtime_sent"};
+    }
+    let now=ChatHttp.monotonic_ms()*1_000_000u64;
+    let mr=nm_read(metrics,tag,t_req*1_000_000u64);let mf=nm_first_token(mr,tag,first*1_000_000u64);
+    let reason="error";
+    if m170_tools_output(reg,tok,ctx,gen.view_of(),stops) is .Some(o){
+        if stream{
+            let frames=m170_tools_frames(o,ctx.spec,tag,created,ids.len(),gen.len(),stop,ctx.include_usage,alias);
+            for frame in frames{if ChatHttp.send(client,std.bytes.of_str(frame),M136_SEND_TIMEOUT_MS)!=1{fail Invalid{reason:"client_gone"};}}
+        }else{
+            let body=m170_tools_chat_json(o,ctx.spec,tag,created,ids.len(),gen.len(),stop,alias);
+            m85_json_response(client,"200 OK",body);
+        }
+        reason=if o.has_call||stop{"stop"}else{"length"};
+    }else{m170_tools_terminal_error(client,stream,"502 Bad Gateway","serial tool output malformed, undeclared or required call missing");}
+    let finished=nm_finish(mf,tag,now,gen.len(),reason);
+    nm_add_prompt_tokens(finished,ids.len())
+}
+
+fn m89_qwen4_tool_turn(reg:[M180Slot],h:u64,client:u64,body:std.json.Value,path:str,real:bool,tok:u64,tag:u64,alias:str,move metrics:NmMetrics)->(u64,bool,NmMetrics)
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env}{
+    let chat_context=m126_chat_context();
+    let .Some(tr)=m170_tools_request(body,alias) else{
+        m85_error(client,"400 Bad Request",m170_tools_request_error(body));
+        return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"));
+    };
+    let max_new=tr.chat.max_new;let stream=tr.chat.stream;
+    let (ids,maybe_ctx,err)=m170_tools_prepare(reg,tok,tr);
+    let .Some(ctx)=maybe_ctx else{
+        m85_error(client,"400 Bad Request",err);
+        return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"));
+    };
+    if ids.len()==0u64||ids.len()+max_new>chat_context{
+        m85_error(client,"400 Bad Request","tool prompt plus max_tokens exceeds chat context");
+        let m=nm_kv_refused_admit(metrics);
+        return (h,true,nm_finish(m,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"));
+    }
+    let mg=metrics.clone();
+    let result=m89_qwen4_tool_generate(reg,h,client,ids,max_new,stream,ctx,tok,tag,alias,mg) catch{
+        Invalid{reason}=>{
+            let m=nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,if reason=="client_gone"{"cancel"}else{"error"});
+            if reason=="client_gone"{
+                let (next,alive)=m89_serial_after_client_gone(h,path,real,chat_context,M126_CHAT_MAX_NEW_CAP);
+                return (next,alive,m);
+            }
+            if reason!="tool_runtime_sent"{m85_error(client,"500 Internal Server Error","candidate tool inference failed");}
+            let _rel=BB88Bridge.release(h);
+            let (nh,_load)=m89_open_bridge(path,real,chat_context,M126_CHAT_MAX_NEW_CAP) catch{Invalid{..}=>{return (0u64,false,m);}};
+            return (nh,true,m);
+        }
+    };
+    (h,true,result)
+}
+
 // One chat turn: parse -> encode -> enqueue -> drain. Returns (handle, alive). A failed request
 // never kills the service: the bridge is released and reopened (the same mode); a bridge that
 // will not come back degrades the service to 503.
@@ -720,6 +863,14 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
                  eos: u64, load_ms: u64, alias: str, move metrics: NmMetrics) -> (u64, bool, NmMetrics) needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, PackIO, M175Pack, std.sys.Env } {
     let t_arr_ms = ChatHttp.monotonic_ms();
     let metrics = nm_submit(metrics, tag, t_arr_ms * 1_000_000u64);
+    let tool_body=std.json.Value.parse(body)??std.json.Value.Null;
+    if m170_tools_candidate(tool_body){
+        if m170_tools_has_parts(tool_body){
+            m85_error(client,"400 Bad Request","tool preview does not support media with tools");
+            return (h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,0u64,"error"));
+        }
+        return m89_qwen4_tool_turn(reg,h,client,tool_body,path,real,tok,tag,alias,metrics);
+    }
     // M303: the video arm - a "video" part in the body rides the video path (the real m299 frame
     // sampling via m303_sample_frames -> m299v_sample_frames_c + the real m161 image-pipeline encode
     // of the selected frames + the two-frame groups with their timestamps). A body with a video part
