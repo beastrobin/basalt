@@ -1698,12 +1698,13 @@ fn m89_responses_failed(client: u64, seq: u64, tag: u64, created: u64, model_j: 
 // Returns (handle, alive). Safe cancellation rides the existing native handle: a mid-stream client
 // hangup fails client_gone and the serve loop's settle-cancel retires the session.
 fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesRequest, path: str, real: bool,
-                      tok: u64, tag: u64, eos: u64, load_ms: u64, alias: str) -> (u64, bool)
+                      tok: u64, tag: u64, eos: u64, load_ms: u64, alias: str, image_ids:Vec<u64>, image_blob:Vec<u8>) -> (u64, bool)
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     let chat_context = m126_chat_context();
     let created_at = ChatHttp.epoch();
     let model_j = std.json.encode(alias);
     // the rendered segments (the same chat-template path the /v1/chat/completions lane uses)
+    let (prompt_ids,enc_err)=if image_blob.len()>0u64 {(image_ids.clone(),"")}else{
     let req_messages = std.json.Value.parse(req.messages_j) ?? std.json.Value.Null;
     let req_tools = std.json.Value.parse(req.template_tools_j) ?? std.json.Value.Null;
     let rendered = if req.has_tools { m85_render_tools(req_messages, req_tools, req.enable_thinking, req.reasoning_effort) } else { m85_render_messages(req_messages) };
@@ -1714,7 +1715,8 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
         segs.push(("<think>", true));
         if !req.enable_thinking { segs.push(("</think>", true)); }
     }
-    let (prompt_ids, enc_err) = m85_try_encode_segments(reg, tok, segs);
+    m85_try_encode_segments(reg, tok, segs)
+    };
     if enc_err != "" { m85_error(client, "500 Internal Server Error", "tokenizer encode failed"); return (h, true); }
     if prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > chat_context {
         let e: Vec<u8> = Vec.with_capacity(96u64);
@@ -1747,7 +1749,9 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     let pi = 0u64;
     while pi < prompt_ids.len() { idbuf[pi] = prompt_ids[pi].to_u32(); pi += 1u64; }
     if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
-    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt_ids.len()], req.max_new);
+    let erc = if image_blob.len()>0u64{
+        BB88Bridge.enqueue_embeds(h,idbuf.view_of()[0u64..prompt_ids.len()],req.max_new,M161_IMAGE_PAD,image_blob.view_of(),image_blob.len())
+    }else{BB88Bridge.enqueue(h,idbuf.view_of()[0u64..prompt_ids.len()],req.max_new)};
     if erc != 0 {
         let _err = m89_responses_failed(client, seq, tag, created_at, model_j.clone(), req, stream, "", false, "bridge enqueue failed");
         fail Invalid { reason: "m89_enqueue_failed" };
@@ -1759,7 +1763,10 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     let emitted: Vec<u8> = Vec.with_capacity(256u64);
     let msg_open = false;
     let gen_error = "";
+    let image_progress=ChatHttp.monotonic_ms();
     while !settled {
+        if image_blob.len()>0u64&&ChatHttp.connected(client)!=1{fail Invalid{reason:"client_gone"};}
+
         let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
         if packed < 0 { gen_error = "bridge poll failed"; break; }
         let packed_u = packed.to_u64();
@@ -1769,6 +1776,11 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
         if state == 4u64 { gen_error = "bridge generation cancelled"; break; }
         if state == 5u64 { gen_error = "bridge generation failed"; break; }
         if state > 5u64 { gen_error = "invalid bridge state"; break; }
+        if image_blob.len()>0u64{
+            if state<2u64{gen_error="invalid image Responses state";break;}
+            if n>0u64{image_progress=ChatHttp.monotonic_ms();}
+            if ChatHttp.monotonic_ms()-image_progress>120000u64{gen_error="image Responses progress timeout";break;}
+        }
         let i = 0u64;
         while i < n {
             let tid = tokbuf[i].to_u64();
@@ -1800,7 +1812,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
         if !gen_error.is_empty() { break; }
         // DONE is the producer state, not proof the ring was drained. A full poll
         // may leave another batch of already-published tokens. Take the next poll.
-        if state == 3u64 && n < 64u64 { settled = true; }
+        if state == 3u64 && ((image_blob.len()>0u64&&n==0u64)||(image_blob.len()==0u64&&n<64u64)) { settled = true; }
         else if ChatHttp.connected(client) != 1 { fail Invalid { reason: "client_gone" }; }
     }
     if !gen_error.is_empty() {
@@ -2071,12 +2083,23 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                         m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
                         ChatHttp.close(client);
                     } else {
-                        let (rreq, perr) = m89_responses_parse(body, alias, M126_CHAT_MAX_NEW);
+                        let is_image=q4_ri_candidate(body);
+                        let (rreq,image_chat,perr)=if is_image{
+                            q4_ri_parse(std.text.from_utf8_slice(req.body.view_of())??"",alias)
+                        }else{
+                            let(r,e)=m89_responses_parse(body,alias,M126_CHAT_MAX_NEW);(r,"",e)
+                        };
                         if !perr.is_empty() {
                             m85_error(client, "400 Bad Request", perr);
                             ChatHttp.close(client);
                         } else {
-                            let turn_result = m89_responses_turn(reg, h, client, rreq, path, real, tok, tag, eos, load_ms, alias) catch {
+                            if is_image&&ChatHttp.connected(client)!=1{NatTransport.abort(client);continue;}
+                            let (image_ids,image_blob,image_err)=if is_image{
+                                q4_ri_prepare(reg,tok,path,image_chat,m126_chat_context(),rreq.max_new)
+                            }else{(Vec.with_capacity<u64>(0u64),Vec.with_capacity<u8>(0u64),"")};
+                            if !image_err.is_empty(){m85_error(client,"400 Bad Request",image_err);ChatHttp.close(client);continue;}
+                            if is_image&&ChatHttp.connected(client)!=1{NatTransport.abort(client);continue;}
+                            let turn_result = m89_responses_turn(reg, h, client, rreq, path, real, tok, tag, eos, load_ms, alias,image_ids,image_blob) catch {
                                 Invalid { reason } => {
                                     if reason == "client_gone" {
                                         // settle-cancel the session via the existing native handle so the

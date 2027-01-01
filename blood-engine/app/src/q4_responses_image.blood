@@ -1,0 +1,144 @@
+namespace bbm5a
+
+// Bounded Responses image ingress: exactly one inline data image and one
+// ordinary input_text in a single user message. No files/network/tools/video.
+fn q4_ri_candidate(raw:str)->bool{
+    let b=std.json.Value.parse(raw)??std.json.Value.Null;
+    let input=b.get_view("input")??std.json.Value.Null;
+    if input.is_array(){
+        for i in 0u64..input.len(){
+            let item=input.at_view(i)??std.json.Value.Null;
+            let c=item.get_view("content")??std.json.Value.Null;
+            if c.is_array(){
+                for j in 0u64..c.len(){
+                    let p=c.at_view(j)??std.json.Value.Null;let k=(p.get_view("type")??std.json.Value.Null).as_str()??"";
+                    if k=="input_image"||k=="image_url"||k=="image"{return true;}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn q4_ri_text(s:str)->bool{
+    s.len()<=8192u64&&!s.contains("\0")&&!s.contains("<|")&&!s.contains("<think>")&&!s.contains("</think>")&&!s.contains("<tool_call>")&&!s.contains("</tool_call>")
+}
+
+// Return the original Responses echo/processing fields through the existing
+// text parser, plus a separate strict normalized Chat image message for the
+// actual vision pipeline. The text-only surrogate is never enqueued.
+fn q4_ri_parse(raw:str,alias:str)->(ResponsesRequest,str,str){
+    let empty=m89_responses_empty(alias);let b=std.json.Value.parse(raw)??std.json.Value.Null;
+    if !b.is_object()||((b.get_view("model")??std.json.Value.Null).as_str()??"")!=alias{return(empty,"","model or body invalid");}
+    let input=b.get_view("input")??std.json.Value.Null;
+    if !input.is_array()||input.len()!=1u64{return(empty,"","one image user message required");}
+    let m=input.at_view(0u64)??std.json.Value.Null;
+    let mf=2u64;
+    if m.get_view("type") is .Some(k){mf+=1u64;if (k.as_str()??"")!="message"{return(empty,"","image input must be a message");}}
+    if !m.is_object()||m.len()!=mf||((m.get_view("role")??std.json.Value.Null).as_str()??"")!="user"{return(empty,"","one user message required");}
+    let c=m.get_view("content")??std.json.Value.Null;
+    if !c.is_array()||c.len()!=2u64{return(empty,"","one inline image and one text part required");}
+    let text="";let url="";let image_first=false;
+    let has_text=false;let has_image=false;
+    for i in 0u64..2u64{
+        let p=c.at_view(i)??std.json.Value.Null;
+        if !p.is_object(){return(empty,"","invalid content part");}
+        let k=(p.get_view("type")??std.json.Value.Null).as_str()??"";
+        if k=="input_text"{
+            if has_text||p.len()!=2u64{return(empty,"","exactly one input_text required");}
+            let .Some(v)=(p.get_view("text")??std.json.Value.Null).as_str() else{return(empty,"","input_text must be text");};
+            if v.is_empty()||!q4_ri_text(v){return(empty,"","input_text too large or unsupported");}
+            text=v.clone();has_text=true;
+        }else if k=="input_image"{
+            if has_image{return(empty,"","exactly one input_image required");}
+            let pf=2u64;
+            if p.get_view("detail") is .Some(d){pf+=1u64;if (d.as_str()??"")!="auto"{return(empty,"","only detail auto supported");}}
+            if p.len()!=pf{return(empty,"","unsupported image fields");}
+            let im=p.get_view("image_url")??std.json.Value.Null;
+            if im.is_str(){url=(im.as_str()??"").clone();}
+            else if im.is_object()&&im.len()==1u64{url=((im.get_view("url")??std.json.Value.Null).as_str()??"").clone();}
+            else{return(empty,"","inline image_url required");}
+            if url.len()>450000u64||!(url.starts_with("data:image/png;base64,")||url.starts_with("data:image/jpeg;base64,")||url.starts_with("data:image/jpg;base64,")){
+                return(empty,"","only bounded inline PNG/JPEG data URL supported");
+            }
+            image_first=i==0u64;has_image=true;
+        }else{return(empty,"","unsupported media part");}
+    }
+    if !has_text||!has_image{return(empty,"","one text and one image required");}
+    let fields=5u64;
+    let maxv=b.get_view("max_output_tokens")??std.json.Value.Null;let n=maxv.as_u64()??0u64;
+    if n<1u64||n>256u64||std.json.encode(maxv)!="$n"{return(empty,"","max_output_tokens 1..256 required");}
+    let tv=b.get_view("temperature")??std.json.Value.Null;
+    let tempj=std.json.encode(tv);if tempj!="0"&&tempj!="0.0"{return(empty,"","explicit greedy temperature=0 required");}
+    let r=b.get_view("reasoning")??std.json.Value.Null;
+    if !r.is_object()||r.len()!=1u64{return(empty,"","reasoning effort none required");}
+    let effort=(r.get_view("effort")??std.json.Value.Null).as_str()??"";
+    if effort!="none"&&effort!="off"{return(empty,"","image reasoning must be off");}
+    let instr="";
+    let stream=false;
+    if b.get_view("instructions") is .Some(v){
+        fields+=1u64;let .Some(s)=v.as_str() else{return(empty,"","instructions must be text");};
+        if !q4_ri_text(s)||s.len()>8192u64-text.len(){return(empty,"","instructions too large or unsupported");}
+        instr=s.clone();
+    }
+    if b.get_view("stream") is .Some(v){fields+=1u64;let .Some(s)=v.as_bool() else{return(empty,"","stream must be boolean");};stream=s;}
+    if b.get_view("store") is .Some(v){fields+=1u64;if v.as_bool().unwrap_or(true){return(empty,"","stored responses unsupported");}}
+    if b.get_view("background") is .Some(v){fields+=1u64;if v.as_bool().unwrap_or(true){return(empty,"","background responses unsupported");}}
+    if b.len()!=fields{return(empty,"","unsupported Responses image field");}
+    let surrogate=Vec.with_capacity<u8>(256u64);
+    let modelj=std.json.encode(alias);let textj=std.json.encode(text);
+    m85_push(mut surrogate,"{\"model\":$modelj,\"input\":$textj,\"max_output_tokens\":$n,\"temperature\":0,\"reasoning\":{\"effort\":\"$effort\"},\"stream\":$stream");
+    if b.get_view("instructions") is .Some(_){m85_push(mut surrogate,",\"instructions\":");m85_push(mut surrogate,std.json.encode(instr));}
+    m85_push(mut surrogate,"}");
+    let (rr,e)=m89_responses_parse(m85_bytes(surrogate),alias,256u64);
+    if !e.is_empty()||rr.has_tools{return(empty,"","unsupported Responses image request");}
+    rr.enable_thinking=false;rr.reasoning_effort="off";
+    // Preserve the accepted image/text order, and use the actual Chat media
+    // preprocessing/prompt owner thereafter. No user path reaches a file API.
+    let chat=Vec.with_capacity<u8>(url.len()+text.len()+instr.len()+256u64);
+    m85_push(mut chat,"{\"messages\":[");
+    if !instr.is_empty(){m85_push(mut chat,"{\"role\":\"system\",\"content\":");m85_push(mut chat,std.json.encode(instr));m85_push(mut chat,"},");}
+    m85_push(mut chat,"{\"role\":\"user\",\"content\":[");
+    let uj=std.json.encode(url);let imj="{\"type\":\"image_url\",\"image_url\":$uj}";
+    let tj="{\"type\":\"text\",\"text\":$textj}";
+    if image_first{m85_push(mut chat,imj);m85_push(mut chat,",");m85_push(mut chat,tj);}else{m85_push(mut chat,tj);m85_push(mut chat,",");m85_push(mut chat,imj);}
+    m85_push(mut chat,"]}]}");
+    (rr,m85_bytes(chat),"")
+}
+
+fn q4_ri_prepare(reg:[M180Slot],tok:u64,pack:str,chat:str,ctx:u64,max_new:u64)->(Vec<u64>,Vec<u8>,str)
+    needs {TextTok,M135Reg,M161Pipeline,M171Vision,M169Stb,std.sys.Env}{
+    let b=std.json.Value.parse(chat)??std.json.Value.Null;
+    let(has,code,images,reason)=m161_scan_images(chat);
+    if !has||code!=0||images.len()!=1u64{return(Vec.new(),Vec.new(),"image validation failed: $reason");}
+    // The image scan already checked MIME, dimensions and the 1M pixel cap
+    // before any encoder. Apply the narrower compressed-byte bound here.
+    if images[0].len()>337500u64{return(Vec.new(),Vec.new(),"image byte cap exceeded");}
+    // Known Qwen4 marker IDs are checked against this exact tokenizer.
+    let marks:Vec<(str,bool)>=Vec.new();
+    marks.push(("<|vision_start|>",true));marks.push(("<|image_pad|>",true));marks.push(("<|vision_end|>",true));
+    let (mid,me)=m85_try_encode_segments(reg,tok,marks);
+    if !me.is_empty()||mid.len()!=3u64||mid[0]!=M161_VISION_START||mid[1]!=M161_IMAGE_PAD||mid[2]!=M161_VISION_END{
+        return(Vec.new(),Vec.new(),"image marker profile mismatch");
+    }
+    if ctx<8u64||max_new>ctx-8u64{return(Vec.new(),Vec.new(),"image context too small");}
+    // Render the exact text/control overhead with a single placeholder row
+    // before opening the encoder; the real row count may only consume the
+    // remaining context, and its allocation is bounded by that exact room.
+    let single_row=Vec.filled<u64>(1u64,1u64);
+    let (bc,base,_be)=m161_vision_prompt(reg,tok,b,single_row,false);
+    if bc!=0||base.len()==0u64||base.len()>ctx-max_new-8u64{return(Vec.new(),Vec.new(),"image prompt exceeds context or encode failed");}
+    let max_rows=ctx-max_new-8u64-(base.len()-1u64);
+    if max_rows>4096u64{max_rows=4096u64;}
+    if max_rows==0u64{return(Vec.new(),Vec.new(),"image context too small");}
+    // 2048 is the verified Qwen4 embedding width; cap allocation by actual
+    // context and the fixed per-record extent before encoder allocation.
+    let blob_cap=20u64+max_rows*2048u64*4u64;
+    let(ec,blob,rows,embd,_er)=m161_encode_images_bounded(pack,images,blob_cap);
+    if ec!=0||rows.len()!=1u64||rows[0]==0u64||rows[0]>max_rows||embd!=2048u64{return(Vec.new(),Vec.new(),"image encoder refused or returned invalid geometry");}
+    let (pc,ids,pe)=m161_vision_prompt(reg,tok,b,rows,false);
+    if pc!=0||ids.len()!=base.len()-1u64+rows[0]||ids.len()>ctx-8u64-max_new{return(Vec.new(),Vec.new(),"image prompt exceeds context or encode failed");}
+    let v=m185_geni_validate(ids.view_of(),ids.len(),M161_IMAGE_PAD.to_i64(),248320i64,blob.view_of(),blob.len(),1u64,max_rows,blob_cap);
+    if !v.ok||v.nrec!=1u64||v.recs[0].embd!=2048u64{return(Vec.new(),Vec.new(),"image GENI record refused");}
+    (ids,blob,"")
+}
