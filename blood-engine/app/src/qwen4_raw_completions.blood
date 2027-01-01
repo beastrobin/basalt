@@ -1,0 +1,290 @@
+namespace bbm5a
+
+// Bounded raw Qwen4 completion: no chat template, no tool/media/session or sampler
+// extensions. Existing Qwen35 route is independent.
+struct Q4RawRequest {
+    prompt: str,
+    suffix: str,
+    max_new: u64,
+    stream: bool,
+    echo: bool,
+    stops: Vec<str>,
+}
+
+fn q4_raw_parse(raw: str, alias: str) -> Option<Q4RawRequest> {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return .None; }
+    let v = body.get_view("prompt") ?? std.json.Value.Null;
+    let prompt: str = "";
+    if v.is_array() {
+        if v.len() != 1u64 { return .None; }
+        let item = v.at_view(0u64) ?? std.json.Value.Null;
+        let .Some(t) = item.as_str() else { return .None; };
+        prompt = t.clone();
+    } else {
+        let .Some(t) = v.as_str() else { return .None; };
+        prompt = t.clone();
+    }
+    let fields = 1u64;
+    let suffix: str = "";
+    let stream = false;
+    let echo = false;
+    let max_new = 0u64;
+    if body.get_view("model") is .Some(m) {
+        fields += 1u64;
+        if (m.as_str() ?? "") != alias { return .None; }
+    }
+    if body.get_view("suffix") is .Some(s) {
+        fields += 1u64;
+        if !s.is_null() {
+            let .Some(t) = s.as_str() else { return .None; };
+            suffix = t.clone();
+        }
+    }
+    if body.get_view("stream") is .Some(s) {
+        fields += 1u64;
+        let .Some(vv) = s.as_bool() else { return .None; };
+        stream = vv;
+    }
+    if body.get_view("echo") is .Some(s) {
+        fields += 1u64;
+        let .Some(vv) = s.as_bool() else { return .None; };
+        echo = vv;
+    }
+    if body.get_view("n") is .Some(n) {
+        fields += 1u64;
+        if (n.as_u64() ?? 0u64) != 1u64 || std.json.encode(n) != "1" { return .None; }
+    }
+    if body.get_view("temperature") is .Some(t) {
+        fields += 1u64;
+        if (t.as_f64() ?? -1.0f64) != 0.0f64 { return .None; }
+    }
+    if body.get_view("max_tokens") is .Some(m) {
+        fields += 1u64;
+        max_new = m.as_u64() ?? 0u64;
+        if std.json.encode(m) != "$max_new" { return .None; }
+    }
+    if body.get_view("max_completion_tokens") is .Some(m) {
+        fields += 1u64;
+        if body.get_view("max_tokens") is .Some(_) { return .None; }
+        max_new = m.as_u64() ?? 0u64;
+        if std.json.encode(m) != "$max_new" { return .None; }
+    }
+    let stops=Vec.with_capacity<str>(4u64);
+    if body.get_view("stop") is .Some(s) {
+        fields+=1u64;
+        if !s.is_null() {
+            if s.is_str() {
+                let v=s.as_str()??"";
+                if v.len()>128u64||v.contains("\0"){return .None;}
+                if !v.is_empty(){stops.push(v.clone());}
+            } else if s.is_array()&&s.len()<=4u64 {
+                for i in 0u64..s.len(){
+                    let .Some(item)=s.at_view(i) else{return .None;};
+                    let .Some(v)=item.as_str() else{return .None;};
+                    if v.len()>128u64||v.contains("\0"){return .None;}
+                    if !v.is_empty(){stops.push(v.clone());}
+                }
+            } else{return .None;}
+        }
+    }
+    // An absent/zero/negative stock cap means the remainder of context, not
+    // a chosen fixed fallback. The bounded lane therefore requires 1..256.
+    if max_new == 0u64 || max_new > M89_MAX_NEW_CAP || body.len() != fields { return .None; }
+    if prompt.len() == 0u64 || prompt.len() > Q35_UTIL_CAP || suffix.len() > Q35_UTIL_CAP-prompt.len()
+        || prompt.contains("\0") || suffix.contains("\0") { return .None; }
+    .Some(Q4RawRequest {prompt,suffix,max_new,stream,echo,stops})
+}
+
+// All mutable streaming state belongs to one request, never to the model.
+struct Q4RawState {
+    req: Q4RawRequest,
+    utf: Q35RawUtf8,
+    held: Vec<u8>,
+    text: Vec<u8>,
+    stop_hit: str,
+    stopped: bool,
+    cancel_sent: bool,
+    count: u64,
+    head_sent: bool,
+    last_send: u64,
+    last_native: u64,
+}
+fn q4_raw_state(req:Q4RawRequest,now:u64)->Q4RawState {
+    Q4RawState{req:req.clone(),utf:Q35RawUtf8{pending:Vec.with_capacity<u8>(4u64),want:0u64},
+        held:Vec.new(),text:Vec.new(),stop_hit:"",stopped:false,cancel_sent:false,count:0u64,head_sent:false,last_send:now,last_native:now}
+}
+fn q4_raw_ids(reg:[M180Slot],tok:u64,req:Q4RawRequest,ctx:u64)->(Vec<u64>,str)
+    needs {TextTok,M135Reg,std.sys.Env}{
+    let empty=Vec.with_capacity<u64>(0u64);
+    let (ids,e)=q35_util_encode(reg,tok,req.prompt,true);
+    let (tail,e2)=q35_util_encode(reg,tok,req.suffix,true);
+    if !e.is_empty()||!e2.is_empty()||ids.len()==0u64||ctx<8u64||
+       ids.len()+tail.len()+req.max_new>ctx-8u64{return(empty,"raw prompt plus max_tokens exceeds context or encode failed");}
+    for id in tail{ids.push(id);}
+    (ids,"")
+}
+fn q4_raw_at(buf:[u8],off:u64,pat:[u8],n:u64)->bool{
+    if off>buf.len()||n>buf.len()-off||n>pat.len(){return false;}
+    for i in 0u64..n{if buf[off+i]!=pat[i]{return false;}}
+    true
+}
+// Match earliest complete stop in accumulated UTF-8; request-order ties match
+// stock regex alternatives. Hold the longest suffix that could begin a stop.
+fn q4_raw_stop(mut st:Q4RawState,bytes:Vec<u8>)->Vec<u8>{
+    if st.stopped{return Vec.new();}
+    let buf=Vec.with_capacity<u8>(st.held.len()+bytes.len());
+    for b in st.held{buf.push(b);}
+    for b in bytes{buf.push(b);}
+    st.held.clear();
+    let cut=buf.len();
+    let p=0u64;
+    while p<buf.len()&&!st.stopped{
+        for s in st.req.stops{
+            if !st.stopped&&q4_raw_at(buf.view_of(),p,std.bytes.of_str(s),s.len()){
+                st.stopped=true;st.stop_hit=s.clone();cut=p;
+            }
+        }
+        p+=1u64;
+    }
+    if !st.stopped{
+        let keep=0u64;
+        for s in st.req.stops{
+            let n=if s.len()-1u64<buf.len(){s.len()-1u64}else{buf.len()};
+            while n>keep{
+                if q4_raw_at(buf.view_of(),buf.len()-n,std.bytes.of_str(s),n){keep=n;break;}
+                n-=1u64;
+            }
+        }
+        cut=buf.len()-keep;
+        // Valid stop prefixes can end in a partial codepoint only at the
+        // very end of a valid decoded string, hence no split is emitted.
+        for i in cut..buf.len(){st.held.push(buf[i]);}
+    }
+    let out=Vec.with_capacity<u8>(cut);for i in 0u64..cut{out.push(buf[i]);}
+    out
+}
+fn q4_raw_header(client:u64)->bool needs {ChatHttp}{
+    let hdr="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    ChatHttp.send(client,std.bytes.of_str(hdr),M136_SEND_TIMEOUT_MS)==1
+}
+fn q4_raw_chunk(client:u64,tag:u64,created:u64,alias:str,text:str,finish:str,stop_j:str,usage:str)->bool needs {ChatHttp}{
+    let mid="cmpl-blood-${created}-$tag";let mj=std.json.encode(alias);let tj=std.json.encode(text);
+    let stop_field=if finish=="null"{""}else{",\"stop_reason\":$stop_j"};
+    let line="data: {\"id\":\"$mid\",\"object\":\"text_completion.chunk\",\"created\":$created,\"model\":$mj,\"choices\":[{\"index\":0,\"text\":$tj,\"finish_reason\":$finish$stop_field}]$usage}\n\n";
+    ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)==1
+}
+fn q4_raw_emit(mut st:Q4RawState,bytes:Vec<u8>,client:u64,tag:u64,created:u64,alias:str)->bool needs {ChatHttp}{
+    if bytes.len()>1048576u64-st.text.len(){return false;}
+    for b in bytes{st.text.push(b);}
+    if st.req.stream&&bytes.len()>0u64{
+        let t=std.text.from_utf8_slice(bytes.view_of())??"";
+        if t.is_empty(){return false;}
+        let head=if st.req.echo&&!st.head_sent{st.req.prompt.clone()}else{""};
+        if !q4_raw_chunk(client,tag,created,alias,"$head$t","null","null",""){return false;}
+        st.head_sent=true;st.last_send=ChatHttp.monotonic_ms();
+    }
+    true
+}
+// Returns empty on success; late native tokens after an internal stop are
+// drained by the mailbox owner but not counted, decoded or sent.
+fn q4_raw_token_step(mut st:Q4RawState,resident:M131Tok,tok:u64,tid:u64,stops:(u64,u64),client:u64,tag:u64,created:u64,alias:str)->str
+    needs {TextTok,std.sys.Env,ChatHttp}{
+    if st.stopped{return "";}
+    if m89_is_stop(stops,tid){st.stopped=true;return "";}
+    st.count+=1u64;
+    let (p,err)=q35_raw_token(resident,tok,tid.to_u32());
+    if !err.is_empty()||p.len()>4096u64{return "raw token decode failed";}
+    let b=q35_raw_utf8(mut st.utf,p.view_of());
+    let safe=q4_raw_stop(mut st,b);
+    if !q4_raw_emit(mut st,safe,client,tag,created,alias){return "raw output send or capacity failed";}
+    ""
+}
+fn q4_raw_finish(mut st:Q4RawState,client:u64,tag:u64,created:u64,alias:str,np:u64)->bool needs {ChatHttp}{
+    // An unmatched prefix is visible on EOS or length; do not flush incomplete
+    // UTF-8 (stock Detokenizer does not finalize that decoder at termination).
+    let held=st.held.clone();st.held.clear();
+    if !q4_raw_emit(mut st,held,client,tag,created,alias){return false;}
+    let finish=if st.stopped{"\"stop\""}else{"\"length\""};
+    let hit=if st.stop_hit.is_empty(){"null"}else{std.json.encode(st.stop_hit)};
+    let n=st.count;let total=np+n;
+    let usage=",\"usage\":{\"prompt_tokens\":$np,\"completion_tokens\":$n,\"total_tokens\":$total}";
+    let tail=if st.req.echo{st.req.suffix.clone()}else{""};
+    let head=if st.req.echo&&(!st.head_sent||!st.req.stream){st.req.prompt.clone()}else{""};
+    if st.req.stream{
+        if !q4_raw_chunk(client,tag,created,alias,"$head$tail",finish,hit,usage){return false;}
+        return ChatHttp.send(client,std.bytes.of_str("data: [DONE]\n\n"),M136_SEND_TIMEOUT_MS)==1;
+    }
+    let mid="cmpl-blood-${created}-$tag";let mj=std.json.encode(alias);
+    let completion=std.text.from_utf8_lossy(st.text.view_of());let tj=std.json.encode("$head$completion$tail");
+    let body="{\"id\":\"$mid\",\"object\":\"text_completion\",\"created\":$created,\"model\":$mj,\"choices\":[{\"index\":0,\"text\":$tj,\"finish_reason\":$finish,\"stop_reason\":$hit}]$usage}";
+    let size=body.len();
+    let header="HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $size\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    ChatHttp.send(client,std.bytes.of_str(header),M136_SEND_TIMEOUT_MS)==1&&ChatHttp.send(client,std.bytes.of_str(body),M136_SEND_TIMEOUT_MS)==1
+}
+
+// Qwen4 one-mailbox route: internal text stop is separate from socket loss.
+// A successful terminal empty poll is required before returning the handle.
+fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:bool,tok:u64,tag:u64,alias:str,move metrics:NmMetrics)->(u64,bool,NmMetrics)
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env}{
+    let ctx=m126_chat_context();
+    let body=std.text.from_utf8_slice(raw)??"";
+    let .Some(req)=q4_raw_parse(body,alias) else{
+        m85_error(client,"400 Bad Request","unsupported raw completion; bounded text, greedy, n=1 and max_tokens 1..256");return(h,true,metrics);
+    };
+    let (ids,err)=q4_raw_ids(reg,tok,req,ctx);
+    if !err.is_empty(){m85_error(client,"400 Bad Request",err);return(h,true,metrics);}
+    let stop_ids=m89_stop_ids(reg,tok) catch{Invalid{..}=>{m85_error(client,"500 Internal Server Error","raw stop tokenizer unavailable");return(h,true,metrics);}};
+    let resident=if m180_native(){
+        let (r,e)=m180_get(reg,tok);
+        if !e.is_empty(){m85_error(client,"500 Internal Server Error","raw tokenizer unavailable");return(h,true,metrics);}
+        r
+    }else{m131_empty_tok()};
+    let ib=Vec.with_capacity<u32>(ids.len());for id in ids{ib.push(id.to_u32());}
+    if ChatHttp.connected(client)!=1{return(h,true,metrics);}
+    let t_req=ChatHttp.monotonic_ms()*1_000_000u64;
+    if BB88Bridge.enqueue(h,ib.view_of(),req.max_new)!=0{m85_error(client,"503 Service Unavailable","raw native enqueue refused");return(h,true,metrics);}
+    metrics=nm_submit(metrics,tag,t_req);
+    let created=ChatHttp.epoch();let st=q4_raw_state(req,ChatHttp.monotonic_ms());
+    let gone=req.stream&&!q4_raw_header(client);
+    let failed=false;let drained=false;let native_n=0u64;let first=0u64;let progress=ChatHttp.monotonic_ms();
+    let scratch=Vec.filled<u32>(64u64,0u32);
+    while !gone&&!failed&&!drained{
+        if ChatHttp.connected(client)!=1{gone=true;break;}
+        let rc=BB88Bridge.poll(h,mut scratch.items.slice_mut(0u64,64u64));
+        if rc<0{failed=true;break;}
+        let pu=rc.to_u64();let state=pu/1000000u64;let n=pu%1000000u64;
+        if n>64u64||native_n>req.max_new||n>req.max_new-native_n||state<2u64||state>4u64{failed=true;break;}
+        if n>0u64{progress=ChatHttp.monotonic_ms();if first==0u64{first=progress*1_000_000u64;}}
+        if ChatHttp.monotonic_ms()-progress>120000u64{failed=true;break;}
+        for i in 0u64..n{
+            native_n+=1u64;
+            if !failed&&!gone{
+                let er=q4_raw_token_step(mut st,resident,tok,scratch[i].to_u64(),stop_ids,client,tag,created,alias);
+                if !er.is_empty(){if ChatHttp.connected(client)!=1{gone=true;}else{failed=true;}}
+            }
+        }
+        if gone||failed{break;}
+        if st.stopped&&state==2u64&&!st.cancel_sent{
+            if BB88Bridge.cancel(h)!=0{failed=true;break;}
+            st.cancel_sent=true;
+        }
+        if (state==3u64||state==4u64)&&n==0u64{
+            drained=true;
+            if (state==4u64&&(!st.cancel_sent||!st.stopped))||(!st.stopped&&native_n!=req.max_new){failed=true;}
+        }else if req.stream&&ChatHttp.monotonic_ms()-st.last_send>=2000u64{
+            if ChatHttp.send(client,std.bytes.of_str(": keep-alive\n\n"),M136_SEND_TIMEOUT_MS)!=1{gone=true;}
+            else{st.last_send=ChatHttp.monotonic_ms();}
+        }
+    }
+    let reason=if gone{"cancel"}else if failed{"error"}else if st.stopped{"stop"}else{"length"};
+    if !gone&&!failed&&drained{
+        if !q4_raw_finish(mut st,client,tag,created,alias,ids.len()){reason="cancel";}
+    }else if !gone{m170_tools_terminal_error(client,req.stream,"502 Bad Gateway","raw native operation failed");}
+    metrics=nm_read(metrics,tag,t_req);metrics=nm_first_token(metrics,tag,first);
+    metrics=nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,st.count,reason);
+    metrics=nm_add_prompt_tokens(metrics,ids.len());
+    if drained{return(h,true,metrics);}
+    let (nh,alive)=m89_serial_after_client_gone(h,path,real,ctx,M126_CHAT_MAX_NEW_CAP);
+    (nh,alive,metrics)
+}

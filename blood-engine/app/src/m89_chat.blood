@@ -2017,6 +2017,14 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                         nt_json(client, "200 OK", json_body, req.keep_alive);
                     }
                     ChatHttp.close(client);
+                } else if req.method=="POST"&&req.path=="/v1/completions"{
+                    if paused||bridge_dead||h==0u64{
+                        m85_error(client,"503 Service Unavailable","raw model unavailable or paused");
+                    }else{
+                        let (new_h,alive,m)=q4_raw_serial_turn(reg,h,client,req.body.view_of(),path,real,tok,tag,alias,metrics);
+                        h=new_h;bridge_dead=!alive;metrics=m;
+                    }
+                    ChatHttp.close(client);
                 } else if req.method == "POST" && req.path == "/v1/chat/completions" {
                 let body = std.text.from_utf8_lossy(req.body.view_of());
                     if paused {
