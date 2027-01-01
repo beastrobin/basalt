@@ -76,6 +76,12 @@ extern uint64_t m308_repro_h4(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr
 extern uint64_t m309_expert_cache_shrink_grow(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m310_tier_reclaim_stage_plan(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m311_fetch_scratch_plan_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m315_direct_load_schedule(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m316_merge_table_plan(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m317_vocab_unspell(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m318_complete_step_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m318_direct_read_plan_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m319_loader_read_resolve_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m319_loan_chunk_host(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf10_inkling2_session(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf11_qwen35_session(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
@@ -108,6 +114,8 @@ extern uint64_t mf35_deepseek41_session_host_orchestration(uint8_t *inp_ptr, siz
 extern uint64_t mf36_mistral5_session_host_lifecycle(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf37_glm5next_host_scheduling_metadata(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf38_deepseek41_session_step_host_lifecycle(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t mf39_mistral5_work_layout_batch_scratch_prompt_routing(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t mf40_gemma4_session_batch_adapter_planning(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf41_ernie55_pack_loader_metadata(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf42_inkling2_cpu_experts_adapter_lifecycle(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf43_qwen35_block_drafter_meta_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);

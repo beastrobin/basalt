@@ -1,0 +1,13 @@
+Package {
+    name: "bbm239qb"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm239qb.main"
+    ffi: Ffi {
+        symbols: ["m239_read_qkv", "m239_read_bqkv", "m239_write_qkv", "m239_n", "m239_E"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m239_qb_abi.c"],
+        },
+    }
+}

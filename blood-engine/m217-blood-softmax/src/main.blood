@@ -1,0 +1,67 @@
+// M217: the pure-Blood attention softmax (row normalization), moving the stock encoder's attend_all
+// row normalization (src/vision/encoder_cpu.cpp:81-89) to Blood. Per (head, block) of query rows over
+// all n keys: the q*k^T scores sc [rows][n] (the gemm, stock), then per query row the softmax row
+// normalization (in-place on the sc block):
+//   s[u] *= kq;  mx = max(s);            // the scale (kq = 1/sqrt(D)) + the max (overflow guard)
+//   s[u] = exp(s[u] - mx); sum += s[u]; // the exp(s - max) + the sum
+//   inv = 1/sum;  s[u] *= inv;           // the normalize
+// The q*k^T + the *v gemms stay stock. The C entry (m217_softmax in m217_sm_abi.c) sets the
+// thread_local slots (the sc pointer + rows/n/kq) and calls this Blood entry. The M195 thread-safe
+// pattern.
+namespace bbm217sm
+extern service M217SmReq {
+    fn m217_read_s(mut out: [f32]) -> u64 = "m217_read_s";
+    fn m217_write_y(src: [f32]) -> u64 = "m217_write_y";
+    fn m217_rows() -> u64 = "m217_rows";
+    fn m217_n() -> u64 = "m217_n";
+    fn m217_kq() -> f32 = "m217_kq";
+}
+pub fn main() -> u8 {
+    provide { M217SmReq } {
+        let rows = M217SmReq.m217_rows();
+        let n = M217SmReq.m217_n();
+        let kq = M217SmReq.m217_kq();
+        if rows == 0u64 || n == 0u64 {
+            return 2u8;
+        }
+        let nelem = rows * n;
+        let sbuf = Vec.filled<f32>(nelem, 0.0f32);
+        let cs = M217SmReq.m217_read_s(mut sbuf.items.slice_mut(0u64, nelem));
+        if cs != nelem {
+            return 200u8;
+        }
+        let r = 0u64;
+        while r < rows {
+            let base = r * n;
+            // the scale by kq + the max (the overflow guard); the scores are finite, so -1e30 is a safe
+            // -infinity sentinel (the max will be set to the largest scaled score)
+            let mx = -1e30f32;
+            let u = 0u64;
+            while u < n {
+                let v = sbuf[base + u] * kq;
+                sbuf[base + u] = v;
+                if v > mx { mx = v; }
+                u = u + 1u64;
+            }
+            // the exp(s - mx) + the sum
+            let sum = 0.0f32;
+            let u2 = 0u64;
+            while u2 < n {
+                let e = std.f32.exp(sbuf[base + u2] - mx);
+                sbuf[base + u2] = e;
+                sum = sum + e;
+                u2 = u2 + 1u64;
+            }
+            // the normalize (divide by the sum)
+            let inv = 1.0f32 / sum;
+            let u3 = 0u64;
+            while u3 < n {
+                sbuf[base + u3] = sbuf[base + u3] * inv;
+                u3 = u3 + 1u64;
+            }
+            r = r + 1u64;
+        }
+        M217SmReq.m217_write_y(sbuf.view_of());
+        return 0u8;
+    }
+}

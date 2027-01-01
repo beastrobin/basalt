@@ -1,0 +1,13 @@
+Package {
+    name: "bbm223res"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm223res.main"
+    ffi: Ffi {
+        symbols: ["m223_read_x", "m223_read_tmp", "m223_read_b", "m223_write_y", "m223_n", "m223_E"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m223_res_abi.c"],
+        },
+    }
+}

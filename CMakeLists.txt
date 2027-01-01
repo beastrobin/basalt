@@ -47,6 +47,46 @@ option(BASALT_TEST_INJECTION "Compile the loan-return failure-injection test hoo
 if(BASALT_TEST_INJECTION)
   add_compile_definitions(BASALT_TEST_INJECTION=1)
 endif()
+# M315: the Blood direct VRAM/SSD load / copy scheduling gate. Off by default (the stock ExpertTier::direct_dispatch
+# + fetch_direct_ssd + oldest_slot host arithmetic). With it ON the consumer compiles the blood_m193.dll
+# m315_direct_load_schedule path; the runtime env BLOOD_M315_DIRECT_LOAD=1 is still required per call, and a missing
+# DLL, a Blood error or a native trap fails closed to the stock path.
+option(BLOOD_M315_DIRECT_LOAD "Compile the M315 Blood direct-load scheduling gate (runtime env still required)" OFF)
+if(BLOOD_M315_DIRECT_LOAD)
+  add_compile_definitions(BLOOD_M315_DIRECT_LOAD=1)
+endif()
+# M316: the Blood tokenizer merges.txt -> open-addressed merge table load planning gate. Off by default (the
+# stock Tokenizer::load merges construction). With it ON the consumer compiles the blood_m193.dll
+# m316_merge_table_plan path; the runtime env BLOOD_M316_MERGE_TABLE=1 is still required per call, and a missing
+# DLL, a Blood error or a native trap fails closed to the stock table construction.
+option(BLOOD_M316_MERGE_TABLE "Compile the M316 Blood merge-table load planning gate (runtime env still required)" OFF)
+if(BLOOD_M316_MERGE_TABLE)
+  add_compile_definitions(BLOOD_M316_MERGE_TABLE=1)
+endif()
+# M317: the Blood vocab.json byte-alphabet unspell + pure/special/max_id construction gate. Off by default (the
+# stock Tokenizer::load vocab construction). With it ON the consumer compiles the blood_m193.dll
+# m317_vocab_unspell path; the runtime env BLOOD_M317_VOCAB_UNSPELL=1 is still required per call, and a missing
+# DLL, a Blood error or a native trap fails closed to the stock vocab construction.
+option(BLOOD_M317_VOCAB_UNSPELL "Compile the M317 Blood vocab byte-alphabet unspell gate (runtime env still required)" OFF)
+if(BLOOD_M317_VOCAB_UNSPELL)
+  add_compile_definitions(BLOOD_M317_VOCAB_UNSPELL=1)
+endif()
+# M318: the Blood FileReads direct-read piece-splitting plan + completion state-transition gate. Off by default
+# (the stock FileReads::read_direct). With it ON the consumer compiles the blood_m193.dll m318_direct_read_plan /
+# m318_complete_step path; the runtime env BLOOD_M318_DIRECT_READ=1 is still required per call, and a missing DLL,
+# a Blood error or a native trap fails closed to the stock read_direct state machine.
+option(BLOOD_M318_DIRECT_READ "Compile the M318 Blood direct-read state machine gate (runtime env still required)" OFF)
+if(BLOOD_M318_DIRECT_READ)
+  add_compile_definitions(BLOOD_M318_DIRECT_READ=1)
+endif()
+# M319: the Blood Loader file-cache read trajectory (read_staged / read_direct) gate. Off by default (the stock
+# Loader::Impl read_staged / read_direct). With it ON the consumer compiles the blood_m193.dll
+# m319_loader_read_resolve path; the runtime env BLOOD_M319_LOADER_READ=1 is still required per call, and a
+# missing DLL, a Blood error or a native trap fails closed to the stock read trajectory.
+option(BLOOD_M319_LOADER_READ "Compile the M319 Blood loader read-trajectory gate (runtime env still required)" OFF)
+if(BLOOD_M319_LOADER_READ)
+  add_compile_definitions(BLOOD_M319_LOADER_READ=1)
+endif()
 # A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
 if(BASALT_NVTX)
   find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)

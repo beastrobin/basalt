@@ -1,0 +1,76 @@
+// M263: the BLOOD-IFIED VISION HOST RESIDUAL - the GENI 20-byte header + embedding bytes marshalling +
+// the encoder context shape / layer parameter organization (the pure host derived dims). The C++ keeps
+// the mandatory C ABI / accessors (m244_set_context + the m244 accessors), the actual allocation (the
+// encoder's buffers), the mature GEMM (gemm_bf16w / gemm_f32w) + the external stb decoder. The Blood
+// code does the GENI header construction + the embedding marshalling orchestration + the derived
+// dimension/layer parameter organization. The raw memory writes stay in C (m263_write_u32_le /
+// m263_write_u64_le / m263_write_f32 / m263_memcpy); the field selection / order / need computation is
+// Blood.
+namespace bbm263h
+extern service M263HostReq {
+    fn m263_mode() -> u64 = "m263_mode";
+    fn m263_g(which: u64) -> u64 = "m263_g";
+    fn m263_set_result(r: i64) = "m263_set_result";
+    fn m263_write_u32_le(ptr: u64, val: u64) = "m263_write_u32_le";
+    fn m263_write_u64_le(ptr: u64, val: u64) = "m263_write_u64_le";
+    fn m263_write_f32(ptr: u64, val: f32) = "m263_write_f32";
+    fn m263_memcpy(dst: u64, src: u64, n: u64) = "m263_memcpy";
+}
+pub fn main() -> u8 {
+    provide { M263HostReq } {
+        let mode = M263HostReq.m263_mode();
+        if mode == 0u64 {
+            // ---- the GENI marshal: the 20-byte header (5 int32 LE) + the embedding bytes marshalling ----
+            let emb_ptr = M263HostReq.m263_g(0u64);
+            let emb_n = M263HostReq.m263_g(1u64);
+            let rows = M263HostReq.m263_g(2u64);
+            let cw32 = M263HostReq.m263_g(3u64);
+            let ch32 = M263HostReq.m263_g(4u64);
+            let proj = M263HostReq.m263_g(5u64);
+            let out_ptr = M263HostReq.m263_g(6u64);
+            let cap = M263HostReq.m263_g(7u64);
+            let need = 20u64 + emb_n * 4u64;
+            if cap < need {
+                M263HostReq.m263_set_result(-1i64);
+                return 0u8;
+            }
+            // the GENI header: 5 int32 LE {magic 0x31455653, rows, cw32, ch32, proj}
+            M263HostReq.m263_write_u32_le(out_ptr, 0x31455653u64);
+            M263HostReq.m263_write_u32_le(out_ptr + 4u64, rows);
+            M263HostReq.m263_write_u32_le(out_ptr + 8u64, cw32);
+            M263HostReq.m263_write_u32_le(out_ptr + 12u64, ch32);
+            M263HostReq.m263_write_u32_le(out_ptr + 16u64, proj);
+            // the embedding bytes marshalling: emb_n floats (emb_n*4 bytes) from emb_ptr to out_ptr+20
+            M263HostReq.m263_memcpy(out_ptr + 20u64, emb_ptr, emb_n * 4u64);
+            M263HostReq.m263_set_result(need.to_i64());
+            return 0u8;
+        } else {
+            // ---- the ctx dims: the encoder context shape / layer parameter organization (the pure host
+            // derived dims). m = n/4, P = proj, QBg = 64, nqbg = ceil(n/QBg), kqg = 1/sqrt(D),
+            // tsg = pow(10000, -2/36), Sg = hy4 ? edge : 48. ----
+            let n = M263HostReq.m263_g(8u64);
+            let D = M263HostReq.m263_g(9u64);
+            let hy4 = M263HostReq.m263_g(10u64);
+            let edge = M263HostReq.m263_g(11u64);
+            let proj = M263HostReq.m263_g(5u64);
+            let ctx_out_ptr = M263HostReq.m263_g(12u64);
+            let m = n / 4u64;
+            let P = proj;
+            let QBg = 64u64;
+            let nqbg = (n + QBg - 1u64) / QBg;
+            let kqg = 1.0f32 / std.f32.sqrt(D.to_f32());
+            let tsg = std.f32.pow(10000.0f32, -2.0f32 / 36.0f32);
+            let Sg = if hy4 != 0u64 { edge } else { 48u64 };
+            // ctx_out_ptr layout: [m u64][P u64][QBg u64][nqbg u64][kqg f32][tsg f32][Sg u64]
+            M263HostReq.m263_write_u64_le(ctx_out_ptr, m);
+            M263HostReq.m263_write_u64_le(ctx_out_ptr + 8u64, P);
+            M263HostReq.m263_write_u64_le(ctx_out_ptr + 16u64, QBg);
+            M263HostReq.m263_write_u64_le(ctx_out_ptr + 24u64, nqbg);
+            M263HostReq.m263_write_f32(ctx_out_ptr + 32u64, kqg);
+            M263HostReq.m263_write_f32(ctx_out_ptr + 36u64, tsg);
+            M263HostReq.m263_write_u64_le(ctx_out_ptr + 40u64, Sg);
+            M263HostReq.m263_set_result(0i64);
+            return 0u8;
+        }
+    }
+}

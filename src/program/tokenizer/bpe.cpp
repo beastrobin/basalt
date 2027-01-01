@@ -10,6 +10,10 @@
 #include "basalt/program/json_scan.hpp"
 #include "unicode_flags.hpp"
 #include "bpe_pair.hpp"
+#include "basalt/core/m316_blood_merge_table.hpp"
+#include "basalt/core/m317_blood_vocab_unspell.hpp"
+
+#include <vector>
 
 namespace basalt::program {
 
@@ -291,17 +295,16 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         }
     }
 
-    // vocab.json: key text -> id; unspell straight into raw_[id] in one pass
+    // vocab.json: key text -> id; unspell straight into raw_[id] in one pass. The JSON tokenizing (into
+    // (key, id, ty) entries) is shared; the byte-alphabet unspell + pure/special/max_id planning is either the
+    // Blood m317_vocab_unspell (under the gate) or the stock inline construction below.
     const ByteAlphabet& alpha = byte_alphabet();
     std::vector<uint8_t> have;   // 1: an entry outside the byte alphabet, 2: a pure one
-    if (!types.empty()) {
-        raw_.resize(types.size());
-        special_.assign(types.size(), 0);
-        have.assign(types.size(), 0);
-    }
     std::vector<Literal> literals_all;
     size_t have_count = 0;
     int64_t max_id = -1;
+    struct VocabEntry { std::string key; int64_t id; int ty; };
+    std::vector<VocabEntry> ventries;
     {
         json::Scan sc{vocab_json};
         if (!sc.eat('{')) { raw_.clear(); special_.clear(); err = "vocab.json: not an object"; return false; }
@@ -316,32 +319,8 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
                     err = "vocab.json: bad entry";
                     return false;
                 }
-                max_id = std::max(max_id, id);
-                const size_t uid = (size_t) id;
-                if (uid >= raw_.size()) {
-                    const size_t need = uid + 1;
-                    if (need > raw_.capacity()) {
-                        const size_t cap = std::max(need, raw_.capacity() * 2);
-                        raw_.reserve(cap);
-                        special_.reserve(cap);
-                        have.reserve(cap);
-                    }
-                    raw_.resize(need);
-                    special_.resize(need, 0);
-                    have.resize(need, 0);
-                }
-                const int ty = uid < types.size() ? types[uid] : -1;
-                bool pure = false;
-                if (ty == 3 || ty == 4) {
-                    pure = is_pure_byte_alphabet(key_sv, alpha);
-                    raw_[uid].assign(key_sv.data(), key_sv.size());   // an added token keeps its literal text
-                    literals_all.push_back({raw_[uid], (int32_t) id, ty == 3});
-                    special_[uid] = 1;
-                } else {
-                    pure = unspell(key_sv, raw_[uid], alpha);
-                }
-                if (!have[uid]) ++have_count;
-                have[uid] = pure ? 2 : 1;
+                ventries.push_back({std::string(key_sv), id,
+                                    (size_t) id < types.size() ? (int) types[(size_t) id] : -1});
             } while (sc.eat(','));
             if (!sc.eat('}')) {
                 raw_.clear();
@@ -351,6 +330,107 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
             }
         }
     }
+#if defined(BLOOD_M317_VOCAB_UNSPELL) && BLOOD_M317_VOCAB_UNSPELL
+    bool m317_built = false;
+    if (basalt::core::m317::blood_enabled() && !ventries.empty()) {
+        // Concatenate the key bytes into one text buffer; Blood unspells each through the byte alphabet.
+        std::string text;
+        std::vector<basalt::core::m317::EntryIn> entries;
+        for (const auto& ve : ventries) {
+            entries.push_back({text.size(), ve.key.size(), (uint64_t) ve.id, (uint64_t) (int64_t) ve.ty});
+            text += ve.key;
+        }
+        basalt::core::m317::Result mr;
+        if (basalt::core::m317::vocab_unspell_plan(text, entries, mr)) {
+            const int64_t max_id_b = (int64_t) mr.max_id;
+            if (max_id_b < 0) { raw_.clear(); special_.clear(); err = "vocab.json: empty"; return false; }
+            raw_.assign((size_t) max_id_b + 1, std::string());
+            special_.assign((size_t) max_id_b + 1, 0);
+            have.assign((size_t) max_id_b + 1, 0);
+            for (size_t i = 0; i < mr.entries.size(); ++i) {
+                const size_t uid = (size_t) ventries[i].id;
+                raw_[uid].assign(mr.entries[i].raw.begin(), mr.entries[i].raw.end());
+                if (!have[uid]) ++have_count;
+                have[uid] = mr.entries[i].pure ? 2 : 1;
+                if (mr.entries[i].special) {
+                    special_[uid] = 1;   // an added token keeps its literal text
+                    literals_all.push_back({raw_[uid], (int32_t) ventries[i].id, ventries[i].ty == 3});
+                }
+            }
+            max_id = max_id_b;
+            m317_built = true;
+        }
+    }
+    if (!m317_built) {
+        if (!types.empty()) {
+            raw_.resize(types.size());
+            special_.assign(types.size(), 0);
+            have.assign(types.size(), 0);
+        }
+        for (const auto& ve : ventries) {
+            max_id = std::max(max_id, ve.id);
+            const size_t uid = (size_t) ve.id;
+            if (uid >= raw_.size()) {
+                const size_t need = uid + 1;
+                if (need > raw_.capacity()) {
+                    const size_t cap = std::max(need, raw_.capacity() * 2);
+                    raw_.reserve(cap);
+                    special_.reserve(cap);
+                    have.reserve(cap);
+                }
+                raw_.resize(need);
+                special_.resize(need, 0);
+                have.resize(need, 0);
+            }
+            std::string_view key_sv(ve.key);
+            bool pure = false;
+            if (ve.ty == 3 || ve.ty == 4) {
+                pure = is_pure_byte_alphabet(key_sv, alpha);
+                raw_[uid].assign(key_sv.data(), key_sv.size());   // an added token keeps its literal text
+                literals_all.push_back({raw_[uid], (int32_t) ve.id, ve.ty == 3});
+                special_[uid] = 1;
+            } else {
+                pure = unspell(key_sv, raw_[uid], alpha);
+            }
+            if (!have[uid]) ++have_count;
+            have[uid] = pure ? 2 : 1;
+        }
+    }
+#else
+    if (!types.empty()) {
+        raw_.resize(types.size());
+        special_.assign(types.size(), 0);
+        have.assign(types.size(), 0);
+    }
+    for (const auto& ve : ventries) {
+        max_id = std::max(max_id, ve.id);
+        const size_t uid = (size_t) ve.id;
+        if (uid >= raw_.size()) {
+            const size_t need = uid + 1;
+            if (need > raw_.capacity()) {
+                const size_t cap = std::max(need, raw_.capacity() * 2);
+                raw_.reserve(cap);
+                special_.reserve(cap);
+                have.reserve(cap);
+            }
+            raw_.resize(need);
+            special_.resize(need, 0);
+            have.resize(need, 0);
+        }
+        std::string_view key_sv(ve.key);
+        bool pure = false;
+        if (ve.ty == 3 || ve.ty == 4) {
+            pure = is_pure_byte_alphabet(key_sv, alpha);
+            raw_[uid].assign(key_sv.data(), key_sv.size());   // an added token keeps its literal text
+            literals_all.push_back({raw_[uid], (int32_t) ve.id, ve.ty == 3});
+            special_[uid] = 1;
+        } else {
+            pure = unspell(key_sv, raw_[uid], alpha);
+        }
+        if (!have[uid]) ++have_count;
+        have[uid] = pure ? 2 : 1;
+    }
+#endif
     if (max_id < 0) { raw_.clear(); special_.clear(); err = "vocab.json: empty"; return false; }
     if ((size_t) max_id + 1 < raw_.size()) {
         raw_.resize((size_t) max_id + 1);
@@ -409,15 +489,16 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         }
     }
 
-    // merges.txt -> open-addressed table; a repeated pair keeps its last rank
+    // merges.txt -> open-addressed table; a repeated pair keeps its last rank. The line parsing (single space,
+    // CRLF trim, bad-pair rejection), the unspell through the byte alphabet and the by_bytes id lookups are
+    // shared; the table sizing / placement planning is either the Blood m316_merge_table_plan (under the gate)
+    // or the stock inline construction below.
     size_t n_merges = 0;
     for (char c : merges_txt) n_merges += c == '\n';
     n_merges += merges_txt.empty() ? 0 : 1;
-    size_t cap = 1024;
-    while (cap < n_merges * 2) cap <<= 1;
-    merges_.assign(cap, Merge());
-    merge_mask_ = cap - 1;
     std::string l, r;
+    std::vector<basalt::core::m316::RankIn> m316_ranks;
+    m316_ranks.reserve(n_merges);
     uint32_t rank = 0;
     const char* mp = merges_txt.data();
     const char* const mend = mp + merges_txt.size();
@@ -469,11 +550,45 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
             err = "merges.txt: merge " + std::to_string(rank) + " makes a token outside the vocabulary";
             return false;
         }
-        const uint64_t key = pair_key(li, ri);
+        m316_ranks.push_back({li, ri, mi});
+    }
+#if defined(BLOOD_M316_MERGE_TABLE) && BLOOD_M316_MERGE_TABLE
+    bool m316_built = false;
+    if (basalt::core::m316::blood_enabled()) {
+        basalt::core::m316::Result mr;
+        if (basalt::core::m316::merge_table_plan(n_merges, m316_ranks, mr)) {
+            merges_.assign(mr.cap, Merge());
+            merge_mask_ = mr.mask;
+            for (size_t i = 0; i < mr.ranks.size(); ++i) {
+                merges_[mr.ranks[i].slot] = {mr.ranks[i].key, (uint32_t) mr.ranks[i].rank, (int32_t) mr.ranks[i].result};
+            }
+            m316_built = true;
+        }
+    }
+    if (!m316_built) {
+        size_t cap = 1024;
+        while (cap < n_merges * 2) cap <<= 1;
+        merges_.assign(cap, Merge());
+        merge_mask_ = cap - 1;
+        for (size_t i = 0; i < m316_ranks.size(); ++i) {
+            const uint64_t key = pair_key(m316_ranks[i].li, m316_ranks[i].ri);
+            size_t s = pair_slot(key, merge_mask_);
+            while (merges_[s].key != ~0ull && merges_[s].key != key) s = (s + 1) & merge_mask_;
+            merges_[s] = {key, (uint32_t) i, (int32_t) m316_ranks[i].mi};
+        }
+    }
+#else
+    size_t cap = 1024;
+    while (cap < n_merges * 2) cap <<= 1;
+    merges_.assign(cap, Merge());
+    merge_mask_ = cap - 1;
+    for (size_t i = 0; i < m316_ranks.size(); ++i) {
+        const uint64_t key = pair_key(m316_ranks[i].li, m316_ranks[i].ri);
         size_t s = pair_slot(key, merge_mask_);
         while (merges_[s].key != ~0ull && merges_[s].key != key) s = (s + 1) & merge_mask_;
-        merges_[s] = {key, rank, mi};
+        merges_[s] = {key, (uint32_t) i, (int32_t) m316_ranks[i].mi};
     }
+#endif
 
     // ignore_merges: reuse by_bytes directly and drop non-plain / special entries
     if (ignore_merges_) {

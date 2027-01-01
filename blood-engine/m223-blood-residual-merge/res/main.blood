@@ -1,0 +1,44 @@
+// M223: the pure-Blood residual add (the x += tmp + b, the attention residual with bo + the ffn
+// residual with bdown), moving the stock encoder's residual add (src/vision/encoder_cpu.cpp:383-386 +
+// :420-423) to Blood (in-place on x). The stock encoder, per layer, after the wo / wdown gemm:
+// x[t*E+c] += tmp[t*E+c] + b[c]. Blood: ybuf[i] = xbuf[i] + (tmpbuf[i] + b[i % E]) (the same order:
+// x + (tmp + b)). The gemm stays stock. The C entry (m223_residual in m223_res_abi.c) sets the
+// thread_local slots (the x/tmp/b pointers + n/E) and calls this Blood entry. The M195 thread-safe
+// pattern.
+namespace bbm223res
+extern service M223ResReq {
+    fn m223_read_x(mut out: [f32]) -> u64 = "m223_read_x";
+    fn m223_read_tmp(mut out: [f32]) -> u64 = "m223_read_tmp";
+    fn m223_read_b(mut out: [f32]) -> u64 = "m223_read_b";
+    fn m223_write_y(src: [f32]) -> u64 = "m223_write_y";
+    fn m223_n() -> u64 = "m223_n";
+    fn m223_E() -> u64 = "m223_E";
+}
+pub fn main() -> u8 {
+    provide { M223ResReq } {
+        let n = M223ResReq.m223_n();
+        let E = M223ResReq.m223_E();
+        if n == 0u64 || E == 0u64 {
+            return 2u8;
+        }
+        let nelem = n * E;
+        let xbuf = Vec.filled<f32>(nelem, 0.0f32);
+        let tmpbuf = Vec.filled<f32>(nelem, 0.0f32);
+        let bbuf = Vec.filled<f32>(E, 0.0f32);
+        let cx = M223ResReq.m223_read_x(mut xbuf.items.slice_mut(0u64, nelem));
+        let ct = M223ResReq.m223_read_tmp(mut tmpbuf.items.slice_mut(0u64, nelem));
+        let cb = M223ResReq.m223_read_b(mut bbuf.items.slice_mut(0u64, E));
+        if cx != nelem || ct != nelem || cb != E {
+            return 200u8;
+        }
+        let ybuf = Vec.filled<f32>(nelem, 0.0f32);
+        let i = 0u64;
+        while i < nelem {
+            let c = i % E;
+            ybuf[i] = xbuf[i] + (tmpbuf[i] + bbuf[c]);
+            i = i + 1u64;
+        }
+        M223ResReq.m223_write_y(ybuf.view_of());
+        return 0u8;
+    }
+}

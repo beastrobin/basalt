@@ -1,0 +1,16 @@
+Package {
+    name: "bbm244g"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm244g.main"
+    ffi: Ffi {
+        symbols: ["m244_gemm_bf16w", "m244_gemm_f32w", "m244_buf", "m244_gwt", "m244_lwt", "m244_dim",
+                  "m244_eps", "m244_kq", "m244_ts", "m244_ln", "m244_gelu", "m244_softmax", "m244_table",
+                  "m244_rot", "m244_pos", "m244_residual", "m244_merge", "m244_layout", "m244_head_scatter",
+                  "m244_q_gather", "m244_qkv_bias", "m244_run_encode", "m244_set_ophooks", "m244_set_gemm", "m244_read_counts"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m244_graph_abi.c"],
+        },
+    }
+}

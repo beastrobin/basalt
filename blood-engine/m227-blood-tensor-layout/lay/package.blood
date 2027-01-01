@@ -1,0 +1,13 @@
+Package {
+    name: "bbm227lay"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm227lay.main"
+    ffi: Ffi {
+        symbols: ["m227_read_qkv", "m227_write_kh", "m227_write_vt", "m227_n", "m227_E", "m227_H", "m227_D"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m227_lay_abi.c"],
+        },
+    }
+}

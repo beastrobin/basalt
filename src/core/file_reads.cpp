@@ -4,10 +4,12 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/core/m318_blood_direct_read.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <limits>
 
 namespace basalt::core {
 namespace {
@@ -163,20 +165,56 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     std::vector<Progress> progress(blobs.size());
     const bool aligned = direct_.needs_alignment();
     pieces_.clear();
-    for (size_t i = 0; i < blobs.size(); ++i) {
-        const Blob& b = blobs[i];
-        if (b.bytes == 0) { complete(b, true); continue; }
-        const uint64_t end = b.off + b.bytes;
-        for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
-            const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
-            const uint64_t from = aligned ? at : lo;
-            const uint64_t stop = aligned ? (hi + kAlign - 1) / kAlign * kAlign : hi;
-            uint8_t* dst = b.dst + (lo - b.off);
-            // the read is exactly the wanted bytes and dst may take it: land the piece in its slot, no staging copy
-            const bool direct = from == lo && stop == hi &&
-                                (!aligned || (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0);
-            pieces_.push_back({from, (uint32_t) (stop - from), (uint32_t) (lo - from), (uint32_t) (hi - lo), dst, direct, i});
-            ++progress[i].pending;
+    // Stock's end/round/loop arithmetic must not wrap even if the optional
+    // planner refuses malformed inputs. No IO or pointer arithmetic before validation.
+    constexpr auto max_u = std::numeric_limits<uint64_t>::max();
+    for (const Blob& b : blobs) {
+        if (b.bytes && (!b.dst || b.off > max_u - b.bytes ||
+                        b.off + b.bytes > max_u - kPiece - kAlign)) {
+            for (const Blob& v : blobs) complete(v, v.bytes == 0);
+            return false;
+        }
+    }
+#if defined(BLOOD_M318_DIRECT_READ) && BLOOD_M318_DIRECT_READ
+    bool m318_planned = false;
+    if (m318::blood_enabled()) {
+        std::vector<m318::BlobIn> bin;
+        bin.reserve(blobs.size());
+        for (const Blob& b : blobs)
+            bin.push_back({b.off, b.bytes, (uint64_t) (reinterpret_cast<uintptr_t>(b.dst) % kAlign)});
+        m318::PlanResult pr;
+        if (m318::direct_read_plan(bin, kAlign, kPiece, aligned, kDepth, pr)) {
+            // A zero-byte blob lands immediately with no pieces, exactly as the stock splitting loop does.
+            for (size_t i = 0; i < blobs.size(); ++i)
+                if (blobs[i].bytes == 0) complete(blobs[i], true);
+            pieces_.clear();
+            progress.assign(blobs.size(), Progress());
+            for (const auto& pc : pr.pieces) {
+                uint8_t* dst = blobs[(size_t) pc.blob].dst + pc.dst_off;
+                pieces_.push_back({pc.from, (uint32_t) pc.length, (uint32_t) pc.skip, (uint32_t) pc.copy, dst,
+                                   pc.direct != 0, (size_t) pc.blob});
+            }
+            for (size_t i = 0; i < blobs.size(); ++i) progress[i].pending = pr.pending[i];
+            m318_planned = true;
+        }
+    }
+    if (!m318_planned)
+#endif
+    {
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            const Blob& b = blobs[i];
+            if (b.bytes == 0) { complete(b, true); continue; }
+            const uint64_t end = b.off + b.bytes;
+            for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
+                const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
+                const uint64_t from = aligned ? at : lo;
+                const uint64_t stop = aligned ? (hi + kAlign - 1) / kAlign * kAlign : hi;
+                uint8_t* dst = b.dst + (lo - b.off);
+                const bool direct = from == lo && stop == hi &&
+                                    (!aligned || (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0);
+                pieces_.push_back({from, (uint32_t) (stop - from), (uint32_t) (lo - from), (uint32_t) (hi - lo), dst, direct, i});
+                ++progress[i].pending;
+            }
         }
     }
     bool ok = true;
@@ -239,6 +277,39 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const Piece& p = pieces_[(size_t) piece_of[buf]];
             active[buf] = false;
             --in_flight;
+#if defined(BLOOD_M318_DIRECT_READ) && BLOOD_M318_DIRECT_READ
+            if (m318_planned) {
+                m318::StepResult st;
+                const bool valid = m318::complete_step(0, done[c].ok ? 1 : 0, done[c].bytes,
+                    p.direct ? 1 : 0, p.skip, p.copy, p.length, progress[p.blob].pending,
+                    progress[p.blob].ok ? 1 : 0, 0, st);
+                if (valid) {
+                    if (st.branch == 0 || st.branch == 1) {
+                        if (st.branch == 1)
+                            std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
+                        progress[p.blob].ok = st.blob_ok_after != 0;
+                        progress[p.blob].pending = st.pending_after;
+                        if (st.blob_complete) complete(blobs[p.blob], progress[p.blob].ok);
+                    } else {
+                        const bool pread_ok = platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip);
+                        m318::StepResult st2;
+                        if (m318::complete_step(1, 0, 0, p.direct ? 1 : 0, p.skip, p.copy, p.length,
+                            progress[p.blob].pending, progress[p.blob].ok ? 1 : 0, pread_ok ? 1 : 0, st2)) {
+                            progress[p.blob].ok = st2.blob_ok_after != 0;
+                            ok = ok && pread_ok;
+                            progress[p.blob].pending = st2.pending_after;
+                            if (st2.blob_complete) complete(blobs[p.blob], progress[p.blob].ok);
+                        } else {
+                            // Retry already executed: only land its actual result, never issue it again.
+                            landed(p, pread_ok);
+                        }
+                    }
+                    free_buf[available++] = buf;
+                    continue;
+                }
+                // No state/IO changed: use the exact stock completion below.
+            }
+#endif
             if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p, true);
             else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
                 std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);

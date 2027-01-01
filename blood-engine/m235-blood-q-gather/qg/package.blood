@@ -1,0 +1,13 @@
+Package {
+    name: "bbm235qg"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm235qg.main"
+    ffi: Ffi {
+        symbols: ["m235_read_qblock", "m235_write_qc", "m235_q0", "m235_hd", "m235_rows", "m235_D", "m235_E"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m235_qg_abi.c"],
+        },
+    }
+}

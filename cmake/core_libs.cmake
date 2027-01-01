@@ -38,7 +38,8 @@ target_link_libraries(core_host PUBLIC platform warnings)
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/card_link_probe.cu src/core/ram_load.cpp src/core/shared_ram.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/m220_blood_kv_admission.cpp src/core/m225_blood_elastic.cpp src/core/m248_blood_kv_admission.cpp src/core/m230_blood_ram.cpp src/core/m233_blood_tier.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/m197_blood_experts.cpp src/core/m200_blood_muse.cpp src/core/m203_blood_pack.cpp src/core/m204_blood_json.cpp src/core/m210_blood_plan.cpp src/core/m213_blood_task.cpp src/core/m216_blood_dispatch.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
-                             src/core/cell_copy.cpp src/core/gpu_mem_info.cpp src/core/pdl.cpp src/core/window_sync.cpp)
+                             src/core/cell_copy.cpp src/core/gpu_mem_info.cpp src/core/pdl.cpp src/core/window_sync.cpp
+                             src/core/m318_blood_direct_read.cpp src/core/m319_blood_loader_read.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -278,7 +279,7 @@ add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_dir
   src/core/expert_tier_places.cpp src/core/expert_tier_plan.cpp src/core/expert_tier_promo_stage.cpp
   src/core/expert_tier_ram.cpp src/core/expert_tier_restore.cpp src/core/expert_tier_share.cpp
   src/core/expert_tier_shared_ram.cpp src/core/expert_tier_split.cpp src/core/ram_classes.cpp
-  src/core/tier_reports.cpp)
+  src/core/tier_reports.cpp src/core/m315_blood_direct_load.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)

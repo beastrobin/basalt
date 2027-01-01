@@ -1,0 +1,13 @@
+Package {
+    name: "bbm229hs"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm229hs.main"
+    ffi: Ffi {
+        symbols: ["m229_read_oc", "m229_write_att", "m229_q0", "m229_hd", "m229_rows", "m229_D", "m229_E"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m229_hs_abi.c"],
+        },
+    }
+}

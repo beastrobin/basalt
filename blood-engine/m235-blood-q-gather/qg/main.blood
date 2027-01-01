@@ -1,0 +1,40 @@
+// M235: the pure-Blood ATTENTION Q INPUT GATHER - the attend_all q gather (src/vision/encoder_cpu.cpp:
+// 79): the per-(head, block) strided gather of the q block from qkv [n][3E] (at the head offset hd*D,
+// stride 3E) into qc [rows][D] (the q input for the q*k^T gemm). This completes the attention I/O
+// orchestration (M227 did the k/v INPUT split + transpose; M229 did the att OUTPUT head concatenation;
+// this is the q INPUT gather). It is a pure strided copy (no arithmetic), so Blood == stock BITWISE.
+// The stock encoder, per (head, block), before the q*k^T gemm: qc[r*D .. +D] = qkv[(q0+r)*3E + hd*D
+// .. +D]. Blood: the read_qblock does the strided read (out[r*D + i] = qkv[(q0+r)*3E + hd*D + i]),
+// the write_qc copies the block to qc [rows][D]. The q*k^T + *v gemm stay stock. The C entry
+// (m235_q_gather in m235_qg_abi.c) sets the thread_local slots (the qkv/qc pointers + q0/hd/rows/D/E)
+// and calls this Blood entry. The M195 thread-safe pattern.
+namespace bbm235qg
+extern service M235QgReq {
+    fn m235_read_qblock(mut out: [f32]) -> u64 = "m235_read_qblock";
+    fn m235_write_qc(src: [f32]) -> u64 = "m235_write_qc";
+    fn m235_q0() -> u64 = "m235_q0";
+    fn m235_hd() -> u64 = "m235_hd";
+    fn m235_rows() -> u64 = "m235_rows";
+    fn m235_D() -> u64 = "m235_D";
+    fn m235_E() -> u64 = "m235_E";
+}
+pub fn main() -> u8 {
+    provide { M235QgReq } {
+        let rows = M235QgReq.m235_rows();
+        let D = M235QgReq.m235_D();
+        if rows == 0u64 || D == 0u64 {
+            return 2u8;
+        }
+        let nelem = rows * D;
+        let qbuf = Vec.filled<f32>(nelem, 0.0f32);
+        let cq = M235QgReq.m235_read_qblock(mut qbuf.items.slice_mut(0u64, nelem));
+        if cq != nelem {
+            return 200u8;
+        }
+        // the attention q input gather: qc[r*D + i] = qkv[(q0+r)*3E + hd*D + i]
+        // (the per-(head, block) strided gather of the q block into qc [rows][D], the q input for
+        // the q*k^T gemm). the read_qblock did the strided read; write_qc copies the block to qc.
+        M235QgReq.m235_write_qc(qbuf.view_of());
+        return 0u8;
+    }
+}

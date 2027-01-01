@@ -1,0 +1,80 @@
+// M206: the pure-Blood RoPE rotation (the q/k 2D rotary, per layer) as a real host op, reusing the
+// M195 thread-safe Blood ABI (thread_local request slots + the mutable [f32] params, the whole tensor
+// in one call - NOT a C mirror). The encoder's RoPE rotation site (the q/k 2D rotary, per layer) routes
+// through the m212_rope callback when the opt-in (BLOOD_M206_ROPE=1) is set; the default (unset) is the
+// stock rotation, as-is. The rotation table (rc/rs, cosf/sinf) stays stock; only the rotation
+// arithmetic (a*c - b*s, a*s + b*c) is Blood. The stock GEMM/attention/layer_norm/gelu/residual stay.
+//
+// The callback (m212_rope in m212_abi.c) sets this thread's slots (the x/rc/rs/y pointers + rows/E/H/D)
+// and calls this Blood entry (the dispatcher): it reads the request from the thread_local slots, runs
+// the pure-Blood rotation, and writes y (x=y=qkv, in-place via write_y). For each token, q (part 0) +
+// k (part 1), per head, the head's D dims split into D/2 pairs (j, j+D/2), each pair rotated by
+// (rc[t*36+j], rs[t*36+j]): v[j] = a*c - b*s; v[j+D/2] = a*s + b*c.
+namespace bbm212rot
+extern service M212RotReq {
+    fn m212_read_x(mut out: [f32]) -> u64 = "m212_read_x";
+    fn m212_read_rc(mut out: [f32]) -> u64 = "m212_read_rc";
+    fn m212_read_rs(mut out: [f32]) -> u64 = "m212_read_rs";
+    fn m212_write_y(src: [f32]) -> u64 = "m212_write_y";
+    fn m212_rows() -> u64 = "m212_rows";
+    fn m212_E() -> u64 = "m212_E";
+    fn m212_H() -> u64 = "m212_H";
+    fn m212_D() -> u64 = "m212_D";
+}
+pub fn main() -> u8 {
+    provide { M212RotReq } {
+        let rows = M212RotReq.m212_rows();
+        let E = M212RotReq.m212_E();
+        let H = M212RotReq.m212_H();
+        let D = M212RotReq.m212_D();
+        let nelem_x = rows * 3u64 * E;
+        let nelem_rc = rows * 36u64;
+        // copy the encoder's qkv / rc / rs out (the whole tensor, one call each); check the counts
+        let xbuf = Vec.filled<f32>(nelem_x, 0.0f32);
+        let rcbuf = Vec.filled<f32>(nelem_rc, 0.0f32);
+        let rsbuf = Vec.filled<f32>(nelem_rc, 0.0f32);
+        let cx = M212RotReq.m212_read_x(mut xbuf.items.slice_mut(0u64, nelem_x));
+        let crc = M212RotReq.m212_read_rc(mut rcbuf.items.slice_mut(0u64, nelem_rc));
+        let crs = M212RotReq.m212_read_rs(mut rsbuf.items.slice_mut(0u64, nelem_rc));
+        // a short read (the slots were not set / the buffers too small): leave y unwritten so the C
+        // side's completeness check names the partial copy (5) instead of computing on garbage.
+        if cx == nelem_x && crc == nelem_rc && crs == nelem_rc {
+            let D2 = D / 2u64;   // the D/2 rotation pairs (D=72 -> 36 pairs)
+            let ybuf = Vec.filled<f32>(nelem_x, 0.0f32);
+            // copy the whole qkv into ybuf first (the v part - part 2 - is NOT rotated and must stay
+            // the original; only q (part 0) + k (part 1) are rotated below)
+            let ci = 0u64;
+            while ci < nelem_x {
+                ybuf[ci] = xbuf[ci];
+                ci = ci + 1u64;
+            }
+            // for each token t, q (part 0) + k (part 1), per head hd, per pair j: rotate (a, b) by (c, s)
+            let t = 0u64;
+            while t < rows {
+                let p = 0u64;
+                while p < 2u64 {
+                    let hd = 0u64;
+                    while hd < H {
+                        let base = t * 3u64 * E + p * E + hd * D;
+                        let j = 0u64;
+                        while j < D2 {
+                            let c = rcbuf[t * 36u64 + j];
+                            let s = rsbuf[t * 36u64 + j];
+                            let a = xbuf[base + j];
+                            let b = xbuf[base + j + D2];
+                            ybuf[base + j] = a * c - b * s;
+                            ybuf[base + j + D2] = a * s + b * c;
+                            j = j + 1u64;
+                        }
+                        hd = hd + 1u64;
+                    }
+                    p = p + 1u64;
+                }
+                t = t + 1u64;
+            }
+            // copy y back into the encoder's qkv buffer (the whole tensor, one call; x=y in-place)
+            M212RotReq.m212_write_y(ybuf.view_of());
+        }
+        return 0u8;
+    }
+}

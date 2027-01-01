@@ -32,6 +32,9 @@
 #include "generic_draft_pack.hpp"
 #include "basalt/core/mf26_mistral5_draft_chain.hpp"
 #include "basalt/core/mf27_gemma4_draft_planning.hpp"
+#include "basalt/core/mf39_mistral5_work_layout_batch_scratch_prompt_routing.hpp"
+#include "basalt/core/mf40_gemma4_session_batch_adapter_planning.hpp"
+#include "basalt/core/m306_blood_restore.hpp"
 
 #include "models/qwen4exp/adapter.hpp"               // run_engine (src/models/qwen4exp/adapter.hpp:13)
 #include "models/qwen4exp/load/context.hpp"          // generate::Context (the load phase's view)
@@ -746,9 +749,56 @@ extern "C" int bb88_generic_probe(const char* pack_path, char* arch_out, int arc
 // M173/M158: forward declaration (the definition sits with the other inbox helpers, before bb88_poll).
 static void bb88_adopt_geni(bb88_bridge* b, bb88_request& req);
 
+// Opt-in diagnostic of real host-policy calls, not a policy/dispatch change.
+// These counters already increment only on ABI success. Phase starts/ends on
+// the native generic device-owning worker. The bridge serves one serial request
+// at a time; acceptance uses a dedicated fresh process and one model. A zero
+// success delta has unknown attempt status (-1), never a claimed success.
+struct Bb88HostGateDiag {
+    const char* family{};
+    bool active{};
+    bool gate39{}, gate40{}, gate306{};
+    uint64_t pre39{}, pre40{}, pre306{};
+    explicit Bb88HostGateDiag(const char* arch) : family(arch) {
+        if (!arch || (std::strcmp(arch,"mistral5") != 0 &&
+                      std::strcmp(arch,"gemma4") != 0)) return;
+        const char* e=std::getenv("BLOOD_M345_HOST_DIAG");
+        if (!e || std::strcmp(e,"1") != 0) return;
+        active=true;
+        namespace m39=basalt::core::mf39;
+        namespace m40=basalt::core::mf40;
+        namespace m306=basalt::core::m306;
+        gate39=m39::blood_mf39_enabled();
+        gate40=m40::blood_mf40_enabled();
+        gate306=m306::enabled();
+        pre39=m39::call_count();
+        pre40=m40::call_count();
+        pre306=m306::call_count();
+    }
+    void finish(const char* phase,long long req,bool completed) const {
+        if (!active) return;
+        namespace m39=basalt::core::mf39;
+        namespace m40=basalt::core::mf40;
+        namespace m306=basalt::core::m306;
+        const auto d39=m39::call_count()-pre39;
+        const auto d40=m40::call_count()-pre40;
+        const auto d306=m306::call_count()-pre306;
+        std::fprintf(stderr,"bb88 host gate: family=%s phase=%s req=%lld complete=%d "
+            "mf39_gate=%d mf39_success_delta=%llu mf39_last_status=%d "
+            "mf40_gate=%d mf40_success_delta=%llu mf40_last_status=%d "
+            "m306_gate=%d m306_success_delta=%llu m306_last_status=%d\n",
+            family,phase,req,(int)completed,
+            (int)gate39,(unsigned long long)d39,d39?(int)m39::last_status():-1,
+            (int)gate40,(unsigned long long)d40,d40?(int)m40::last_status():-1,
+            (int)gate306,(unsigned long long)d306,d306?(int)m306::last_status():-1);
+        std::fflush(stderr);
+    }
+};
+
 static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& session,
                              const std::function<void()>& reset_hook,
-                             const std::function<void(const int32_t*, int)>& note_prompt_fn) {
+                             const std::function<void(const int32_t*, int)>& note_prompt_fn,
+                             const char* hostdiag_family=nullptr) {
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     while (true) {
@@ -771,6 +821,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         // M93: bounded phase diagnostics (g_m93_phase_lines). The first request's trace pinpoints
         // which phase wedges - M92's hang is inside the first decode window.
         const long long req_no = b->stats.requests;
+        const Bb88HostGateDiag host_diag(hostdiag_family);
         using M93Clock = std::chrono::steady_clock;
         const auto req_t0 = M93Clock::now();
         auto m93_log = [&](const std::string& what) {
@@ -1537,6 +1588,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         }
 
         if (!fail.empty()) {
+            host_diag.finish("request",req_no,false);
             bb88_set_err(b, fail);
             bb88_set_state(b, BB88_STATE_FAILED);
             return 1;
@@ -1545,6 +1597,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         // position-zero anchor for a one-token prompt). Completed draft launches
         // have already been drained; keep only the model's reusable resources.
         if (generic_draft) session.between_requests();
+        host_diag.finish("request",req_no,!cancelled);
         if (cancelled) {
             b->stats.cancelled++;
             bb88_set_state(b, BB88_STATE_CANCELLED);
@@ -2767,6 +2820,7 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     Started started;
     basalt::model::Result r;
+    const Bb88HostGateDiag host_load_diag(arch.c_str());
     try {
         r = adapter->start(lreq, started);
     } catch (const std::exception& e) {
@@ -2805,7 +2859,8 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
                 arch.c_str(), (long long) desc.n_vocab, (long long) started.model->context(), b->eos_ids.size());
     // The native position-zero prefill (or one-row anchor for a one-token
     // prompt) resets request-local state. The loaded model and reusable graphs stay.
-    bb88_mailbox_loop(b, *session, [] {}, [](const int32_t*, int) {});
+    host_load_diag.finish("load_prepare",0,true);
+    bb88_mailbox_loop(b, *session, [] {}, [](const int32_t*, int) {},arch.c_str());
 }
 
 static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {

@@ -1,0 +1,13 @@
+Package {
+    name: "bbm217sm"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm217sm.main"
+    ffi: Ffi {
+        symbols: ["m217_read_s", "m217_write_y", "m217_rows", "m217_n", "m217_kq"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m217_sm_abi.c"],
+        },
+    }
+}

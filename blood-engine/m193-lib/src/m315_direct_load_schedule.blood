@@ -1,0 +1,580 @@
+// src/m315_direct_load_schedule.blood - M315: the direct VRAM/SSD expert load / copy scheduling host decision.
+//
+// Ports the pure-integer host orchestration of ExpertTier::direct_dispatch + ExpertTier::fetch_direct_ssd
+// (src/core/expert_tier_direct.cpp) and the slot-selection scan of ExpertTier::oldest_slot
+// (src/core/expert_tier_fetch.cpp). C keeps the device halves: vmm host alloc, cudaHostAlloc,
+// cudaEventSynchronize / cudaEventCreateWithFlags, reads_.start/.wait, blob_off_at / slot_ptr device pointers,
+// the cudaMemsetAsync / cudaMemcpyAsync copies, owner_/busy_/stamp_/logical_owner_/logical_res_/
+// dispatch_changes_/direct_pending_/blobs_/mapped_reads_ mutation and the tick_ clock.
+//
+// Migrated host decision (exact stock arithmetic):
+//   rows(i) = use[i].nt (else start[i+1]-start[i], else 1) -- handed in precomputed.
+//   direct_dispatch: order non-dropped experts by rows desc (stable), gpu_hit = logical_res_>=0, oldest_slot
+//     per non-gpu (scan base then ext; busy skip; slot_cap>=need; owner logical override; same-size; ram_cls
+//     max_out_cap; empty-first tightest-fit; look_score = stamp&&recent_span&&now-stamp<=recent_span ? looks+2
+//     : looks; tie-break empty/cap/looks/stamp/cap; vram_by_use skips a slot stamped this tick), admit margin
+//     looks[e] >= looks[old]+margin, cap kStageSlots staged.
+//   fetch_direct_ssd: order non-dev/peer/dropped by rows desc (stable); retained && n_ord>kStageSlots ->
+//     stable-partition gpu hits first; per order: reuse a duplicate already queued, cap the staging ring at
+//     kStageSlots (overflow into idle prompt banks past it), round-robin stage_head_, skip = off % align,
+//     padded = ceil(span/align)*align, fits = rel<=range.bytes && padded-skip<=range.bytes-rel, admission
+//     (no_slot || admit_uses&&!again || old>=0&&margin>0&&vram_by_use&&looks[e]<looks[old]+margin) chooses a
+//     staged CPU read vs a direct device slot.
+//
+// ABI: flat uint64. in[] header, then a per-lookup block (k entries), a per-model-expert block (n_expert
+// entries, looks/stamp/blob_bytes/blob_off indexed by model expert), then a slot block (live_n base slots then
+// ext_live_n ext slots). out[] header then a per-fetch-order schedule (n_ord entries). Marker 31502 last.
+//
+//   in[0]=k in[8]=kStageSlots in[16]=admit_margin in[24]=prompt_admit_margin in[32]=retained
+//   in[40]=admit_uses in[48]=vram_by_use in[56]=tick_ in[64]=stage_head_ in[72]=base_slots in[80]=align
+//   in[88]=range_offset in[96]=range_bytes in[104]=base_lo in[112]=live_n in[120]=ext_lo in[128]=ext_live_n
+//   in[136]=n_expert in[144]=disposable_ties in[152]=ram_cls in[160]=max_out_cap in[168]=same_size_base
+//   in[176]=ext_per_layer in[184]=homes_main in[192]=prompt_hits_present
+//   per-lookup at in[200 + i*56], i in 0..k-1 (7 u64): +0 expert +8 dropped +16 dev +24 peer +32 again
+//     +40 gpu_hit +48 rows
+//   per-model-expert at in[200 + k*56 + e*32], e in 0..n_expert-1 (4 u64): +0 looks +8 stamp +16 blob_bytes
+//     +24 blob_off
+//   slot at in[200 + k*56 + n_expert*32 + s*24], s in 0..live_n+ext_live_n-1 (3 u64): first live_n are base
+//     slots [base_lo..), next ext_live_n are ext slots [base_slots+ext_lo..): +0 owner(-1 empty) +8 busy
+//     +16 slot_cap
+//   out[0]=code out[8]=n_ord out[16]=started out[24]=stage_head_next out[32]=n_disp out[40]=marker 31502
+//   per-fetch-order at out[48 + j*80], j in 0..n_ord-1 (10 u64): +0 expert +8 vslot(-1 none) +16 no_slot
+//     +24 ss +32 skip +40 padded +48 fits +56 admission(0 cpu/1 dev) +64 dup(-1 none) +72 overflow
+
+namespace bbm5a
+
+@export("m315_direct_load_schedule")
+pub fn m315_direct_load_schedule(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    let k = m306_rd(inp, 0);
+    let k_stage = m306_rd(inp, 8);
+    let admit_margin = m306_rd(inp, 16);
+    let prompt_admit_margin = m306_rd(inp, 24);
+    let retained = m306_rd(inp, 32);
+    let admit_uses = m306_rd(inp, 40);
+    let vram_by_use = m306_rd(inp, 48);
+    let tick = m306_rd(inp, 56);
+    let stage_head = m306_rd(inp, 64);
+    let base_slots = m306_rd(inp, 72);
+    let align = m306_rd(inp, 80);
+    let range_offset = m306_rd(inp, 88);
+    let range_bytes = m306_rd(inp, 96);
+    let base_lo = m306_rd(inp, 104);
+    let live_n = m306_rd(inp, 112);
+    let ext_lo = m306_rd(inp, 120);
+    let ext_live_n = m306_rd(inp, 128);
+    let n_expert = m306_rd(inp, 136);
+    let disposable_ties = m306_rd(inp, 144);
+    let ram_cls = m306_rd(inp, 152);
+    let max_out_cap = m306_rd(inp, 160);
+    let same_size_base = m306_rd(inp, 168);
+    let ext_per_layer = m306_rd(inp, 176);
+    let homes_main = m306_rd(inp, 184);
+    let prompt_hits_present = m306_rd(inp, 192);
+
+    if k == 0 {
+        m306_wr(mut out, 0u64, 0u64);
+        m306_wr(mut out, 8u64, 0u64);
+        m306_wr(mut out, 16u64, 0u64);
+        m306_wr(mut out, 24u64, stage_head);
+        m306_wr(mut out, 32u64, 0u64);
+        m306_wr(mut out, 40u64, 31502u64);
+        return 0;
+    }
+    if k > 64 || n_expert > 256 || live_n + ext_live_n > 256 {
+        m306_wr(mut err, 0u64, 1u64);
+        return 1;
+    }
+    if align == 0 {
+        m306_wr(mut err, 0u64, 1u64);
+        return 1;
+    }
+
+    let lk_base = 200u64;
+    let me_base = lk_base + k * 56u64;
+    let slot_base = me_base + n_expert * 32u64;
+
+    // Per-lookup fields.
+    let l_expert: [u64; 64] = [0; 64];
+    let l_dropped: [u64; 64] = [0; 64];
+    let l_dev: [u64; 64] = [0; 64];
+    let l_peer: [u64; 64] = [0; 64];
+    let l_again: [u64; 64] = [0; 64];
+    let l_gpu: [u64; 64] = [0; 64];
+    let l_rows: [u64; 64] = [0; 64];
+    let i = 0u64;
+    while i < k {
+        let b = lk_base + i * 56u64;
+        l_expert[i] = m306_rd(inp, b);
+        l_dropped[i] = m306_rd(inp, b + 8);
+        l_dev[i] = m306_rd(inp, b + 16);
+        l_peer[i] = m306_rd(inp, b + 24);
+        l_again[i] = m306_rd(inp, b + 32);
+        l_gpu[i] = m306_rd(inp, b + 40);
+        l_rows[i] = m306_rd(inp, b + 48);
+        i = i + 1;
+    }
+
+    // Per-model-expert fields (looks/stamp/blob_bytes/blob_off), indexed by model expert e.
+    let m_looks: [u64; 256] = [0; 256];
+    let m_stamp: [u64; 256] = [0; 256];
+    let m_bytes: [u64; 256] = [0; 256];
+    let m_off: [u64; 256] = [0; 256];
+    i = 0;
+    while i < n_expert {
+        let b = me_base + i * 32u64;
+        m_looks[i] = m306_rd(inp, b);
+        m_stamp[i] = m306_rd(inp, b + 8);
+        m_bytes[i] = m306_rd(inp, b + 16);
+        m_off[i] = m306_rd(inp, b + 24);
+        i = i + 1;
+    }
+
+    // Slot fields: first live_n base slots, next ext_live_n ext slots. owner = model expert index (-1 empty).
+    let n_slot = live_n + ext_live_n;
+    let s_owner: [u64; 256] = [0; 256];
+    let s_busy: [u64; 256] = [0; 256];
+    let s_cap: [u64; 256] = [0; 256];
+    i = 0;
+    while i < n_slot {
+        let b = slot_base + i * 24u64;
+        s_owner[i] = m306_rd(inp, b);
+        s_busy[i] = m306_rd(inp, b + 8);
+        s_cap[i] = m306_rd(inp, b + 16);
+        i = i + 1;
+    }
+
+    let recent_span = 0u64; // direct path passes recent_span=0 -> look_score == looks.
+
+    // ---- direct_dispatch: order non-dropped by rows desc (stable insertion sort). ----
+    let order_d: [u64; 64] = [0; 64];
+    let n_d = 0u64;
+    i = 0;
+    while i < k {
+        if l_dropped[i] == 0 {
+            order_d[n_d] = i;
+            n_d = n_d + 1;
+        }
+        i = i + 1;
+    }
+    let a = 1u64;
+    while a < n_d {
+        let key = order_d[a];
+        let bp = a;
+        while bp > 0 && l_rows[order_d[bp - 1]] < l_rows[key] {
+            order_d[bp] = order_d[bp - 1];
+            bp = bp - 1;
+        }
+        order_d[bp] = key;
+        a = a + 1;
+    }
+
+    // ---- fetch_direct_ssd: order non-dev/peer/dropped by rows desc (stable). ----
+    let order_f: [u64; 64] = [0; 64];
+    let n_ord = 0u64;
+    i = 0;
+    while i < k {
+        if l_dev[i] == 0 && l_peer[i] == 0 && l_dropped[i] == 0 {
+            order_f[n_ord] = i;
+            n_ord = n_ord + 1;
+        }
+        i = i + 1;
+    }
+    a = 1;
+    while a < n_ord {
+        let key = order_f[a];
+        let bp = a;
+        while bp > 0 && l_rows[order_f[bp - 1]] < l_rows[key] {
+            order_f[bp] = order_f[bp - 1];
+            bp = bp - 1;
+        }
+        order_f[bp] = key;
+        a = a + 1;
+    }
+    // gpu-first stable partition when retained && n_ord > kStageSlots.
+    if retained != 0 && n_ord > k_stage {
+        let part: [u64; 64] = [0; 64];
+        let n_g = 0u64;
+        let n_ng = 0u64;
+        i = 0;
+        while i < n_ord {
+            let idx = order_f[i];
+            if l_gpu[idx] != 0 {
+                part[n_g] = idx;
+                n_g = n_g + 1;
+            } else {
+                part[n_g + n_ng] = idx;
+                n_ng = n_ng + 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < n_ord {
+            order_f[i] = part[i];
+            i = i + 1;
+        }
+    }
+
+    // Per-fetch-order schedule.
+    let stage_head_cur = stage_head;
+    let started = 0u64;
+    let ring = 0u64; // staging ring occupancy (blobs_.size())
+    let j = 0u64;
+    while j < n_ord {
+        let idx = order_f[j];
+        let e = l_expert[idx];
+        let bytes = m_bytes[e];
+        let off = m_off[e];
+
+        // dup_slot: an earlier order in this batch already queued the same expert -> reuse.
+        let dup = 0xFFFFFFFFFFFFFFFF;
+        let pj = 0u64;
+        while pj < j {
+            if l_expert[order_f[pj]] == e {
+                dup = pj;
+                break;
+            }
+            pj = pj + 1;
+        }
+
+        let vslot = 0xFFFFFFFFFFFFFFFF;
+        let no_slot = 1u64;
+        let ss = 0u64;
+        let skip = 0u64;
+        let padded = 0u64;
+        let fits = 0u64;
+        let admission = 0u64;
+        let overflow = 0u64;
+
+        if dup != 0xFFFFFFFFFFFFFFFF {
+            started = started + 1;
+            admission = 1;
+            m306_wr(mut out, 48u64 + j * 80u64, e);
+            m306_wr(mut out, 48u64 + j * 80u64 + 8u64, dup);
+            m306_wr(mut out, 48u64 + j * 80u64 + 16u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 24u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 32u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 40u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 48u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 56u64, 1u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 64u64, dup);
+            m306_wr(mut out, 48u64 + j * 80u64 + 72u64, 0u64);
+            j = j + 1;
+            continue;
+        }
+
+        if ring >= k_stage {
+            if l_gpu[idx] == 0 {
+                break; // a displaced logical hit beyond the queue stops the non-gpu tail.
+            }
+            overflow = 1;
+            ring = ring + 1;
+            started = started + 1;
+            admission = 1;
+            skip = off % align;
+            let span = skip + bytes;
+            padded = (span + align - 1) / align * align;
+            let rel = if off >= range_offset { off - range_offset } else { 0 };
+            fits = 1;
+            if rel > range_bytes || padded - skip > range_bytes - rel {
+                fits = 0;
+            }
+            m306_wr(mut out, 48u64 + j * 80u64, e);
+            m306_wr(mut out, 48u64 + j * 80u64 + 8u64, 0xFFFFFFFFFFFFFFFF);
+            m306_wr(mut out, 48u64 + j * 80u64 + 16u64, 1u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 24u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 32u64, skip);
+            m306_wr(mut out, 48u64 + j * 80u64 + 40u64, padded);
+            m306_wr(mut out, 48u64 + j * 80u64 + 48u64, fits);
+            m306_wr(mut out, 48u64 + j * 80u64 + 56u64, 1u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 64u64, 0xFFFFFFFFFFFFFFFF);
+            m306_wr(mut out, 48u64 + j * 80u64 + 72u64, 1u64);
+            j = j + 1;
+            continue;
+        }
+
+        // oldest_slot scan (fetch_direct_ssd: logical=nullptr, prompt_hits=hits; recent_span=0).
+        let need_bytes = bytes;
+        let slot: u64 = 0xFFFFFFFFFFFFFFFF;
+        let best = 0xFFFFFFFFFFFFFFFF;
+        let best_looks = 0u64;
+        let best_cap = 0xFFFFFFFFFFFFFFFF;
+        let best_empty = 0u64;
+        // base slots [base_lo..base_lo+live_n) -> block index 0..live_n.
+        let si = 0u64;
+        while si < live_n {
+            if s_busy[si] == 0 {
+                let cap = s_cap[si];
+                let ok = 1u64;
+                if need_bytes > 0 && cap < need_bytes {
+                    ok = 0;
+                }
+                let o = s_owner[si];
+                let is_empty = 0u64;
+                if o == 0xFFFFFFFFFFFFFFFF {
+                    is_empty = 1;
+                }
+                if same_size_base != 0 && ok != 0 {
+                    if is_empty != 0 || m_bytes[o] != need_bytes {
+                        ok = 0;
+                    }
+                }
+                if ram_cls != 0 && ok != 0 && si < base_slots && is_empty == 0 && m_bytes[o] > max_out_cap {
+                    ok = 0;
+                }
+                if ok != 0 {
+                    let st = 0u64;
+                    if is_empty == 0 {
+                        st = m_stamp[o];
+                    }
+                    if vram_by_use != 0 {
+                        if is_empty == 0 && st == tick {
+                            // vram_by_use skips a non-empty slot stamped this very tick.
+                        } else {
+                            let lk = 0u64;
+                            if is_empty == 0 {
+                                lk = if st != 0 && recent_span != 0 && tick >= st && tick - st <= recent_span { m_looks[o] + 2 } else { m_looks[o] };
+                            }
+                            let take = 0u64;
+                            if slot == 0xFFFFFFFFFFFFFFFF {
+                                take = 1;
+                            } else if is_empty != best_empty {
+                                take = is_empty;
+                            } else if is_empty != 0 {
+                                take = 0;
+                                if cap < best_cap {
+                                    take = 1;
+                                }
+                            } else if lk != best_looks {
+                                if lk < best_looks {
+                                    take = 1;
+                                }
+                            } else if lk == 0 && cap != best_cap {
+                                if cap < best_cap {
+                                    take = 1;
+                                }
+                            } else if disposable_ties != 0 && ((si >= base_slots) != (slot >= base_slots)) {
+                                if si >= base_slots {
+                                    take = 1;
+                                }
+                            } else if st != best {
+                                if st < best {
+                                    take = 1;
+                                }
+                            } else {
+                                if cap < best_cap {
+                                    take = 1;
+                                }
+                            }
+                            if take != 0 {
+                                best = st;
+                                best_looks = lk;
+                                best_cap = cap;
+                                best_empty = is_empty;
+                                slot = si;
+                            }
+                        }
+                    } else {
+                        let take = 0u64;
+                        if slot == 0xFFFFFFFFFFFFFFFF {
+                            take = 1;
+                        } else if is_empty != best_empty {
+                            take = is_empty;
+                        } else if is_empty != 0 {
+                            take = 0;
+                            if cap < best_cap {
+                                take = 1;
+                            }
+                        } else if st != best {
+                            if st < best {
+                                take = 1;
+                            }
+                        } else {
+                            if cap < best_cap {
+                                take = 1;
+                            }
+                        }
+                        if take != 0 {
+                            best = st;
+                            best_cap = cap;
+                            best_empty = is_empty;
+                            slot = si;
+                        }
+                    }
+                }
+            }
+            si = si + 1;
+        }
+        // ext slots [base_slots+ext_lo..) -> block index live_n..live_n+ext_live_n. ext scan same_size=false, no ram_cls (s>=base_slots).
+        if ext_per_layer != 0 {
+            let ej = 0u64;
+            while ej < ext_live_n {
+                let sidx = live_n + ej;
+                if s_busy[sidx] == 0 {
+                    let cap = s_cap[sidx];
+                    let ok = 1u64;
+                    if need_bytes > 0 && cap < need_bytes {
+                        ok = 0;
+                    }
+                    let o = s_owner[sidx];
+                    let is_empty = 0u64;
+                    if o == 0xFFFFFFFFFFFFFFFF {
+                        is_empty = 1;
+                    }
+                if ok != 0 {
+                    let st = 0u64;
+                    if is_empty == 0 {
+                        st = m_stamp[o];
+                    }
+                    if vram_by_use != 0 {
+                        if is_empty == 0 && st == tick {
+                            // vram_by_use skips a non-empty slot stamped this very tick.
+                        } else {
+                            let lk = 0u64;
+                            if is_empty == 0 {
+                                lk = if st != 0 && recent_span != 0 && tick >= st && tick - st <= recent_span { m_looks[o] + 2 } else { m_looks[o] };
+                            }
+                            let take = 0u64;
+                            if slot == 0xFFFFFFFFFFFFFFFF {
+                                take = 1;
+                            } else if is_empty != best_empty {
+                                take = is_empty;
+                            } else if is_empty != 0 {
+                                take = 0;
+                                if cap < best_cap {
+                                    take = 1;
+                                }
+                            } else if lk != best_looks {
+                                if lk < best_looks {
+                                    take = 1;
+                                }
+                            } else if lk == 0 && cap != best_cap {
+                                if cap < best_cap {
+                                    take = 1;
+                                }
+                            } else if disposable_ties != 0 && ((sidx >= base_slots) != (slot >= base_slots)) {
+                                if sidx >= base_slots {
+                                    take = 1;
+                                }
+                            } else if st != best {
+                                if st < best {
+                                    take = 1;
+                                }
+                            } else {
+                                if cap < best_cap {
+                                    take = 1;
+                                }
+                            }
+                            if take != 0 {
+                                best = st;
+                                best_looks = lk;
+                                best_cap = cap;
+                                best_empty = is_empty;
+                                slot = sidx;
+                            }
+                        }
+                    } else {
+                        let take = 0u64;
+                        if slot == 0xFFFFFFFFFFFFFFFF {
+                            take = 1;
+                        } else if is_empty != best_empty {
+                            take = is_empty;
+                        } else if is_empty != 0 {
+                            take = 0;
+                            if cap < best_cap {
+                                take = 1;
+                            }
+                        } else if st != best {
+                            if st < best {
+                                take = 1;
+                            }
+                        } else {
+                            if cap < best_cap {
+                                take = 1;
+                            }
+                        }
+                        if take != 0 {
+                            best = st;
+                            best_cap = cap;
+                            best_empty = is_empty;
+                            slot = sidx;
+                        }
+                    }
+                }
+                }
+                ej = ej + 1;
+            }
+        }
+        if slot == 0xFFFFFFFFFFFFFFFF && vram_by_use != 0 {
+            best = tick;
+        }
+        no_slot = 1;
+        if slot != 0xFFFFFFFFFFFFFFFF && best != tick {
+            no_slot = 0;
+            vslot = slot;
+        }
+        if no_slot != 0 && l_gpu[idx] == 0 {
+            // skipped: no slot and not a gpu hit. Write the explicit skip entry (expert e, no slot, CPU admission).
+            m306_wr(mut out, 48u64 + j * 80u64, e);
+            m306_wr(mut out, 48u64 + j * 80u64 + 8u64, 0xFFFFFFFFFFFFFFFF);
+            m306_wr(mut out, 48u64 + j * 80u64 + 16u64, 1u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 24u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 32u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 40u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 48u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 56u64, 0u64);
+            m306_wr(mut out, 48u64 + j * 80u64 + 64u64, 0xFFFFFFFFFFFFFFFF);
+            m306_wr(mut out, 48u64 + j * 80u64 + 72u64, 0u64);
+            j = j + 1;
+            continue;
+        }
+        ss = stage_head_cur;
+        stage_head_cur = (stage_head_cur + 1) % k_stage;
+        ring = ring + 1;
+        skip = off % align;
+        let span = skip + bytes;
+        padded = (span + align - 1) / align * align;
+        let rel = if off >= range_offset { off - range_offset } else { 0 };
+        fits = 1;
+        if rel > range_bytes || padded - skip > range_bytes - rel {
+            fits = 0;
+        }
+        // admission: no_slot || (admit_uses && !again) || (old>=0 && margin>0 && vram_by_use && looks[e] < looks[old]+margin).
+        let margin = if retained != 0 { prompt_admit_margin } else { admit_margin };
+        let admission_cpu = 0u64;
+        if no_slot != 0 {
+            admission_cpu = 1;
+        } else if admit_uses != 0 && l_again[idx] == 0 {
+            admission_cpu = 1;
+        } else {
+            let old_e = s_owner[vslot];
+            if old_e != 0xFFFFFFFFFFFFFFFF && margin > 0 && vram_by_use != 0 && m_looks[e] < m_looks[old_e] + margin {
+                admission_cpu = 1;
+            }
+        }
+        admission = 0;
+        if admission_cpu == 0 {
+            admission = 1;
+        }
+        started = started + 1;
+
+        m306_wr(mut out, 48u64 + j * 80u64, e);
+        m306_wr(mut out, 48u64 + j * 80u64 + 8u64, vslot);
+        m306_wr(mut out, 48u64 + j * 80u64 + 16u64, no_slot);
+        m306_wr(mut out, 48u64 + j * 80u64 + 24u64, ss);
+        m306_wr(mut out, 48u64 + j * 80u64 + 32u64, skip);
+        m306_wr(mut out, 48u64 + j * 80u64 + 40u64, padded);
+        m306_wr(mut out, 48u64 + j * 80u64 + 48u64, fits);
+        m306_wr(mut out, 48u64 + j * 80u64 + 56u64, admission);
+        m306_wr(mut out, 48u64 + j * 80u64 + 64u64, 0xFFFFFFFFFFFFFFFF);
+        m306_wr(mut out, 48u64 + j * 80u64 + 72u64, overflow);
+        j = j + 1;
+    }
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, n_ord);
+    m306_wr(mut out, 16u64, started);
+    m306_wr(mut out, 24u64, stage_head_cur);
+    m306_wr(mut out, 32u64, n_d);
+    m306_wr(mut out, 40u64, 31502u64);
+    return 0;
+}

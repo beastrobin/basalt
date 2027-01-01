@@ -1,0 +1,13 @@
+Package {
+    name: "bbm212pos"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm212pos.main"
+    ffi: Ffi {
+        symbols: ["m212_read_x", "m212_read_pos", "m212_read_bpatch", "m212_write_y", "m212_n", "m212_E", "m212_gx", "m212_gy", "m212_S"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m212_pos_abi.c"],
+        },
+    }
+}

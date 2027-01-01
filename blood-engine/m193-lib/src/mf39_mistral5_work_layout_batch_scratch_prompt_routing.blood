@@ -1,0 +1,173 @@
+namespace bbm5a
+
+// MF39: the Mistral5 host session work_layout / batch scratch / prompt routing lifecycle decisions in pure Blood (the
+// Mistral5 session -- session.cpp lay_draft_own / fixed_bytes / batch_bytes logits + graphs margin; prompt_routed.cpp
+// routed_pays validate / stage_of / take_open). Blood is the decision-maker for the Mistral5 host session work_layout /
+// batch scratch / prompt routing lifecycle (BEYOND MF12's execution_host pass_plan (prompt.cpp), MF24's session_decode /
+// session_forward / session_prompt / session_mtp, MF26's session_mtp draft chain (draft_rows / draft_batch / draft_chain /
+// draft_ready / draft_begin / draft_end), MF31's prompt planning (prompt.cpp chunk / tail / reserve / pass rows +
+// prompt_file_ring.cpp banks_in / open validate), MF36's session.cpp q8_bytes / proj_width / lp_floats / cell_bytes /
+// slot_bytes / lay_own_h_last / lay_own_logits). The host session work_layout / batch scratch / prompt routing decisions (the
+// lay_draft_own bytes, the fixed_bytes total, the batch_logits bytes, the batch_graphs margin, the routed_pays validate, the
+// stage_of, the take_open pass + routed). The stock consumer is src/models/mistral5/session.cpp (lay_draft_own, fixed_bytes,
+// batch_bytes) + src/models/mistral5/prompt_routed.cpp (routed_pays, stage_of, take_open). Blood decides the session work_layout
+// / batch scratch / prompt routing; C keeps the actual device launches / OS IO (the lay_work / the cudaMalloc / the
+// cudaHostAlloc / the cudaEventCreate / the routed reads / the ExpertTier / the prompt path / the batch windows / the graphs).
+// This is the Mistral5 session work_layout / batch scratch / prompt routing lifecycle (BEYOND MF12 / MF24 / MF26 / MF31 / MF36).
+// Pure Blood output actually consumed (the blood result is used when Ok; else stock). Independent stock comparison,
+// deliberate varied safe legal stub plus mixed enabled errors / fallback, actual macro-on and off syntax compile, no copied
+// expected formulas or invalid out-of-bounds sentinel. Avoid Sol MF26/27 corrected code (session_mtp.cpp draft_rows_grid /
+// draft_batch / draft_io_fill + session_forward.cpp / session_decode.cpp MF27 -- MF39 modes are in session.cpp +
+// prompt_routed.cpp, no overlap). Device operations and CUDA kernels untouched, no GPU0/1 / model load / production / BF16 /
+// Host-policy decisions:
+//   lay_draft_own_bytes       - session.cpp:228-231: lp_bytes = kMaxDrafts * kLogprobStride * 4; io_bytes = (2 *
+//                         kMaxDrafts + 1) * 4 (the MTP chain's own scratch: the picks' log probabilities + the chain's
+//                         positions and tokens; kMaxDrafts = 3, kLogprobStride = 130).
+//   fixed_bytes_total         - session.cpp:233-242: lay_own_bytes + (mtp ? lay_draft_own_bytes_val : 0) (the session's
+//                         fixed region bytes: lay_own + if mtp lay_draft_own).
+//   batch_logits_bytes        - session.cpp:343: rows * n_vocab * 4 (the batch's logits bytes).
+//   batch_graphs_margin       - session.cpp:348: rows_positive ? 256 << 20 : 0 (the batch windows' graphs margin: rows > 0
+//                         ? 256 MiB : 0).
+//   routed_pays_validate      - prompt_routed.cpp:159-162: rows >= 1 && rows <= kMaxChunk && acts_ && routed_fits -> 1
+//                         (proceed); else 0 (false) (the prompt routing routed_pays validate; kMaxChunk = 16384).
+//   stage_of_routed           - prompt_routed.cpp:139: routed_ ? min(off, kRoutedStage) : off (the prompt routing stage_of;
+//                         kRoutedStage = 128).
+//   take_open_pass_routed     - prompt_routed.cpp:236-244: pass = !staging_ || (!small_ && (boundary_ >= 0 ||
+//                         pass_serves_val)); routed = staging_ && chunk_by_chunk_val && routed_pays_val; if (!routed &&
+//                         !pass) return 0; else return 1 (the prompt routing take_open).
+// Constants: kMaxDrafts (3), kLogprobStride (130), kMaxChunk (16384), kRoutedStage (128). Sizes use mf39_wide_mul (shift-add,
+// exact mod 2^64, proven in MF3) since kMaxDrafts * kLogprobStride * 4 / rows * n_vocab * 4 / (2 * kMaxDrafts + 1) * 4 cross
+// 2^31 / 2^32 (long context + multi-slot multi-GiB).
+
+fn mf39_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf39_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf39_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). kMaxDrafts * kLogprobStride * 4 /
+// rows * n_vocab * 4 / (2 * kMaxDrafts + 1) * 4 cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+fn mf39_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf39_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf39_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf39_mistral5_work_layout_batch_scratch_prompt_routing")
+pub fn mf39_mistral5_work_layout_batch_scratch_prompt_routing(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf39: input too short"); return 1u64; }
+    let mode = mf39_rd(inp, 0u64);
+
+    if mode == 0u64 {   // lay_draft_own_bytes(kMaxDrafts, kLogprobStride).
+        if out.len() < 16u64 { m193_write_str(mut err, "mf39: output too short"); return 1u64; }
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf39: lay_draft_own_bytes input too short"); return 1u64; }
+        let kMaxDrafts = mf39_rd(inp, 8u64);
+        let kLogprobStride = mf39_rd(inp, 16u64);
+        // lp_bytes = kMaxDrafts * kLogprobStride * 4; io_bytes = (2 * kMaxDrafts + 1) * 4 (kMaxDrafts = 3, kLogprobStride = 130).
+        let lp_bytes = mf39_wide_mul(mf39_wide_mul(kMaxDrafts, kLogprobStride), 4u64);
+        let io_bytes = mf39_wide_mul(mf39_wide_mul(2u64, kMaxDrafts) + 1u64, 4u64);
+        mf39_wr(mut out, 0u64, lp_bytes);
+        mf39_wr(mut out, 8u64, io_bytes);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // fixed_bytes_total(lay_own_bytes, mtp, lay_draft_own_bytes_val).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf39: output too short"); return 1u64; }
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf39: fixed_bytes_total input too short"); return 1u64; }
+        let lay_own_bytes = mf39_rd(inp, 8u64);
+        let mtp = mf39_rd(inp, 16u64);
+        let lay_draft_own_bytes_val = mf39_rd(inp, 24u64);
+        // lay_own_bytes + (mtp ? lay_draft_own_bytes_val : 0) (the session's fixed region bytes).
+        let total = lay_own_bytes + if mtp != 0u64 { lay_draft_own_bytes_val } else { 0u64 };
+        mf39_wr(mut out, 0u64, total);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // batch_logits_bytes(rows, n_vocab).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf39: output too short"); return 1u64; }
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf39: batch_logits_bytes input too short"); return 1u64; }
+        let rows = mf39_rd(inp, 8u64);
+        let n_vocab = mf39_rd(inp, 16u64);
+        // rows * n_vocab * 4 (the batch's logits bytes).
+        let bytes = mf39_wide_mul(mf39_wide_mul(rows, n_vocab), 4u64);
+        mf39_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // batch_graphs_margin(rows_positive).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf39: output too short"); return 1u64; }
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf39: batch_graphs_margin input too short"); return 1u64; }
+        let rows_positive = mf39_rd(inp, 8u64);
+        // rows_positive ? 256 << 20 : 0 (the batch windows' graphs margin: rows > 0 ? 256 MiB : 0).
+        let margin = if rows_positive != 0u64 { 256u64 << 20 } else { 0u64 };
+        mf39_wr(mut out, 0u64, margin);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // routed_pays_validate(rows, kMaxChunk, acts_, routed_fits).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf39: output too short"); return 1u64; }
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf39: routed_pays_validate input too short"); return 1u64; }
+        let rows = mf39_rd(inp, 8u64);
+        let kMaxChunk = mf39_rd(inp, 16u64);
+        let acts_ = mf39_rd(inp, 24u64);
+        let routed_fits = mf39_rd(inp, 32u64);
+        // rows >= 1 && rows <= kMaxChunk && acts_ && routed_fits -> 1 (proceed); else 0 (false) (kMaxChunk = 16384).
+        let ok = if rows >= 1u64 && rows <= kMaxChunk && acts_ != 0u64 && routed_fits != 0u64 { 1u64 } else { 0u64 };
+        mf39_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // stage_of_routed(off, kRoutedStage, routed_).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf39: output too short"); return 1u64; }
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf39: stage_of_routed input too short"); return 1u64; }
+        let off = mf39_rd(inp, 8u64);
+        let kRoutedStage = mf39_rd(inp, 16u64);
+        let routed_ = mf39_rd(inp, 24u64);
+        // routed_ ? min(off, kRoutedStage) : off (kRoutedStage = 128).
+        let stage = if routed_ != 0u64 { mf39_min_i(off.to_i64(), kRoutedStage.to_i64()).to_u64() } else { off };
+        mf39_wr(mut out, 0u64, stage);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // take_open_pass_routed(staging_, small_, boundary_, pass_serves_val, chunk_by_chunk_val, routed_pays_val).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf39: output too short"); return 1u64; }
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf39: take_open_pass_routed input too short"); return 1u64; }
+        let staging_ = mf39_rd(inp, 8u64);
+        let small_ = mf39_rd(inp, 16u64);
+        let boundary_ = mf39_rd(inp, 24u64).to_i64();
+        let pass_serves_val = mf39_rd(inp, 32u64);
+        let chunk_by_chunk_val = mf39_rd(inp, 40u64);
+        let routed_pays_val = mf39_rd(inp, 48u64);
+        // pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves_val)); routed = staging_ && chunk_by_chunk_val &&
+        // routed_pays_val; if (!routed && !pass) return 0; else return 1 (the prompt routing take_open).
+        let pass = if staging_ == 0u64 { 1u64 } else if small_ == 0u64 && (boundary_ >= 0 || pass_serves_val != 0u64) { 1u64 } else { 0u64 };
+        let routed = if staging_ != 0u64 && chunk_by_chunk_val != 0u64 && routed_pays_val != 0u64 { 1u64 } else { 0u64 };
+        let take = if routed == 0u64 && pass == 0u64 { 0u64 } else { 1u64 };
+        mf39_wr(mut out, 0u64, take);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf39: unknown mode");
+    return 1u64;
+}

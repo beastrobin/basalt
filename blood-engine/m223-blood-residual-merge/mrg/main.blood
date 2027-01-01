@@ -1,0 +1,40 @@
+// M223: the pure-Blood merge output bias add (the out += bm2, the final merge step's bias add),
+// moving the stock encoder's merge bias (src/vision/encoder_cpu.cpp:460-463) to Blood (in-place on
+// out). The stock encoder, after the wm2 gemm: out[t*P+c] += bm2[c]. Blood: ybuf[i] = outbuf[i] +
+// bm2[i % P] (the same add). The wm2 gemm stays stock. The C entry (m223_merge in m223_mrg_abi.c)
+// sets the thread_local slots (the out/bm2 pointers + m/P) and calls this Blood entry. The M195
+// thread-safe pattern.
+namespace bbm223mrg
+extern service M223MrgReq {
+    fn m223_read_out(mut out: [f32]) -> u64 = "m223_read_out";
+    fn m223_read_bm2(mut out: [f32]) -> u64 = "m223_read_bm2";
+    fn m223_write_y(src: [f32]) -> u64 = "m223_write_y";
+    fn m223_m() -> u64 = "m223_m";
+    fn m223_P() -> u64 = "m223_P";
+}
+pub fn main() -> u8 {
+    provide { M223MrgReq } {
+        let m = M223MrgReq.m223_m();
+        let P = M223MrgReq.m223_P();
+        if m == 0u64 || P == 0u64 {
+            return 2u8;
+        }
+        let nelem = m * P;
+        let outbuf = Vec.filled<f32>(nelem, 0.0f32);
+        let bm2 = Vec.filled<f32>(P, 0.0f32);
+        let co = M223MrgReq.m223_read_out(mut outbuf.items.slice_mut(0u64, nelem));
+        let cb = M223MrgReq.m223_read_bm2(mut bm2.items.slice_mut(0u64, P));
+        if co != nelem || cb != P {
+            return 200u8;
+        }
+        let ybuf = Vec.filled<f32>(nelem, 0.0f32);
+        let i = 0u64;
+        while i < nelem {
+            let c = i % P;
+            ybuf[i] = outbuf[i] + bm2[c];
+            i = i + 1u64;
+        }
+        M223MrgReq.m223_write_y(ybuf.view_of());
+        return 0u8;
+    }
+}

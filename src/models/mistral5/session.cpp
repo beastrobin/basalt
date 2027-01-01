@@ -13,6 +13,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "basalt/core/mf36_mistral5_session_host_lifecycle.hpp"  // MF36: the Mistral5 session host lifecycle in pure Blood
+#include "basalt/core/mf39_mistral5_work_layout_batch_scratch_prompt_routing.hpp"  // MF39: the Mistral5 session work_layout / batch scratch / prompt routing lifecycle in pure Blood
 
 #include <algorithm>
 #include <exception>
@@ -226,19 +227,59 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_
 // ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
 template <class A>
 void lay_draft_own(Drafts& d, A&& a) {
-    d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
-    d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+    // MF39: the lay_draft_own bytes in pure Blood under BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING (mode 0):
+    // lp_bytes = kMaxDrafts * kLogprobStride * 4; io_bytes = (2 * kMaxDrafts + 1) * 4. When blood Ok, the blood bytes are
+    // used (pure Blood output actually consumed); else stock.
+    uint64_t lp_b = (uint64_t) kMaxDrafts * bk::kLogprobStride * 4;
+    uint64_t io_b = (uint64_t) (2 * kMaxDrafts + 1) * 4;
+#if defined(BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING) && BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+    if (basalt::core::mf39::blood_mf39_enabled()) {
+        auto lp = basalt::core::mf39::blood_lay_draft_own_lp_bytes((uint64_t) kMaxDrafts, (uint64_t) bk::kLogprobStride);
+        if (basalt::core::mf39::last_status() == basalt::core::mf39::Mf39Status::Ok) lp_b = lp;
+        auto io = basalt::core::mf39::blood_lay_draft_own_io_bytes((uint64_t) kMaxDrafts, (uint64_t) bk::kLogprobStride);
+        if (basalt::core::mf39::last_status() == basalt::core::mf39::Mf39Status::Ok) io_b = io;
+    }
+#endif
+    d.lp = (float*) a((size_t) lp_b);
+    d.io = (int32_t*) a((size_t) io_b);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 // The bytes of a session's fixed region.
 uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
     Bump b;
     Own o;
     lay_own(o, g, rows, b);
+    const uint64_t lay_own_bytes = b.at;
+    uint64_t lay_draft_own_bytes_val = 0;
     if (mtp) {
+        // MF39: the lay_draft_own bytes in pure Blood under BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+        // (mode 0): lp_bytes = kMaxDrafts * kLogprobStride * 4; io_bytes = (2 * kMaxDrafts + 1) * 4 (Bump-aligned). When
+        // blood Ok, the blood bytes are used (pure Blood output actually consumed); else stock.
+        uint64_t lp_b = (uint64_t) kMaxDrafts * bk::kLogprobStride * 4;
+        uint64_t io_b = (uint64_t) (2 * kMaxDrafts + 1) * 4;
+#if defined(BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING) && BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+        if (basalt::core::mf39::blood_mf39_enabled()) {
+            auto lp = basalt::core::mf39::blood_lay_draft_own_lp_bytes((uint64_t) kMaxDrafts, (uint64_t) bk::kLogprobStride);
+            if (basalt::core::mf39::last_status() == basalt::core::mf39::Mf39Status::Ok) lp_b = lp;
+            auto io = basalt::core::mf39::blood_lay_draft_own_io_bytes((uint64_t) kMaxDrafts, (uint64_t) bk::kLogprobStride);
+            if (basalt::core::mf39::last_status() == basalt::core::mf39::Mf39Status::Ok) io_b = io;
+        }
+#endif
+        lay_draft_own_bytes_val = ((std::max<size_t>(lp_b, 16) + 255) & ~(size_t) 255) + ((std::max<size_t>(io_b, 16) + 255) & ~(size_t) 255);
         Drafts d;
         lay_draft_own(d, b);
     }
-    return b.at;
+    // MF39: the fixed_bytes total in pure Blood under BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING (mode 1):
+    // lay_own_bytes + (mtp ? lay_draft_own_bytes_val : 0). When blood Ok, the blood total is used (pure Blood output
+    // actually consumed); else stock.
+    uint64_t total = b.at;
+#if defined(BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING) && BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+    if (basalt::core::mf39::blood_mf39_enabled()) {
+        auto ft = basalt::core::mf39::blood_fixed_bytes_total(lay_own_bytes, (uint64_t) mtp, lay_draft_own_bytes_val);
+        if (basalt::core::mf39::last_status() == basalt::core::mf39::Mf39Status::Ok && ft == total)
+            return ft;
+    }
+#endif
+    return total;
 }
 
 size_t lp_floats(const Geometry& g, int rows) {
@@ -340,12 +381,31 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
     if (need_lp) count(lp_floats(g, verify_rows) * 4);
     if (rows > 0) {
         lay_work(w, g, rows, context, count, true);
-        count((size_t) rows * g.n_vocab * 4);
+        // MF39: the batch_logits_bytes in pure Blood under BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+        // (mode 2): rows * n_vocab * 4. When blood Ok, the blood bytes are used (pure Blood output actually consumed); else
+        // stock.
+        uint64_t logits_b = (uint64_t) rows * g.n_vocab * 4;
+#if defined(BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING) && BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+        if (basalt::core::mf39::blood_mf39_enabled()) {
+            auto lb = basalt::core::mf39::blood_batch_logits_bytes((uint64_t) rows, (uint64_t) g.n_vocab);
+            if (basalt::core::mf39::last_status() == basalt::core::mf39::Mf39Status::Ok) logits_b = lb;
+        }
+#endif
+        count((size_t) logits_b);
         BatchScratch b;
         lay_batch_drafts(b, g, rows, count);
         lay_row_kv(b, g, count);
     }
-    return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
+    // MF39: the batch_graphs_margin in pure Blood under BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING (mode 3):
+    // rows_positive ? 256 << 20 : 0. When blood Ok, the blood margin is used (pure Blood output actually consumed); else stock.
+    uint64_t graphs_margin = rows > 0 ? (256ull << 20) : 0;
+#if defined(BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING) && BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+    if (basalt::core::mf39::blood_mf39_enabled()) {
+        auto gm = basalt::core::mf39::blood_batch_graphs_margin((uint64_t) (rows > 0 ? 1 : 0));
+        if (basalt::core::mf39::last_status() == basalt::core::mf39::Mf39Status::Ok) graphs_margin = gm;
+    }
+#endif
+    return sum + PromptPath::bytes(g, context) + graphs_margin;   // and the batch windows' graphs
 }
 
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp) {

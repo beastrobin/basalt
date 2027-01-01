@@ -1,0 +1,62 @@
+// M227: the pure-Blood TENSOR LAYOUT (张量布局) - the attend_all qkv [n][3E] -> k [H][n][D] + v
+// [H][D][n] (transposed) split + transpose (the layout transformation that prepares kh/vt for the
+// attention gemm), src/vision/encoder_cpu.cpp:110-117. NOT a re-wrapped add - it is the tensor layout
+// orchestration (the split + the per-head reshape + the v transpose). The stock encoder, per layer, in
+// attend_all: for each head hd, token t: k = qkv[t*3E + E + hd*D .. +D] -> kh[(hd*n + t)*D]; v =
+// qkv[t*3E + 2E + hd*D .. +D] -> vt[(hd*D + i)*n + t] (transposed). Blood reimplements this layout
+// transformation. The q*k^T + *v gemm stay stock. The C entry (m227_layout in m227_lay_abi.c) sets the
+// thread_local slots (the qkv/kh/vt pointers + n/E/H/D) and calls this Blood entry. The M195
+// thread-safe pattern.
+namespace bbm227lay
+extern service M227LayReq {
+    fn m227_read_qkv(mut out: [f32]) -> u64 = "m227_read_qkv";
+    fn m227_write_kh(src: [f32]) -> u64 = "m227_write_kh";
+    fn m227_write_vt(src: [f32]) -> u64 = "m227_write_vt";
+    fn m227_n() -> u64 = "m227_n";
+    fn m227_E() -> u64 = "m227_E";
+    fn m227_H() -> u64 = "m227_H";
+    fn m227_D() -> u64 = "m227_D";
+}
+pub fn main() -> u8 {
+    provide { M227LayReq } {
+        let n = M227LayReq.m227_n();
+        let E = M227LayReq.m227_E();
+        let H = M227LayReq.m227_H();
+        let D = M227LayReq.m227_D();
+        if n == 0u64 || E == 0u64 || H == 0u64 || D == 0u64 {
+            return 2u8;
+        }
+        let qkv_nelem = n * 3u64 * E;
+        let qkvbuf = Vec.filled<f32>(qkv_nelem, 0.0f32);
+        let cq = M227LayReq.m227_read_qkv(mut qkvbuf.items.slice_mut(0u64, qkv_nelem));
+        if cq != qkv_nelem {
+            return 200u8;
+        }
+        let khbuf = Vec.filled<f32>(H * n * D, 0.0f32);
+        let vtbuf = Vec.filled<f32>(H * D * n, 0.0f32);
+        // the k/v split + transpose: for each head hd, token t:
+        //   k: kh[(hd*n + t)*D + j] = qkv[t*3E + E + hd*D + j]
+        //   v: vt[(hd*D + i)*n + t] = qkv[t*3E + 2E + hd*D + i]  (transposed)
+        let hd = 0u64;
+        while hd < H {
+            let t = 0u64;
+            while t < n {
+                let j = 0u64;
+                while j < D {
+                    khbuf[(hd * n + t) * D + j] = qkvbuf[t * 3u64 * E + E + hd * D + j];
+                    j = j + 1u64;
+                }
+                let i = 0u64;
+                while i < D {
+                    vtbuf[(hd * D + i) * n + t] = qkvbuf[t * 3u64 * E + 2u64 * E + hd * D + i];
+                    i = i + 1u64;
+                }
+                t = t + 1u64;
+            }
+            hd = hd + 1u64;
+        }
+        M227LayReq.m227_write_kh(khbuf.view_of());
+        M227LayReq.m227_write_vt(vtbuf.view_of());
+        return 0u8;
+    }
+}

@@ -1,0 +1,112 @@
+// src/m319_loader_read.blood - M319: the Loader file-cache read trajectory (read_staged / read_direct).
+//
+// Ports the pure-integer host state of the Loader's synchronous shard reads (src/core/loader.cpp
+// read_staged :565-582 and read_direct :585-601): the unbuffered (direct) read with its short-read retry, the
+// alignment of the staged span, the buffered (file-cache) fallback for the remainder, and the bytes-read-through-
+// the-cache counter. This is the loader file-cache read lifecycle behind every model shard byte read - distinct
+// from M318 (FileReads::read_direct, the expert-tier blobs read asynchronously through platform::DirectFile) and
+// from m210 / m213 / m216 (the load plan, the task plan and the worker dispatch). M319 is how the Loader's own
+// read_staged / read_direct turn a (pos, n) request into bytes.
+//
+// Two read modes:
+//   mode 0 - read_staged: `n` bytes at `pos` into an aligned buffer. The direct read covers the aligned span
+//     [a0, a1) where a0 = pos - pos % kAlign and a1 = round_up(pos + n), need = pos + n - a0 bytes, with a
+//     short-read retry. When the direct read covers `need` bytes the result is the aligned buffer offset by
+//     pos - a0; otherwise the buffered fallback re-reads the whole [pos, pos + n) into the buffer from offset 0
+//     and counts n bytes through the cache.
+//   mode 1 - read_direct: `n` bytes at `pos` straight into the destination (all aligned). The direct read
+//     covers [pos, pos + n) with a tail-alignment short-read rule (a short read is accepted only at the very
+//     end). When it covers all n bytes the read is done; otherwise the buffered fallback reads the remainder
+//     [pos + done, pos + n) into dst + done and counts n - done bytes through the cache.
+//
+// C keeps the actual IO and the fds: platform::pread on the unbuffered (direct) fd with its EINTR / short-read
+// retry loop, platform::pread_all on the buffered (file-cache) fd, the FileHandle's direct / buffered fds and
+// the buffered atomic counter. Each byte is read through the cache only when the direct read did not cover it
+// (read_direct reads only the remainder; read_staged re-reads the whole span on a short direct read exactly as
+// the stock does), so there is no I/O duplication beyond the stock.
+//
+// ABI (flat uint64):
+//   in[0]=pos in[8]=n in[16]=kAlign in[24]=has_direct in[32]=has_buffered in[40]=mode in[48]=direct_got
+//   out[0]=code out[8]=a0 out[16]=a1 out[24]=need out[32]=direct_complete
+//   out[40]=fallback_file_off out[48]=fallback_len out[56]=fallback_dst_off out[64]=counter_delta
+//   out[72]=return_off out[80]=success out[88]=marker 31912
+namespace bbm5a
+
+@export("m319_loader_read_resolve_v2")
+pub fn m319_loader_read_resolve_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() != 56u64 || out.len() != 96u64 { return 1u64; }
+    m306_wr(mut out, 88u64, 0u64);
+    let pos = m306_rd(inp, 0);
+    let n = m306_rd(inp, 8);
+    let k_align = m306_rd(inp, 16);
+    let has_direct = m306_rd(inp, 24);
+    let has_buffered = m306_rd(inp, 32);
+    let mode = m306_rd(inp, 40);
+    let direct_got = m306_rd(inp, 48);
+
+    let max_file = 9223372036854775807u64;
+    if k_align != 4096u64 || mode > 1u64 || has_direct > 1u64 || has_buffered > 1u64 ||
+       pos > max_file || n > max_file - pos || (has_direct == 0u64 && direct_got != 0u64) {
+        return 2u64;
+    }
+    let end = pos + n;
+    let pad = if mode == 0u64 { (k_align - end % k_align) % k_align } else { 0u64 };
+    if pad > max_file - end { return 2u64; }
+    let a0 = if mode == 0u64 { pos - pos % k_align } else { pos };
+    let a1 = end + pad;
+    let need = end - a0;
+    if direct_got > a1 - a0 { return 2u64; }
+    // Stock direct returns true for an empty span even without a direct fd.
+    // Staged must actually have a direct fd (or take the cache fallback).
+    let direct_complete = if (mode == 1u64 || has_direct != 0u64) && direct_got >= need { 1u64 } else { 0u64 };
+
+    let fallback_file_off = 0u64;
+    let fallback_len = 0u64;
+    let fallback_dst_off = 0u64;
+    let counter_delta = 0u64;
+    let return_off = 0u64;
+    let success = 0u64;
+
+    if direct_complete != 0u64 {
+        // The direct (unbuffered) read covered the whole span.
+        if mode == 0u64 {
+            return_off = pos - a0;   // read_staged: the result is the aligned buffer offset by pos - a0
+        }
+        // read_direct: success means the read is done (no offset).
+        success = 1u64;
+    } else if has_buffered != 0u64 {
+        if mode == 0u64 {
+            // read_staged: the buffered fallback re-reads the whole [pos, pos + n) into the buffer from 0.
+            fallback_file_off = pos;
+            fallback_len = n;
+            fallback_dst_off = 0u64;
+            counter_delta = n;
+            return_off = 0u64;
+        } else {
+            // read_direct: the buffered fallback reads the remainder [pos + done, pos + n) into dst + done.
+            fallback_file_off = pos + direct_got;
+            fallback_len = n - direct_got;
+            fallback_dst_off = direct_got;
+            counter_delta = n - direct_got;
+            return_off = 0u64;
+        }
+        success = 1u64;
+    } else {
+        // Neither the direct read covered the span nor a buffered fd is available.
+        success = 0u64;
+    }
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, a0);
+    m306_wr(mut out, 16u64, a1);
+    m306_wr(mut out, 24u64, need);
+    m306_wr(mut out, 32u64, direct_complete);
+    m306_wr(mut out, 40u64, fallback_file_off);
+    m306_wr(mut out, 48u64, fallback_len);
+    m306_wr(mut out, 56u64, fallback_dst_off);
+    m306_wr(mut out, 64u64, counter_delta);
+    m306_wr(mut out, 72u64, return_off);
+    m306_wr(mut out, 80u64, success);
+    m306_wr(mut out, 88u64, 31912u64);
+    return 0;
+}

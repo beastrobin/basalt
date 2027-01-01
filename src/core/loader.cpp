@@ -5,6 +5,7 @@
 #include "basalt/core/m210_blood_plan.hpp"
 #include "basalt/core/m213_blood_task.hpp"
 #include "basalt/core/m216_blood_dispatch.hpp"
+#include "loader_read_io.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
@@ -559,52 +560,15 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     return extra_host_bytes <= avail && page_cache_fits(file_bytes, extra_host_bytes, ram, cg_lim);
 }
 
-namespace {
-
-// `n` bytes of the file at `pos` in `buf` (aligned), the unbuffered way when the file allows it; where they start in `buf`
-const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
-    if (f.direct >= 0) {
-        const uint64_t a0 = pos - pos % kAlign, a1 = round_up(pos + n), need = pos + n - a0;
-        uint64_t got = 0;
-        while (got < need) {
-            const int64_t r = platform::pread(f.direct, buf + got, (size_t) (a1 - a0 - got), a0 + got);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            got += (uint64_t) r;
-        }
-        if (got >= need) return buf + (pos - a0);
-    }
-    if (f.buffered >= 0 && platform::pread_all(f.buffered, buf, n, pos)) {
-        buffered.fetch_add(n);
-        return buf;
-    }
-    return nullptr;
-}
-
-// `n` bytes at `pos` straight into `dst`: all three aligned
-bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
-    uint64_t done = 0;
-    if (f.direct >= 0) {
-        while (done < n) {
-            const int64_t r = platform::pread(f.direct, dst + done, (size_t) (n - done), pos + done);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0 || ((uint64_t) r % kAlign != 0 && done + (uint64_t) r < n)) break;
-            done += (uint64_t) r;
-        }
-    }
-    if (done >= n) return true;
-    if (f.buffered >= 0 && platform::pread_all(f.buffered, dst + done, n - done, pos + done)) {
-        buffered.fetch_add(n - done);
-        return true;
-    }
-    return false;
-}
-
-}  // namespace
-
 bool Loader::run(const LoadPlan& plan, std::string& err) {
     Impl& m = *impl_;
     if (plan.empty()) return true;
+    // Check file ranges before merge/planning can add offsets.
+    for (const auto& it : plan.items())
+        if (it.from == nullptr && !loader_read_io::file_range(it.off,it.bytes)) {
+            err = "load plan: file byte range overflow";
+            return false;
+        }
     // M210: LoadPlan::add keeps the queue raw; the adjacent merge + per-item validation + plan byte
     // totals + host-memory admission are planning decisions. Under BLOOD_M210_BLOOD_PLAN=1 the pure
     // Blood plan makes them (m210_plan_load); the default run merges in C++ (merge_items_in_place)
@@ -660,6 +624,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     std::vector<int> devices;
     std::vector<FileHandle*> handles(plan.files().size(), nullptr);
     for (const LoadItem& it : items) {
+        if (it.from == nullptr && !loader_read_io::file_range(it.off,it.bytes)) {
+            err = "load plan: resolved file byte range overflow";
+            return false;
+        }
         if (!use_blood) {   // the Blood plan already validated the items (fail closed).
             const bool file_src = it.from == nullptr;
             if ((it.host != nullptr) == (it.dev != nullptr)) { err = "load plan: an item needs one destination"; return false; }
@@ -753,6 +721,13 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     const size_t early_ram = (size_t) tp.early_ram;             // the first of those RAM reads
     const size_t device_tasks = (size_t) tp.device_tasks;
     const int n_workers = (int) std::min<uint64_t>((uint64_t) m.threads, tp.n_workers);
+    // Staging alloc rounds the host slot and adds two pages, plus a pinned
+    // alignment page; reject impossible capacities before rounding.
+    if (piece > loader_read_io::file_max - 4*kAlign ||
+        out_piece > loader_read_io::file_max - 3*kAlign) {
+        err = "load plan: staging size overflow";
+        return false;
+    }
     if (!m.staging(n_workers, round_up(piece), out_piece > 0 ? round_up(out_piece) + kAlign : 0, any_dev, err)) return false;
 
     int prev_device = 0;
@@ -903,6 +878,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             const Task& t = tasks[ti];
             const LoadItem& it = items[t.item];
             if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load() == 0) host_label(ti);
+            if (it.from == nullptr && (t.off > it.bytes || t.len > it.bytes-t.off ||
+                !loader_read_io::file_range(it.off,it.bytes))) {
+                fail("load plan: invalid file task range"); break;
+            }
             const uint64_t out_off = conv_out_bytes(it.conv, t.off);
             const uint64_t out_len = conv_out_bytes(it.conv, t.len);
             const uint64_t pos = it.off + t.off;
@@ -924,10 +903,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (it.span && (dst = it.span->at(dst)) == nullptr) { fail("cannot allocate the host memory of a read"); break; }
                 const FileHandle& f = *handles[(size_t) it.file];
                 if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
-                    if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
+                    if (!loader_read_io::read_direct(f.direct, f.buffered, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
                 } else {
                     const int s = take_slot();
-                    const uint8_t* src = read_staged(f, w.slot[s].raw, pos, t.len, m.buffered_bytes);
+                    const uint8_t* src = loader_read_io::read_staged(f.direct, f.buffered, w.slot[s].raw, m.cap + 2*kAlign, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                     convert(it.conv, src, t.len, dst);
                 }
@@ -938,7 +917,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 const int s = take_slot();
                 const uint8_t* src = it.from != nullptr ? it.from + t.off : nullptr;
                 if (src == nullptr) {
-                    src = read_staged(*handles[(size_t) it.file], w.slot[s].raw, pos, t.len, m.buffered_bytes);
+                    const FileHandle& f = *handles[(size_t) it.file];
+                    src = loader_read_io::read_staged(f.direct, f.buffered, w.slot[s].raw, m.cap + 2*kAlign, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                 }
                 if (it.conv != Conv::Copy) {

@@ -9,6 +9,7 @@
 #include "basalt/program/options.hpp"
 #include "models/gemma4/meta.hpp"
 #include "models/gemma4/model.hpp"
+#include "basalt/core/mf40_gemma4_session_batch_adapter_planning.hpp"  // MF40: the Gemma4 CPU host session/batch/adapter planning in pure Blood
 
 #include <algorithm>
 #include <cstdlib>
@@ -33,7 +34,17 @@ public:
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "gemma4"}; }
     // the 26B A4B's routing order (the experts the card keeps first); a dense pack routes nothing
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "gemma4-30x128") return {};
+        // MF40: the adapter shipped_profiles in pure Blood under BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING (mode 6):
+        // key == "gemma4-30x128" -> 1 (has profile); else 0. When blood Ok, the blood has_profile is used (pure Blood output
+        // actually consumed); else stock.
+        bool has_profile = key == "gemma4-30x128";
+#if defined(BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING) && BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+        if (basalt::core::mf40::blood_mf40_enabled()) {
+            auto v = basalt::core::mf40::blood_shipped_profiles_validate((uint64_t) (key == "gemma4-30x128" ? 1 : 0));
+            if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok) has_profile = v != 0;
+        }
+#endif
+        if (!has_profile) return {};
         return {key + ".prof"};
     }
     // A call: <|tool_call>call:NAME{key:value,...}<tool_call|>, a string value between <|"|> marks.

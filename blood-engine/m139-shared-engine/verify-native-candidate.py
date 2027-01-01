@@ -66,30 +66,64 @@ units=[
 "m306_blood_restore","m309_blood_expert_cache","m310_blood_tier_reclaim","m311_blood_fetch_scratch",
 "mf35_deepseek41_session_host_orchestration","mf36_mistral5_session_host_lifecycle",
 "mf37_glm5next_host_scheduling_metadata","mf38_deepseek41_session_step_host_lifecycle",
+"mf39_mistral5_work_layout_batch_scratch_prompt_routing","mf40_gemma4_session_batch_adapter_planning",
 "mf41_ernie55_pack_loader_metadata","mf42_inkling2_cpu_experts_adapter_lifecycle",
-"mf43_qwen35_block_drafter_meta","mf44_ernie55_session_ring_lifecycle","mf45_inkling2_dflash2_dspark_host_planning"]
+"mf43_qwen35_block_drafter_meta","mf44_ernie55_session_ring_lifecycle","mf45_inkling2_dflash2_dspark_host_planning",
+"m315_blood_direct_load","m316_blood_merge_table","m317_blood_vocab_unspell","m318_blood_direct_read","m319_blood_loader_read"]
+MF39="BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING"
+MF40="BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING"
+NATIVE_LATE={
+    "m315_blood_direct_load":("expert_tier","BLOOD_M315_DIRECT_LOAD"),
+    "m316_blood_merge_table":("tokenizer","BLOOD_M316_MERGE_TABLE"),
+    "m317_blood_vocab_unspell":("tokenizer","BLOOD_M317_VOCAB_UNSPELL"),
+    "m318_blood_direct_read":("core","BLOOD_M318_DIRECT_READ"),
+    "m319_blood_loader_read":("core","BLOOD_M319_LOADER_READ"),
+}
+STRICT_FLAGS={MF39,MF40}|{v[1] for v in NATIVE_LATE.values()}
 def command_ok(rel,target,flags=()):
     rows=commands.get(rel,[])
     if len(rows)!=1:errors.append(f"{rel} expected once, got {len(rows)}");return
     c=rows[0].replace("\\","/")
     if f"CMakeFiles/{target}.dir/" not in c:errors.append("wrong target "+rel)
     for flag in flags:
+        if flag in STRICT_FLAGS:
+            # An existing wrapper TU alone is NOT a registered runtime decision.
+            # Require exactly one explicit numeric ON definition, no conflicting
+            # definitions/undefs, in every actual wrapper/consumer compile row.
+            defs=re.findall(r"(?:^|\s)(?:-D|/D)"+re.escape(flag)+r"(?:=(\S+))?(?=\s|$)",c)
+            undefs=re.search(r"(?:^|\s)(?:-U|/U)"+re.escape(flag)+r"(?=\s|$)",c)
+            if defs!=["1"] or undefs:
+                errors.append("missing/conflicting explicit macro "+flag+"=1 "+rel)
+            continue
         if not re.search(r"(?:-D|/D)"+re.escape(flag)+r"(?:=1)?(?:\s|$)",c):
             errors.append("missing macro "+flag+" "+rel)
 for u in units:
     f=[]
     if u.startswith("m306"):f=["BLOOD_M306_RESTORE_PREDICATES"]
     if u.startswith("m311"):f=["BLOOD_M311_FETCH_SCRATCH"]
+    if u.startswith("mf39"):f=[MF39]
+    if u.startswith("mf40"):f=[MF40]
     if u.startswith("mf43"):f=["BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META"]
     if u.startswith("mf44"):f=["BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE"]
-    command_ok("src/core/"+u+".cpp","core_host",f)
+    owner="core_host"
+    if u in NATIVE_LATE:
+        owner,flag=NATIVE_LATE[u]
+        f=[flag]
+    command_ok("src/core/"+u+".cpp",owner,f)
 consumers=[
 ("core/expert_cache.cpp","tiers","BLOOD_M309_EXPERT_CACHE"),
 ("core/expert_tier_lend.cpp","expert_tier","BLOOD_M306_RESTORE_PREDICATES BLOOD_M310_TIER_RECLAIM"),
 ("core/expert_tier_restore.cpp","expert_tier","BLOOD_M306_RESTORE_PREDICATES"),
 ("core/expert_tier_promo_stage.cpp","expert_tier","BLOOD_M311_FETCH_SCRATCH"),
 ("models/mistral5/prompt.cpp","model_mistral5","BLOOD_M306_RESTORE_PREDICATES"),
-("models/mistral5/session.cpp","model_mistral5","BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE"),
+("models/mistral5/session.cpp","model_mistral5","BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE "+MF39),
+("models/mistral5/prompt_routed.cpp","model_mistral5",MF39),
+("models/gemma4/adapter.cpp","model_gemma4",MF40),
+("models/gemma4/session.cpp","model_gemma4",MF40),
+("models/gemma4/session_decode.cpp","model_gemma4",MF40),
+("models/gemma4/session_forward.cpp","model_gemma4",MF40),
+("models/gemma4/session_prompt.cpp","model_gemma4",MF40),
+("models/gemma4/session_state.cpp","model_gemma4",MF40),
 ("models/deepseek41/session.cpp","model_deepseek41","BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION"),
 ("models/deepseek41/session_step.cpp","model_deepseek41","BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE"),
 ("models/glm5next/session.cpp","model_glm5next","BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA"),
@@ -98,19 +132,28 @@ consumers=[
 ("models/inkling2/adapter.cpp","model_inkling2","BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING"),
 ("models/inkling2/cpu_experts.cpp","model_inkling2","BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE"),
 ("models/inkling2/dflash2.cpp","model_inkling2","BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING"),
-("models/qwen35/block_meta.cpp","model_qwen35","BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META")]
+("models/qwen35/block_meta.cpp","model_qwen35","BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META"),
+("core/expert_tier_direct.cpp","expert_tier","BLOOD_M315_DIRECT_LOAD"),
+("program/tokenizer/bpe.cpp","tokenizer","BLOOD_M316_MERGE_TABLE BLOOD_M317_VOCAB_UNSPELL"),
+("core/file_reads.cpp","core","BLOOD_M318_DIRECT_READ"),
+("core/loader.cpp","core","BLOOD_M319_LOADER_READ")]
 for p,t,flags in consumers:command_ok("src/"+p,t,flags.split())
 command_ok("blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp","bb88_bridge")
+mf39_compiled = mf40_compiled = False
 for p,rows in commands.items():
-    if re.search(r"mf(?:39|40)_",p) or any(re.search(r"(?:-D|/D)BLOOD_MF(?:39|40)_",r) for r in rows):
-        errors.append("excluded MF39/40 compiled: "+p)
+    if re.search(r"mf39_",p) or any(re.search(r"(?:-D|/D)BLOOD_MF39_",r) for r in rows):
+        mf39_compiled = True
+    if re.search(r"mf40_",p) or any(re.search(r"(?:-D|/D)BLOOD_MF40_",r) for r in rows):
+        mf40_compiled = True
+if not mf39_compiled: errors.append("MF39 not compiled (required in core_host)")
+if not mf40_compiled: errors.append("MF40 not compiled (required in core_host)")
 reply=build/".cmake/api/v1/reply"
 targets=list(reply.glob("target-bb88_bridge-Release-*.json"))
 if len(targets)!=1:errors.append("expected one Release bb88_bridge codemodel")
 else:
     target=json.loads(targets[0].read_text(encoding="utf-8"))
     dep={p["id"].split("::")[0] for p in target["dependencies"]}
-    for t in {"core_host","tiers","expert_tier","model_deepseek41","model_mistral5","model_glm5next",
+    for t in {"core_host","core","tokenizer","tiers","expert_tier","model_deepseek41","model_mistral5","model_gemma4","model_glm5next",
               "model_ernie55","model_inkling2","model_qwen35"}-dep:
         errors.append("bridge missing dependency "+t)
     libs=[x["fragment"].strip('"') for x in target["link"]["commandFragments"] if x["role"]=="libraries"]

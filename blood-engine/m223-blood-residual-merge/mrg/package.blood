@@ -1,0 +1,13 @@
+Package {
+    name: "bbm223mrg"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm223mrg.main"
+    ffi: Ffi {
+        symbols: ["m223_read_out", "m223_read_bm2", "m223_write_y", "m223_m", "m223_P"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m223_mrg_abi.c"],
+        },
+    }
+}

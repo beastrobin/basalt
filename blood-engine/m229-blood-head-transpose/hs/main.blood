@@ -1,0 +1,40 @@
+// M229: the pure-Blood ATTENTION OUTPUT HEAD TRANSPOSE - the attend_all att scatter (src/vision/
+// encoder_cpu.cpp:148): the per-head attention output oc [rows][D] scattered to att [(q0+r)*E + hd*D
+// .. +D] (the head concatenation into att [n][E], the strided scatter at the head offset hd*D, stride
+// E). This is the attention OUTPUT head orchestration (M227 did the qkv k/v INPUT split + transpose;
+// this is the output head concatenation - not repeating the qkv layout). It is a pure strided copy (no
+// arithmetic), so Blood == stock BITWISE. The stock encoder, per (head, block), after the *v gemm:
+// att[(q0+r)*E + hd*D .. +D] = oc[r*D .. +D]. Blood: read oc [rows*D], the write_att does the strided
+// scatter (g_att[(q0+r)*E + hd*D + i] = src[r*D + i]). The q*k^T + *v gemm stay stock. The C entry
+// (m229_head_scatter in m229_hs_abi.c) sets the thread_local slots (the oc/att pointers + q0/hd/rows/D/
+// E) and calls this Blood entry. The M195 thread-safe pattern.
+namespace bbm229hs
+extern service M229HsReq {
+    fn m229_read_oc(mut out: [f32]) -> u64 = "m229_read_oc";
+    fn m229_write_att(src: [f32]) -> u64 = "m229_write_att";
+    fn m229_q0() -> u64 = "m229_q0";
+    fn m229_hd() -> u64 = "m229_hd";
+    fn m229_rows() -> u64 = "m229_rows";
+    fn m229_D() -> u64 = "m229_D";
+    fn m229_E() -> u64 = "m229_E";
+}
+pub fn main() -> u8 {
+    provide { M229HsReq } {
+        let rows = M229HsReq.m229_rows();
+        let D = M229HsReq.m229_D();
+        if rows == 0u64 || D == 0u64 {
+            return 2u8;
+        }
+        let nelem = rows * D;
+        let ocbuf = Vec.filled<f32>(nelem, 0.0f32);
+        let co = M229HsReq.m229_read_oc(mut ocbuf.items.slice_mut(0u64, nelem));
+        if co != nelem {
+            return 200u8;
+        }
+        // the attention output head scatter: att[(q0+r)*E + hd*D + i] = oc[r*D + i]
+        // (the per-head oc [rows][D] -> att [n][E] at the head offset hd*D, the head concatenation).
+        // the write_att does the strided scatter (g_att[(q0+r)*E + hd*D + i] = src[r*D + i]).
+        M229HsReq.m229_write_att(ocbuf.view_of());
+        return 0u8;
+    }
+}

@@ -1,0 +1,177 @@
+// src/m317_vocab_unspell.blood - M317: the vocab.json entry -> raw bytes (byte-alphabet unspell) + pure /
+// special / max_id construction planning.
+//
+// Ports the pure-integer byte-level core of Tokenizer::load's vocab.json section (src/program/tokenizer/bpe.cpp
+// :297-362): the GPT-2 byte-alphabet unspell (a printable byte 33-126 / 161-172 / 174-255 stands for itself, the
+// others for U+0100 upward in byte order, reversed back to bytes), the pure / impure classification, and the
+// per-entry raw / have / special / max_id planning. C keeps the JSON tokenizing (json::Scan over vocab_json into
+// (key, id) pairs, the types_json integer array) and the raw_ / special_ / have writes (including the dynamic
+// growth reserve(max(need, cap*2)) and the trim to max_id+1, the literal set for special tokens, and the
+// by_bytes StringIdMap that M316's merges lookups consume).
+//
+// The byte-alphabet table (from_cp[324]: from_cp[b] = b for a plain byte, from_cp[256+k] = the k-th non-plain
+// byte, -1 for a non-plain code-point index) is built in Blood. The unspell decodes each UTF-8 code point of the
+// key (next_cp: a stray byte is its own value) and writes the alphabet byte when from_cp[cp] >= 0, else the
+// code point's own UTF-8 (put_utf8) and marks the entry impure. A special token (type 3 / 4) keeps its literal
+// key text and is classified pure by is_pure_byte_alphabet. max_id tracks the largest token id (the stock's
+// trim target; -1 for an empty vocabulary).
+//
+// ABI: flat uint64.
+//   in[0]=n_entries in[8]=text_len (the vocab_json text length)
+//   per-entry at in[16 + e*32], e in 0..n_entries-1 (4 u64): +0 key_off (into the text) +8 key_len +16 id +24 ty
+//   text at in[16 + n_entries*32 .. +text_len]
+//   out[0]=code out[8]=n_entries out[16]=max_id out[24]=marker 31702
+//   per-entry plan at out[32 + e*32] (4 u64): +0 raw_off (into the out raw region) +8 raw_len +16 pure +24 special
+//   raw bytes at out[32 + n_entries*32 ..]
+namespace bbm5a
+
+@export("m317_vocab_unspell")
+pub fn m317_vocab_unspell(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    let n_entries = m306_rd(inp, 0);
+    let text_len = m306_rd(inp, 8);
+
+    if n_entries > 2000000 {
+        m306_wr(mut err, 0u64, 1u64);
+        return 1;
+    }
+
+    // The byte-alphabet table from_cp[324]: from_cp[b] = b for a plain byte (33-126, 161-172, 174-255),
+    // from_cp[256+k] = the k-th non-plain byte in order, -1 elsewhere. (bpe.cpp ByteAlphabet.)
+    let from_cp: [i64; 324] = [0; 324];
+    let z = 0u64;
+    while z < 324u64 {
+        from_cp[z] = -1;
+        z = z + 1;
+    }
+    let next = 256u64;
+    let b = 0u64;
+    while b < 256u64 {
+        let plain = (b >= 33u64 && b <= 126u64) || (b >= 161u64 && b <= 172u64) || (b >= 174u64 && b <= 255u64);
+        if plain {
+            from_cp[b] = b.to_i64();
+        } else {
+            from_cp[next] = b.to_i64();
+            next = next + 1;
+        }
+        b = b + 1;
+    }
+
+    let entry_base = 16u64;
+    let text_base = entry_base + n_entries * 32u64;
+    let plan_base = 32u64;
+    let raw_base = plan_base + n_entries * 32u64;
+
+    let raw_cur = 0u64;
+    let max_id = -1i64;
+    let e = 0u64;
+    while e < n_entries {
+        let eb = entry_base + e * 32u64;
+        let key_off = m306_rd(inp, eb);
+        let key_len = m306_rd(inp, eb + 8u64);
+        let id = m306_rd(inp, eb + 16u64);
+        let ty = m306_rd(inp, eb + 24u64);
+        let key_base = text_base + key_off;
+        let raw_off = raw_cur;
+        let pure = 0u64;
+        let special = 0u64;
+
+        if ty == 3u64 || ty == 4u64 {
+            // An added (special) token keeps its literal key text; pure = is_pure_byte_alphabet.
+            special = 1u64;
+            let i = 0u64;
+            let ok = 1u64;
+            while i < key_len {
+                let c = inp[key_base + i];
+                let ii = i + 1u64;
+                let extra = if c >= 0xF0u8 { 3u64 } else if c >= 0xE0u8 { 2u64 } else if c >= 0xC0u8 { 1u64 } else { 0u64 };
+                let v = if extra == 3u64 { (c & 0x07u8).to_u64() } else if extra == 2u64 { (c & 0x0Fu8).to_u64() } else if extra == 1u64 { (c & 0x1Fu8).to_u64() } else { c.to_u64() };
+                let ex = extra;
+                while ex > 0u64 && ii < key_len {
+                    v = (v << 6u64) | (inp[key_base + ii] & 0x3Fu8).to_u64();
+                    ii = ii + 1u64;
+                    ex = ex - 1u64;
+                }
+                i = ii;
+                if v >= 324u64 {
+                    ok = 0;
+                } else if from_cp[v] < 0 {
+                    ok = 0;
+                }
+            }
+            pure = ok;
+            // Copy the literal key bytes to the raw region.
+            let j = 0u64;
+            while j < key_len {
+                out[raw_base + raw_cur] = inp[key_base + j];
+                raw_cur = raw_cur + 1u64;
+                j = j + 1u64;
+            }
+        } else {
+            // A normal token: unspell the key through the byte alphabet.
+            special = 0u64;
+            let i = 0u64;
+            pure = 1u64;
+            while i < key_len {
+                let c = inp[key_base + i];
+                let ii = i + 1u64;
+                let extra = if c >= 0xF0u8 { 3u64 } else if c >= 0xE0u8 { 2u64 } else if c >= 0xC0u8 { 1u64 } else { 0u64 };
+                let v = if extra == 3u64 { (c & 0x07u8).to_u64() } else if extra == 2u64 { (c & 0x0Fu8).to_u64() } else if extra == 1u64 { (c & 0x1Fu8).to_u64() } else { c.to_u64() };
+                let ex = extra;
+                while ex > 0u64 && ii < key_len {
+                    v = (v << 6u64) | (inp[key_base + ii] & 0x3Fu8).to_u64();
+                    ii = ii + 1u64;
+                    ex = ex - 1u64;
+                }
+                i = ii;
+                let in_alpha = 0u64;
+                if v < 324u64 {
+                    if from_cp[v] >= 0 {
+                        in_alpha = 1;
+                    }
+                }
+                if in_alpha != 0 {
+                    out[raw_base + raw_cur] = from_cp[v].to_u8();
+                    raw_cur = raw_cur + 1u64;
+                } else if v < 0x80u64 {
+                    out[raw_base + raw_cur] = v.to_u8();
+                    raw_cur = raw_cur + 1u64;
+                    pure = 0u64;
+                } else if v < 0x800u64 {
+                    out[raw_base + raw_cur] = (0xC0u64 | (v >> 6u64)).to_u8();
+                    out[raw_base + raw_cur + 1u64] = (0x80u64 | (v & 0x3Fu64)).to_u8();
+                    raw_cur = raw_cur + 2u64;
+                    pure = 0u64;
+                } else if v < 0x10000u64 {
+                    out[raw_base + raw_cur] = (0xE0u64 | (v >> 12u64)).to_u8();
+                    out[raw_base + raw_cur + 1u64] = (0x80u64 | ((v >> 6u64) & 0x3Fu64)).to_u8();
+                    out[raw_base + raw_cur + 2u64] = (0x80u64 | (v & 0x3Fu64)).to_u8();
+                    raw_cur = raw_cur + 3u64;
+                    pure = 0u64;
+                } else {
+                    out[raw_base + raw_cur] = (0xF0u64 | (v >> 18u64)).to_u8();
+                    out[raw_base + raw_cur + 1u64] = (0x80u64 | ((v >> 12u64) & 0x3Fu64)).to_u8();
+                    out[raw_base + raw_cur + 2u64] = (0x80u64 | ((v >> 6u64) & 0x3Fu64)).to_u8();
+                    out[raw_base + raw_cur + 3u64] = (0x80u64 | (v & 0x3Fu64)).to_u8();
+                    raw_cur = raw_cur + 4u64;
+                    pure = 0u64;
+                }
+            }
+        }
+
+        let id_i = id.to_i64();
+        if id_i > max_id {
+            max_id = id_i;
+        }
+        m306_wr(mut out, plan_base + e * 32u64, raw_off);
+        m306_wr(mut out, plan_base + e * 32u64 + 8u64, raw_cur - raw_off);
+        m306_wr(mut out, plan_base + e * 32u64 + 16u64, pure);
+        m306_wr(mut out, plan_base + e * 32u64 + 24u64, special);
+        e = e + 1;
+    }
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, n_entries);
+    m306_wr(mut out, 16u64, max_id.to_u64());
+    m306_wr(mut out, 24u64, 31702u64);
+    return 0;
+}

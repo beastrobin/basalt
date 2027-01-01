@@ -1,0 +1,104 @@
+// M212: the pure-Blood position interpolation (the bilinear position embedding + the bpatch add, the
+// embed step), moving the stock encoder's step (src/vision/encoder_cpu.cpp:247-264) to Blood with the
+// REAL pos_/bpatch_ weights. Per token t: the position coordinates py/px (integer, from t and the grid
+// gx/gy), the grid coordinate src(gx, S, px) -> x0/x1/dx + src(gy, S, py) -> y0/y1/dy (the
+// scale-factor grid interpolation), then the bilinear position embedding pe over the pos_ grid (S*S*E)
+// + the bpatch add: pe = a*(1-dx)*(1-dy) + b*dx*(1-dy) + cc*(1-dx)*dy + d*dx*dy (a/b/cc/d = the pos_
+// corners), x[t*E+c] += bpatch[c] + pe. x is rotated in-place (x=y via write_y).
+//
+// The C entry (m212_pos in m212_pos_abi.c) sets the thread_local slots (the x/pos/bpatch pointers +
+// n/E/gx/gy/S) and calls this Blood entry. The M195 thread-safe pattern.
+namespace bbm212pos
+extern service M212PosReq {
+    fn m212_read_x(mut out: [f32]) -> u64 = "m212_read_x";
+    fn m212_read_pos(mut out: [f32]) -> u64 = "m212_read_pos";
+    fn m212_read_bpatch(mut out: [f32]) -> u64 = "m212_read_bpatch";
+    fn m212_write_y(src: [f32]) -> u64 = "m212_write_y";
+    fn m212_n() -> u64 = "m212_n";
+    fn m212_E() -> u64 = "m212_E";
+    fn m212_gx() -> u64 = "m212_gx";
+    fn m212_gy() -> u64 = "m212_gy";
+    fn m212_S() -> u64 = "m212_S";
+}
+pub fn main() -> u8 {
+    provide { M212PosReq } {
+        let n = M212PosReq.m212_n();
+        let E = M212PosReq.m212_E();
+        let gx = M212PosReq.m212_gx();
+        let gy = M212PosReq.m212_gy();
+        let S = M212PosReq.m212_S();
+        if n == 0u64 || E == 0u64 || gx == 0u64 || gy == 0u64 || S == 0u64 {
+            return 2u8;
+        }
+        let nelem_x = n * E;
+        let nelem_pos = S * S * E;
+        let xbuf = Vec.filled<f32>(nelem_x, 0.0f32);
+        let posbuf = Vec.filled<f32>(nelem_pos, 0.0f32);
+        let bpatch = Vec.filled<f32>(E, 0.0f32);
+        let cx = M212PosReq.m212_read_x(mut xbuf.items.slice_mut(0u64, nelem_x));
+        let cpos = M212PosReq.m212_read_pos(mut posbuf.items.slice_mut(0u64, nelem_pos));
+        let cbp = M212PosReq.m212_read_bpatch(mut bpatch.items.slice_mut(0u64, E));
+        if cx != nelem_x || cpos != nelem_pos || cbp != E {
+            return 200u8;
+        }
+        let ybuf = Vec.filled<f32>(nelem_x, 0.0f32);
+        let gx2 = gx / 2u64;
+        let gy2 = gy / 2u64;
+        let Sm1 = S - 1u64;
+        // the grid scale factors (the stock src: axis_out/axis_in, or (axis_out-1)/(axis_in-1) when
+        // both > 1)
+        let sfx = if gx > 1u64 && S > 1u64 { (gx - 1u64).to_f32() / Sm1.to_f32() } else { gx.to_f32() / S.to_f32() };
+        let sfy = if gy > 1u64 && S > 1u64 { (gy - 1u64).to_f32() / Sm1.to_f32() } else { gy.to_f32() / S.to_f32() };
+        let t = 0u64;
+        while t < n {
+            let g = t / 4u64;
+            let r = t % 4u64;
+            let py = (g / gx2) * 2u64 + r / 2u64;
+            let px = (g % gx2) * 2u64 + r % 2u64;
+            // src(gx, S, px) -> x0, x1, dx  (v = px/sfx >= 0, so to_i64 is the floor)
+            let vx = px.to_f32() / sfx;
+            let ax0 = vx.to_i64();
+            let bx0 = ax0 + 1i64;
+            let x0 = ax0;
+            if x0 < 0i64 { x0 = 0i64; }
+            if x0 > Sm1.to_i64() { x0 = Sm1.to_i64(); }
+            let x1 = bx0;
+            if x1 < 0i64 { x1 = 0i64; }
+            if x1 > Sm1.to_i64() { x1 = Sm1.to_i64(); }
+            let dvx = vx - x0.to_f32();
+            let dx = dvx;
+            if dx < 0.0f32 { dx = 0.0f32; }
+            if dx > 1.0f32 { dx = 1.0f32; }
+            // src(gy, S, py) -> y0, y1, dy
+            let vy = py.to_f32() / sfy;
+            let ay0 = vy.to_i64();
+            let by0 = ay0 + 1i64;
+            let y0 = ay0;
+            if y0 < 0i64 { y0 = 0i64; }
+            if y0 > Sm1.to_i64() { y0 = Sm1.to_i64(); }
+            let y1 = by0;
+            if y1 < 0i64 { y1 = 0i64; }
+            if y1 > Sm1.to_i64() { y1 = Sm1.to_i64(); }
+            let dvy = vy - y0.to_f32();
+            let dy = dvy;
+            if dy < 0.0f32 { dy = 0.0f32; }
+            if dy > 1.0f32 { dy = 1.0f32; }
+            // the bilinear position embedding pe over the pos_ grid + the bpatch add
+            let odx = 1.0f32 - dx;
+            let ody = 1.0f32 - dy;
+            let c = 0u64;
+            while c < E {
+                let a = posbuf[(y0.to_u64() * S + x0.to_u64()) * E + c];
+                let b = posbuf[(y0.to_u64() * S + x1.to_u64()) * E + c];
+                let cc = posbuf[(y1.to_u64() * S + x0.to_u64()) * E + c];
+                let d = posbuf[(y1.to_u64() * S + x1.to_u64()) * E + c];
+                let pe = a * odx * ody + b * dx * ody + cc * odx * dy + d * dx * dy;
+                ybuf[t * E + c] = xbuf[t * E + c] + bpatch[c] + pe;
+                c = c + 1u64;
+            }
+            t = t + 1u64;
+        }
+        M212PosReq.m212_write_y(ybuf.view_of());
+        return 0u8;
+    }
+}

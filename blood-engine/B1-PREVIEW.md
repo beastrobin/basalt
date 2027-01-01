@@ -41,15 +41,30 @@ The script is intended to regenerate the Blood policy DLL, layer-normalization
 DLL, three media planning sidecars and Blood frontend; the two-pass ABI
 entry-symbol checks must succeed. The frontend pre/post receipts verify the exact package and source snapshot, native library identities, and the compiled PE route/import markers; they are not a substitute for runtime tests. Add -BuildBridge to also compile the native
 bridge from the new source tree; it may take several minutes. All artifacts and
-receipts remain under the ignored build directory. The legacy vision encoder
-pipeline (and its graph/host-op DLLs) is not yet covered by this new build
-entry point. No previous DLL is copied in as a substitute.
+receipts remain under the ignored build directory. The media source closure is staged separately. From an x64 developer shell with
+the same matching Blood standard store, the source-only media builder is:
+
+    powershell -File blood-engine/m279-stq-vision-merge/build-media-closure.ps1 -OutputDir blood-engine/build/media-check -BloodExe <blood.exe> -LlvmRoot <llvm-bin>
+
+It rebuilds 17 media modules and CPU pipeline/host artifacts from sources,
+including the original host-op ABI wrappers, and records an artifact manifest.
+The legacy statistics alias reads the actual M263 encoder statistics. The
+combined package and updated service-layer compatibility are not yet validated;
+do not claim media capability from the presence of separate source modules.
+No previous DLL is copied in as a substitute. The public model-free CPU acceptance uses only generated numeric, metadata and
+image buffers:
+
+    python blood-engine/m279-stq-vision-merge/sol_media_closure_cpu.py --build blood-engine/build/media-check --out blood-engine/build/media-test
+
+Tokenizer-only-pack rejection and service-union HTTP acceptance are omitted
+from this public test subset until there is a reproducible fixture recipe.
+No private fixture, hash-only test dependency or media weights are shipped.
 
 ## Remaining release gates
 
 - Reconcile the latest corrected service-layer frontend and its complete
   source provenance; freeze that exact source before packaging.
-- Fresh build of every runtime dependency, including the legacy media pipeline
+- Fresh combined build of every runtime dependency, including the legacy media pipeline
   if that route is included or exposed. Until then this is not a complete
   runnable media package.
 - CPU-only contract/HTTP smoke from the exact newly built package.

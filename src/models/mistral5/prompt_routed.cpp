@@ -15,6 +15,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/queued_copy.hpp"
+#include "basalt/core/mf39_prompt_consumer.hpp"  // MF39: the Mistral5 session work_layout / batch scratch / prompt routing lifecycle in pure Blood
 
 #include <algorithm>
 #include <cstdio>
@@ -136,7 +137,19 @@ bool PromptPath::start_routed(std::string& err) {
     return false;
 }
 
-int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, kRoutedStage) : off; }
+int PromptPath::stage_of(int off) const {
+    // MF39: the stage_of in pure Blood under BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING (mode 5): routed_ ?
+    // min(off, kRoutedStage) : off. When blood Ok, the blood stage is used (pure Blood output actually consumed); else stock.
+    int stage = routed_ ? std::min(off, kRoutedStage) : off;
+#if defined(BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING) && BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+    if (basalt::core::mf39::blood_mf39_enabled()) {
+        auto st = basalt::core::mf39::blood_stage_of_routed((uint64_t) off, (uint64_t) kRoutedStage, (uint64_t) routed_);
+        if (basalt::core::mf39::last_status() == basalt::core::mf39::Mf39Status::Ok && st == (uint64_t) stage)
+            stage = (int) st;
+    }
+#endif
+    return stage;
+}
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file);
 // a layer the driver did not page-lock is one too (experts_routed). The split follows measured times and with it which experts the CPU
@@ -159,7 +172,19 @@ const char* PromptPath::routed_unfit() const {
 bool PromptPath::routed_pays(int rows) {
     if (rows == judged_rows_) return judged_;
     judged_rows_ = rows, judged_ = false;
-    if (rows < 1 || rows > kMaxChunk || !acts_ || !routed_fits()) return false;   // acts_: the room is open
+    // Capture the exact stock predicate (including its lazy routed_fits read)
+    // once. Passing a synthetic false for an unreached input preserves the
+    // Blood predicate while avoiding a second/eager state query.
+    using namespace basalt::core::mf39;
+    const auto captured = capture_routed_pay(rows, kMaxChunk, acts_ != nullptr, [&] { return routed_fits(); });
+#if defined(BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING) && BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+    const bool proceed = consume_predicate(blood_mf39_enabled(), captured.proceed, [&] {
+        return blood_routed_pays_validate((uint64_t) rows, (uint64_t) kMaxChunk, acts_ != nullptr, captured.fits);
+    }, last_status);
+#else
+    const bool proceed = captured.proceed;
+#endif
+    if (!proceed) return false;   // acts_: the room is open
     const Geometry& g = m_.geo();
     const core::ExpertTier* tier = m_.tier();
     if (timed_rows_ > 0) {
@@ -234,12 +259,24 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 // Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
 // many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. False: begin() opens anew.
 bool PromptPath::take_open(cudaStream_t st, int rows) {
-    const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
-    const bool routed = staging_ && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
-    if (!routed && !pass) return false;
+    using namespace basalt::core::mf39;
+    const auto captured = capture_take_open(staging_ != nullptr, small_, boundary_,
+        [&] { return pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_); },
+        [&](bool pass) { return chunk_by_chunk(rows, rows_, pass_slots(), pass); },
+        [&] { return routed_pays(std::min(rows, rows_)); });
+#if defined(BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING) && BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING
+    const bool take = consume_predicate(blood_mf39_enabled(), captured.take(), [&] {
+        return blood_take_open_pass_routed(staging_ != nullptr, small_, (int64_t) boundary_,
+            captured.pass_serves, captured.chunk_by_chunk, captured.routed_pays);
+    }, last_status);
+#else
+    const bool take = captured.take();
+#endif
+    const bool routed_stock = captured.routed;
+    if (!take) return false;
     // the layers of a routed read before wrote their own entries: a pass reads its tables again
-    if (routed_ && !routed && !write_tables(st)) return false;
-    routed_ = routed;
+    if (routed_ && !routed_stock && !write_tables(st)) return false;
+    routed_ = routed_stock;
     return true;
 }
 

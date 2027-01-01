@@ -1,0 +1,13 @@
+Package {
+    name: "bbm212rot"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm212rot.main"
+    ffi: Ffi {
+        symbols: ["m212_read_x", "m212_read_rc", "m212_read_rs", "m212_write_y", "m212_rows", "m212_E", "m212_H", "m212_D", "m212_last_error"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m212_rot_abi.c"],
+        },
+    }
+}

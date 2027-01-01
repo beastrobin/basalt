@@ -1,0 +1,45 @@
+// M239: the pure-Blood QKV BROADCAST BIAS ADD - the encoder's qkv bias add (src/vision/encoder_cpu.cpp:
+// 405): r[i] += L.bqkv[i] for i in 0..3E-1, per token t (the qkv projection bias, a broadcast add -
+// the same bqkv [3E] added to every token's qkv row [3E]). This is the LAST explicit encoder non-GEMM
+// host step (the M235 eleven ops + this = TWELVE). It is a pure add (no arithmetic beyond the add), so
+// Blood == stock BITWISE (IEEE f32 add). The stock encoder, per layer, after the qkv gemm: qkv[t*3E +
+// i] += bqkv[i]. Blood: read the whole qkv [n*3E] + the bqkv [3E], qbuf[idx] += bbuf[idx % 3E] (the
+// broadcast add), write the qkv back. The qkv gemm + the q*k^T + *v gemm stay stock. The C entry
+// (m239_qkv_bias in m239_qb_abi.c) sets the thread_local slots (the qkv/bqkv pointers + n/E) and calls
+// this Blood entry. The M195 thread-safe pattern.
+namespace bbm239qb
+extern service M239QbReq {
+    fn m239_read_qkv(mut out: [f32]) -> u64 = "m239_read_qkv";
+    fn m239_read_bqkv(mut out: [f32]) -> u64 = "m239_read_bqkv";
+    fn m239_write_qkv(src: [f32]) -> u64 = "m239_write_qkv";
+    fn m239_n() -> u64 = "m239_n";
+    fn m239_E() -> u64 = "m239_E";
+}
+pub fn main() -> u8 {
+    provide { M239QbReq } {
+        let n = M239QbReq.m239_n();
+        let E = M239QbReq.m239_E();
+        if n == 0u64 || E == 0u64 {
+            return 2u8;
+        }
+        let three_e = 3u64 * E;
+        let qnelem = n * three_e;
+        let qbuf = Vec.filled<f32>(qnelem, 0.0f32);
+        let bbuf = Vec.filled<f32>(three_e, 0.0f32);
+        let cq = M239QbReq.m239_read_qkv(mut qbuf.items.slice_mut(0u64, qnelem));
+        let cb = M239QbReq.m239_read_bqkv(mut bbuf.items.slice_mut(0u64, three_e));
+        if cq != qnelem || cb != three_e {
+            return 200u8;
+        }
+        // the qkv broadcast bias add: qbuf[t*3E + i] += bbuf[i] (the same bqkv [3E] added to every
+        // token's qkv row [3E]). qbuf[idx] += bbuf[idx % 3E] (the broadcast index).
+        let i = 0u64;
+        while i < qnelem {
+            let c = i % three_e;
+            qbuf[i] = qbuf[i] + bbuf[c];
+            i = i + 1u64;
+        }
+        M239QbReq.m239_write_qkv(qbuf.view_of());
+        return 0u8;
+    }
+}

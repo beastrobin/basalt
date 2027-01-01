@@ -2,6 +2,7 @@
 // buffers, and make_session.
 #include "models/gemma4/session_internal.hpp"
 #include "basalt/core/mf32_gemma4_session_state.hpp"
+#include "basalt/core/mf40_shape_max.hpp"  // MF40: shared scratch maxima and typed fallback
 #include "basalt/core/alloc_granule.hpp"
 
 namespace basalt::models::gemma4 {
@@ -18,12 +19,17 @@ namespace {
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t R, bool blog, A&& a) {
     const int64_t E = g.n_embd;
-    int64_t qmax = 0, kmax = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        const LayerShape sh = g.shape(l);
-        qmax = std::max<int64_t>(qmax, (int64_t) sh.n_head * sh.hd);
-        kmax = std::max<int64_t>(kmax, (int64_t) sh.n_kv * sh.hd);
-    }
+    using namespace basalt::core::mf40;
+#if defined(BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING) && BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+    const auto widths = shared_widths(g.n_layers, [&](int l) { return g.shape(l); }, blood_mf40_enabled(),
+                                      blood_lay_shared_qkmax, blood_lay_shared_kmax, last_status);
+#else
+    // Compiled-out builds must not even reference the optional host ABI at link time.
+    const auto unused = [](uint64_t, uint64_t, uint64_t) { return 0ull; };
+    const auto widths = shared_widths(g.n_layers, [&](int l) { return g.shape(l); }, false,
+                                      unused, unused, [] { return Mf40Status::Unsupported; });
+#endif
+    const int64_t qmax = widths.qmax, kmax = widths.kmax;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xr = f(R * E), s.xn = f(R * E);
     s.q = f(R * qmax), s.k = f(R * kmax), s.v = f(R * kmax), s.qp = f(R * qmax);
@@ -65,13 +71,41 @@ void lay_own(Drafts& ds, int32_t*& pick, float*& lp, const Geometry& g, const Dr
         auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
         ds.in = f(2 * E), ds.hs = f(DE), ds.q = f(qmax), ds.qp = f(qmax), ds.att = f(qmax), ds.tmp = f(DE), ds.xn = f(DE);
         ds.gt = f(F), ds.up = f(F), ds.h = f(F), ds.mlp = f(DE), ds.logits = f(g.n_vocab);
-        ds.lp = f((int64_t) kRows * bk::kLogprobStride), ds.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
+        // MF40: the lay_own lp/io bytes in pure Blood under BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING (mode 1): ds.lp
+        // = kRows * kLogprobStride; ds.io = (2 + kRows + 1) * 4. When blood Ok, the blood lp/io bytes are used (pure Blood
+        // output actually consumed); else stock.
+        uint64_t lp_b = (uint64_t) kRows * bk::kLogprobStride;
+        uint64_t io_b = (2u + kRows + 1u) * 4u;
+#if defined(BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING) && BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+        if (basalt::core::mf40::blood_mf40_enabled()) {
+            auto lpv = basalt::core::mf40::blood_lay_own_lp_bytes((uint64_t) kRows, (uint64_t) bk::kLogprobStride);
+            if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok && lpv == lp_b) lp_b = lpv;
+            auto iov = basalt::core::mf40::blood_lay_own_io_bytes((uint64_t) kRows, (uint64_t) bk::kLogprobStride);
+            if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok && iov == io_b) io_b = iov;
+        }
+#endif
+        ds.lp = f((int64_t) lp_b), ds.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
         ds.attn_scr = f((int64_t) attn_scratch_floats(1, d->n_head, std::max(g.hd_swa, g.hd_full)));
         ds.act = a(wg::act_bytes(std::max({2 * E, qmax, F})));
-        ds.io = (int32_t*) a((2 + kRows + 1) * 4);
+        ds.io = (int32_t*) a((size_t) io_b);
     }
-    pick = (int32_t*) a(4 * 32);
-    lp = (float*) a((bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4);
+    // MF40: the lay_own pick/lp bytes in pure Blood under BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING (mode 2): pick =
+    // 4 * 32 = 128; lp = (row_logprobs_scratch_floats(kRows, n_vocab) + kRows * kLogprobStride) * 4. When blood Ok, the blood
+    // pick/lp bytes are used (pure Blood output actually consumed); else stock.
+    uint64_t pick_b = 4u * 32u;
+    uint64_t lp_scratch_b = (bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4u;
+#if defined(BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING) && BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+    if (basalt::core::mf40::blood_mf40_enabled()) {
+        auto pk = basalt::core::mf40::blood_lay_own_pick_bytes((uint64_t) kRows, (uint64_t) g.n_vocab,
+                (uint64_t) bk::row_logprobs_scratch_floats(kRows, g.n_vocab), (uint64_t) bk::kLogprobStride);
+        if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok && pk == pick_b) pick_b = pk;
+        auto lsb = basalt::core::mf40::blood_lay_own_lp_scratch_bytes((uint64_t) kRows, (uint64_t) g.n_vocab,
+                (uint64_t) bk::row_logprobs_scratch_floats(kRows, g.n_vocab), (uint64_t) bk::kLogprobStride);
+        if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok && lsb == lp_scratch_b) lp_scratch_b = lsb;
+    }
+#endif
+    pick = (int32_t*) a((size_t) pick_b);
+    lp = (float*) a((size_t) lp_scratch_b);
 }
 
 }  // namespace
@@ -272,10 +306,22 @@ bool Session::init(std::string& err) {
         for (const DrafterLayer& l : dw->layers) dwid.qmax = std::max<int64_t>(dwid.qmax, (int64_t) l.sh.n_head * l.sh.hd);
     }
     lay_own(ds_, pick_, lp_, g_, m_.drafter() ? &dwid : nullptr, [&](size_t bytes) { return alloc(bytes, ok); });
+    // MF40: the Session::init pinned staging ds_.io_h/ds_.lp_h in pure Blood under BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_
+    // PLANNING (mode 3): ds_.io_h = (2 + kRows + 1) * 4; ds_.lp_h = kRows * kLogprobStride * 4. When blood Ok, the blood
+    // bytes are used (pure Blood output actually consumed); else stock.
+    size_t ds_io_h_b = (2 + kRows + 1) * 4, ds_lp_h_b = (size_t) kRows * bk::kLogprobStride * 4;
+#if defined(BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING) && BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+    if (basalt::core::mf40::blood_mf40_enabled()) {
+        auto dsh = basalt::core::mf40::blood_session_init_ds_io_h((uint64_t) kStage, (uint64_t) kBatchRows, (uint64_t) kRows, (uint64_t) bk::kLogprobStride);
+        if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok && dsh == ds_io_h_b) ds_io_h_b = (size_t) dsh;
+        auto dsl = basalt::core::mf40::blood_session_init_ds_lp_h((uint64_t) kStage, (uint64_t) kBatchRows, (uint64_t) kRows, (uint64_t) bk::kLogprobStride);
+        if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok && dsl == ds_lp_h_b) ds_lp_h_b = (size_t) dsl;
+    }
+#endif
     if (m_.drafter()) {
-        if (ok && cudaMallocHost((void**) &ds_.io_h, (2 + kRows + 1) * 4) != cudaSuccess) ok = false;
+        if (ok && cudaMallocHost((void**) &ds_.io_h, ds_io_h_b) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(ds_.io_h);
-        if (ok && cudaMallocHost((void**) &ds_.lp_h, (size_t) kRows * bk::kLogprobStride * 4) != cudaSuccess) ok = false;
+        if (ok && cudaMallocHost((void**) &ds_.lp_h, ds_lp_h_b) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(ds_.lp_h);
     }
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {
@@ -284,9 +330,21 @@ bool Session::init(std::string& err) {
         if (!took) cudaGetLastError();
         return p;
     });
-    if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
+    // MF40: the Session::init pinned staging pick_h_/io_h_ in pure Blood under BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_
+    // PLANNING (mode 3): pick_h_ = 4 * 32 = 128; io_h_ = kStage * 2 * kBatchRows * 4. When blood Ok, the blood bytes are
+    // used (pure Blood output actually consumed); else stock.
+    size_t pick_h_b = 4 * 32, io_h_b = (size_t) kStage * 2 * kBatchRows * 4;
+#if defined(BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING) && BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+    if (basalt::core::mf40::blood_mf40_enabled()) {
+        auto pkh = basalt::core::mf40::blood_session_init_pick_h((uint64_t) kStage, (uint64_t) kBatchRows, (uint64_t) kRows, (uint64_t) bk::kLogprobStride);
+        if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok && pkh == pick_h_b) pick_h_b = (size_t) pkh;
+        auto ioh = basalt::core::mf40::blood_session_init_io_h((uint64_t) kStage, (uint64_t) kBatchRows, (uint64_t) kRows, (uint64_t) bk::kLogprobStride);
+        if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok && ioh == io_h_b) io_h_b = (size_t) ioh;
+    }
+#endif
+    if (ok && cudaMallocHost((void**) &pick_h_, pick_h_b) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
-    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+    if (ok && cudaMallocHost((void**) &io_h_, io_h_b) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;

@@ -1,0 +1,66 @@
+// M202GELU: the pure-Blood GELU (the M152 encoder's ffn activation) on the real HTTP vision path,
+// reusing the M195 thread-safe Blood ABI (thread_local request slots + the m89-style mutable [f32]
+// params, the whole tensor in one call - NOT a C mirror). The encoder's ffn gelu site (the
+// ln-after-attn up-projection, per layer) routes through the m202gelu_gelu callback when the opt-in
+// (BLOOD_M202GELU_GELU=1) is set; the default (unset) is the stock gelu_exact, as-is. The stock GEMM/
+// attention/layer_norm/RoPE/residual/merge stay the C++ encoder's.
+//
+// The callback (m202gelu_gelu in m202gelu_abi.c) sets this thread's slots (the x/b/y pointers + rows/C) and
+// calls this Blood entry (the dispatcher): it reads the request from the thread_local slots, runs
+// the pure-Blood gelu_exact (the stock tanh approximation, src/vision/encoder_cpu.cpp:30-32), and
+// writes y. gelu_exact(v) = 0.5*v*(1 + tanh(0.79788456080286535587989211986876*v*(1 + 0.044715*v*v))).
+//
+// The slots are thread_local (every thread/encode has its own request - no cross-thread state) and
+// are cleared after the dispatch. Fail-closed: m202gelu_gelu returns a named error code (null/negative/
+// overflow/partial), the C++ side fail-closes on non-zero (no silent stock fallback), and a
+// non-finite GENI is rejected (rc 7) before it reaches the inference bridge.
+namespace bbm202gelu
+
+// the C slot interface (m202gelu_abi.c). The array readers/writers take Blood's own buffer (ptr, len);
+// C copies the whole tensor in one call (no per-row round trips).
+extern service M202GELUReq {
+    fn m202gelu_read_x(mut out: [f32]) -> u64 = "m202gelu_read_x";
+    fn m202gelu_read_b(mut out: [f32]) -> u64 = "m202gelu_read_b";
+    fn m202gelu_write_y(src: [f32]) -> u64 = "m202gelu_write_y";
+    fn m202gelu_rows() -> u64 = "m202gelu_rows";
+    fn m202gelu_C() -> u64 = "m202gelu_C";
+}
+
+// the entry (the dispatcher): the c_source's m202gelu_gelu calls this symbol. It reads the request from
+// the thread_local C slots, runs the pure-Blood gelu_exact (the stock tanh approximation), and writes
+// y back through m202gelu_write_y. The read counts are checked: a short read leaves y unwritten (the C
+// side's completeness check turns it into the named partial-copy error 5).
+pub fn main() -> u8 {
+    provide { M202GELUReq } {
+        let rows = M202GELUReq.m202gelu_rows();
+        let C = M202GELUReq.m202gelu_C();
+        let nx = rows * C;
+        // copy the encoder's x (the ffn tensor) + b (the up-projection bias, broadcast per column) out
+        let xbuf = Vec.filled<f32>(nx, 0.0f32);
+        let cx = M202GELUReq.m202gelu_read_x(mut xbuf.items.slice_mut(0u64, nx));
+        let bbuf = Vec.filled<f32>(C, 0.0f32);
+        let cb = M202GELUReq.m202gelu_read_b(mut bbuf.items.slice_mut(0u64, C));
+        // a short read: leave y unwritten so the C side's completeness check names the partial copy (5)
+        if cx == nx && cb == C {
+            let ybuf = Vec.filled<f32>(nx, 0.0f32);
+            let r = 0u64;
+            while r < rows {
+                let off = r * C;
+                let c = 0u64;
+                while c < C {
+                    // v = x[r*C+c] + b[c] (the stock gelu_exact(row[c] + L.bup[c]))
+                    let v = xbuf[off + c] + bbuf[c];
+                    // gelu_exact(v) = 0.5*v*(1 + tanh(0.79788456080286535587989211986876*v*(1 + 0.044715*v*v)))
+                    let inner = 0.79788456f32 * v * (1.0f32 + 0.044715f32 * v * v);
+                    let t = std.f32.tanh(inner);
+                    ybuf[off + c] = 0.5f32 * v * (1.0f32 + t);
+                    c += 1u64;
+                }
+                r += 1u64;
+            }
+            // copy y back into the encoder's y buffer (the whole tensor, one call)
+            M202GELUReq.m202gelu_write_y(ybuf.view_of());
+        }
+        return 0u8;
+    }
+}

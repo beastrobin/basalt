@@ -1,0 +1,13 @@
+Package {
+    name: "bbm212table"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm212table.main"
+    ffi: Ffi {
+        symbols: ["m212_n", "m212_gx", "m212_ts", "m212_write_rc", "m212_write_rs"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m212_table_abi.c"],
+        },
+    }
+}

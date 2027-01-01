@@ -1,0 +1,107 @@
+// src/m316_merge_table.blood - M316: the tokenizer merges.txt -> open-addressed merge table load planning.
+//
+// Ports the pure-integer table-construction planning of Tokenizer::load's merges.txt section
+// (src/program/tokenizer/bpe.cpp:412-476): size the open-addressed merge table (cap = 1024 rounded up to a
+// power of two >= n_merges*2, mask = cap-1), and for each merge line in rank order compute the pair key
+// pair_key(li, ri) = (li << 32) | ri, the home slot pair_slot(key, mask) = ((key * 0x9E3779B97F4A7C15) >> 24)
+// & mask, and the linear-probe placement (while the occupied key is neither empty (~0) nor the target, advance
+// slot = (slot + 1) & mask), so a repeated pair keeps its last rank (the probe finds the existing slot and the
+// write overwrites its rank/result). C keeps the text/table parsing that feeds it: splitting merges.txt into
+// lines (single space, CRLF trim, bad-pair rejection), unspell_raw / unspell of the left and right pieces
+// through the byte alphabet, the by_bytes StringIdMap lookups that turn the unspelled pieces into the left /
+// right / result token ids (li, ri, mi) with the vocabulary-membership checks, the n_merges newline count, and
+// writing merges_[slot] = {key, rank, result} from the plan. The occupancy table itself lives in the caller's
+// out buffer (C allocates it; Blood reads it back to probe), so a real vocabulary's table (hundreds of thousands
+// of slots) never touches the Blood stack.
+//
+// ABI: flat uint64.
+//   in[0]=n_merges (the stock newline-based count: '\\n' count + (merges_txt empty ? 0 : 1), for cap sizing)
+//   in[8]=n_ranks (the actual pair lines = the rank loop count)
+//   per-rank at in[16 + r*24], r in 0..n_ranks-1 (3 u64): +0 li +8 ri +16 mi
+//   out[0]=code out[8]=cap out[16]=mask out[24]=marker 31602
+//   occupancy at out[32 + s*8], s in 0..cap-1 (the open-addressed table Blood probes; initialised to ~0)
+//   per-rank plan at out[32 + cap*8 + r*32], r in 0..n_ranks-1 (4 u64): +0 slot +8 key +16 rank +24 result
+namespace bbm5a
+
+// Wrapping u64 multiply (32-bit split): Blood's native u64 `*` traps on overflow (integer_overflow), so the
+// pair-slot hash key * golden -- which overflows for every key >= 2 -- goes through this. Each half product is
+// < 2^64 (no trap), mid < 2^34 (native add, no u64 overflow), and mid << 32 wraps dropping the high bits, giving
+// the correct low 64 bits of the product (the stock C++ `key * 0x9E3779B97F4A7C15ull` wraps identically).
+fn m316_mul(a: u64, b: u64) -> u64 {
+    let lo32 = 0xFFFFFFFFu64;
+    let a0 = a & lo32;
+    let a1 = a >> 32;
+    let b0 = b & lo32;
+    let b1 = b >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let mid = (p00 >> 32) + (p01 & lo32) + (p10 & lo32);
+    return (p00 & lo32) | (mid << 32);
+}
+
+@export("m316_merge_table_plan")
+pub fn m316_merge_table_plan(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    let n_merges = m306_rd(inp, 0);
+    let n_ranks = m306_rd(inp, 8);
+
+    if n_ranks > 4000000 {
+        m306_wr(mut err, 0u64, 1u64);
+        return 1;
+    }
+
+    // cap = 1024; while cap < n_merges * 2: cap <<= 1. mask = cap - 1. (stock bpe.cpp:416-419)
+    let cap = 1024u64;
+    let want = n_merges * 2u64;
+    while cap < want {
+        cap = cap * 2u64;
+    }
+    let mask = cap - 1u64;
+
+    let occ_base = 32u64;
+    let plan_base = occ_base + cap * 8u64;
+
+    // Initialise the occupancy region to ~0 (empty). Blood reads it back to probe, so a real vocabulary's
+    // table never lives on the stack.
+    let s = 0u64;
+    while s < cap {
+        m306_wr(mut out, occ_base + s * 8u64, 0xFFFFFFFFFFFFFFFFu64);
+        s = s + 1;
+    }
+
+    let empty = 0xFFFFFFFFFFFFFFFFu64;
+    let golden = 0x9E3779B97F4A7C15u64;
+    let r = 0u64;
+    while r < n_ranks {
+        let rb = 16u64 + r * 24u64;
+        let li = m306_rd(inp, rb);
+        let ri = m306_rd(inp, rb + 8u64);
+        let mi = m306_rd(inp, rb + 16u64);
+        // pair_key(li, ri) = (li << 32) | ri  (bpe_pair.hpp:8).
+        let key = (li << 32u64) | ri;
+        // pair_slot(key, mask) = ((key * golden) >> 24) & mask  (bpe_pair.hpp:10). The multiply wraps
+        // (m316_mul) exactly as the stock C++ u64 multiply does.
+        let slot = ((m316_mul(key, golden)) >> 24u64) & mask;
+        // Linear probe: while occupied key is neither empty nor the target, advance. A repeated pair finds its
+        // existing slot (keeps its last rank via the overwrite below).
+        let k = m306_rd(out, occ_base + slot * 8u64);
+        while k != empty && k != key {
+            slot = (slot + 1u64) & mask;
+            k = m306_rd(out, occ_base + slot * 8u64);
+        }
+        m306_wr(mut out, occ_base + slot * 8u64, key);
+        // Record the per-rank placement.
+        let pb = plan_base + r * 32u64;
+        m306_wr(mut out, pb, slot);
+        m306_wr(mut out, pb + 8u64, key);
+        m306_wr(mut out, pb + 16u64, r);
+        m306_wr(mut out, pb + 24u64, mi);
+        r = r + 1;
+    }
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, cap);
+    m306_wr(mut out, 16u64, mask);
+    m306_wr(mut out, 24u64, 31602u64);
+    return 0;
+}

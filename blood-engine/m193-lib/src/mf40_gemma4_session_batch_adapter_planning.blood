@@ -1,0 +1,183 @@
+namespace bbm5a
+
+// MF40: the Gemma4 CPU host session/batch/adapter planning decisions in pure Blood (the Gemma4 session -- session.cpp
+// lay_shared qmax/kmax / lay_own lp/io + pick/lp bytes / Session::init pinned staging bytes; session_internal.hpp max_window
+// / prefill_window_rows; adapter.cpp shipped_profiles). Blood is the decision-maker for the Gemma4 CPU host session/batch/
+// adapter planning (BEYOND MF2's Gemma4 attention, MF23's session_decode / session_forward / session_prompt, MF27's session_
+// decode draft_begin/draft_end + session_forward draft_chain (draft_chain_grid / draft_layer_qd), MF32's session_state.cpp
+// running_bytes / cells_plan_validate + session.cpp logit_tap_bytes / pool_cells validate / seg cap / attach_bytes). The CPU
+// host session/batch/adapter planning decisions (the lay_shared qmax/kmax, the lay_own lp/io + pick/lp bytes, the Session::
+// init pinned staging bytes, the session_internal max_window / prefill_window_rows, the adapter shipped_profiles). The stock
+// consumer is src/models/gemma4/session.cpp (lay_shared, lay_own, Session::init) + src/models/gemma4/session_internal.hpp
+// (max_window, prefill_window_rows) + src/models/gemma4/adapter.cpp (shipped_profiles). Blood decides the session/batch/
+// adapter planning; C keeps the actual device launches / OS IO (the cudaMalloc / the cudaMallocHost / the cudaFree / the
+// cudaStreamCreate / the cudaEventCreate / the pooled_.add_fixed / the pooled_.add_cells / the prompt.init / the Shared::init /
+// the forward scratch / the drafter / the pinned staging). This is the Gemma4 session/batch/adapter planning lifecycle (BEYOND
+// MF2 / MF23 / MF27 / MF32). Avoid Sol MF27 generic draft bridge (session_forward.cpp draft_chain_grid / draft_layer_qd) and
+// corrected graph/IO (session_decode draft_begin_io_fill / draft_graph_dispatch, session_forward draft_chain embed/pick/lp/
+// end/conf -- MF40 modes are in session.cpp + session_internal.hpp + adapter.cpp, no overlap). Pure Blood output actually
+// consumed (the blood result is used when Ok; else stock). Independent CPU comparison and legal varied stub, explicit stock
+// fallback for each failed result, actual macro ON/OFF compile. Device operations and CUDA kernels untouched, no GPU0/1 /
+// Host-policy decisions:
+//   lay_shared_qkmax           - session.cpp:19-53: qmax = n_head * hd; kmax = n_kv * hd (the lay_shared qmax/kmax; the max
+//                         over layers with uniform shape = the per-layer value).
+//   lay_own_lp_io_bytes        - session.cpp:62-75: ds.lp = kRows * kLogprobStride; ds.io = (2 + kRows + 1) * 4 (the lay_own
+//                         lp/io bytes; kRows = 8192, kLogprobStride = 130).
+//   lay_own_pick_lp_bytes      - session.cpp:73-74: pick = 4 * 32 = 128; lp = (row_logprobs_scratch_floats(kRows, n_vocab) +
+//                         kRows * kLogprobStride) * 4 (the lay_own pick/lp bytes; row_logprobs_scratch_floats_val is the
+//                         row_logprobs_scratch_floats(kRows, n_vocab) result the caller passes).
+//   session_init_pinned_bytes  - session.cpp:276-290: io_h_ = kStage * 2 * kBatchRows * 4; pick_h_ = 4 * 32 = 128; ds_.io_h =
+//                         (2 + kRows + 1) * 4; ds_.lp_h = kRows * kLogprobStride * 4 (the Session::init pinned staging bytes;
+//                         kStage = 4, kBatchRows = 64).
+//   max_window_validate        - session_internal.hpp:160: drafter ? clamp(spec, 1, kRows) : 1 (the session_internal
+//                         max_window; clamp(spec, 1, kRows) = max(1, min(spec, kRows))).
+//   prefill_window_rows_validate - session_internal.hpp:195: pooled_empty ? 0 : kChunk (the session_internal
+//                         prefill_window_rows; kChunk = 4096).
+//   shipped_profiles_validate  - adapter.cpp:33-36: key == "gemma4-30x128" -> 1 (has profile); else 0 (the adapter
+//                         shipped_profiles; the 26B A4B's routing order).
+// Constants: kRows (8192), kChunk (4096), kStage (4), kLogprobStride (130), kBatchRows (64). Sizes use mf40_wide_mul (shift-add,
+// exact mod 2^64, proven in MF3) since kRows * kLogprobStride / kStage * 2 * kBatchRows * 4 / (2 + kRows + 1) * 4 / kRows *
+// kLogprobStride * 4 / row_logprobs_scratch_floats + kRows * kLogprobStride cross 2^31 / 2^32 (long context + multi-slot
+// multi-GiB).
+
+fn mf40_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf40_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf40_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). kRows * kLogprobStride / kStage * 2 *
+// kBatchRows * 4 / (2 + kRows + 1) * 4 / kRows * kLogprobStride * 4 / row_logprobs_scratch_floats + kRows * kLogprobStride
+// cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+fn mf40_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf40_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf40_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf40_gemma4_session_batch_adapter_planning")
+pub fn mf40_gemma4_session_batch_adapter_planning(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf40: input too short"); return 1u64; }
+    let mode = mf40_rd(inp, 0u64);
+
+    if mode == 0u64 {   // lay_shared_qkmax(n_head, hd, n_kv).
+        if out.len() < 16u64 { m193_write_str(mut err, "mf40: output too short"); return 1u64; }
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf40: lay_shared_qkmax input too short"); return 1u64; }
+        let n_head = mf40_rd(inp, 8u64);
+        let hd = mf40_rd(inp, 16u64);
+        let n_kv = mf40_rd(inp, 24u64);
+        // qmax = n_head * hd; kmax = n_kv * hd (the lay_shared qmax/kmax; the max over layers with uniform shape = the
+        // per-layer value).
+        let qmax = mf40_wide_mul(n_head, hd);
+        let kmax = mf40_wide_mul(n_kv, hd);
+        mf40_wr(mut out, 0u64, qmax);
+        mf40_wr(mut out, 8u64, kmax);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // lay_own_lp_io_bytes(kRows, kLogprobStride).
+        if out.len() < 16u64 { m193_write_str(mut err, "mf40: output too short"); return 1u64; }
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf40: lay_own_lp_io_bytes input too short"); return 1u64; }
+        let kRows = mf40_rd(inp, 8u64);
+        let kLogprobStride = mf40_rd(inp, 16u64);
+        // ds.lp = kRows * kLogprobStride; ds.io = (2 + kRows + 1) * 4 (kRows = 8192, kLogprobStride = 130).
+        let lp_bytes = mf40_wide_mul(kRows, kLogprobStride);
+        let io_bytes = mf40_wide_mul(2u64 + kRows + 1u64, 4u64);
+        mf40_wr(mut out, 0u64, lp_bytes);
+        mf40_wr(mut out, 8u64, io_bytes);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // lay_own_pick_lp_bytes(kRows, n_vocab, row_logprobs_scratch_floats_val, kLogprobStride).
+        if out.len() < 16u64 { m193_write_str(mut err, "mf40: output too short"); return 1u64; }
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf40: lay_own_pick_lp_bytes input too short"); return 1u64; }
+        let kRows = mf40_rd(inp, 8u64);
+        let n_vocab = mf40_rd(inp, 16u64);
+        let row_logprobs_scratch_floats_val = mf40_rd(inp, 24u64);
+        let kLogprobStride = mf40_rd(inp, 32u64);
+        // pick = 4 * 32 = 128; lp = (row_logprobs_scratch_floats(kRows, n_vocab) + kRows * kLogprobStride) * 4 (the lay_own
+        // pick/lp bytes; row_logprobs_scratch_floats_val is the row_logprobs_scratch_floats(kRows, n_vocab) result).
+        let pick_bytes = mf40_wide_mul(4u64, 32u64);
+        let lp_bytes = mf40_wide_mul(row_logprobs_scratch_floats_val + mf40_wide_mul(kRows, kLogprobStride), 4u64);
+        mf40_wr(mut out, 0u64, pick_bytes);
+        mf40_wr(mut out, 8u64, lp_bytes);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // session_init_pinned_bytes(kStage, kBatchRows, kRows, kLogprobStride).
+        if out.len() < 32u64 { m193_write_str(mut err, "mf40: output too short"); return 1u64; }
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf40: session_init_pinned_bytes input too short"); return 1u64; }
+        let kStage = mf40_rd(inp, 8u64);
+        let kBatchRows = mf40_rd(inp, 16u64);
+        let kRows = mf40_rd(inp, 24u64);
+        let kLogprobStride = mf40_rd(inp, 32u64);
+        // io_h_ = kStage * 2 * kBatchRows * 4; pick_h_ = 4 * 32 = 128; ds_.io_h = (2 + kRows + 1) * 4; ds_.lp_h = kRows *
+        // kLogprobStride * 4 (kStage = 4, kBatchRows = 64).
+        let io_h = mf40_wide_mul(mf40_wide_mul(mf40_wide_mul(kStage, 2u64), kBatchRows), 4u64);
+        let pick_h = mf40_wide_mul(4u64, 32u64);
+        let ds_io_h = mf40_wide_mul(2u64 + kRows + 1u64, 4u64);
+        let ds_lp_h = mf40_wide_mul(mf40_wide_mul(kRows, kLogprobStride), 4u64);
+        mf40_wr(mut out, 0u64, io_h);
+        mf40_wr(mut out, 8u64, pick_h);
+        mf40_wr(mut out, 16u64, ds_io_h);
+        mf40_wr(mut out, 24u64, ds_lp_h);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // max_window_validate(drafter, spec, kRows).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf40: output too short"); return 1u64; }
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf40: max_window_validate input too short"); return 1u64; }
+        let drafter = mf40_rd(inp, 8u64);
+        let spec = mf40_rd(inp, 16u64).to_i64();
+        let kRows = mf40_rd(inp, 24u64).to_i64();
+        // drafter ? clamp(spec, 1, kRows) : 1 (clamp(spec, 1, kRows) = max(1, min(spec, kRows))).
+        let mw = if drafter != 0u64 { mf40_max_i(1i64, mf40_min_i(spec, kRows)).to_u64() } else { 1u64 };
+        mf40_wr(mut out, 0u64, mw);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // prefill_window_rows_validate(pooled_empty, kChunk).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf40: output too short"); return 1u64; }
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf40: prefill_window_rows_validate input too short"); return 1u64; }
+        let pooled_empty = mf40_rd(inp, 8u64);
+        let kChunk = mf40_rd(inp, 16u64);
+        // pooled_empty ? 0 : kChunk (kChunk = 4096).
+        let pwr = if pooled_empty != 0u64 { 0u64 } else { kChunk };
+        mf40_wr(mut out, 0u64, pwr);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // shipped_profiles_validate(key_is_30x128).
+        if out.len() < 8u64 { m193_write_str(mut err, "mf40: output too short"); return 1u64; }
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf40: shipped_profiles_validate input too short"); return 1u64; }
+        let key_is_30x128 = mf40_rd(inp, 8u64);
+        // key == "gemma4-30x128" -> 1 (has profile); else 0 (the adapter shipped_profiles; the 26B A4B's routing order).
+        let has_profile = if key_is_30x128 != 0u64 { 1u64 } else { 0u64 };
+        mf40_wr(mut out, 0u64, has_profile);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf40: unknown mode");
+    return 1u64;
+}

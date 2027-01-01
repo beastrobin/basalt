@@ -9,6 +9,7 @@
 #pragma once
 
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/mf40_gemma4_session_batch_adapter_planning.hpp"  // MF40: the Gemma4 CPU host session/batch/adapter planning in pure Blood
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -157,7 +158,19 @@ public:
 
     // ---- the assistant drafter: its drafts after an anchor read the model's state at the row before it (the tap of the
     // last window) and the caches of the model's last layer of each kind, all at the anchor's position.
-    int max_window() const override { return m_.drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    int max_window() const override {
+        // MF40: the session_internal max_window in pure Blood under BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING (mode 4):
+        // drafter ? clamp(spec, 1, kRows) : 1. When blood Ok, the blood max_window is used (pure Blood output actually
+        // consumed); else stock.
+        int mw = m_.drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1;
+#if defined(BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING) && BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+        if (basalt::core::mf40::blood_mf40_enabled()) {
+            auto v = basalt::core::mf40::blood_max_window_validate((uint64_t) (m_.drafter() != nullptr), (int64_t) m_.flags().spec, (uint64_t) kRows);
+            if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok) mw = (int) v;
+        }
+#endif
+        return mw;
+    }
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -192,7 +205,19 @@ public:
     void kv_room_take() override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
-    int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+    int prefill_window_rows() const override {
+        // MF40: the session_internal prefill_window_rows in pure Blood under BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+        // (mode 5): pooled_empty ? 0 : kChunk. When blood Ok, the blood prefill_window_rows is used (pure Blood output
+        // actually consumed); else stock.
+        int pwr = pooled_.empty() ? 0 : kChunk;
+#if defined(BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING) && BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING
+        if (basalt::core::mf40::blood_mf40_enabled()) {
+            auto v = basalt::core::mf40::blood_prefill_window_rows_validate((uint64_t) pooled_.empty(), (uint64_t) kChunk);
+            if (basalt::core::mf40::last_status() == basalt::core::mf40::Mf40Status::Ok) pwr = (int) v;
+        }
+#endif
+        return pwr;
+    }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
     // it): its chunks read between the windows, which run on the whole tier
     int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }

@@ -3,8 +3,8 @@
 if(NOT WIN32)
   message(FATAL_ERROR "BLOOD_NATIVE_CANDIDATE is Windows-only")
 endif()
-foreach(_target IN ITEMS core_host tiers expert_tier model_deepseek41 model_mistral5
-    model_glm5next model_ernie55 model_inkling2 model_qwen35 museglimmer_vision_prep
+foreach(_target IN ITEMS core_host core tokenizer tiers expert_tier model_deepseek41 model_mistral5
+    model_glm5next model_ernie55 model_inkling2 model_qwen35 model_gemma4 museglimmer_vision_prep
     models serve_shared engine_session spec)
   if(NOT TARGET ${_target})
     message(FATAL_ERROR "BLOOD_NATIVE_CANDIDATE requires all default model targets; missing ${_target}")
@@ -19,6 +19,8 @@ set(_blood_candidate_sources
   src/core/mf36_mistral5_session_host_lifecycle.cpp
   src/core/mf37_glm5next_host_scheduling_metadata.cpp
   src/core/mf38_deepseek41_session_step_host_lifecycle.cpp
+  src/core/mf39_mistral5_work_layout_batch_scratch_prompt_routing.cpp
+  src/core/mf40_gemma4_session_batch_adapter_planning.cpp
   src/core/mf41_ernie55_pack_loader_metadata.cpp
   src/core/mf42_inkling2_cpu_experts_adapter_lifecycle.cpp
   src/core/mf43_qwen35_block_drafter_meta.cpp
@@ -34,12 +36,19 @@ target_sources(core_host PRIVATE ${_blood_candidate_sources})
 # Header inline decisions require consistent macro across linked consumers.
 target_compile_definitions(core_host PUBLIC BLOOD_M306_RESTORE_PREDICATES=1)
 target_compile_definitions(core_host PRIVATE BLOOD_M311_FETCH_SCRATCH=1
+  BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1 BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING=1
   BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META=1 BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
 target_compile_definitions(tiers PRIVATE BLOOD_M309_EXPERT_CACHE=1)
-target_compile_definitions(expert_tier PRIVATE BLOOD_M310_TIER_RECLAIM=1 BLOOD_M311_FETCH_SCRATCH=1)
+target_compile_definitions(expert_tier PRIVATE BLOOD_M310_TIER_RECLAIM=1 BLOOD_M311_FETCH_SCRATCH=1 BLOOD_M315_DIRECT_LOAD=1)
+# These five wrappers have exactly one owner in the ordinary target graph.
+# Their runtime consumers are compiled in the SAME respective targets.
+target_compile_definitions(tokenizer PRIVATE BLOOD_M316_MERGE_TABLE=1 BLOOD_M317_VOCAB_UNSPELL=1)
+target_compile_definitions(core PRIVATE BLOOD_M318_DIRECT_READ=1 BLOOD_M319_LOADER_READ=1)
 target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION=1
   BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE=1)
-target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE=1)
+target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE=1 BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1)
+# session_internal.hpp has inline decisions; enable consistently across all Gemma model TUs.
+target_compile_definitions(model_gemma4 PRIVATE BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING=1)
 target_compile_definitions(model_glm5next PRIVATE BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA=1)
 target_compile_definitions(model_ernie55 PRIVATE BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA=1
   BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
@@ -70,8 +79,8 @@ set_target_properties(bb88_bridge PROPERTIES
   ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin")
 # Declared target manifest; separately verify actual generator compile graph.
 set(_manifest "native-candidate=ON\nsource-root=${CMAKE_CURRENT_SOURCE_DIR}\nsidecar-root=${_sidecar}\n")
-foreach(_target IN ITEMS core_host tiers expert_tier model_deepseek41 model_mistral5
-    model_glm5next model_ernie55 model_inkling2 model_qwen35 bb88_bridge)
+foreach(_target IN ITEMS core_host core tokenizer tiers expert_tier model_deepseek41 model_mistral5
+    model_glm5next model_ernie55 model_inkling2 model_qwen35 model_gemma4 bb88_bridge)
   get_target_property(_sources ${_target} SOURCES)
   get_target_property(_defs ${_target} COMPILE_DEFINITIONS)
   get_target_property(_public ${_target} INTERFACE_COMPILE_DEFINITIONS)

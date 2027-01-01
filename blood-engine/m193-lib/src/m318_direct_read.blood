@@ -1,0 +1,185 @@
+// src/m318_direct_read.blood - M318: the FileReads direct-read piece-splitting plan + the completion state
+// transition (branch / progress countdown / blob completion).
+//
+// Ports the pure-integer host state machine of FileReads::read_direct (src/core/file_reads.cpp:158-253): the
+// per-blob piece splitting (each blob split at kPiece = 256 KiB boundaries, rounded out to whole kAlign pages when
+// the file needs alignment; per piece the read offset `from`, the read `length`, the `skip` bytes before the
+// wanted ones, the `copy` wanted bytes, the destination offset, and whether the piece lands `direct` in its slot
+// with no staging copy), the per-blob pending-piece count, and the completion transition (a completion that is
+// ok and either lands a direct piece in full or delivers at least skip+copy bytes of a staged piece lands the
+// piece; anything else -- a short read, a failed read, a direct piece that came up short -- retries the piece
+// through the file cache; a blob is complete only when all its pieces have landed, and its ok is the AND of its
+// pieces'). C keeps the actual IO and the cursor ownership that interleave with it: platform::DirectFile
+// submit_batch / wait (the io_uring / IOCP reads), platform::pread_all (the file-cache retry read), the staging
+// memcpy of a staged piece's wanted bytes into their place, the stage_ buffer, the free_buf / active /
+// in_flight / next / piece_of cursor arrays, the complete() atomic state store + condition_variable, and the
+// reader thread. Each piece is read exactly once (direct); the file-cache retry fires only on a short / failed
+// read, so there is no I/O duplication.
+//
+// Two exports (one state machine):
+//   m318_direct_read_plan_v2 - the piece-splitting plan.
+//   m318_complete_step_v2    - one completion's branch + the progress countdown + blob completion.
+//
+// ABI (flat uint64):
+//   m318_direct_read_plan_v2:
+//     in[0]=n_blobs in[8]=kAlign in[16]=kPiece in[24]=aligned in[32]=kDepth
+//     per-blob at in[40 + i*24], i in 0..n_blobs-1 (3 u64): +0 off +8 bytes +16 dst_align (dst % kAlign)
+//     out[0]=code out[8]=total_pieces out[16]=marker 31812
+//     per-blob pending at out[24 + i*8]
+//     per-piece at out[24 + n_blobs*8 + p*56], p in 0..total_pieces-1 (7 u64):
+//       +0 from +8 length +16 skip +24 copy +32 dst_off +40 direct +48 blob
+//   m318_complete_step_v2:
+//     in[0]=mode (0 = a direct completion from DirectFile::wait, 1 = the file-cache retry landed)
+//     in[8]=completion_ok in[16]=completion_bytes in[24]=piece_direct in[32]=piece_skip in[40]=piece_copy
+//     in[48]=piece_length in[56]=pending_before in[64]=blob_ok_before in[72]=by_cache_ok (mode 1: the pread result)
+//     out[0]=code out[8]=branch (0 direct landed / 1 staging copy / 2 file-cache retry) out[16]=pending_after
+//     out[24]=blob_complete (pending_after == 0) out[32]=blob_ok_after out[40]=marker 31813
+namespace bbm5a
+
+@export("m318_direct_read_plan_v2")
+pub fn m318_direct_read_plan_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 40u64 || out.len() < 24u64 { return 1u64; }
+    let n_blobs = m306_rd(inp, 0);
+    let k_align = m306_rd(inp, 8);
+    let k_piece = m306_rd(inp, 16);
+    let aligned = m306_rd(inp, 24);
+    let k_depth = m306_rd(inp, 32);
+    // This version is specifically for the actual FileReads constants.
+    if n_blobs > 1000000u64 || k_align != 4096u64 || k_piece != 262144u64 ||
+       aligned > 1u64 || k_depth != 96u64 { return 2u64; }
+    if inp.len() != 40u64 + n_blobs * 24u64 || out.len() < 24u64 + n_blobs * 8u64 {
+        return 1u64;
+    }
+    let max_u = 18446744073709551615u64;
+    let cap = (out.len() - (24u64 + n_blobs * 8u64)) / 56u64;
+    if cap > 1000000u64 || out.len() != 24u64 + n_blobs * 8u64 + cap * 56u64 { return 2u64; }
+    m306_wr(mut out, 16u64, 0u64);
+    let blob_base = 40u64;
+    let pending_base = 24u64;
+    let piece_base = pending_base + n_blobs * 8u64;
+
+    let total_pieces = 0u64;
+    let i = 0u64;
+    while i < n_blobs {
+        let bb = blob_base + i * 24u64;
+        let off = m306_rd(inp, bb);
+        let bytes = m306_rd(inp, bb + 8u64);
+        let dst_align = m306_rd(inp, bb + 16u64);
+        if dst_align >= k_align { return 2u64; }
+        if bytes != 0u64 && (off > max_u - bytes || off + bytes > max_u - k_piece - k_align) {
+            return 2u64;
+        }
+        m306_wr(mut out, pending_base + i * 8u64, 0u64);
+        if bytes != 0 {
+            let end = off + bytes;
+            let at = off / k_align * k_align;
+            while at < end {
+                let lo = if at > off { at } else { off };
+                let at_piece_end = at + k_piece;
+                let hi = if at_piece_end < end { at_piece_end } else { end };
+                let from = if aligned != 0 { at } else { lo };
+                let stop = if aligned != 0 { (hi + k_align - 1u64) / k_align * k_align } else { hi };
+                let dst_off = lo - off;
+                // direct: the read is exactly the wanted bytes and dst may take it in place.
+                let direct = 1u64;
+                if from != lo {
+                    direct = 0;
+                }
+                if stop != hi {
+                    direct = 0;
+                }
+                if aligned != 0 && (dst_align + dst_off % k_align) % k_align != 0 {
+                    direct = 0;
+                }
+                if total_pieces >= cap { return 1u64; }
+                let pb = piece_base + total_pieces * 56u64;
+                m306_wr(mut out, pb, from);
+                m306_wr(mut out, pb + 8u64, stop - from);
+                m306_wr(mut out, pb + 16u64, lo - from);
+                m306_wr(mut out, pb + 24u64, hi - lo);
+                m306_wr(mut out, pb + 32u64, dst_off);
+                m306_wr(mut out, pb + 40u64, direct);
+                m306_wr(mut out, pb + 48u64, i);
+                total_pieces = total_pieces + 1;
+                // pending[i] += 1
+                let cur = m306_rd(out, pending_base + i * 8u64);
+                m306_wr(mut out, pending_base + i * 8u64, cur + 1u64);
+                at = at + k_piece;
+            }
+        }
+        i = i + 1;
+    }
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, total_pieces);
+    m306_wr(mut out, 16u64, 31812u64);
+    return 0;
+}
+
+@export("m318_complete_step_v2")
+pub fn m318_complete_step_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() != 80u64 || out.len() != 48u64 { return 1u64; }
+    m306_wr(mut out, 40u64, 0u64);
+    let mode = m306_rd(inp, 0);
+    let completion_ok = m306_rd(inp, 8);
+    let completion_bytes = m306_rd(inp, 16);
+    let piece_direct = m306_rd(inp, 24);
+    let piece_skip = m306_rd(inp, 32);
+    let piece_copy = m306_rd(inp, 40);
+    let piece_length = m306_rd(inp, 48);
+    let pending_before = m306_rd(inp, 56);
+    let blob_ok_before = m306_rd(inp, 64);
+    let by_cache_ok = m306_rd(inp, 72);
+
+    if mode > 1u64 || completion_ok > 1u64 || piece_direct > 1u64 ||
+       blob_ok_before > 1u64 || by_cache_ok > 1u64 || pending_before == 0u64 ||
+       piece_length == 0u64 || piece_length > 262144u64 || piece_copy == 0u64 ||
+       piece_skip > piece_length || piece_copy > piece_length - piece_skip ||
+       (piece_direct != 0u64 && (piece_skip != 0u64 || piece_copy != piece_length)) {
+        return 2u64;
+    }
+    let branch = 0u64;
+    let pending_after = pending_before;
+    let blob_ok_after = blob_ok_before;
+    let landed = 0u64; // whether this step lands the piece now
+
+    if mode == 0u64 {
+        // A direct completion from DirectFile::wait.
+        if completion_ok != 0 && piece_direct != 0 && completion_bytes == piece_length {
+            branch = 0; // a direct piece landed in full
+            landed = 1;
+        } else if completion_ok != 0 && piece_direct == 0 && completion_bytes >= piece_skip + piece_copy {
+            branch = 1; // a staged piece delivered its wanted bytes -> staging copy
+            landed = 1;
+        } else {
+            branch = 2; // a short / failed / direct-short read -> retry through the file cache
+        }
+    } else {
+        // The file-cache retry landed (mode 1): by_cache_ok is the pread result.
+        branch = 2;
+        landed = 1;
+    }
+
+    if landed != 0 {
+        // landed(p, success): the piece's blob ok ANDs the success; the pending count drops; the blob is
+        // complete when its last piece lands. Direct / staging land with success = true; the file-cache retry
+        // lands with success = by_cache_ok.
+        let success = if mode == 1u64 { by_cache_ok } else { 1u64 };
+        pending_after = pending_before - 1u64;
+        if success != 0 {
+            blob_ok_after = blob_ok_before;
+        } else {
+            blob_ok_after = 0;
+        }
+    }
+
+    let blob_complete = if landed != 0 && pending_after == 0u64 { 1u64 } else { 0u64 };
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, branch);
+    m306_wr(mut out, 16u64, pending_after);
+    m306_wr(mut out, 24u64, blob_complete);
+    m306_wr(mut out, 32u64, blob_ok_after);
+    m306_wr(mut out, 40u64, 31813u64);
+    return 0;
+}
