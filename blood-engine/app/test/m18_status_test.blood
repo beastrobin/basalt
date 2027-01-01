@@ -1,0 +1,17 @@
+namespace bbm5a
+
+// This test calls the actual app helpers. For the isolated test build, copy
+// this file to src/ and run the m18_status_test entry, not a duplicate helper.
+fn m18_status_test() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let idle=nm_status_json(.None,0u64,0u64);
+    let first=NmStatusView{generated:42u64,started_ns:1000000000u64,first_ns:1200000000u64,prompt_tokens:200u64,max_tokens:64u64,slot:0u64,path:"/v1/chat/completions",api:"openai",model:"test",created_epoch:100u64};
+    let new=NmStatusView{generated:0u64,started_ns:2200000000u64,first_ns:0u64,prompt_tokens:100u64,max_tokens:8u64,slot:1u64,path:"/v1/responses",api:"openai",model:"test",created_epoch:100u64};
+    let d=nm_status_json(.Some(first.clone()),2500u64,0u64);let r=nm_status_json(.Some(new),2500u64,0u64);
+    let q=nm_status_json(.None,0u64,1u64);
+    let pass=idle=="{\"busy\":false,\"queued\":0,\"phase\":null,\"generated\":0}"&&d.contains("\"generated\":42")&&d.contains("\"phase\":\"decoding\"")&&d.contains("\"elapsed_s\":1.5")&&!d.contains("tokens_per_s")&&r.contains("\"generated\":0")&&r.contains("\"phase\":\"reading the prompt\"")&&r.contains("\"elapsed_s\":0.3")&&r.contains("\"slot\":1")&&r.contains("\"path\":\"/v1/responses\"")&&q.contains("\"x_blood_quarantined_slots\":1")&&nm_status_elapsed(250u64)=="0.2"&&nm_status_elapsed(350u64)=="0.4";
+    let snap=NmReadStatus{model:"test",model_state:"loaded",loaded:true,paused:false,real:false,context:4096u64,slots:2u64,active:1u64,quarantine:1u64,started:100u64,uptime:2u64,admitted:.Some(3u64)};
+    let view=Vec.with_capacity<NmStatusView>(1u64);view.push(first);let occupied=Vec.filled<bool>(2u64,true);
+    let v1=nm_v1_status_json(snap.clone());let props=nm_props_json(snap.clone());let rows=nm_slots_json(snap,view.view_of(),occupied.view_of());
+    let extra=v1.contains("\"requests\":3")&&v1.contains("\"running\":1")&&!v1.contains("\"vram\"")&&!v1.contains("\"swap\"")&&props.contains("\"n_ctx\":4096")&&!props.contains("model_path")&&rows.contains("\"state\":\"quarantined\"")&&rows.contains("\"prefill_done\":200")&&!rows.contains("ctx_used")&&nm_props_selector("/props?model=te%73t").unwrap_or("")=="test"&&nm_props_selector("/props?model=%GG").is_none()&&nm_status_ttft(25000000u64)=="0.02";
+    std.sys.Stdio.write_out(if pass&&extra{"M18_STATUS_TEST_OK\n"}else{"M18_STATUS_TEST_FAIL\n"})?;
+}

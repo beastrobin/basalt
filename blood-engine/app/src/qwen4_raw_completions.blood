@@ -248,6 +248,7 @@ fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:boo
     if BB88Bridge.enqueue(h,ib.view_of(),req.max_new)!=0{m85_error(client,"503 Service Unavailable","raw native enqueue refused");return(h,true,metrics);}
     metrics=nm_submit(metrics,tag,t_req);
     let created=ChatHttp.epoch();let st=q4_raw_state(req,ChatHttp.monotonic_ms());
+    metrics=nm_monitor_admit(metrics,tag,"/v1/completions","openai",0u64,req.stream,created,t_req,ids.len(),req.max_new);
     let gone=req.stream&&!q4_raw_header(client);
     let failed=false;let drained=false;let native_n=0u64;let first=0u64;let progress=ChatHttp.monotonic_ms();
     let scratch=Vec.filled<u32>(64u64,0u32);
@@ -284,6 +285,7 @@ fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:boo
         if !q4_raw_finish(mut st,client,tag,created,alias,ids.len()){reason="cancel";}
     }else if !gone{m170_tools_terminal_error(client,req.stream,"502 Bad Gateway","raw native operation failed");}
     metrics=nm_read(metrics,tag,t_req);metrics=nm_first_token(metrics,tag,first);
+    metrics=nm_monitor_note(metrics,tag,first,st.count,failed);
     metrics=nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1_000_000u64,st.count,reason);
     metrics=nm_add_prompt_tokens(metrics,ids.len());
     if drained{return(h,true,metrics);}

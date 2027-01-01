@@ -61,6 +61,87 @@ struct NmReqTrack {
     finished: bool,
 }
 
+// Admitted-request monitor: bounded, process-local metadata only. No
+// prompt/output/arguments, raw IDs, HTTP headers, file paths or past backfill.
+const NM_MONITOR_CAP:u64=100u64
+struct NmMonitorRec {
+    tag:u64, path:str, api:str, slot:u64, stream:bool,
+    started_epoch:u64, started_ns:u64, first_ns:u64, finished_ns:u64,
+    prompt_tokens:u64, max_tokens:u64, generated:u64,
+    finished:bool, cleared:bool, error_seen:bool, finish_reason:str,
+}
+struct NmMonitor { records:Vec<NmMonitorRec> }
+fn nm_monitor_new()->NmMonitor {NmMonitor{records:Vec.new()}}
+fn nm_monitor_find(records:[NmMonitorRec],tag:u64)->u64{
+    let i=records.len();while i>0u64{i-=1u64;if records[i].tag==tag{return i;}};records.len()
+}
+fn nm_monitor_add(move m:NmMonitor,move rec:NmMonitorRec)->NmMonitor{
+    if nm_monitor_find(m.records.view_of(),rec.tag)<m.records.len(){return m;}
+    let victim=m.records.len();
+    if m.records.len()>=NM_MONITOR_CAP{for i in 0u64..m.records.len(){if m.records[i].finished{victim=i;break;}};if victim==m.records.len(){return m;}}
+    let out=Vec.with_capacity<NmMonitorRec>(NM_MONITOR_CAP);
+    for i in 0u64..m.records.len(){if i!=victim{out.push(m.records[i].clone());}};out.push(rec);NmMonitor{records:out}
+}
+fn nm_monitor_progress(move m:NmMonitor,tag:u64,first:u64,count:u64,error_seen:bool)->NmMonitor{
+    let i=nm_monitor_find(m.records.view_of(),tag);if i>=m.records.len()||m.records[i].finished{return m;}
+    let records=m.records;let r=records[i].clone();if r.first_ns==0u64&&first>=r.started_ns&&first!=0u64{r.first_ns=first;};
+    if count>r.generated{r.generated=count;};r.error_seen=r.error_seen||error_seen;records[i]=r;NmMonitor{records}
+}
+fn nm_monitor_end(move m:NmMonitor,tag:u64,end_ns:u64,reason:str)->NmMonitor{
+    let i=nm_monitor_find(m.records.view_of(),tag);if i>=m.records.len()||m.records[i].finished{return m;}
+    let out=Vec.with_capacity<NmMonitorRec>(NM_MONITOR_CAP);
+    for j in 0u64..m.records.len(){let r=m.records[j].clone();if j==i{
+        if r.cleared{continue;};r.finished=true;r.finished_ns=end_ns;r.finish_reason=if r.error_seen{"error"}else{reason.clone()};
+    };out.push(r);};NmMonitor{records:out}
+}
+fn nm_monitor_clear(move m:NmMonitor)->NmMonitor{
+    let out=Vec.with_capacity<NmMonitorRec>(NM_MONITOR_CAP);
+    for r in m.records{if !r.finished{let kept=r.clone();kept.cleared=true;out.push(kept);}};NmMonitor{records:out}
+}
+fn nm_monitor_active(m:NmMonitor)->u64{let count=0u64;for r in m.records{if !r.finished{count+=1u64;}};count}
+fn nm_monitor_row(r:NmMonitorRec,alias:str)->str{
+    let tag=r.tag;let id="b-$tag";let path=std.json.encode(r.path);let api=std.json.encode(r.api);let model=std.json.encode(alias);let slot=r.slot;let stream=r.stream;let start=r.started_epoch;let prompt=r.prompt_tokens;let cap=r.max_tokens;let generated=r.generated;
+    // The outcome names the frontend/native owner terminal, not a claim of
+    // HTTP delivery. First/end intervals are measured on the monotonic clock;
+    // the wall end is admission epoch seconds plus that measured duration.
+    let state=if !r.finished{if r.first_ns==0u64{"prefill"}else{"decoding"}}else if r.finish_reason=="cancel"{"cancelled"}else if r.finish_reason=="stop"||r.finish_reason=="length"{"completed"}else{"error"};
+    let statej=std.json.encode(state);let finish=if r.finished{std.json.encode(r.finish_reason)}else{"null"};
+    let wall=if r.finished&&r.finished_ns>=r.started_ns{std.json.encode((r.finished_ns-r.started_ns).to_f64()/1_000_000_000.0)}else{"null"};
+    let ended=if r.finished&&r.finished_ns>=r.started_ns{std.json.encode(start.to_f64()+(r.finished_ns-r.started_ns).to_f64()/1_000_000_000.0)}else{"null"};
+    let first=if r.first_ns!=0u64&&r.first_ns>=r.started_ns{std.json.encode((r.first_ns-r.started_ns).to_f64()/1_000_000_000.0)}else{"null"};
+    "{\"id\":\"$id\",\"path\":$path,\"api\":$api,\"model\":$model,\"slot\":$slot,\"stream\":$stream,\"started_at\":$start,\"finished_at\":$ended,\"state\":$statej,\"finish_reason\":$finish,\"wallclock_s\":$wall,\"first_token_s\":$first,\"prompt_tokens\":$prompt,\"max_tokens\":$cap,\"generated\":$generated,\"x_blood_scope\":\"admitted_metadata_only\"}"
+}
+fn nm_monitor_snapshot(m:NmMonitor,alias:str,serial:bool)->str{
+    let out=Vec.with_capacity<u8>(4096u64);m85_push(mut out,"{\"requests\":[");let i=m.records.len();let n=0u64;
+    while i>0u64{i-=1u64;if n>0u64{m85_push(mut out,",");};m85_push(mut out,nm_monitor_row(m.records[i].clone(),alias));n+=1u64;}
+    let active=nm_monitor_active(m);let cap=NM_MONITOR_CAP;
+    let supported="[\"/v1/chat/completions\",\"/v1/responses\",\"/v1/completions\",\"/v1/messages\"]";
+    let unsupported="[]";let variants=if serial{",\"x_blood_serial_untracked_variants\":[\"chat_tools\",\"chat_image\",\"chat_video\",\"responses_tools\"]"}else{""};
+    m85_push(mut out,"],\"in_flight\":$active,\"capacity\":$cap,\"x_blood_scope\":\"admitted_metadata_only\",\"x_blood_clock\":\"admission_epoch_plus_monotonic_elapsed\",\"x_blood_terminal_scope\":\"owner_not_http_delivery\",\"x_blood_supported_paths\":$supported,\"x_blood_unsupported_paths\":$unsupported$variants}");m85_bytes(out)
+}
+fn nm_monitor_detail(m:NmMonitor,alias:str,id:str)->Option<str>{
+    for r in m.records{let tag=r.tag;if id=="b-$tag"{return .Some(nm_monitor_row(r.clone(),alias));}};.None
+}
+fn nm_monitor_route(path:str)->bool{path=="/api/monitor"||path.starts_with("/api/monitor?")||path=="/api/monitor/clear"}
+fn nm_monitor_serve(client:u64,method:str,path:str,body:[u8],move m:NmMetrics,serial:bool)->NmMetrics needs {ChatHttp,NatTransport}{
+    if path=="/api/monitor/clear"{
+        if method!="POST"{nt_405(client,"POST",false);return m;}
+        // Mutating the in-memory ledger requires a configured key, which
+        // the native intake already checked with exact Host/Origin and raw bytes.
+        let kn=std.bytes.of_str("BLOOD_M89_API_KEY");let kout=Vec.filled<u8>(1024u64,0u8);let n=NatTransport.get_env(kn.view_of(),mut kout.items.slice_mut(0u64,1024u64));
+        if n<=0||n>1024{m85_error(client,"403 Forbidden","monitor clear requires configured API authentication");return m;}
+        if body.len()>1024u64{m85_error(client,"413 Payload Too Large","monitor clear body too large");return m;}
+        if body.len()>0u64{let text=std.text.from_utf8_slice(body)??"";let b=std.json.Value.parse(text)??std.json.Value.Null;if !b.is_object()||b.len()!=0u64{m85_error(client,"400 Bad Request","monitor clear accepts an empty JSON object");return m;}}
+        let mon=nm_monitor_clear(m.monitor);let remaining=nm_monitor_active(mon.clone());
+        nt_json(client,"200 OK","{\"remaining\":$remaining}",false);return NmMetrics{monitor:mon,..m};
+    }
+    if method!="GET"{nt_405(client,"GET",false);return m;};if body.len()!=0u64{m85_error(client,"400 Bad Request","monitor does not accept a GET body");return m;}
+    if path=="/api/monitor"||path=="/api/monitor?"{nt_json(client,"200 OK",nm_monitor_snapshot(m.monitor.clone(),m.model,serial),false);return m;}
+    if !path.starts_with("/api/monitor?id=")||path.len()>80u64{m85_error(client,"400 Bad Request","only one opaque monitor id selector is supported");return m;}
+    let id=path[16u64..].clone();if id.is_empty()||id.contains("&")||id.contains("#")||id.contains("%") {m85_error(client,"400 Bad Request","invalid monitor id selector");return m;}
+    if nm_monitor_detail(m.monitor.clone(),m.model,id) is .Some(row){nt_json(client,"200 OK",row,false);}else{m85_error(client,"404 Not Found","request not found");};m
+}
+
 // ---- the collector ----
 struct NmMetrics {
     model: str,
@@ -93,6 +174,7 @@ struct NmMetrics {
     prefill_tok_s_milli: u64,
     state: str,
     tracks: Vec<NmReqTrack>,
+    monitor: NmMonitor,
 }
 
 fn nm_ttft_buckets() -> (Vec<u64>, Vec<str>) {
@@ -142,7 +224,7 @@ fn nm_new(move model: str, move max_context: u64, move slots: u64) -> NmMetrics 
         queue_refused_full: 0u64, queue_refused_timeout: 0u64, kv_refused_admit: 0u64, kv_refused_grow: 0u64,
         ttft: nm_hist_new(tbn, tbs), e2e: nm_hist_new(ebn, ebs), tpot: nm_hist_new(pbn, pbs), queue: nm_hist_new(qbn, qbs),
         prompt_seconds_ns: 0u64, decode_seconds_ns: 0u64, tok_s_milli: 0u64, prefill_tok_s_milli: 0u64,
-        state: "idle", tracks: Vec.new(),
+        state: "idle", tracks: Vec.new(), monitor:nm_monitor_new(),
     }
 }
 
@@ -150,6 +232,32 @@ fn nm_submit(move m: NmMetrics, id: u64, arrival_ns: u64) -> NmMetrics {
     let tracks = m.tracks.clone();
     tracks.push(NmReqTrack { id: id, arrival_ns: arrival_ns, read_ns: 0u64, first_ns: 0u64, gen_tokens: 0u64, finished: false });
     NmMetrics { requests_submitted: m.requests_submitted + 1u64, tracks: tracks, ..m }
+}
+
+// Called ONLY after actual native enqueue accepted. No use of nm_submit
+// as an admission proof: some legacy serial paths submit before parsing.
+fn nm_monitor_admit(move m:NmMetrics,tag:u64,path:str,api:str,slot:u64,stream:bool,epoch:u64,start_ns:u64,prompt:u64,cap:u64)->NmMetrics{
+    let mon=nm_monitor_add(m.monitor,NmMonitorRec{tag,path:path.clone(),api:api.clone(),slot,stream,started_epoch:epoch,started_ns:start_ns,first_ns:0u64,finished_ns:0u64,prompt_tokens:prompt,max_tokens:cap,generated:0u64,finished:false,cleared:false,error_seen:false,finish_reason:""});NmMetrics{monitor:mon,..m}
+}
+fn nm_monitor_note(move m:NmMetrics,tag:u64,first:u64,count:u64,error_seen:bool)->NmMetrics{
+    let mon=nm_monitor_progress(m.monitor,tag,first,count,error_seen);NmMetrics{monitor:mon,..m}
+}
+// Serial text-only owner receipt is borrowed separately from the moved legacy
+// metrics. It survives Invalid unwinding and is committed only after the serial
+// owner has settled/recovered. No native or tokenizer handle is exposed.
+struct NmSerialReceipt { admitted:bool, epoch:u64, start:u64, first:u64, count:u64, prompt:u64, cap:u64, terminal:str }
+fn nm_serial_receipt()->NmSerialReceipt {NmSerialReceipt{admitted:false,epoch:0u64,start:0u64,first:0u64,count:0u64,prompt:0u64,cap:0u64,terminal:""}}
+fn nm_serial_admitted(mut r:NmSerialReceipt,epoch:u64,start:u64,prompt:u64,cap:u64){
+    r.admitted=true;r.epoch=epoch;r.start=start;r.prompt=prompt;r.cap=cap;
+}
+fn nm_serial_observed(mut r:NmSerialReceipt,first:u64,count:u64){
+    if r.admitted {if r.first==0u64{r.first=first;};r.count=count;}
+}
+fn nm_serial_commit(move m:NmMetrics,r:NmSerialReceipt,tag:u64,path:str,stream:bool,end_ns:u64,reason:str)->NmMetrics{
+    if !r.admitted{return m;}
+    let mon=nm_monitor_admit(m,tag,path,"openai",0u64,stream,r.epoch,r.start,r.prompt,r.cap);
+    let noted=nm_monitor_note(mon,tag,r.first,r.count,reason=="error");
+    NmMetrics{monitor:nm_monitor_end(noted.monitor,tag,end_ns,reason),..noted}
 }
 
 fn nm_find(tracks: Vec<NmReqTrack>, id: u64) -> u64 {
@@ -200,6 +308,7 @@ fn nm_first_token(move m: NmMetrics, id: u64, first_ns: u64) -> NmMetrics {
 
 // the request finished. reason: "length" / "stop" / "cancel" / "error".
 fn nm_finish(move m: NmMetrics, id: u64, end_ns: u64, gen_tokens: u64, reason: str) -> NmMetrics {
+    let mon=nm_monitor_end(m.monitor,id,end_ns,reason.clone());let m=NmMetrics{monitor:mon,..m};
     let idx = nm_find(m.tracks, id);
     if idx >= m.tracks.len() { return m; }
     let .Some(t) = m.tracks.get_cloned(idx) else { return m; };
@@ -247,6 +356,111 @@ fn nm_set_state(move m: NmMetrics, move state: str) -> NmMetrics {
 fn nm_set_tok_s(move m: NmMetrics, gen_tokens: u64, dur_ns: u64) -> NmMetrics {
     let milli = if dur_ns > 0u64 { gen_tokens * 1_000_000_000_000u64 / dur_ns } else { 0u64 };
     NmMetrics { tok_s_milli: milli, ..m }
+}
+
+// M18: bounded read-only /status snapshot. Stock shows newest admitted
+// request, not max token count or oldest elapsed. Actual rolling rates, parser
+// sub-phases, native timings and private tail/tool text are not tracked here;
+// omit unsupported fields rather than claiming stock rate/mean parity.
+struct NmStatusView {
+    generated:u64, started_ns:u64, first_ns:u64, prompt_tokens:u64,
+    max_tokens:u64, slot:u64, path:str, api:str, model:str, created_epoch:u64,
+}
+fn nm_status_elapsed(ms:u64)->str {
+    // Round elapsed milliseconds to one decimal second (ties to even).
+    let tenth=ms/100u64;let r=ms%100u64;
+    if r>50u64||(r==50u64&&tenth%2u64==1u64){tenth+=1u64;}
+    let whole=tenth/10u64;let frac=tenth%10u64;"$whole.$frac"
+}
+fn nm_status_json(live:Option<NmStatusView>,now_ms:u64,quarantined:u64)->str {
+    let extra=if quarantined>0u64{",\"x_blood_quarantined_slots\":$quarantined"}else{""};
+    if live is .Some(v){
+        let start=v.started_ns/1_000_000u64;
+        let elapsed=nm_status_elapsed(if now_ms>=start{now_ms-start}else{0u64});
+        // Before first token: stock's reading phase. Afterwards the frontend
+        // knows decode is active but not stock's semantic thinking/tool phase.
+        let phase=if v.first_ns==0u64{"reading the prompt"}else{"decoding"};
+        let pj=std.json.encode(phase);let pathj=std.json.encode(v.path);let apij=std.json.encode(v.api);let modelj=std.json.encode(v.model);
+        let generated=v.generated;let prompt=v.prompt_tokens;let max_new=v.max_tokens;let slot=v.slot;
+        return "{\"busy\":true,\"queued\":0,\"phase\":$pj,\"generated\":$generated,\"elapsed_s\":$elapsed,\"prompt_tokens\":$prompt,\"max_tokens\":$max_new,\"slot\":$slot,\"path\":$pathj,\"api\":$apij,\"model\":$modelj$extra}";
+    }
+    "{\"busy\":false,\"queued\":0,\"phase\":null,\"generated\":0$extra}"
+}
+
+// M18 read-only service projection. This is intentionally a single local
+// frontend snapshot, not the stock multi-engine router/registry or monitor ledger.
+// Context is the actual frontend/native-open request bound, not physical KV capacity.
+struct NmReadStatus {
+    model:str, model_state:str, loaded:bool, paused:bool, real:bool,
+    context:u64, slots:u64, active:u64, quarantine:u64,
+    started:u64, uptime:u64, admitted:Option<u64>,
+}
+fn nm_read_route(path:str)->bool {
+    path=="/v1/status"||path=="/slots"||path=="/props"||path.starts_with("/props?")
+}
+fn nm_hex(b:u8)->Option<u8>{
+    if b>=48u8&&b<=57u8{return .Some(b-48u8);};if b>=65u8&&b<=70u8{return .Some(b-55u8);};if b>=97u8&&b<=102u8{return .Some(b-87u8);};.None
+}
+// Bounded single supported selector, no URL fetch or path access.
+fn nm_props_selector(path:str)->Option<str>{
+    if path=="/props"||path=="/props?"{return .Some("");}
+    if !path.starts_with("/props?model=")||path.len()>4096u64{return .None;}
+    let raw=std.bytes.of_str(path);let out=Vec.with_capacity<u8>(raw.len());let i=13u64;
+    while i<raw.len(){
+        let b=raw[i];if b==38u8||b==35u8{return .None;}
+        if b==37u8{if i+2u64>=raw.len(){return .None;};let .Some(h)=nm_hex(raw[i+1u64]) else{return .None;};let .Some(l)=nm_hex(raw[i+2u64]) else{return .None;};out.push(h*16u8+l);i+=3u64;}
+        else{out.push(if b==43u8{32u8}else{b});i+=1u64;}
+    }
+    let t=std.text.from_utf8_slice(out.view_of()) catch {std.Malformed{..}=>{return .None;}};if t.contains("\0"){return .None;};.Some(t)
+}
+fn nm_v1_status_json(s:NmReadStatus)->str{
+    let model=std.json.encode(s.model);let ms=std.json.encode(s.model_state);let ctx=s.context;let slots=s.slots;let active=s.active;let started=s.started;let uptime=s.uptime;let load=s.loaded;let paused=s.paused;let mock=!s.real;
+    let count=if s.admitted is .Some(n){",\"requests\":$n,\"x_blood_requests_scope\":\"admitted_frontend_requests\""}else{""};
+    let q=s.quarantine;let quarantine=if q>0u64{",\"x_blood_quarantined_slots\":$q"}else{""};
+    let loading=s.model_state=="loading";
+    // The Qwen4 dedicated bridge opens the same explicit context cap. This
+    // cap does not assert physical/cache cells, elastic ceilings, or VRAM.
+    let scope=if s.real{"\"frontend_open_context\""}else{"\"cpu_mock_context\""};
+    "{\"service\":\"basalt\",\"model\":$model,\"loaded\":$load,\"loading\":$loading,\"auto_load\":false,\"started\":$started,\"uptime_s\":$uptime,\"concurrency\":{\"serving\":$slots,\"running\":$active,\"queued\":0},\"dialects\":[\"/v1/chat/completions\",\"/v1/messages\",\"/v1/responses\"],\"activity\":{\"in_flight\":$active$count},\"models\":[{\"id\":$model,\"object\":\"model\",\"status\":{\"value\":$ms}}],\"paused\":$paused,\"x_blood_context_limit\":$ctx,\"x_blood_context_scope\":$scope,\"x_blood_mock\":$mock,\"x_blood_status_scope\":\"local_frontend_snapshot\"$quarantine}"
+}
+fn nm_props_json(s:NmReadStatus)->str{
+    let model=std.json.encode(s.model);let ctx=s.context;let slots=s.slots;let sleeping=!s.loaded;let mock=!s.real;
+    "{\"default_generation_settings\":{\"n_ctx\":$ctx,\"params\":{\"temperature\":0}},\"total_slots\":$slots,\"model_alias\":$model,\"models_autoload\":false,\"is_sleeping\":$sleeping,\"x_blood_context_scope\":\"frontend_open_context\",\"x_blood_mock\":$mock,\"x_blood_props_scope\":\"bounded_native_greedy\"}"
+}
+fn nm_status_ttft(ns:u64)->str{
+    let cents=ns/10_000_000u64;let r=ns%10_000_000u64;if r>5_000_000u64||(r==5_000_000u64&&cents%2u64==1u64){cents+=1u64;};
+    let whole=cents/100u64;let fraction=cents%100u64;let pad=if fraction<10u64{"0"}else{""};"$whole.${pad}$fraction"
+}
+fn nm_slots_json(s:NmReadStatus,views:[NmStatusView],occupied:[bool])->str{
+    if !s.loaded{return "[]";}
+    let out=Vec.with_capacity<u8>(512u64);m85_push(mut out,"[");let ctx=s.context;
+    for i in 0u64..s.slots{
+        if i>0u64{m85_push(mut out,",");};let found:Option<NmStatusView>=.None;
+        for v in views{if v.slot==i{found=.Some(v.clone());break;}}
+        if found is .Some(v){
+            let decoding=v.first_ns!=0u64;let phase=if decoding{"decoding"}else{"prefill"};let phasej=std.json.encode(phase);
+            let api=std.json.encode(v.api);let model=std.json.encode(v.model);let path=std.json.encode(v.path);let gen=v.generated;let prompt=v.prompt_tokens;let cap=v.max_tokens;let started=v.created_epoch;
+            let done=if decoding{std.json.encode(prompt)}else{"null"};
+            // This is frontend-observed first-token latency, not native kernel time.
+            let ttft=if decoding&&v.first_ns>=v.started_ns{nm_status_ttft(v.first_ns-v.started_ns)}else{"null"};
+            m85_push(mut out,"{\"id\":$i,\"n_ctx\":$ctx,\"is_processing\":true,\"state\":$phasej,\"api\":$api,\"model\":$model,\"generated\":$gen,\"max_tokens\":$cap,\"prompt_tokens\":$prompt,\"prefill_done\":$done,\"ttft_s\":$ttft,\"started\":$started,\"path\":$path}");
+        }else{
+            let held=i<occupied.len()&&occupied[i];let phase=if held{"quarantined"}else{"idle"};let pj=std.json.encode(phase);
+            m85_push(mut out,"{\"id\":$i,\"n_ctx\":$ctx,\"is_processing\":false,\"state\":$pj,\"api\":null,\"model\":null,\"generated\":0,\"max_tokens\":null,\"prompt_tokens\":0,\"prefill_done\":0,\"started\":null,\"path\":null}");
+        }
+    }
+    m85_push(mut out,"]");m85_bytes(out)
+}
+fn nm_read_serve(client:u64,method:str,path:str,body_len:u64,s:NmReadStatus,views:[NmStatusView],occupied:[bool]) needs {ChatHttp,NatTransport}{
+    if method!="GET"{nt_405(client,"GET",false);return;};if body_len!=0u64{m85_error(client,"400 Bad Request","read-only status does not accept a body");return;}
+    if path=="/v1/status"{nt_json(client,"200 OK",nm_v1_status_json(s),false);}
+    else if path=="/slots"{nt_json(client,"200 OK",nm_slots_json(s,views,occupied),false);}
+    else if path=="/props"||path.starts_with("/props?"){
+        let .Some(sel)=nm_props_selector(path) else{m85_error(client,"400 Bad Request","only a single model selector is supported");return;};
+        if !sel.is_empty()&&sel!=s.model{m85_error(client,"404 Not Found","model not found");return;};
+        if !s.loaded{m85_error(client,"503 Service Unavailable","model not loaded");return;};
+        nt_json(client,"200 OK",nm_props_json(s),false);
+    }else{m85_error(client,"404 Not Found","read-only route unavailable");}
 }
 
 // ---- rendering helpers (Basalt's _num / _esc / _labels semantics) ----

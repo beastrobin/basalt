@@ -1,0 +1,24 @@
+namespace bbm5a
+// Private .30 fixture copies this into src and calls the real receipt/monitor
+// owner. The admitted receipt deliberately unwinds through Invalid.
+fn m19_monitor_fault(mut r:NmSerialReceipt) fails {Invalid}{
+    nm_serial_admitted(mut r,100u64,1000000000u64,3u64,8u64);
+    nm_serial_observed(mut r,1100000000u64,1u64);
+    nm_serial_observed(mut r,1200000000u64,2u64);
+    fail Invalid{reason:"fixture_poll_error"};
+}
+fn m19_monitor_test() needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let m=nm_new("fixture",4096u64,1u64);
+    let r=nm_serial_receipt();
+    m=nm_serial_commit(m,r,1u64,"/v1/responses",false,1500000000u64,"error");
+    let no_fake=m.monitor.records.len()==0u64;
+    let failed=false;
+    m19_monitor_fault(mut r) catch {Invalid{..}=>{failed=true;}};
+    m=nm_serial_commit(m,r,2u64,"/v1/responses",false,1500000000u64,"error");
+    let a=failed&&m.monitor.records.len()==1u64&&m.monitor.records[0u64].slot==0u64&&m.monitor.records[0u64].generated==2u64&&m.monitor.records[0u64].first_ns==1100000000u64&&m.monitor.records[0u64].finish_reason=="error"&&m.monitor.records[0u64].finished;
+    let ok=nm_serial_receipt();nm_serial_admitted(mut ok,102u64,2000000000u64,5u64,4u64);nm_serial_observed(mut ok,2100000000u64,4u64);
+    m=nm_serial_commit(m,ok,3u64,"/v1/chat/completions",true,2500000000u64,"length");
+    m=nm_serial_commit(m,ok,3u64,"/v1/chat/completions",true,2500000000u64,"length");
+    let b=m.monitor.records.len()==2u64&&m.monitor.records[1u64].generated==4u64&&m.monitor.records[1u64].finish_reason=="length";
+    std.sys.Stdio.write_out(if no_fake&&a&&b{"M19_MONITOR_TEST_OK\n"}else{"M19_MONITOR_TEST_FAIL\n"})?;
+}

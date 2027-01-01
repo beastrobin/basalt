@@ -35,6 +35,8 @@ struct M170Client {
     created: u64,
     stream: bool,
     gen_sent: u64,
+    status_path:str,
+    status_injected:u64,
     active: bool,
     prompt_tokens: u64,
     prompt_ids: Vec<u64>,
@@ -293,10 +295,26 @@ fn m170_bridge_state(h: u64) -> str needs { BB88Bridge } {
     return m170_poll_state(BB88Bridge.poll(h, mut scratch.items.slice_mut(0u64, 1u64)));
 }
 
+fn m170_status_views(clients:[M170Client],slot_busy:[bool],alias:str)->Vec<NmStatusView>{
+    let views=Vec.with_capacity<NmStatusView>(slot_busy.len());
+    for cl_s in clients{
+        if cl_s.active&&cl_s.slot<slot_busy.len()&&slot_busy[cl_s.slot]{
+            let gen_s=if cl_s.raw_ctx is .Some(raw){raw.count}else if cl_s.an_ctx is .Some(an){an.count}else if cl_s.status_injected<=cl_s.gen.len(){cl_s.gen.len()-cl_s.status_injected}else{0u64};
+            let api_s=if cl_s.an_ctx is .Some(_){"anthropic"}else{"openai"};
+            views.push(NmStatusView{generated:gen_s,started_ns:cl_s.t_req_ns,first_ns:cl_s.t_first_ns,prompt_tokens:cl_s.prompt_tokens,max_tokens:cl_s.max_new,slot:cl_s.slot,path:cl_s.status_path.clone(),api:api_s,model:alias.clone(),created_epoch:cl_s.created});
+        }
+    }
+    views
+}
+fn m170_status_quarantine(occupied:[bool],present:u64)->u64{
+    let n=0u64;for used in occupied{if used{n+=1u64;}};if n>=present{n-present}else{0u64}
+}
+
 fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u64, eos: u64,
                    load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
                    h: u64, batch_n: u64, move metrics: NmMetrics) -> u8
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    let started_epoch=ChatHttp.epoch();let started_ms=ChatHttp.monotonic_ms();
     let trace_forced_next = std.sys.Env.var("BLOOD_M170_TRACE_FORCED_NEXT").unwrap_or("") == "1";
     let chat_context = m126_chat_context();
     let stop_ids = m89_stop_ids(reg, tok)?;
@@ -377,7 +395,7 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                 // Blood call; floor/preempt/shortfall count the Blood dispatches that ran).
                 let m248d: Vec<u64> = Vec.filled<u64>(29u64, 0u64);
                 let _m248r = BB88Bridge.m248_diag(h, mut m248d.items.slice_mut(0u64, 29u64));
-                // M323: the report astra-m248-final §2 distinction - scheduler entries vs wrapper reached
+                // M323: the report astra-m248-final 搂2 distinction - scheduler entries vs wrapper reached
                 // vs enabled vs mode dispatch vs the typed status breakdown (dispatch thread) vs the
                 // success-only count vs the skip reasons.
                 let m248_kvside_ent = m248d[0];
@@ -415,6 +433,22 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                 nt_json(ac, "200 OK", health_body, false);
                 }
                 ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path == "/status" && req.body.len() == 0u64 {
+                // Admission order is preserved by the live-client list.
+                let views=m170_status_views(clients.view_of(),slot_busy.view_of(),alias);
+                let latest:Option<NmStatusView>=if views.len()>0u64{views.get_cloned(views.len()-1u64)}else{.None};
+                let status_body_s=nm_status_json(latest,ChatHttp.monotonic_ms(),m170_status_quarantine(slot_busy.view_of(),views.len()));
+                nt_json(ac, "200 OK", status_body_s, false);
+                ChatHttp.close(ac);
+            } else if nm_monitor_route(req.path) {
+                metrics=nm_monitor_serve(ac,req.method,req.path,req.body.view_of(),metrics,false);ChatHttp.close(ac);
+            } else if nm_read_route(req.path) {
+                let views=m170_status_views(clients.view_of(),slot_busy.view_of(),alias);
+                // TB parent ring is empty by contract, all generated tokens are
+                // in per-slot rings. Use the existing health readiness signal.
+                let model_state=m170_bridge_state(h);let now=ChatHttp.monotonic_ms();
+                let snapshot=NmReadStatus{model:alias.clone(),model_state:model_state.clone(),loaded:model_state=="loaded",paused:false,real:real,context:chat_context,slots:batch_n,active:views.len(),quarantine:m170_status_quarantine(slot_busy.view_of(),views.len()),started:started_epoch,uptime:if now>=started_ms{(now-started_ms)/1000u64}else{0u64},admitted:.Some(metrics.requests_submitted)};
+                nm_read_serve(ac,req.method,req.path,req.body.len(),snapshot,views.view_of(),slot_busy.view_of());ChatHttp.close(ac);
             } else if req.method == "GET" && req.path.starts_with("/metrics") && req.body.len() == 0u64 {
                 let is_prom = req.path.contains("format=prometheus") || req.path.contains("format=prom") || req.path.contains("format=openmetrics");
                 if is_prom {
@@ -560,10 +594,10 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             if bound==18446744073709551615u64{
                                 metrics=nm_queue_refused_full(metrics);q35_an_error(ac,"503 Service Unavailable","api_error","all tensor-batch slots are busy");ChatHttp.close(ac);
                             }else{
-                                metrics=nm_submit(metrics,tag,t_req);let sock=ac;
+                                metrics=nm_submit(metrics,tag,t_req);metrics=nm_monitor_admit(metrics,tag,req.path.clone(),"anthropic",bound,rr.stream,ChatHttp.epoch(),ChatHttp.monotonic_ms()*1_000_000u64,ids.len(),rr.max_new);let sock=ac;
                                 if rr.stream&&!q4_an_begin(ac,tag,created,alias,ids.len()){let _c=BB88Bridge.m170tb_cancel(h,bound);ChatHttp.close(ac);sock=0u64;}
                                 let state=q4_an_state(rr.stream,ChatHttp.monotonic_ms());
-                                clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,active:true,prompt_tokens:ids.len(),prompt_ids:ids,
+                                clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,status_path:req.path.clone(),status_injected:0u64,active:true,prompt_tokens:ids.len(),prompt_ids:ids,
                                     gen:Vec.new(),pending:std.bytes.Bytes.new(),t_req_ns:t_req,t_first_ns:0u64,max_new:rr.max_new,response_mode:false,
                                     response_req:m89_responses_empty(alias),response_multi:.None,response_seq:0u64,response_open:false,response_text:Vec.new(),
                                     tool_ctx:.None,think_flow:m170_think_start(.None),an_ctx:.Some(state),raw_ctx:.None});
@@ -600,13 +634,13 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         if bound==18446744073709551615u64{
                             metrics=nm_queue_refused_full(metrics);m85_error(ac,"503 Service Unavailable","all tensor-batch slots are busy");ChatHttp.close(ac);
                         }else{
-                            metrics=nm_submit(metrics,tag,t_req);
+                            metrics=nm_submit(metrics,tag,t_req);metrics=nm_monitor_admit(metrics,tag,req.path.clone(),"openai",bound,rr.stream,ChatHttp.epoch(),ChatHttp.monotonic_ms()*1_000_000u64,ids.len(),rr.max_new);
                             let sock=ac;
                             if rr.stream&&!q4_raw_header(ac){
                                 let _c=BB88Bridge.m170tb_cancel(h,bound);ChatHttp.close(ac);sock=0u64;
                             }
                             let raw_ctx=q4_raw_state(rr,ChatHttp.monotonic_ms());
-                            clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,active:true,
+                            clients.push(M170Client{sock,slot:bound,tag,created,stream:rr.stream,gen_sent:0u64,status_path:req.path.clone(),status_injected:0u64,active:true,
                                 prompt_tokens:ids.len(),prompt_ids:ids,gen:Vec.new(),pending:std.bytes.Bytes.new(),t_req_ns:t_req,t_first_ns:0u64,
                                 max_new:rr.max_new,response_mode:false,response_req:m89_responses_empty(alias),response_multi:.None,
                                 response_seq:0u64,response_open:false,response_text:Vec.new(),tool_ctx:.None,think_flow:m170_think_start(.None),raw_ctx:.Some(raw_ctx),an_ctx:.None});
@@ -671,12 +705,13 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             ChatHttp.close(ac);
                         } else {
                             metrics = nm_submit(metrics, tag, t_req);
+                            metrics=nm_monitor_admit(metrics,tag,req.path.clone(),"openai",bound,rr.stream,ChatHttp.epoch(),ChatHttp.monotonic_ms()*1_000_000u64,ids.len(),rr.max_new);
                             let sock = ac;
                             if rr.stream && !m170_responses_begin(ac, tag, created, alias, rr) {
                                 let _crc = BB88Bridge.m170tb_cancel(h, bound);
                                 ChatHttp.close(ac); sock = 0u64;
                             }
-                            let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, active: true,
+                            let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, status_path:req.path.clone(),status_injected:0u64,active: true,
                                 prompt_tokens: ids.len(), prompt_ids: ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req, t_first_ns: 0u64,
                                 max_new: rr.max_new, response_mode: true, response_req: rr, response_multi: multi_ctx, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_response_think_start(multi_ctx),raw_ctx:.None,an_ctx:.None };
                             clients.push(cl);
@@ -927,6 +962,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             ChatHttp.close(ac);
                         } else {
                             metrics = nm_submit(metrics, tag, t_req * 1_000_000u64);
+                            metrics=nm_monitor_admit(metrics,tag,req.path.clone(),"openai",bound_slot,qstream,ChatHttp.epoch(),ChatHttp.monotonic_ms()*1_000_000u64,prompt_ids.len(),qmax_new);
                             let sock = ac;
                             if qstream {
                                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
@@ -943,7 +979,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                     }
                                 }
                             }
-                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_multi: .None, response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx),raw_ctx:.None,an_ctx:.None };
+                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, status_path:req.path.clone(),status_injected:0u64,active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_multi: .None, response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx),raw_ctx:.None,an_ctx:.None };
                             clients.push(cl);
                         }
                     }
@@ -1073,6 +1109,10 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 }
                 if j > 0u64 { cl.gen_sent = cl.gen.len(); }
                 if cl.t_first_ns == 0u64 && cl.gen.len() > 0u64 { cl.t_first_ns = ChatHttp.monotonic_ms() * 1_000_000u64; }
+                if n>0u64||decode_failed{
+                    let count=if cl.raw_ctx is .Some(raw){raw.count}else if cl.an_ctx is .Some(an){an.count}else if cl.status_injected<=cl.gen.len(){cl.gen.len()-cl.status_injected}else{0u64};
+                    metrics=nm_monitor_note(metrics,cl_tag,cl.t_first_ns,count,decode_failed);
+                }
                 if cl.sock != 0u64 && (gone || decode_failed) {
                     if decode_failed&&cl.raw_ctx is .Some(_){
                         m170_tools_terminal_error(cl.sock,cl.stream,"502 Bad Gateway","raw token/output failed");
@@ -1145,6 +1185,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                     // Numeric opt-in only, after an actual admitted continuation.
                                     output("M170_FORCED_NEXT slot=$cl_slot boundary=$boundary prompt=$original accepted=$accepted injected=$injected remaining=$remain second=$second\n") catch {std.sys.IoError{..}=>{}};
                                 }
+                                cl.status_injected=extra.len();
                                 for id in extra{cl.gen.push(id);}
                                 cl.think_flow.first=false;
                                 // Same HTTP client, original prompt usage, same
@@ -1216,7 +1257,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         }else if cl.tool_ctx is .Some(tc){
                             reason=m170_responses_tool_finish(reg,tok,cl,tc,alias,is_stop,stop_ids);
                         }else{
-                            let _ok = m170_responses_finish(reg, tok, mut cl, alias, is_stop);
+                            let ok = m170_responses_finish(reg, tok, mut cl, alias, is_stop);if !ok{metrics=nm_monitor_note(metrics,cl_tag,cl.t_first_ns,0u64,true);}
                         }
                     }
                     metrics = nm_read(metrics, cl_tag, cl.t_req_ns);

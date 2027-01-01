@@ -1,0 +1,25 @@
+namespace bbm5a
+
+// Private test build copies this into src/ and calls the real monitor helpers.
+fn m18_monitor_test() needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let m=nm_new("fixture",4096u64,4u64);
+    for tag in 1u64..102u64{
+        m=nm_submit(m,tag,1000000000u64);
+        m=nm_monitor_admit(m,tag,"/v1/chat/completions","openai",0u64,false,100u64,1000000000u64,3u64,4u64);
+        m=nm_monitor_note(m,tag,1100000000u64,4u64,false);
+        m=nm_finish(m,tag,1500000000u64,4u64,"length");
+    }
+    let a=m.monitor.records.len()==100u64&&m.monitor.records[0u64].tag==2u64&&m.monitor.records[99u64].tag==101u64&&m.requests_done==101u64;
+    m=nm_submit(m,102u64,2000000000u64);m=nm_monitor_admit(m,102u64,"/v1/responses","openai",0u64,true,101u64,2000000000u64,7u64,8u64);
+    m=nm_submit(m,103u64,2100000000u64);m=nm_monitor_admit(m,103u64,"/v1/messages","anthropic",1u64,true,101u64,2100000000u64,6u64,8u64);
+    let mon=nm_monitor_clear(m.monitor);m=NmMetrics{monitor:mon,..m};
+    let b=m.monitor.records.len()==2u64&&nm_monitor_active(m.monitor.clone())==2u64&&m.requests_done==101u64;
+    m=nm_monitor_note(m,102u64,2200000000u64,2u64,false);m=nm_finish(m,102u64,2400000000u64,2u64,"stop");
+    m=nm_monitor_note(m,103u64,2300000000u64,1u64,true);m=nm_finish(m,103u64,2500000000u64,1u64,"cancel");
+    let c=m.monitor.records.len()==0u64&&m.requests_done==103u64;
+    m=nm_submit(m,104u64,3000000000u64);m=nm_monitor_admit(m,104u64,"/v1/completions","openai",0u64,false,102u64,3000000000u64,5u64,8u64);
+    m=nm_monitor_note(m,104u64,3100000000u64,3u64,true);m=nm_finish(m,104u64,3300000000u64,99u64,"cancel");
+    let detail=nm_monitor_detail(m.monitor.clone(),m.model,"b-104").unwrap_or("");
+    let d=detail.contains("\"state\":\"error\"")&&detail.contains("\"generated\":3")&&!detail.contains("prompt_ids")&&nm_monitor_detail(m.monitor.clone(),m.model,"b-102").is_none();
+    std.sys.Stdio.write_out(if a&&b&&c&&d{"M18_MONITOR_TEST_OK\n"}else{"M18_MONITOR_TEST_FAIL\n"})?;
+}
