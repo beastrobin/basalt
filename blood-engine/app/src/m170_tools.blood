@@ -61,6 +61,82 @@ fn m170_tools_normalized_body(body:std.json.Value,spec:Q35ToolSpec)->Option<str>
     m85_push(mut out,"}");.Some(m85_bytes(out))
 }
 
+// Qwen4's stock v0.12.0 service uses the vendored Qwen4ChatEncoder
+// (serve/models/qwen4_encoding.py), not the Qwen3.5 compatibility Jinja.
+// Mirror its exact ordered segments for the existing bounded tool subset.
+// Segment boundaries are part of the native BPE contract; data never enables
+// special-token recognition. Strict request/history validation is unchanged.
+fn m170_qwen4_tool_segments(messages:std.json.Value,spec:Q35ToolSpec,thinking:bool,effort:str)->Option<Vec<(str,bool)>> {
+    let segs:Vec<(str,bool)>=Vec.with_capacity(messages.len()*8u64+16u64);
+    let level=if !thinking{"off"}else if effort=="low"{"low"}else if effort=="xhigh"{"xhigh"}else{"high"};
+    segs.push(("<|im_start|>system\n",true));
+    segs.push(("Reasoning effort is set to $level.",false));
+    segs.push(("\n\n",true));
+    segs.push(("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",true));
+    // OpenAI's stock normalization unwraps the function declaration, then the
+    // Qwen4 encoder recreates the wrapper in this order. Python JSON spacing
+    // is retained by the existing q35_tool_json helper.
+    let definition=q35_tool_json(spec.definition);
+    segs.push(("{\"type\": \"function\", \"function\": $definition}",false));
+    segs.push(("\n",true));
+    segs.push(("</tools>\n\nIf you choose to call a function, use exactly this format:\n",true));
+    segs.push(("<tool_call>\n",true));
+    segs.push(("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",false));
+    segs.push(("</tool_call>",true));
+    segs.push(("<|im_end|>\n",true));
+    for i in 0u64..messages.len(){
+        let msg=messages.at_view(i)??std.json.Value.Null;
+        let role=(msg.get_view("role")??std.json.Value.Null).as_str()??"";
+        let content=(msg.get_view("content")??std.json.Value.Null).as_str()??"";
+        if role=="user"||role=="system"||role=="developer"{
+            let actual=if role=="developer"{"system"}else{role.clone()};
+            segs.push(("<|im_start|>$actual\n",true));
+            if !content.is_empty(){segs.push((content.clone(),false));}
+            segs.push(("<|im_end|>\n",true));
+        }else if role=="assistant"{
+            segs.push(("<|im_start|>assistant\n",true));
+            segs.push(("<think>",true));
+            let reason=(msg.get_view("reasoning_content")??std.json.Value.Null).as_str()??"";
+            let reasoning=reason.trim().clone();
+            if !reasoning.is_empty(){segs.push((reasoning,false));}
+            segs.push(("</think>",true));
+            let text=content.trim().clone();
+            if !text.is_empty(){segs.push((text,false));}
+            if msg.get_view("tool_calls") is .Some(calls){
+                let tc=calls.at_view(0u64)??std.json.Value.Null;
+                let .Some(args)=q35_tool_history_args(tc.get_view("function")??std.json.Value.Null,spec) else{return .None;};
+                let name=spec.name;
+                let inner=Vec.with_capacity<u8>(256u64);
+                m85_push(mut inner,"<function=$name>\n");
+                match args{
+                    std.json.Value.Object{keys,values}=>{
+                        for k in 0u64..keys.len(){
+                            let key=keys[k];let value=m85_json_value_str(values[k]);
+                            m85_push(mut inner,"<parameter=$key>\n$value\n</parameter>\n");
+                        }
+                    },_=>{return .None;}
+                }
+                m85_push(mut inner,"</function>\n");
+                // The complete XML-ish body is ONE ordinary-data segment.
+                segs.push(("<tool_call>\n",true));
+                segs.push((m85_bytes(inner),false));
+                segs.push(("</tool_call>",true));
+            }
+            segs.push(("<|im_end|>",true));
+            segs.push(("\n",true));
+        }else if role=="tool"{
+            segs.push(("<|im_start|>tool\n",true));
+            if !content.is_empty(){segs.push((content.clone(),false));}
+            segs.push(("\n<|im_end|>\n",true));
+        }else{return .None;}
+    }
+    segs.push(("<|im_start|>assistant\n",true));
+    segs.push(("<think>",true));
+    if !thinking{segs.push(("</think>",true));}
+    let total=0u64;
+    for seg in segs{total+=seg.0.len();if total>589824u64{return .None;}}
+    .Some(segs)
+}
 fn m170_tools_request(body: std.json.Value, alias: str) -> Option<M170ToolRequest> {
     if !body.is_object() { return .None; }
     let .Some(spec) = q35_tool_spec(body.get_view("tools") ?? std.json.Value.Null) else { return .None; };
@@ -69,17 +145,22 @@ fn m170_tools_request(body: std.json.Value, alias: str) -> Option<M170ToolReques
     // Qwen35 helper's rendered bytes are intentionally NOT the Qwen4 prompt.
     let messages = body.get_view("messages") ?? std.json.Value.Null;
     let thinking = (body.get_view("enable_thinking") ?? std.json.Value.Null).as_bool().unwrap_or(true);
-    let effort_in = (body.get_view("reasoning_effort") ?? std.json.Value.Null).as_str().unwrap_or("xhigh");
+    let effort_in = (body.get_view("reasoning_effort") ?? std.json.Value.Null).as_str().unwrap_or("high");
     let effort = if effort_in == "high" { "xhigh" } else { effort_in.clone() };
     if q35_tool_render(messages, spec, thinking, effort) is .None { return .None; }
-    // The actual Qwen4 validator/renderer owns request fields, tool_choice,
+    // Existing request validator owns fields, tool_choice,
     // stream/include_usage, prompt bounds, effort and role/template syntax.
     // It rejects parallel_tool_calls and unsupported sampling/media fields;
     // we do not strip unknown fields to force acceptance.
     let .Some(normalized)=m170_tools_normalized_body(body,spec) else{return .None;};
     let .Some(chat) = m85_parse_request(normalized, M126_CHAT_MAX_NEW, alias) else { return .None; };
     if !chat.has_tools || chat.tool_names.len() != 1u64 || chat.tool_names[0] != spec.name { return .None; }
-    .Some(M170ToolRequest{spec, chat})
+    // m85_parse_request validated HTTP fields, bounds and the legacy subset;
+    // never use its Qwen3.5-rendered segments for a Qwen4 concurrent tool turn.
+    let native_effort=if effort_in=="xhigh"{"xhigh"}else if effort_in=="low"{"low"}else{"high"};
+    let .Some(segs)=m170_qwen4_tool_segments(messages,spec,thinking,native_effort) else{return .None;};
+    let native_chat=ChatRequest{segments:segs,max_new:chat.max_new,stream:chat.stream,enable_thinking:chat.enable_thinking,has_tools:chat.has_tools,tool_names:chat.tool_names,include_usage:chat.include_usage};
+    .Some(M170ToolRequest{spec, chat:native_chat})
 }
 
 fn m170_tools_markers(reg: [M180Slot], tok: u64) -> Option<Q35ToolMarkers>
