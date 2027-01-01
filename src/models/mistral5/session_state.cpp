@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
@@ -32,6 +33,25 @@ constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's ce
 namespace kv_owner = core::mf_mistral_kv;
 using KvPhase = kv_owner::Phase;
 using KvAct = kv_owner::Act;
+// Optional numeric diagnostics of the real owner. Checked calls count only
+// validated Blood results; logical positions and mapped bytes are separate.
+bool kv_trace_on() {
+    const char* e = std::getenv("BLOOD_B8_MISTRAL_KV_TRACE");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+struct KvTrace {
+    bool on;
+    int64_t positions;
+    uint64_t bytes, calls;
+};
+void kv_trace_done(const char* event, const KvTrace& before,
+                   int64_t positions, uint64_t bytes) {
+    std::fprintf(stderr, "b8 mistral kv %s pos_before=%lld pos_after=%lld bytes_before=%llu bytes_after=%llu calls_before=%llu calls_after=%llu\n",
+        event, (long long)before.positions, (long long)positions,
+        (unsigned long long)before.bytes, (unsigned long long)bytes,
+        (unsigned long long)before.calls, (unsigned long long)kv_owner::calls());
+    std::fflush(stderr);
+}
 bool kv_policy(KvPhase phase,const KvEnsureState& st,kv_owner::Output& out,
                uint64_t a=0,uint64_t b=0,uint64_t c=0,uint64_t d=0,uint64_t e=0,uint64_t f=0) {
     return kv_owner::plan({kv_owner::kVersion,uint64_t(phase),uint64_t(st.attempt),
@@ -52,6 +72,9 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
         return false;
     }
+    const bool trace_on = kv_trace_on();
+    const KvTrace trace{trace_on, backed_, trace_on ? pk_.backing() : 0,
+                        trace_on ? kv_owner::calls() : 0};
     struct IdleGuard {
         Session& s;
         bool armed = false;
@@ -221,7 +244,12 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
     }
     backed_ = positions;
     idle_guard.armed = false;
-    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
+    const bool ok = !st.needs_restore() || prompt_->restore_tier(stream_, err);
+    if (trace.on && ok) {
+        const uint64_t bytes = pk_.backing();
+        if (bytes > trace.bytes) kv_trace_done("ensure", trace, backed_, bytes);
+    }
+    return ok;
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -348,6 +376,9 @@ void Session::kv_trim(int64_t positions) {
         return;
     }
     positions = std::max<int64_t>(positions, 0);
+    const bool trace_on = kv_trace_on();
+    const KvTrace trace{trace_on, backed_, trace_on ? pk_.backing() : 0,
+                        trace_on ? kv_owner::calls() : 0};
     kv_owner::Output p{};
     if(!kv_policy(KvPhase::Trim,{},p,uint64_t(positions),uint64_t(backed_),
                   uint64_t(cells_valid_),m_.vram_loan()))return;
@@ -371,6 +402,7 @@ void Session::kv_trim(int64_t positions) {
             stale_ = false;
         }
         if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
+        if (trace.on) kv_trace_done("trim", trace, backed_, pk_.backing());
         return;
     }
     if (positions == 0) {
@@ -381,6 +413,7 @@ void Session::kv_trim(int64_t positions) {
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
     if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
+    if (trace.on) kv_trace_done("trim", trace, backed_, pk_.backing());
 }
 
 bool Session::evict_graphs(int64_t keep_keys) {
