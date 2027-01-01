@@ -278,6 +278,7 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                    load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
                    h: u64, batch_n: u64, move metrics: NmMetrics) -> u8
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    let trace_forced_next = std.sys.Env.var("BLOOD_M170_TRACE_FORCED_NEXT").unwrap_or("") == "1";
     let chat_context = m126_chat_context();
     let stop_ids = m89_stop_ids(reg, tok)?;
     let clients: Vec<M170Client> = Vec.new();
@@ -923,6 +924,12 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         if ChatHttp.connected(cl.sock)!=1{ChatHttp.close(cl.sock);cl.sock=0u64;}
                         else{
                             if err.is_empty()&&BB88Bridge.m170tb_enqueue(h,cl_slot,next.view_of(),remain)==0{
+                                if trace_forced_next{
+                                    let boundary=cl.think_flow.boundary;let original=cl.prompt_ids.len();
+                                    let accepted=cl.gen.len();let injected=extra.len();let second=next.len();
+                                    // Numeric opt-in only, after an actual admitted continuation.
+                                    output("M170_FORCED_NEXT slot=$cl_slot boundary=$boundary prompt=$original accepted=$accepted injected=$injected remaining=$remain second=$second\n") catch {std.sys.IoError{..}=>{}};
+                                }
                                 for id in extra{cl.gen.push(id);}
                                 cl.think_flow.first=false;
                                 // Same HTTP client, original prompt usage, same
