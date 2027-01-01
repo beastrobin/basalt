@@ -38,6 +38,14 @@ namespace basalt::core::m312 { uint64_t calls(); }
 #include "tb_text_prefill.hpp"
 #include "generic_draft_pack.hpp"
 #include "glm_chat_limits.hpp"
+// The native candidate requires model_glm5next; match its unconditional private
+// MF8 definition while including its inline CacheDims::n_pools definition.
+#pragma push_macro("BLOOD_MF8_GLM5NEXT_SESSION")
+#ifndef BLOOD_MF8_GLM5NEXT_SESSION
+#define BLOOD_MF8_GLM5NEXT_SESSION
+#endif
+#include "models/glm5next/session.hpp"
+#pragma pop_macro("BLOOD_MF8_GLM5NEXT_SESSION")
 #include "basalt/platform/memory.hpp"
 #include "basalt/core/mf26_mistral5_draft_chain.hpp"
 #include "basalt/core/mf27_gemma4_draft_planning.hpp"
@@ -3023,13 +3031,18 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
         bb88_set_state(b, BB88_STATE_FAILED);
         return;
     }
-    if (glm_bounded && started.model->context()!=gl::context) {
-        bb88_set_err(b,"generic GLM: loaded context does not match bounded launch profile");
-        bb88_set_state(b,BB88_STATE_FAILED);
-        return;
-    }
-    if (started.model->context() != 0) b->max_context = std::min(b->max_context, started.model->context());
     ModelSession* session = started.sessions[0].get();
+    int64_t loaded_context = started.model->context();
+    if (glm_bounded) {
+        auto* owner = dynamic_cast<basalt::models::glm5next::GlmSession*>(session);
+        if (started.sessions.size()!=1 || !owner || !gl::allocated_context(*owner)) {
+            bb88_set_err(b,"generic GLM: allocated session context does not match bounded launch profile");
+            bb88_set_state(b,BB88_STATE_FAILED);
+            return;
+        }
+        loaded_context = static_cast<int64_t>(owner->caches().context());
+    }
+    if (loaded_context != 0) b->max_context = std::min(b->max_context, loaded_context);
     if (const basalt::model::Result pr = session->prepare(); !pr.ok()) {
         bb88_set_err(b, "generic: session prepare: " + pr.message);
         bb88_set_state(b, BB88_STATE_FAILED);
@@ -3053,11 +3066,11 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     if (draft)
         fprintf(stderr, "bb88 generic route: arch=%s n_vocab=%lld context=%lld eos_ids=%zu "
                         "(greedy, spec %d, native_draft_cap %d)\n", arch.c_str(),
-                (long long) desc.n_vocab, (long long) started.model->context(), b->eos_ids.size(), o.spec,
+                (long long) desc.n_vocab, (long long) loaded_context, b->eos_ids.size(), o.spec,
                 b->generic_draft_cap);
     else
         fprintf(stderr, "bb88 generic route: arch=%s n_vocab=%lld context=%lld eos_ids=%zu (greedy, spec 0)\n",
-                arch.c_str(), (long long) desc.n_vocab, (long long) started.model->context(), b->eos_ids.size());
+                arch.c_str(), (long long) desc.n_vocab, (long long) loaded_context, b->eos_ids.size());
     // The native position-zero prefill (or one-row anchor for a one-token
     // prompt) resets request-local state. The loaded model and reusable graphs stay.
     host_load_diag.finish("load_prepare",0,true);

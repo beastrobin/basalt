@@ -39,6 +39,14 @@ template<class Options,class Load> inline bool bind(const Options& o,Load& l) {
     l.vram_reserve_mib=o.vram_reserve_mib;l.vram_reserve_given=o.vram_reserve_given;
     return true;
 }
+// The GLM model has no context() override: the successfully allocated session owns
+// both the logical window and physical cache extent. Refuse incomplete/mismatched owners.
+template<class Session> inline bool allocated_context(Session& s) {
+    const auto& cache=s.caches();
+    return s.context()==uint64_t(context) && s.n_seq()==1 &&
+           cache.context()==s.context() && cache.n_seq()==s.n_seq() &&
+           !cache.empty() && cache.bytes()>0;
+}
 // Lifetime brackets actual adapter start, all session work and teardown;
 // scoped to one native worker and restores process-local stock setting on exit.
 class RamScope {
