@@ -11,6 +11,7 @@
 #include "session.hpp"
 #include "slot_back.hpp"
 #include "slot_kv_lifecycle.hpp"
+#include "slot_zero_backing.hpp"
 
 #include <vector>
 #include <cstdio>
@@ -229,16 +230,79 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
         }
     }
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return {Status::Error, e};
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        basalt::core::SessionState& u = stage_state(k, b);
-        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        if (&u == (k == 0 ? &ss : &stages[k - 1]->ss) || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
-        else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
-        if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
-            e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
-            ver.fold_zeroed(b, false);
-            return {Status::Error, e};
+    const auto zero_trace = [&](const char* phase,int k,int64_t cells,cudaError_t status) {
+#if defined(BLOOD_SOL_QWEN_SLOT_KV) && BLOOD_SOL_QWEN_SLOT_KV
+        if (b3_slot_trace_enabled()) {
+            std::fprintf(stderr,"b3 slot phase=%s slot=%d side=%d fixed_cells=%lld keep=%lld cuda_status=%d\n",
+                phase,b,k,(long long)cells,(long long)keep_cells,(int)status);
+            std::fflush(stderr);
         }
+#else
+        (void)phase; (void)k; (void)cells; (void)status;
+#endif
+    };
+    const auto inspect = [&](int k) {
+        SlotZeroSide side;
+        if (kv_floor <= 0) return side;
+        const auto& u = stage_state((size_t)k,b);
+        // load/sessions.cpp carves the lazy fixed-state arena from array(0),
+        // starting exactly at gdn_state; other kv_extra arenas are KV pools.
+        for (const auto* a : u.kv_extra) {
+            if (a && a->array(0) == reinterpret_cast<const uint8_t*>(u.gdn_state)) {
+                side.fixed_cells = a->cells();
+                side.mapped = basalt::core::session_kv_mapped_bytes(u);
+                break;
+            }
+        }
+        return side;
+    };
+    bool zero_started = false;
+    const Result zr = zero_backed_sides((int)stages.size()+1, keep_cells, inspect,
+        [&](int64_t first) -> Result {
+            const auto before = cudaPeekAtLastError();
+            zero_trace("zero_before_back",-1,inspect(0).fixed_cells,before);
+            if (before != cudaSuccess) return {Status::Error,std::string("before backing slot state: ")+cudaGetErrorString(before)};
+            const Result backed = ensure_slot_backed(b,first);
+            const auto after = cudaPeekAtLastError();
+            zero_trace("zero_after_back",-1,inspect(0).fixed_cells,after);
+            if (!backed.ok()) return backed;
+            if (after != cudaSuccess) return {Status::Error,std::string("after backing slot state: ")+cudaGetErrorString(after)};
+            return {};
+        },
+        [&](int k,bool unmapped) -> Result {
+            auto& u = stage_state((size_t)k,b);
+            if (unmapped) {
+                // Wholly unmapped pure clear: no physical state to write. Its
+                // first mapping is zeroed by KvArena and remap resets PLE.
+                const auto status = cudaPeekAtLastError();
+                zero_trace("zero_unmapped_clear",k,0,status);
+                if (status != cudaSuccess) return {Status::Error,std::string("before clearing unmapped slot state: ")+cudaGetErrorString(status)};
+                zero_started = true;
+                u.ple_prev[0]=u.ple_prev[1]=u.ple_token=-1;
+                return {};
+            }
+            const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+            const auto before = cudaPeekAtLastError();
+            zero_trace("zero_before_clear",k,inspect(k).fixed_cells,before);
+            if (before != cudaSuccess) return {Status::Error,std::string("before zeroing slot state: ")+cudaGetErrorString(before)};
+            zero_started = true;
+            if (&u == (k == 0 ? &ss : &stages[k - 1]->ss) || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
+            else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
+            // Several state-zero helpers queue CUDA calls with void returns.
+            // Check the synchronous launch latch without clearing it, AND
+            // settle the stream even when the launch failed.
+            const auto launched = cudaPeekAtLastError();
+            const auto synced = cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream);
+            const auto after = cudaPeekAtLastError();
+            zero_trace("zero_after_clear",k,inspect(k).fixed_cells,launched);
+            zero_trace("zero_after_sync",k,inspect(k).fixed_cells,after);
+            const auto status = launched != cudaSuccess ? launched : synced != cudaSuccess ? synced : after;
+            if (status != cudaSuccess) return {Status::Error,std::string("zeroing slot ")+std::to_string(b)+"'s state: "+cudaGetErrorString(status)};
+            return {};
+        });
+    if (!zr.ok()) {
+        if (zr.status != Status::Refused || zero_started) ver.fold_zeroed(b,false);
+        return zr;
     }
     if (tp.active) {
         basalt::core::SessionState& u = tp_slot_state(b);
