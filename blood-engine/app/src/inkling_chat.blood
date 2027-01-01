@@ -155,7 +155,7 @@ fn ink_sse(client:u64,tag:u64,created:u64,alias:str,delta:str,finish:str,usage:s
     let line="data: {\"id\":\"chatcmpl-ink-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]$tail}\n\n";
     ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)==1
 }
-fn ink_generate(h:u64,tok:u64,marks:InkMarks,req:InkRequest,prompt:[u64],client:u64,tag:u64,alias:str,real:bool)->bool needs {MuseTok,ChatHttp,BB88Bridge} fails {Invalid}{
+fn ink_generate(h:u64,tok:u64,marks:InkMarks,req:InkRequest,prompt:[u64],client:u64,tag:u64,alias:str,real:bool,diagnostic_ids:bool)->bool needs {MuseTok,ChatHttp,BB88Bridge} fails {Invalid}{
     let created=ChatHttp.epoch();
     if ChatHttp.connected(client)!=1{fail Invalid{reason:"gone_before"};}
     // Headers only until terminal validated. Explicit buffered SSE preview.
@@ -185,7 +185,13 @@ fn ink_generate(h:u64,tok:u64,marks:InkMarks,req:InkRequest,prompt:[u64],client:
         return ChatHttp.send(client,std.bytes.of_str("data: [DONE]\n\n"),M136_SEND_TIMEOUT_MS)==1;
     }
     let reason_field=if o.reason.is_empty(){""}else{",\"reasoning_content\":$rj"};
-    let body="{\"id\":\"chatcmpl-ink-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj$reason_field},\"finish_reason\":$finish}],\"usage\":$usage}";
+    // Explicit authenticated loopback JSON diagnostic only. The prompt is the
+    // exact enqueue vector; generated IDs include every native polled token.
+    let diag=if diagnostic_ids&&prompt.len()<=4096u64&&ids.len()<=INK_MAX_NEW{
+        let pj=std.json.encode(raw);let gj=std.json.encode(ids);
+        ",\"x_blood\":{\"prompt_ids\":$pj,\"generated_ids\":$gj}"
+    }else{""};
+    let body="{\"id\":\"chatcmpl-ink-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj$reason_field},\"finish_reason\":$finish}],\"usage\":$usage$diag}";
     m85_json_response(client,"200 OK",body);true
 }
 fn ink_settle(h:u64,path:str,real:bool)->(u64,bool) needs {ChatHttp,BB88Bridge}{
@@ -196,12 +202,12 @@ fn ink_settle(h:u64,path:str,real:bool)->(u64,bool) needs {ChatHttp,BB88Bridge}{
     }
     m89_serial_after_client_gone(h,path,false,M89_MAX_CONTEXT,M89_MAX_NEW_CAP)
 }
-fn ink_turn(h:u64,tok:u64,marks:InkMarks,raw:[u8],client:u64,tag:u64,alias:str,path:str,real:bool,answer_room_zero:bool)->(u64,bool) needs {MuseTok,ChatHttp,BB88Bridge}{
+fn ink_turn(h:u64,tok:u64,marks:InkMarks,raw:[u8],client:u64,tag:u64,alias:str,path:str,real:bool,answer_room_zero:bool,diagnostic_ids:bool)->(u64,bool) needs {MuseTok,ChatHttp,BB88Bridge}{
     let text=std.text.from_utf8_slice(raw) catch{std.Malformed{..}=>{m85_error(client,"400 Bad Request","invalid UTF-8");return (h,true);}};
     let .Some(req)=ink_parse(tok,text,alias,answer_room_zero) else{m85_error(client,"400 Bad Request","unsupported Inkling2 plain text request or reasoning wrap-up");return (h,true);};
     let .Some(ids)=ink_encode(tok,req.prompt,M89_MAX_CONTEXT) else{m85_error(client,"400 Bad Request","Inkling2 tokenizer refused prompt");return (h,true);};
     if ids.len()+req.max_new>M89_MAX_CONTEXT{m85_error(client,"400 Bad Request","prompt and generation exceed context");return (h,true);}
-    let _ok=ink_generate(h,tok,marks,req,ids.view_of(),client,tag,alias,real) catch{Invalid{reason}=>{
+    let _ok=ink_generate(h,tok,marks,req,ids.view_of(),client,tag,alias,real,diagnostic_ids) catch{Invalid{reason}=>{
         if reason=="gone_before"{return (h,true);}
         if reason=="gone"{return ink_settle(h,path,real);}
         if req.stream{let _sent=ChatHttp.send(client,std.bytes.of_str("data: {\"error\":{\"message\":\"Inkling2 native generation failed\",\"type\":\"server_error\"}}\n\n"),M136_SEND_TIMEOUT_MS);}
@@ -213,6 +219,14 @@ fn ink_turn(h:u64,tok:u64,marks:InkMarks,raw:[u8],client:u64,tag:u64,alias:str,p
 fn ink_serve(listener:u64,h_in:u64,path:str,real:bool,tok:u64,marks:InkMarks,port:u64,alias:str)->u8 needs {MuseTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport}{
     let h=h_in;let tag=0u64;let status=0u8;
     let answer_room_zero=std.sys.Env.var("BLOOD_INKLING_ANSWER_ROOM").unwrap_or("")=="0";
+    // No diagnostic with the stock unauthenticated mode. Keep raw auth
+    // enforcement in nt_read_request; never report the key.
+    let diagnostic_ids=false;
+    if std.sys.Env.var("BLOOD_INKLING_DIAGNOSTIC_IDS").unwrap_or("")=="1"{
+        let key=std.bytes.of_str("BLOOD_M89_API_KEY");let out=Vec.filled<u8>(1024u64,0u8);
+        let n=NatTransport.get_env(key.view_of(),mut out.items.slice_mut(0u64,1024u64));
+        diagnostic_ids=n>0i64&&n<=1024i64;
+    }
     while true{
         let client=ChatHttp.accept(listener,0u32);if client==18446744073709551615u64{break;};if client==0u64{status=4u8;break;};tag+=1u64;
         let buf=Vec.with_capacity<u8>(1024u64);let (rc,req,_rest)=nt_read_request(client,mut buf,port,524288u64);
@@ -220,7 +234,7 @@ fn ink_serve(listener:u64,h_in:u64,path:str,real:bool,tok:u64,marks:InkMarks,por
         else if req.method=="GET"&&req.path=="/v1/models"&&req.body.len()==0u64{
             if h==0u64{m85_error(client,"503 Service Unavailable","Inkling2 bridge unavailable");}else{let aj=std.json.encode(alias);m85_json_response(client,"200 OK","{\"object\":\"list\",\"data\":[{\"id\":$aj,\"object\":\"model\"}]}");}
         }else if req.method=="POST"&&req.path=="/v1/chat/completions"{
-            if h==0u64{m85_error(client,"503 Service Unavailable","Inkling2 bridge unavailable");}else{let (nh,_alive)=ink_turn(h,tok,marks,req.body.view_of(),client,tag,alias,path,real,answer_room_zero);h=nh;}
+            if h==0u64{m85_error(client,"503 Service Unavailable","Inkling2 bridge unavailable");}else{let (nh,_alive)=ink_turn(h,tok,marks,req.body.view_of(),client,tag,alias,path,real,answer_room_zero,diagnostic_ids);h=nh;}
         }else if req.path=="/v1/models"{nt_405(client,"GET",false);}else if req.path=="/v1/chat/completions"{nt_405(client,"POST",false);}else{m85_error(client,"404 Not Found","route unavailable");}
         ChatHttp.close(client);
     }

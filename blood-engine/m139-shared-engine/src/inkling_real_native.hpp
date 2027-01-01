@@ -25,7 +25,7 @@ inline bool external_plan(const std::string& proof){
     try{
         if(proof.empty()||proof.size()>16384)return false;
         core::Json j;std::string err;if(!core::parse_json(proof.data(),proof.size(),j,err))return false;
-        if(!str(&j,"arch","inkling2")||!str(&j,"model","Inkling 2 Mini")||!str(&j,"mode","")||
+        if(!str(&j,"arch","inkling2")||!str(&j,"model","Inkling-2-Mini")||!str(&j,"mode","")||
            !str(&j,"error","")||!eq(&j,"spec",0)||!eq(&j,"max_context",context)||!one(&j,"cards"))return false;
         const auto* m=member(&j,"memory");const auto* c=one(m,"cards");const auto* ex=member(c,"experts");
         const auto* k=member(c,"kv");const auto* h=member(m,"host");const auto* tot=member(m,"experts");
