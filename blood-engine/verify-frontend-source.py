@@ -42,7 +42,9 @@ def tokenizer_source(repo, commit, snap, nm):
                  "pretok_glm4","bb_glm_template_supported","bb_glm_tok_new",
                  "bb_glm_text_safe","bb_glm_tok_vocab",
                  "bb_flash_template_supported","bb_flash_tok_new","bb_flash_text_safe",
-                 "bb_flash_tok_vocab","bb_flash_tok_kind","bb_flash_profile_part","bb_flash_approval"):
+                 "bb_flash_tok_vocab","bb_flash_tok_kind","bb_flash_profile_part","bb_flash_approval",
+                 "bb_inkling_template_supported","bb_inkling_profile","bb_inkling_text_safe",
+                 "bb_inkling_token_class","bb_inkling_profile_part","bb_inkling_approval"):
         if not any(re.search(r"\bT\s+.*"+re.escape(rule),line) for line in symbols.splitlines()):
             raise RuntimeError("tokenizer actual linked object symbol absent: "+rule)
     return files, proof
@@ -92,6 +94,10 @@ def main():
     flash_header=(snap/"src/flash_template_literal.hpp").read_bytes().replace(b"\r\n", b"\n")
     if flash_header.split(b'R"flashref(',1)[1].split(b')flashref";',1)[0] != flash_ref:
         raise RuntimeError("Flash-Next template fixture differs from embedded reference")
+    ink_ref=sh("git", "-C", repo, "show", commit+":serve/tests/fixtures/inkling2_chat_template.jinja").replace(b"\r\n", b"\n")
+    ink_header=(snap/"src/inkling_template_literal.hpp").read_bytes().replace(b"\r\n", b"\n")
+    if ink_header.split(b'R"INKLING(',1)[1].split(b')INKLING";',1)[0] != ink_ref:
+        raise RuntimeError("Inkling2 template fixture differs from embedded reference")
     token_files, token_build = tokenizer_source(repo, commit, snap, p.llvm_nm)
     native={}
     for stem in ["bb_qwen_tokenizer"]+(["m299_video"] if '"m299_video"' in package else []):

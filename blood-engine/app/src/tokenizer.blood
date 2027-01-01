@@ -43,6 +43,12 @@ fn m135_native_gemma_backend() -> bool needs { std.sys.Env } {
 // whole rendered prompt; bb_muse_tok_decode spells every token, the framing specials (<|start|>,
 // <|message|>, <|eom|>, <|eot|>) coming back as their literal text for the reply parser.
 extern service MuseTok {
+    fn ink_approval()->i32 = "bb_inkling_approval";
+    fn ink_part(part:u32,bytes:[u8])->i32 = "bb_inkling_profile_part";
+    fn ink_template(text:[u8]) -> i32 = "bb_inkling_template_supported";
+    fn ink_profile(handle:u64,mut out:[u64]) -> i32 = "bb_inkling_profile";
+    fn ink_safe(handle:u64,text:[u8]) -> i32 = "bb_inkling_text_safe";
+    fn ink_class(handle:u64,tid:u64) -> i32 = "bb_inkling_token_class";
     fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_muse_tok_new";
     fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_muse_tok_encode";
     fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_muse_tok_decode";

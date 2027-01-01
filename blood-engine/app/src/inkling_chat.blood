@@ -1,0 +1,293 @@
+namespace bbm5a
+// Inkling2's exact stock plain text Jinja subset. Serial owner; native
+// pretokenizer is the existing equivalent o200k/ignore_merges adapter.
+const INK_MODEL:str="inkling2-blood-chat";
+const INK_MAX_NEW:u64=256u64;
+struct InkRequest{prompt:str,max_new:u64,stream:bool,include_usage:bool}
+struct InkMarks{vocab:u64,header:u64,text:u64,think:u64,end:u64,eos:u64}
+struct InkOutput{content:str,reason:str,rn:u64,stop:bool}
+
+fn ink_text(v:std.json.Value)->Option<str>{
+    if v.as_str() is .Some(t){return .Some(t.clone());}
+    if v.is_null(){return .Some("");}
+    if !v.is_array()||v.len()>64u64{return .None;}
+    let out=Vec.with_capacity<u8>(128u64);
+    for i in 0u64..v.len(){
+        let p=v.at_view(i)??std.json.Value.Null;
+        if !m170_resp_fields(p,"|type|text|"){return .None;}
+        let ty=p.get_view("type")??std.json.Value.Null;
+        if !ty.is_null()&&ty.as_str().unwrap_or("")!="text"&&ty.as_str().unwrap_or("")!="input_text"{return .None;}
+        let tv=p.get_view("text")??std.json.Value.Null;
+        if !tv.is_null(){let .Some(t)=tv.as_str() else{return .None;};if t.len()>16384u64-out.len(){return .None;};m85_push(mut out,t);}
+    }
+    .Some(m85_bytes(out))
+}
+fn ink_safe(tok:u64,t:str)->bool needs {MuseTok}{t.len()<=16384u64&&!t.contains("\0")&&MuseTok.ink_safe(tok,std.bytes.of_str(t))==1}
+fn ink_effort(v:std.json.Value)->Option<str>{
+    if v.is_null(){return .Some("");}
+    if v.as_bool() is .Some(b){if !b{return .Some("0");};return .None;}
+    let s=if v.as_str() is .Some(t){t.clone()}else{std.json.encode(v)};
+    if s==""{return .Some("");}
+    if s=="none"||s=="off"||s=="disabled"||s=="false"||s=="no_think"{return .Some("0");}
+    if s=="minimal"{return .Some("0.1");};if s=="low"{return .Some("0.2");};if s=="medium"{return .Some("0.7");};if s=="high"{return .Some("0.9");}
+    if s=="xhigh"||s=="max"||s=="maximum"||s=="extreme"{return .Some("0.99");}
+    let parsed=std.json.Value.parse(s)??std.json.Value.Null;let n=parsed.as_u64()??0u64;
+    if n<1u64||n>100u64||std.json.encode(parsed)!="$n"||s!="$n"{return .None;}
+    if n>=99u64{return .Some("0.99");}
+    if n<10u64{return .Some("0.0$n");}
+    if n%10u64==0u64{let d=n/10u64;return .Some("0.$d");}
+    .Some("0.$n")
+}
+fn ink_controls(body:std.json.Value)->Option<str>{
+    let effort="0.9";let off=false;
+    let budget=body.get_view("reasoning_budget")??std.json.Value.Null;
+    if !budget.is_null(){
+        let enc=std.json.encode(budget);
+        if enc=="-1"{effort="0.99";}else{
+            let .Some(n)=budget.as_u64() else{return .None;};if enc!="$n"{return .None;}
+            if n==0u64{off=true;}else{effort=if n<=2048u64{"0.2"}else if n<=8192u64{"0.7"}else{"0.9"};}
+        }
+    }
+    let reason=body.get_view("reasoning")??std.json.Value.Null;
+    if !reason.is_null(){if !m170_resp_fields(reason,"|enabled|effort|"){return .None;};if reason.get_view("enabled") is .Some(x){let .Some(b)=x.as_bool() else{return .None;};if !b{off=true;}}}
+    let top=body.get_view("reasoning_effort")??std.json.Value.Null;
+    let fallback=top.is_null()||top.as_bool().unwrap_or(true)==false||(top.as_str() is .Some("") );
+    let .Some(t)=ink_effort(if fallback{reason.get_view("effort")??std.json.Value.Null}else{top}) else{return .None;};
+    if t=="0"{off=true;}else if !t.is_empty(){effort=t.clone();}
+    if body.get_view("enable_thinking") is .Some(x){let .Some(b)=x.as_bool() else{return .None;};if !b{off=true;}}
+    let nested=body.get_view("chat_template_kwargs")??std.json.Value.Null;
+    if !nested.is_null(){
+        if !m170_resp_fields(nested,"|reasoning_effort|enable_thinking|thinking|preserve_reasoning|"){return .None;}
+        if nested.get_view("preserve_reasoning") is .Some(x){if x.as_bool() is .None{return .None;}}
+        if nested.get_view("reasoning_effort") is .Some(x){let .Some(e)=ink_effort(x) else{return .None;};if e=="0"{off=true;}else if !e.is_empty(){effort=e.clone();}}
+        let a=nested.get_view("enable_thinking")??std.json.Value.Null;let b=nested.get_view("thinking")??std.json.Value.Null;
+        if nested.get_view("enable_thinking") is .Some(x){if x.as_bool() is .None{return .None;}};if nested.get_view("thinking") is .Some(x){if x.as_bool() is .None{return .None;}};
+        if !(if b.is_null(){a.as_bool().unwrap_or(true)}else{b.as_bool().unwrap_or(true)}){off=true;}
+    }
+    // Inkling2's none effort still permits a short thinking block. The
+    // template intentionally preserves all historical reasoning, even with
+    // preserve_reasoning=false. Do not prefill an unfinished assistant reply.
+    .Some(if off{"0"}else{effort})
+}
+fn ink_render(tok:u64,body:std.json.Value,effort:str)->Option<str> needs {MuseTok}{
+    let msgs=body.get_view("messages")??std.json.Value.Null;
+    if !msgs.is_array()||msgs.len()==0u64||msgs.len()>CHAT_MAX_MESSAGES{return .None;}
+    let out=Vec.with_capacity<u8>(1024u64);let emitted=false;let effort_block="<|message_system|><|content_text|>Thinking effort level: $effort<|end_message|>";
+    for i in 0u64..msgs.len(){
+        let m=msgs.at_view(i)??std.json.Value.Null;
+        if !m170_resp_fields(m,"|role|content|reasoning_content|reasoning|"){return .None;}
+        let role=(m.get_view("role")??std.json.Value.Null).as_str().unwrap_or("");
+        let role=if role=="system"||role=="developer"{if i==0u64{"system"}else{"user"}}else{role};
+        if role!="system"&&role!="user"&&role!="assistant"{return .None;}
+        if !emitted&&role!="system"{m85_push(mut out,effort_block);emitted=true;}
+        let .Some(text)=ink_text(m.get_view("content")??std.json.Value.Null) else{return .None;};
+        if !ink_safe(tok,text){return .None;}
+        let rv=m.get_view("reasoning_content")??std.json.Value.Null;let alt=m.get_view("reasoning")??std.json.Value.Null;
+        if !rv.is_null()&&!alt.is_null(){return .None;}
+        let r=if rv.is_null(){alt}else{rv};let thought=if r.is_null(){""}else{let .Some(v)=r.as_str() else{return .None;};v.clone()};
+        if (!thought.is_empty()&&role!="assistant")||!ink_safe(tok,thought){return .None;}
+        let head=if role=="assistant"{"<|message_model|>"}else if role=="system"{"<|message_system|>"}else{"<|message_user|>"};
+        if !thought.is_empty(){m85_push(mut out,"$head<|content_thinking|>$thought<|end_message|>");}
+        if !text.is_empty()||role!="assistant"||thought.is_empty(){m85_push(mut out,"$head<|content_text|>$text<|end_message|>");}
+        if role=="assistant"{m85_push(mut out,"<|content_model_end_sampling|>");}
+        if out.len()>131072u64{return .None;}
+    }
+    if !emitted{m85_push(mut out,effort_block);}
+    if out.len()>131072u64{return .None;}
+    .Some(m85_bytes(out))
+}
+// Stock Service.answer_budget reserves answer space by default from a cap of
+// 32 tokens; its automatic forced wrap-up requires a second native pass.
+// This bounded one-pass owner supports only no-wrap requests. Explicit 0/-1
+// reasoning_budget opts out in stock, and server answer-room=0 disables only
+// the automatic reserve (not an explicit positive reasoning cap).
+fn ink_no_wrap(b:std.json.Value,cap:u64,answer_room_zero:bool)->bool{
+    let rb=b.get_view("reasoning_budget")??std.json.Value.Null;
+    if !rb.is_null(){
+        let enc=std.json.encode(rb);if enc=="-1"||enc=="0"{return true;}
+        let .Some(n)=rb.as_u64() else{return false;};if enc!="$n"||n<cap{return false;}
+    }
+    cap<32u64||answer_room_zero
+}
+fn ink_parse(tok:u64,raw:str,alias:str,answer_room_zero:bool)->Option<InkRequest> needs {MuseTok}{
+    let b=std.json.Value.parse(raw)??std.json.Value.Null;
+    if !m170_resp_fields(b,"|model|messages|stream|max_tokens|max_completion_tokens|temperature|reasoning_effort|reasoning_budget|reasoning|enable_thinking|chat_template_kwargs|tools|tool_choice|stream_options|"){return .None;}
+    if (b.get_view("model")??std.json.Value.Null).as_str().unwrap_or("")!=alias{return .None;}
+    let tools=b.get_view("tools")??std.json.Value.Null;if !tools.is_null()&&(!tools.is_array()||tools.len()!=0u64){return .None;}
+    let choice=b.get_view("tool_choice")??std.json.Value.Null;if !choice.is_null()&&choice.as_str().unwrap_or("")!="none"&&choice.as_str().unwrap_or("")!="auto"{return .None;}
+    let temp=b.get_view("temperature")??std.json.Value.Null;if !temp.is_null(){let z=std.json.encode(temp);if z!="0"&&z!="0.0"{return .None;}}
+    let stream=false;if b.get_view("stream") is .Some(v){let .Some(x)=v.as_bool() else{return .None;};stream=x;}
+    let n=b.get_view("max_tokens")??std.json.Value.Null;let m=b.get_view("max_completion_tokens")??std.json.Value.Null;
+    if !n.is_null()&&!m.is_null(){return .None;};let v=if m.is_null(){n}else{m};let budget=if v.is_null(){CHAT_DEFAULT_MAX_NEW}else{let .Some(x)=v.as_u64() else{return .None;};if std.json.encode(v)!="$x"{return .None;};x};
+    if budget==0u64||budget>INK_MAX_NEW||!ink_no_wrap(b,budget,answer_room_zero){return .None;}
+    let opts=b.get_view("stream_options")??std.json.Value.Null;let usage=false;
+    if !opts.is_null(){if !m170_resp_fields(opts,"|include_usage|"){return .None;};if opts.get_view("include_usage") is .Some(x){let .Some(u)=x.as_bool() else{return .None;};usage=u;}}
+    let .Some(eff)=ink_controls(b) else{return .None;};let .Some(prompt)=ink_render(tok,b,eff) else{return .None;};
+    .Some(InkRequest{prompt,max_new:budget,stream,include_usage:usage})
+}
+fn ink_encode(tok:u64,prompt:str,cap:u64)->Option<Vec<u64>> needs {MuseTok}{
+    let ids=Vec.filled<u32>(cap,0u32);let n=MuseTok.encode(tok,std.bytes.of_str(prompt),mut ids.items.slice_mut(0u64,cap));
+    if n<=0||n.to_u64()>cap{return .None;};let out=Vec.with_capacity<u64>(n.to_u64());for i in 0u64..n.to_u64(){out.push(ids[i].to_u64());};.Some(out)
+}
+// Bounded complete native control-ID blocks. Literal spelling in ordinary
+// tokens never opens a reasoning or protocol block. No typed calls/vision.
+fn ink_output(tok:u64,m:InkMarks,ids:[u64],budget:u64)->Option<InkOutput> needs {MuseTok}{
+    let content=Vec.with_capacity<u8>(1024u64);let reason=Vec.with_capacity<u8>(1024u64);let phase=0u64;let rn=0u64;let stop=false;let seen_text=false;
+    for i in 0u64..ids.len(){
+        let id=ids[i];if id>=m.vocab||stop{return .None;}
+        if id==m.eos{if i+1u64!=ids.len()||phase!=0u64{return .None;};stop=true;continue;}
+        if phase==3u64{rn+=1u64;}
+        if id==m.header{if phase!=0u64{return .None;};phase=1u64;continue;}
+        if id==m.text||id==m.think{if phase!=1u64||(id==m.think&&seen_text){return .None;};if id==m.text{seen_text=true;};phase=if id==m.text{2u64}else{3u64};continue;}
+        if id==m.end{if phase!=2u64&&phase!=3u64{return .None;};phase=0u64;continue;}
+        if phase!=2u64&&phase!=3u64||MuseTok.ink_class(tok,id)!=1{return .None;}
+        let one=Vec.filled<u32>(1u64,id.to_u32());let buf=Vec.filled<u8>(65536u64,0u8);let n=MuseTok.decode(tok,one.view_of(),mut buf.items.slice_mut(0u64,65536u64));
+        if n<=0||n.to_u64()>65536u64||n.to_u64()>1048576u64-content.len()-reason.len(){return .None;}
+        for j in 0u64..n.to_u64(){if phase==2u64{content.push(buf[j]);}else{reason.push(buf[j]);}}
+    }
+    if (!stop&&ids.len()!=budget)||phase==1u64{return .None;}
+    let c=std.text.from_utf8_slice(content.view_of()) catch{std.Malformed{..}=>{return .None;}};
+    let r=std.text.from_utf8_slice(reason.view_of()) catch{std.Malformed{..}=>{return .None;}};
+    .Some(InkOutput{content:c,reason:r,rn,stop})
+}
+fn ink_sse(client:u64,tag:u64,created:u64,alias:str,delta:str,finish:str,usage:str)->bool needs {ChatHttp}{
+    let aj=std.json.encode(alias);let tail=if usage.is_empty(){""}else{",\"usage\":$usage"};
+    let line="data: {\"id\":\"chatcmpl-ink-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]$tail}\n\n";
+    ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)==1
+}
+fn ink_generate(h:u64,tok:u64,marks:InkMarks,req:InkRequest,prompt:[u64],client:u64,tag:u64,alias:str,real:bool)->bool needs {MuseTok,ChatHttp,BB88Bridge} fails {Invalid}{
+    let created=ChatHttp.epoch();
+    if ChatHttp.connected(client)!=1{fail Invalid{reason:"gone_before"};}
+    // Headers only until terminal validated. Explicit buffered SSE preview.
+    if req.stream{let hdr="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";if ChatHttp.send(client,std.bytes.of_str(hdr),M136_SEND_TIMEOUT_MS)!=1||!ink_sse(client,tag,created,alias,"{\"role\":\"assistant\",\"content\":\"\"}","null",""){fail Invalid{reason:"gone_before"};}}
+    let raw=Vec.with_capacity<u32>(prompt.len());for id in prompt{if id>=marks.vocab{fail Invalid{reason:"prompt_id"};};raw.push(id.to_u32());}
+    if ChatHttp.connected(client)!=1{fail Invalid{reason:"gone_before"};}
+    if BB88Bridge.enqueue(h,raw.view_of(),req.max_new)!=0{fail Invalid{reason:"enqueue_refused"};}
+    let ids=Vec.with_capacity<u64>(req.max_new);let tokbuf=Vec.filled<u32>(64u64,0u32);let done=false;
+    let start=ChatHttp.monotonic_ms();
+    while !done{
+        if real&&ChatHttp.monotonic_ms()-start>=120000u64{fail Invalid{reason:"timeout"};}
+        if ChatHttp.connected(client)!=1{fail Invalid{reason:"gone"};}
+        let packed=BB88Bridge.poll(h,mut tokbuf.items.slice_mut(0u64,64u64));if packed<0{fail Invalid{reason:"poll_failed"};}
+        let pu=packed.to_u64();let st=pu/1000000u64;let n=pu%1000000u64;
+        if n>64u64||n>req.max_new-ids.len()||st<2u64||st>5u64{fail Invalid{reason:"invalid_poll"};}
+        for i in 0u64..n{ids.push(tokbuf[i].to_u64());}
+        if st==3u64&&n==0u64{done=true;}else if st==4u64||st==5u64{fail Invalid{reason:"native_failed"};}
+    }
+    let .Some(o)=ink_output(tok,marks,ids.view_of(),req.max_new) else{fail Invalid{reason:"malformed_or_short_native_output"};};
+    let pn=prompt.len();let gn=ids.len();let total=pn+gn;let rn=o.rn;let finish=if o.stop{"\"stop\""}else{"\"length\""};let aj=std.json.encode(alias);let cj=std.json.encode(o.content);let rj=std.json.encode(o.reason);
+    let usage="{\"prompt_tokens\":$pn,\"completion_tokens\":$gn,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":$rn},\"total_tokens\":$total}";
+    if req.stream{
+        if !o.reason.is_empty()&&!ink_sse(client,tag,created,alias,"{\"reasoning_content\":$rj}","null",""){return false;}
+        if !o.content.is_empty()&&!ink_sse(client,tag,created,alias,"{\"content\":$cj}","null",""){return false;}
+        if !ink_sse(client,tag,created,alias,"{}",finish,if req.include_usage{""}else{usage}){return false;}
+        if req.include_usage{let line="data: {\"id\":\"chatcmpl-ink-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$aj,\"choices\":[],\"usage\":$usage}\n\n";if ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)!=1{return false;}}
+        return ChatHttp.send(client,std.bytes.of_str("data: [DONE]\n\n"),M136_SEND_TIMEOUT_MS)==1;
+    }
+    let reason_field=if o.reason.is_empty(){""}else{",\"reasoning_content\":$rj"};
+    let body="{\"id\":\"chatcmpl-ink-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj$reason_field},\"finish_reason\":$finish}],\"usage\":$usage}";
+    m85_json_response(client,"200 OK",body);true
+}
+fn ink_settle(h:u64,path:str,real:bool)->(u64,bool) needs {ChatHttp,BB88Bridge}{
+    if real{
+        if m89_serial_settle_cancel(h,true){return (h,true);}
+        if h!=0u64{let _r=BB88Bridge.release(h);}
+        return (0u64,false);
+    }
+    m89_serial_after_client_gone(h,path,false,M89_MAX_CONTEXT,M89_MAX_NEW_CAP)
+}
+fn ink_turn(h:u64,tok:u64,marks:InkMarks,raw:[u8],client:u64,tag:u64,alias:str,path:str,real:bool,answer_room_zero:bool)->(u64,bool) needs {MuseTok,ChatHttp,BB88Bridge}{
+    let text=std.text.from_utf8_slice(raw) catch{std.Malformed{..}=>{m85_error(client,"400 Bad Request","invalid UTF-8");return (h,true);}};
+    let .Some(req)=ink_parse(tok,text,alias,answer_room_zero) else{m85_error(client,"400 Bad Request","unsupported Inkling2 plain text request or reasoning wrap-up");return (h,true);};
+    let .Some(ids)=ink_encode(tok,req.prompt,M89_MAX_CONTEXT) else{m85_error(client,"400 Bad Request","Inkling2 tokenizer refused prompt");return (h,true);};
+    if ids.len()+req.max_new>M89_MAX_CONTEXT{m85_error(client,"400 Bad Request","prompt and generation exceed context");return (h,true);}
+    let _ok=ink_generate(h,tok,marks,req,ids.view_of(),client,tag,alias,real) catch{Invalid{reason}=>{
+        if reason=="gone_before"{return (h,true);}
+        if reason=="gone"{return ink_settle(h,path,real);}
+        if req.stream{let _sent=ChatHttp.send(client,std.bytes.of_str("data: {\"error\":{\"message\":\"Inkling2 native generation failed\",\"type\":\"server_error\"}}\n\n"),M136_SEND_TIMEOUT_MS);}
+        else{m85_error(client,"502 Bad Gateway","Inkling2 native generation failed");}
+        return ink_settle(h,path,real);
+    }};
+    (h,true)
+}
+fn ink_serve(listener:u64,h_in:u64,path:str,real:bool,tok:u64,marks:InkMarks,port:u64,alias:str)->u8 needs {MuseTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport}{
+    let h=h_in;let tag=0u64;let status=0u8;
+    let answer_room_zero=std.sys.Env.var("BLOOD_INKLING_ANSWER_ROOM").unwrap_or("")=="0";
+    while true{
+        let client=ChatHttp.accept(listener,0u32);if client==18446744073709551615u64{break;};if client==0u64{status=4u8;break;};tag+=1u64;
+        let buf=Vec.with_capacity<u8>(1024u64);let (rc,req,_rest)=nt_read_request(client,mut buf,port,524288u64);
+        if rc!=0{nt_send_status_error(client,rc);}
+        else if req.method=="GET"&&req.path=="/v1/models"&&req.body.len()==0u64{
+            if h==0u64{m85_error(client,"503 Service Unavailable","Inkling2 bridge unavailable");}else{let aj=std.json.encode(alias);m85_json_response(client,"200 OK","{\"object\":\"list\",\"data\":[{\"id\":$aj,\"object\":\"model\"}]}");}
+        }else if req.method=="POST"&&req.path=="/v1/chat/completions"{
+            if h==0u64{m85_error(client,"503 Service Unavailable","Inkling2 bridge unavailable");}else{let (nh,_alive)=ink_turn(h,tok,marks,req.body.view_of(),client,tag,alias,path,real,answer_room_zero);h=nh;}
+        }else if req.path=="/v1/models"{nt_405(client,"GET",false);}else if req.path=="/v1/chat/completions"{nt_405(client,"POST",false);}else{m85_error(client,"404 Not Found","route unavailable");}
+        ChatHttp.close(client);
+    }
+    if h!=0u64{let _r=BB88Bridge.release(h);};status
+}
+fn ink_real_requested()->bool needs {MuseTok,std.sys.Env}{
+    if MuseTok.ink_approval()!=1 || std.sys.Env.var("BLOOD_M89_EXPERT_CACHE").unwrap_or("")!="3072" ||
+       std.sys.Env.var("BLOOD_INKLING_ANSWER_ROOM").unwrap_or("")!="0"{return false;}
+    let raw=std.sys.Env.var("BLOOD_INKLING_STOCK_PLAN_JSON").unwrap_or("");
+    if raw.is_empty()||raw.len()>16384u64{return false;}
+    let j=std.json.Value.parse(raw)??std.json.Value.Null;
+    let m=j.get_view("memory")??std.json.Value.Null;
+    let cs=m.get_view("cards")??std.json.Value.Null;
+    if !cs.is_array()||cs.len()!=1u64{return false;}
+    let c=cs.at_view(0u64)??std.json.Value.Null;
+    let e=c.get_view("experts")??std.json.Value.Null;
+    (j.get_view("arch")??std.json.Value.Null).as_str().unwrap_or("")=="inkling2" &&
+    (j.get_view("spec")??std.json.Value.Null).as_u64().unwrap_or(9u64)==0u64 &&
+    (m.get_view("context")??std.json.Value.Null).as_u64().unwrap_or(0u64)==4096u64 &&
+    (m.get_view("kv")??std.json.Value.Null).as_str().unwrap_or("")=="fp16" &&
+    (m.get_view("verdict")??std.json.Value.Null).as_str().unwrap_or("")=="fits" &&
+    (e.get_view("count")??std.json.Value.Null).as_u64().unwrap_or(0u64)==3072u64
+}
+fn ink_open_real(path:str)->(u64,u64) needs {MuseTok,BB88Bridge,ChatHttp,std.sys.Env} fails {Invalid}{
+    if !ink_real_requested(){fail Invalid{reason:"inkling_real_admission_not_qualified"};}
+    let t=ChatHttp.monotonic_ms();
+    if BB88Bridge.load(1u64)!=0{fail Invalid{reason:"inkling_real_bridge_load"};}
+    if BB88Bridge.open_real(std.bytes.of_str(path),4096u64,256u64,40960u64,0u64,1024u64,3072u64)!=0{fail Invalid{reason:"inkling_real_bridge_open"};}
+    let h=BB88Bridge.handle();if h==0u64{fail Invalid{reason:"inkling_real_handle"};}
+    let buf=Vec.filled<u32>(64u64,0u32);
+    while true{
+        let p=BB88Bridge.poll(h,mut buf.items.slice_mut(0u64,64u64));
+        if p==1000000i32{return (h,ChatHttp.monotonic_ms()-t);}
+        if p!=0i32||ChatHttp.monotonic_ms()-t>=180000u64{let _r=BB88Bridge.release(h);fail Invalid{reason:"inkling_real_stock_plan_or_ready_refused"};}
+    }
+    fail Invalid{reason:"inkling_real_unused"}
+}
+fn m89_inkling_serve_local(path:str,real:bool,alias_in:str)->u8 needs {PackIO,M175Pack,MuseTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError}{
+    if real && !ink_real_requested(){fail Invalid{reason:"inkling_real_admission_not_qualified"};}
+    if real && m175_native_packread(){fail Invalid{reason:"inkling_real_scoped_reader"};}
+
+    let use_m175=m175_native_packread();let id=if use_m175{m175_open(std.bytes.of_str(path))}else{PackIO.open(std.bytes.of_str(path))};
+    if id==0u64{fail Invalid{reason:"pack_open"};};defer{if use_m175{let _r=m175_close(id);}else{let _r=PackIO.close(id);}}
+    let pack=if use_m175{m175_inspect(id)?}else{inspect(id)?};
+    if real{
+        if PackIO.size(id)!=19606374189u64||pack.version!=2u32||pack.sections.len()!=10u64||pack.experts.bytes!=15670484992u64{fail Invalid{reason:"inkling_real_header_profile"};}
+        let hdr=range(id,0u64,65536u64)?;let md=tokenizer_table(id,pack,"meta",16777216u64)?;
+        let lay=tokenizer_table(id,pack,"experts.layout",4096u64)?;
+        if MuseTok.ink_part(0u32,hdr.view_of())!=1||MuseTok.ink_part(1u32,md.view_of())!=1||MuseTok.ink_part(2u32,lay.view_of())!=1{fail Invalid{reason:"inkling_real_meta_identity"};}
+    }
+    let jinja=tokenizer_table(id,pack,"tokenizer/chat_template.jinja",65536u64)?;if MuseTok.ink_template(jinja.view_of())!=1{fail Invalid{reason:"inkling_template_not_supported"};}
+    let raw=tokenizer_table(id,pack,"tokenizer/tokenizer.json",65536u64)?;let meta=std.json.Value.parse(utf8(raw.view_of())?)??std.json.Value.Null;
+    let pre=(meta.get_view("pre")??std.json.Value.Null).as_str().unwrap_or("");let model=(meta.get_view("model")??std.json.Value.Null).as_str().unwrap_or("");let bos=(meta.get_view("add_bos_token")??std.json.Value.Null).as_bool().unwrap_or(true);
+    if (pre!="inkling2"&&pre!="gpt-4o")||model!="gpt2"||bos{fail Invalid{reason:"inkling_tokenizer_profile"};}
+    let v=tokenizer_table(id,pack,"tokenizer/vocab.json",16777216u64)?;let mer=tokenizer_table(id,pack,"tokenizer/merges.txt",16777216u64)?;let ty=tokenizer_table(id,pack,"tokenizer/token_type.json",2097152u64)?;
+    if real&&(MuseTok.ink_part(3u32,raw.view_of())!=1||MuseTok.ink_part(4u32,jinja.view_of())!=1||
+        MuseTok.ink_part(5u32,v.view_of())!=1||MuseTok.ink_part(6u32,mer.view_of())!=1||MuseTok.ink_part(7u32,ty.view_of())!=1){fail Invalid{reason:"inkling_real_token_identity"};}
+    let tok=MuseTok.open(v.view_of(),mer.view_of(),ty.view_of());if tok==0u64{fail Invalid{reason:"inkling_tokenizer_load"};};defer{MuseTok.close(tok);}
+    let ids=Vec.filled<u64>(17u64,0u64);if MuseTok.ink_profile(tok,mut ids.items.slice_mut(0u64,17u64))!=0{fail Invalid{reason:"inkling_control_profile"};}
+    let marks=InkMarks{vocab:ids[0],header:ids[3],text:ids[6],think:ids[9],end:ids[10],eos:ids[8]};
+    // Cold metadata probe must follow DLL load, not an existing session.
+    let drc=BB88Bridge.load(if real{1u64}else{0u64});if drc!=0{fail Invalid{reason:"inkling_probe_dll_load"};}
+    let (rc,nv,eos,arch)=m89_probe_pack(path);if rc!=0||arch!="inkling2"||nv!=marks.vocab||(meta.get_view("vocab_size")??std.json.Value.Null).as_u64().unwrap_or(0u64)!=nv{fail Invalid{reason:"inkling_native_profile"};}
+    if eos.len()!=1u64||eos[0]!=marks.eos{fail Invalid{reason:"inkling_stop_profile"};}
+    let (h,_ms)=if real{ink_open_real(path)?}else{m89_open_bridge(path,false,M89_MAX_CONTEXT,M89_MAX_NEW_CAP)?};
+    let port=m136_resolve_port().to_u64();let listener=if port==0u64{0u64}else{ChatHttp.listen(port.to_u32())};
+    if listener==0u64{let _rel=BB88Bridge.release(h);fail Invalid{reason:"loopback_listen"};};defer{ChatHttp.close(listener);}
+    let alias=if alias_in.is_empty(){INK_MODEL}else{alias_in};
+    ink_serve(listener,h,path,real,tok,marks,port,alias)
+}

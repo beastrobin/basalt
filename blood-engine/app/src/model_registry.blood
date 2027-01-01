@@ -70,7 +70,7 @@ fn mr_shapes() -> Vec<mr_Shape> {
 
 // The architectures the Blood chat arm serves (the m89 gate in app/src/m89_chat.blood).
 fn mr_chat_arch(arch: str) -> bool {
-    arch == "qwen4exp" || arch == "museglimmer" || arch == "gemma4" || arch == "qwen35" || arch == "mistral5"
+    arch == "qwen4exp" || arch == "museglimmer" || arch == "gemma4" || arch == "qwen35" || arch == "mistral5" || arch == "inkling2"
 }
 
 fn mr_str_less(a: str, b: str) -> Ordering {

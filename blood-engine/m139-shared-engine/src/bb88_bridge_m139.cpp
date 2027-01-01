@@ -40,6 +40,8 @@ namespace basalt::core::m312 { uint64_t calls(); }
 #include "generic_draft_pack.hpp"
 #include "glm_chat_limits.hpp"
 #include "flashnext_native.hpp"
+#include "inkling_start_limits.hpp"
+#include "inkling_real_native.hpp"
 // The native candidate requires model_glm5next; match its unconditional private
 // MF8 definition while including its inline CacheDims::n_pools definition.
 #pragma push_macro("BLOOD_MF8_GLM5NEXT_SESSION")
@@ -217,6 +219,7 @@ struct bb88_bridge {
     // 1 = the keep-alive server (its worker - and on the REAL arm the Engine with its weights -
     // survives the bridge's release), 2 = a proxy (no worker of its own; every op forwards to
     // the keep-alive server).
+    bool inkling_profile = false; // dedicated, externally approved serial profile
     bool flash_next_profile = false; // dedicated, externally approved serial profile
     int shared_role = 0;
     bb88_bridge* shared_proxy_to = nullptr;
@@ -457,6 +460,8 @@ extern "C" int bb88_shared_attach_ex(const char* path, int64_t forced_size, uint
             if (out_refcount) *out_refcount = g_shared.refcount;
             return BB88_RC_LIMIT;
         }
+        if ((g_shared.server && g_shared.server->inkling_profile) ||
+            (server_handle && ((bb88_bridge*)(uintptr_t)server_handle)->inkling_profile)) return BB88_RC_LIMIT;
         g_shared.refcount++;
         g_shared.hits++;
         if (server_handle == 0) return BB88_RC_ERR;
@@ -465,6 +470,7 @@ extern "C" int bb88_shared_attach_ex(const char* path, int64_t forced_size, uint
         att->shared_proxy_to = g_shared.server;
     } else {
         if (server_handle == 0) return BB88_RC_ERR;
+        if (((bb88_bridge*)(uintptr_t)server_handle)->inkling_profile) return BB88_RC_LIMIT;
         g_shared.present = true;
         g_shared.key_path = path;
         g_shared.key_size = size;
@@ -886,13 +892,19 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             b->pending = bb88_request();
             // This route clears cancellation at admission, not dequeue,
             // so an immediate client cancel is not lost.
-            if (!b->flash_next_profile && b->generic_draft == basalt::bridge::generic_draft::Family::None) b->cancel.store(0);
+            if (!b->flash_next_profile && !b->inkling_profile && b->generic_draft == basalt::bridge::generic_draft::Family::None) b->cancel.store(0);
             b->stats.requests++;
             b->stats.resets++;
             bb88_adopt_geni(b, req);   // M173/M158: the request's GENI inbox becomes the bridge's
         }
         // M93: bounded phase diagnostics (g_m93_phase_lines). The first request's trace pinpoints
         // which phase wedges - M92's hang is inside the first decode window.
+        if (b->inkling_profile) {
+            size_t free_b=0,total_b=0;
+            if(cudaMemGetInfo(&free_b,&total_b)!=cudaSuccess||!basalt::inkling_profile::runtime_floor(free_b)){
+                bb88_set_err(b,"Inkling2 real runtime resource floor");bb88_set_state(b,BB88_STATE_FAILED);return 1;
+            }
+        }
         if (b->flash_next_profile) {
             size_t free_b=0,total_b=0;
             if (cudaMemGetInfo(&free_b,&total_b)!=cudaSuccess || !basalt::flash_profile::ready_floor(free_b)) {
@@ -926,7 +938,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
 
         std::string fail;
         const bool generic_draft = b->generic_draft != basalt::bridge::generic_draft::Family::None;
-        bool cancelled = (generic_draft || b->flash_next_profile) && b->cancel.load(std::memory_order_acquire);
+        bool cancelled = (generic_draft || b->flash_next_profile || b->inkling_profile) && b->cancel.load(std::memory_order_acquire);
         const int64_t n = (int64_t) req.tokens.size();
         int64_t pos = 0, remaining = n - 1;
         // M112: the opt-in stock-equivalent greedy req sampling configuration. Stock serve hands the decode
@@ -2900,7 +2912,7 @@ static int64_t bb88_pack_eos(const std::string& pack) {
 // prefill_chunk). The strict card gate already ran (guard_passed); the mask is the pinned single visible
 // device (index 0 under it). No CUDA kernel edits, no stock GPU selection that changes the mask.
 static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card& card, const bp::GpuCard& info,
-                             const std::string& arch) {
+                             const std::string& arch, const basalt::inkling_profile::PackPin* ink_pin) {
     using namespace basalt::model;
     basalt::models::register_builtin_models();
     namespace gd = basalt::bridge::generic_draft;
@@ -2959,6 +2971,15 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
         return;
     }
     const ModelDesc desc = adapter->describe(*g);
+    namespace ik = basalt::bridge::inkling_start;
+    const bool ink_bounded=arch=="inkling2";
+    int64_t ink_total=0;
+    if(ink_bounded && (!b->inkling_profile||c.spec!=0||!c.spec_given||!c.expert_profile.empty()||
+            desc.n_vocab!=basalt::inkling_profile::vocab||desc.n_layers!=24||desc.n_expert!=128||c.expert_cache!=3072||!ik::envelope(b->max_context,b->max_new_cap,c.expert_cache,
+            bb88_env_value("BLOOD_M89_EXPERT_CACHE"),draft,b->adaptive,b->batch_n,b->tb_n,b->shared_role,desc,ink_total))) {
+        bb88_set_err(b,"generic Inkling2: explicit bounded context/cache or serial greedy profile refused");
+        bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     namespace gl = basalt::bridge::glm_chat;
     const auto glm_mode=gl::mode(arch,std::getenv("BLOOD_GLM_CHAT_BOUNDED"));
     const bool glm_bounded=glm_mode==gl::Mode::Bounded;
@@ -3011,6 +3032,9 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
             return;
         }
     }
+    if(ink_bounded&&(b->eos_ids.size()!=1||b->eos_ids[0]!=basalt::inkling_profile::eos)){
+        bb88_set_err(b,"Inkling2 exact EOS refused");bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     // the geometry the generic route runs with: greedy (spec 0), the bridge's max_context bounded by the
     // model's own, one resident session, the pinned single card.
     std::unique_ptr<bp::CommonOptions> own = adapter->make_options();
@@ -3047,6 +3071,13 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     gc.free = card.free_b;
     o.gpus.cards.push_back(gc);
     if(glm_bounded) gl::options(o);
+    ik::RamScope ink_ram;
+    if(ink_bounded){
+        if(!ink_ram.enter(basalt::platform::ram_reserve,basalt::platform::set_ram_reserve)){
+            bb88_set_err(b,"generic Inkling2: RAM reserve refused");bb88_set_state(b,BB88_STATE_FAILED);return;
+        }
+        ik::options(o,ink_ram.reserve);o.suffix_draft=0;
+    }
     if (const auto code = adapter->finish_flags(o); code && *code != 0) {
         bb88_set_err(b, "generic: " + arch + " flag validation failed: " + std::to_string(*code));
         bb88_set_state(b, BB88_STATE_FAILED);
@@ -3070,6 +3101,47 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     lreq.prompt_skip = true;
     lreq.prompt_cache_every = 0;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
+    // The guarded worker has already verified the selected CUDA device by UUID
+    // and PCI. No other card, no model allocation before the actual plan.
+    namespace ink=basalt::inkling_profile;
+    const auto ink_sample=[&](ik::Room& r){
+        basalt::platform::HostMemory hm;size_t free_b=0,total_b=0;int dev=-1;
+        if(!basalt::platform::host_available_memory(hm)||cudaGetDevice(&dev)!=cudaSuccess||dev!=0||
+            cudaMemGetInfo(&free_b,&total_b)!=cudaSuccess)return false;
+        r={hm.physical_available,hm.commit_available,hm.available,hm.pinnable,
+            std::min<uint64_t>(card.free_b,free_b),std::min<uint64_t>(card.vram,total_b)};
+        return ik::valid(r);
+    };
+    if(ink_bounded){
+        lreq.kv_floor=basalt::core::kKvFloorFull;
+        if(!ink_pin||!ink_pin->same(b->pack)||!ink::scope_env()||!ik::bind(o,lreq,c.expert_cache,ink_ram.reserve)){
+            bb88_set_err(b,"generic Inkling2: actual load profile refused");bb88_set_state(b,BB88_STATE_FAILED);return;
+        }
+        ik::Need need;ik::Result check=ik::Result::Query;ik::Room latest;
+        try{
+            check=ik::gate([&](ik::Room& r){if(!ink_sample(r)||!ink::start_room(r))return false;latest=r;return true;},
+                [&](const ik::Room& r,MemoryPlan& plan){
+                    o.gpus.cards[0].free=r.card_free;lreq.gpus.cards[0].free=r.card_free;
+                    MemoryAsk ask;ask.o=&o;ask.file=&model_file;ask.req=lreq;ask.kv=lreq.kv;ask.context=lreq.max_context;
+                    ask.host_available=r.available;ask.host_pinnable=r.pinnable;
+                    CardRoom room;room.device=0;room.visible=card.index;room.free=r.card_free;room.total=r.card_total;ask.cards.push_back(room);
+                    adapter->plan_memory(ask,plan); // the actual stock Inkling planner, same LoadRequest as start
+                    if(plan.reason.empty()&&plan.cards.size()==1)basalt::model::settle(plan); // stock verdict, one card only
+                    if(!ink::strict_plan(plan))plan.reason="Inkling2 strict all-resident placement refused";
+                },c.expert_cache,ink_total,ink_ram.reserve,need);
+        }catch(...){bb88_set_err(b,"generic Inkling2: stock memory plan failed");bb88_set_state(b,BB88_STATE_FAILED);return;}
+        if(check!=ik::Result::Ok||!ink::guarded_need(need,latest,ink_ram.reserve)){
+            fprintf(stderr,"bb88 Inkling2 pre-start guard refused status=%d\n",int(check));
+            bb88_set_err(b,"generic Inkling2: stock plan or physical/commit/VRAM headroom refused");bb88_set_state(b,BB88_STATE_FAILED);return;
+        }
+        o.gpus.cards[0].free=latest.card_free;lreq.gpus.cards[0].free=latest.card_free;
+        fprintf(stderr,"bb88 Inkling2 bounded plan: context=%lld expert_cache=%d host_bytes=%llu gpu_bytes=%llu host_with_reserve=%llu commit_with_reserve=%llu gpu_with_reserve=%llu\n",
+            (long long)lreq.max_context,lreq.expert_cache,(unsigned long long)need.host,(unsigned long long)need.gpu,
+            (unsigned long long)need.physical,(unsigned long long)need.commit,(unsigned long long)need.card);
+    }
+    if(ink_bounded&&(!ink_pin->same(b->pack)||!ink::scope_env())){
+        bb88_set_err(b,"Inkling2 pinned input/profile changed");bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     gl::RamScope glm_ram;
     if(glm_bounded) {
         if (!gl::bind(o,lreq) || !glm_ram.enter(basalt::platform::ram_reserve,basalt::platform::set_ram_reserve)) {
@@ -3096,6 +3168,9 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
         bb88_set_state(b, BB88_STATE_FAILED);
         return;
     }
+    if(ink_bounded&&(started.model->context()!=ik::context||started.sessions.size()!=1)){
+        bb88_set_err(b,"generic Inkling2: loaded context/session count differs from guarded plan");bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     ModelSession* session = started.sessions[0].get();
     int64_t loaded_context = started.model->context();
     if (glm_bounded) {
@@ -3113,6 +3188,9 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
         bb88_set_state(b, BB88_STATE_FAILED);
         return;
     }
+    if(ink_bounded){ik::Room after;if(session->max_window()!=1||!ink_sample(after)||!ink::runtime_room(after,ink_ram.reserve)){
+        bb88_set_err(b,"generic Inkling2: post-prepare headroom or greedy window refused");bb88_set_state(b,BB88_STATE_FAILED);return;
+    }}
     if(glm_bounded && (basalt::platform::available_memory()<gl::ram_floor ||
                        session->max_window()!=1)) {
         bb88_set_err(b,"generic GLM: post-prepare RAM floor or greedy window refused");
@@ -3144,6 +3222,10 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
 
 static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
     namespace flash = basalt::flash_profile;
+    basalt::inkling_profile::PackPin ink_pack;
+    if(b->inkling_profile&&!ink_pack.open(b->pack)){
+        bb88_set_err(b,"Inkling2 exact pack identity refused");bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     flash::PackPin flash_pack;
     flash::PackPin flash_ranking;
     flash::RamScope flash_ram;
@@ -3397,8 +3479,11 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
         bb88_set_err(b,"FlashNext actual architecture refused");
         bb88_set_state(b,BB88_STATE_FAILED);return;
     }
+    if (b->inkling_profile!=(pack_arch=="inkling2")) {
+        bb88_set_err(b,"Inkling2 actual architecture/profile refused");bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     if (pack_arch != "qwen4exp") {
-        bb88_run_generic(b, c, card, info, pack_arch);
+        bb88_run_generic(b, c, card, info, pack_arch, b->inkling_profile?&ink_pack:nullptr);
         return;
     }
     // M104: the expert-profile lookup is Qwen-specific (qwen::cli::profile_key over the pack meta); it runs
@@ -3924,6 +4009,16 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     // Only the first (server) open takes g_busy, exactly as before. Shared OFF = byte-identical.
     const bool m157_shared_on = bb88_env_value("BLOOD_M139_SHARED_ENGINE") == "1";
     const bool flash_requested = std::getenv("BLOOD_FLASHNEXT_REAL_PROFILE") != nullptr;
+    const bool ink_requested = std::getenv("BLOOD_INKLING_REAL_PROFILE") != nullptr;
+    namespace ink=basalt::inkling_profile;
+    if (pack_bytes==ink::pack_bytes&&!ink_requested) return BB88_RC_LIMIT;
+    if (ink_requested){
+        std::string proof;
+        if(flash_requested||!ink::approval(proof)||!ink::external_plan(proof)||pack_bytes!=ink::pack_bytes||
+           lim->spec!=0||lim->max_context!=ink::context||lim->max_new_cap!=ink::cap||lim->prefill_chunk!=ink::prefill||
+           lim->expert_cache!=ink::slots||lim->idle_min_free_mib!=40960||(lim->expert_profile&&lim->expert_profile[0])||
+           m157_shared_on||!ink::scope_env())return BB88_RC_LIMIT;
+    }
     if (pack_bytes==basalt::flash_profile::pack_bytes && !flash_requested) return BB88_RC_LIMIT;
     if (flash_requested) {
         namespace flash=basalt::flash_profile;
@@ -3950,6 +4045,7 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     if (b == nullptr) { g_busy = 0; return BB88_RC_ERR; }
     b->pack = pack_path;
     b->flash_next_profile = flash_requested;
+    b->inkling_profile = ink_requested;
     b->max_context = (lim && lim->max_context > 0) ? lim->max_context : 4096;
     if (b->max_context > kFixtureContextCap) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
     b->max_new_cap = (lim && lim->max_new_cap > 0) ? lim->max_new_cap : 64;
@@ -3968,7 +4064,7 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     const int spec_override = bb88_config_width();
     const bool spec_mode = bb88_env_value("BLOOD_BB88_SPEC_MODE") == "1";
     const bool adaptive = bb88_env_value("BLOOD_BB88_ADAPTIVE") == "1";
-    const auto spec = b->flash_next_profile
+    const auto spec = (b->flash_next_profile||b->inkling_profile)
         ? bb88_tb_text::SpecPlan{0,true,b->batch_n==1 && b->tb_n==1 && !b->tb_blood &&
                                       !spec_mode && !adaptive && spec_override==0 && !m157_shared_on}
         : bb88_tb_text::spec_plan(lim ? lim->spec : -1,
@@ -3978,7 +4074,7 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     if (!spec.valid) { delete b; if (!m157_will_proxy) g_busy = 0; return BB88_RC_LIMIT; }
     c.spec = spec.requested;
     c.spec_given = spec.given;
-    b->tb_stock_text = !b->flash_next_profile && c.spec == 0 && c.spec_given;
+    b->tb_stock_text = !b->flash_next_profile && !b->inkling_profile && c.spec == 0 && c.spec_given;
     b->tb_trace = b->tb_n > 1 && !b->tb_blood && bb88_env_value("BLOOD_B1_TB_TRACE") == "1";
     // M99: the opt-in native speculative mode (the explicit external flag, exactly "1"). Default
     // off = the one-row greedy decode windows; on = the native dflash2 speculative path. The verify
@@ -4056,10 +4152,10 @@ extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int ma
         if (tokens[i] < 0 || (int64_t) tokens[i] >= b->vocab) return BB88_RC_LIMIT;
     }
     const bool generic_draft = b->generic_draft != basalt::bridge::generic_draft::Family::None;
-    if ((generic_draft || b->flash_next_profile) && b->ring_count != 0) return BB88_RC_BUSY;  // drain the preceding terminal reply first
+    if ((generic_draft || b->flash_next_profile || b->inkling_profile) && b->ring_count != 0) return BB88_RC_BUSY;  // drain the preceding terminal reply first
     b->pending.tokens.assign(tokens, tokens + n);
     b->pending.max_new = max_new;
-    if (generic_draft || b->flash_next_profile) b->cancel.store(0);
+    if (generic_draft || b->flash_next_profile || b->inkling_profile) b->cancel.store(0);
     b->pending_ready = true;
     b->state.store(BB88_STATE_RUNNING);
     b->cv.notify_all();
@@ -4082,7 +4178,7 @@ extern "C" int bb88_encode_image_v1(bb88_bridge* b,uint64_t version,const uint8_
         {
             auto lock=bb88_tb_host_lock(b);
             auto& box=b->vision_box;
-            if(b->mode!=BB88_MODE_REAL||!b->dynamic_image_ready||b->flash_next_profile||b->shared_role!=0||b->batch_n!=1||b->tb_blood||b->quit.load()||b->state.load()==BB88_STATE_FAILED)return BB88_RC_ERR;
+            if(b->mode!=BB88_MODE_REAL||!b->dynamic_image_ready||b->flash_next_profile||b->inkling_profile||b->shared_role!=0||b->batch_n!=1||b->tb_blood||b->quit.load()||b->state.load()==BB88_STATE_FAILED)return BB88_RC_ERR;
             if(box.reserved()||b->pending_ready||b->ring_count!=0||b->state.load()==BB88_STATE_RUNNING||b->cb_active.load()!=0)return BB88_RC_BUSY;
             if(b->state.load()!=BB88_STATE_IDLE&&b->state.load()!=BB88_STATE_DONE&&b->state.load()!=BB88_STATE_CANCELLED)return BB88_RC_BUSY;
             if(!idle_slots(b->slots)||!box.submit(input,n,cap))return BB88_RC_BUSY;
@@ -4209,7 +4305,6 @@ static void bb88_adopt_geni(bb88_bridge* b, bb88_request& req) {
 extern "C" int bb88_enqueue_embeds(bb88_bridge* b, const int32_t* tokens, int n, int32_t pad_id,
                                    const uint8_t* geni_blob, int64_t blob_len, int max_new) {
     if (b == nullptr || tokens == nullptr || n < 1 || !geni_blob || blob_len < 20) return BB88_RC_ERR;
-    if (b->flash_next_profile) return BB88_RC_LIMIT;
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
     std::vector<bb88_geni_rec> recs;
@@ -4218,6 +4313,7 @@ extern "C" int bb88_enqueue_embeds(bb88_bridge* b, const int32_t* tokens, int n,
     int vocab_now;
     {
         std::lock_guard<std::mutex> g(b->m);
+        if (b->flash_next_profile || b->inkling_profile) return BB88_RC_LIMIT;
         vocab_now = (int) b->vocab;
     }
     int vrc = bb88_geni_validate(tokens, n, pad_id, geni_blob, blob_len, vocab_now, recs, runs, starts, verr);

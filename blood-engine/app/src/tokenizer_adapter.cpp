@@ -453,3 +453,57 @@ extern "C" int32_t bb_flash_profile_part(uint32_t part,const char* bytes,size_t 
 extern "C" int32_t bb_flash_approval() {
     std::string proof;return basalt::flash_profile::approval(proof)?1:0;
 }
+
+// Inkling2 adapter and Muse share the exact stock o200k pretokenizer and
+// ignore_merges; reuse this already compiled tokenizer, not Qwen's BPE.
+#include "inkling_template_literal.hpp"
+extern "C" int32_t bb_inkling_template_supported(const char* text, size_t n) {
+    if (!text || n == 0 || n > 65536) return 0;
+    // Exact stock bytes, with CRLF checkout normalization only.
+    const std::string_view want(kInklingTemplate, sizeof(kInklingTemplate)-1);
+    size_t at=0;
+    for(size_t i=0;i<n;++i){
+        if(text[i]=='\r' && i+1<n && text[i+1]=='\n') continue;
+        if(at>=want.size() || text[i]!=want[at++]) return 0;
+    }
+    return at==want.size();
+}
+extern "C" int32_t bb_inkling_profile(uint64_t id, uint64_t* out, size_t cap) {
+    if(!id || !out || cap!=17) return -1;
+    auto* tok=reinterpret_cast<Tokenizer*>(uintptr_t(id));
+    constexpr std::string_view marks[]={"<|endoftext|>","<|message_user|>","<|message_model|>","<|message_system|>","<|message_tool|>","<|content_text|>","<|content_image|>","<|content_model_end_sampling|>","<|content_thinking|>","<|end_message|>","<|content_tool_error|>","<|content_xml|>","<|begin_of_text|>","<|content_invoke_tool_json|>","<|content_invoke_tool_text|>","<|unused_200054|>"};
+    try{
+        uint64_t result[17]={};result[0]=tok->vocab_size();
+        if(result[0]<272 || result[0]>262144) return -2;
+        for(size_t k=0;k<16;++k){std::vector<int32_t> ids;std::string err;
+            if(!tok->encode(marks[k],true,{},{},ids,err)||ids.size()!=1||ids[0]<0||size_t(ids[0])>=tok->vocab_size()||!tok->is_special(ids[0])||tok->token_bytes(ids[0])!=marks[k])return -2;
+            for(size_t j=1;j<=k;++j)if(result[j]==uint64_t(ids[0]))return -2;
+            result[k+1]=uint64_t(ids[0]);
+        }
+        memcpy(out,result,sizeof result);return 0;
+    }catch(...){return -3;}
+}
+extern "C" int32_t bb_inkling_text_safe(uint64_t id,const char* text,size_t n){
+    if(!id || (!text&&n) || n>16384) return 0;
+    if(!n)return 1;
+    try{
+        auto* tok=reinterpret_cast<Tokenizer*>(uintptr_t(id));std::vector<int32_t> ids;std::string err;
+        if(!tok->encode({text,n},true,{},{},ids,err)||ids.empty())return 0;
+        for(int32_t t:ids)if(t<0||size_t(t)>=tok->vocab_size()||tok->is_special(t))return 0;
+        return 1;
+    }catch(...){return 0;}
+}
+extern "C" int32_t bb_inkling_token_class(uint64_t id,uint64_t tid){
+    if(!id)return -1;
+    const auto* tok=reinterpret_cast<const Tokenizer*>(uintptr_t(id));
+    if(tid>=tok->vocab_size() || tok->token_bytes(int32_t(tid)).empty())return -1;
+    return tok->is_special(int32_t(tid))?2:1;
+}
+
+#include "basalt/core/inkling_real_profile.hpp"
+extern "C" int32_t bb_inkling_profile_part(uint32_t part,const char* bytes,size_t n) {
+    return basalt::inkling_profile::match(part,bytes,n)?1:0;
+}
+extern "C" int32_t bb_inkling_approval() {
+    std::string proof;return basalt::inkling_profile::approval(proof)?1:0;
+}
