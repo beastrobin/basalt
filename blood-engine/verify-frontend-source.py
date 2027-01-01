@@ -40,7 +40,7 @@ def tokenizer_source(repo, commit, snap, nm):
     symbols = sh(nm, "--defined-only", lib).decode(errors="replace")
     for rule in ("m316_calls","m317_calls","m324_calls","bb_qwen_tok_new",
                  "pretok_glm4","bb_glm_template_supported","bb_glm_tok_new",
-                 "bb_glm_text_safe","bb_glm_tok_vocab",
+                 "bb_glm_text_safe","bb_glm_tok_vocab","bb_family_tok_encode",
                  "bb_flash_template_supported","bb_flash_tok_new","bb_flash_text_safe",
                  "bb_flash_tok_vocab","bb_flash_tok_kind","bb_flash_profile_part","bb_flash_approval",
                  "bb_inkling_template_supported","bb_inkling_profile","bb_inkling_text_safe",

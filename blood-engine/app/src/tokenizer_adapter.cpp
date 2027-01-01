@@ -160,6 +160,22 @@ extern "C" int32_t bb_muse_tok_encode(uint64_t id, const char *text, size_t size
     } catch (...) { return -3; }
 }
 
+// Raw family utilities: unlike the chat encoder, use the caller's CONTROL
+// flag. USER_DEFINED tokens remain recognized by the stock tokenizer.
+extern "C" int32_t bb_family_tok_encode(uint64_t id, const char *text, size_t size,
+                                        uint32_t special, uint32_t *out, size_t capacity) {
+    if (!id || !text || !out || !size || size > 8192 || special > 1 || !capacity || capacity > 8192) return -1;
+    auto *tok = reinterpret_cast<Tokenizer *>(uintptr_t(id));
+    try {
+        std::vector<int32_t> tokens;
+        std::string err;
+        if (!tok->encode({text, size}, special != 0, {}, {}, tokens, err) || tokens.size() > capacity) return -2;
+        for (auto t : tokens) if (t < 0 || (size_t)t >= tok->vocab_size()) return -2;
+        for (size_t i=0;i<tokens.size();++i) out[i]=(uint32_t)tokens[i];
+        return (int32_t)tokens.size();
+    } catch (...) { return -3; }
+}
+
 extern "C" int32_t bb_muse_tok_decode(uint64_t id, const uint32_t *tokens, size_t count,
                                       char *out, size_t capacity) {
     if (!id || !tokens || !out || !count || count > 8192 || !capacity || capacity > 1024u*1024) return -1;

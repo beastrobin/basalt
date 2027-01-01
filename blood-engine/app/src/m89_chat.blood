@@ -2355,7 +2355,7 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
 }
 
 fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
-    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, MuseTok, GemmaTok, MistralTok, GlmTok, FlashTok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, MuseTok, GemmaTok, MistralTok, GlmTok, FlashTok, FamilyUtilTok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
     let use_m175 = m175_native_packread();
     let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }

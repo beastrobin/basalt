@@ -1,0 +1,161 @@
+namespace bbm5a
+
+// The serial GLM and FlashNext owners already have CPU tokenizers and stock
+// text renderers. These utilities never call a generation/slot/bridge owner.
+const FAMILY_UTIL_CAP:u64=8192u64
+extern service FamilyUtilTok {
+    fn encode(h:u64,text:[u8],special:u32,mut ids:[u32])->i32="bb_family_tok_encode";
+}
+
+fn family_util_route(path:str)->bool {
+    path=="/tokenize"||path=="/detokenize"||path=="/apply-template"||
+    path=="/v1/messages/count_tokens"||path=="/v1/v1/messages/count_tokens"
+}
+
+fn family_util_encode(tok:u64,text:str,special:bool,vocab:u64)->Option<Vec<u64>> needs {FamilyUtilTok} {
+    let ids=Vec.with_capacity<u64>(0u64);
+    if text.len()>FAMILY_UTIL_CAP||vocab==0u64{return .None;}
+    if text.is_empty(){return .Some(ids);}
+    let buf=Vec.filled<u32>(FAMILY_UTIL_CAP,0u32);
+    let n=FamilyUtilTok.encode(tok,std.bytes.of_str(text),if special{1u32}else{0u32},mut buf.items.slice_mut(0u64,FAMILY_UTIL_CAP));
+    if n<0||n.to_u64()>FAMILY_UTIL_CAP{return .None;}
+    for i in 0u64..n.to_u64(){
+        if buf[i].to_u64()>=vocab{return .None;}
+        ids.push(buf[i].to_u64());
+    }
+    .Some(ids)
+}
+
+// Even on a family fixture that does not name a particular protocol token,
+// the stock renderer marks its fixed think/vision/tool tag literals. This
+// bounded utility refuses these rather than inventing plain/cut spans.
+fn family_util_literal_safe(s:str)->bool {
+    !(s.contains("<think>")||s.contains("</think>")||
+      s.contains("<|vision_start|>")||s.contains("<|image_pad|>")||
+      s.contains("<|vision_end|>")||s.contains("<|video_pad|>")||
+      s.contains("<tool_call>")||s.contains("</tool_call>")||
+      s.contains("<tool_response>")||s.contains("</tool_response>"))
+}
+// Only literal-safe string histories. Stock marks control spellings in content
+// as plain spans; do not accept a rendering whose tokenization differs.
+fn family_util_messages(tok:u64,glm:bool,messages:std.json.Value,anthropic:bool)->bool needs {GlmTok,FlashTok} {
+    if !messages.is_array()||messages.len()==0u64||messages.len()>16u64{return false;}
+    let total=0u64;
+    for i in 0u64..messages.len(){
+        let m=messages.at_view(i)??std.json.Value.Null;
+        if !m.is_object(){return false;}
+        let role=(m.get_view("role")??std.json.Value.Null).as_str()??"";
+        if role!="user"&&role!="assistant"&&role!="system"{return false;}
+        if anthropic&&role=="system"{return false;}
+        if i+1u64==messages.len()&&role!="user"{return false;}
+        let .Some(t)=(m.get_view("content")??std.json.Value.Null).as_str() else{return false;};
+        if t.len()>FAMILY_UTIL_CAP-total||t.contains("\0")||!family_util_literal_safe(t){return false;}
+        total+=t.len();
+        let safe=if glm{GlmTok.safe(tok,std.bytes.of_str(t))}else{FlashTok.safe(tok,std.bytes.of_str(t))};
+        if safe!=1{return false;}
+        let keys=2u64;
+        if m.get_view("reasoning_content") is .Some(r){
+            if anthropic||role!="assistant"{return false;}
+            let .Some(s)=r.as_str() else{return false;};
+            // Empty reasoning is dropped by stock frontend; no raw think literals.
+            if s.len()>FAMILY_UTIL_CAP-total||s.contains("\0")||!family_util_literal_safe(s){return false;}
+            total+=s.len();
+            let rs=if glm{GlmTok.safe(tok,std.bytes.of_str(s))}else{FlashTok.safe(tok,std.bytes.of_str(s))};
+            if rs!=1{return false;}
+            keys+=1u64;
+        }
+        if m.len()!=keys{return false;}
+    }
+    true
+}
+
+fn family_util_render(tok:u64,glm:bool,body:std.json.Value,alias:str,count:bool)->Option<str> needs {GlmTok,FlashTok} {
+    let messages=body.get_view("messages")??std.json.Value.Null;
+    if !family_util_messages(tok,glm,messages,count){return .None;}
+    let fields=2u64;
+    let thinking=false;let effort="max";let preserve=true;
+    if body.get_view("model") is .Some(model){fields+=1u64;if (model.as_str()??"")!=alias{return .None;}}
+    if count {
+        let t=body.get_view("thinking")??std.json.Value.Null;
+        if !t.is_object()||t.len()!=1u64||((t.get_view("type")??std.json.Value.Null).as_str()??"")!="disabled"{return .None;}
+        if body.get_view("system") is .Some(sys){
+            fields+=1u64;
+            let .Some(s)=sys.as_str() else{return .None;};
+            if s.len()>FAMILY_UTIL_CAP||s.contains("\0")||!family_util_literal_safe(s)||s.starts_with("x-anthropic-billing-header:"){return .None;}
+            if !s.is_empty(){
+                let safe=if glm{GlmTok.safe(tok,std.bytes.of_str(s))}else{FlashTok.safe(tok,std.bytes.of_str(s))};
+                if safe!=1||messages.len()==16u64{return .None;}
+                let parts:Vec<u8>=Vec.new();
+                let v=std.json.encode(s);
+                m85_push(mut parts,"[{\"role\":\"system\",\"content\":$v},");
+                let rest=std.json.encode(messages);
+                m85_push(mut parts,std.text.from_utf8_slice(std.bytes.of_str(rest)[1u64..rest.len()])??"");
+                messages=std.json.Value.parse(std.text.from_utf8_slice(parts.view_of())??"")??std.json.Value.Null;
+            }
+        }
+    } else {
+        let .Some(t)=(body.get_view("enable_thinking")??std.json.Value.Null).as_bool() else{return .None;};
+        thinking=t;
+        if !glm&&thinking{return .None;}
+        if body.get_view("reasoning_effort") is .Some(e){
+            fields+=1u64;
+            let .Some(s)=e.as_str() else{return .None;};
+            if !glm||(s!="low"&&s!="high"&&s!="max"){return .None;}
+            if thinking{effort=s.clone();}
+        }
+        if body.get_view("chat_template_kwargs") is .Some(k){
+            fields+=1u64;
+            if !glm||!k.is_object()||k.len()!=1u64{return .None;}
+            let .Some(p)=(k.get_view("preserve_reasoning")??std.json.Value.Null).as_bool() else{return .None;};
+            preserve=p;
+        }
+    }
+    if body.len()!=fields{return .None;}
+    let p=if glm{glm_render(tok,messages,thinking,effort,preserve)}else{flash_render(tok,messages)};
+    let .Some(prompt)=p else{return .None;};
+    if prompt.len()>FAMILY_UTIL_CAP{return .None;}
+    .Some(prompt)
+}
+
+fn family_util_turn(tok:u64,glm:bool,client:u64,path:str,raw:[u8],alias:str)
+    needs {GlmTok,FlashTok,FamilyUtilTok,ChatHttp} {
+    let text=std.text.from_utf8_slice(raw) catch {std.Malformed{..}=>{m85_error(client,"400 Bad Request","invalid UTF-8");return;}};
+    let body=std.json.Value.parse(text)??std.json.Value.Null;
+    if !body.is_object(){m85_error(client,"400 Bad Request","JSON object required");return;}
+    let vocab=if glm{GlmTok.vocab(tok)}else{FlashTok.vocab(tok)};
+    if path=="/tokenize"{
+        let .Some(content)=(body.get_view("content")??std.json.Value.Null).as_str() else{m85_error(client,"400 Bad Request","content: a string");return;};
+        let special=true;let fields=1u64;
+        if body.get_view("parse_special") is .Some(s){
+            fields+=1u64;
+            let .Some(b)=s.as_bool() else{m85_error(client,"400 Bad Request","parse_special: true or false");return;};
+            special=b;
+        }
+        if body.len()!=fields||content.contains("\0"){m85_error(client,"400 Bad Request","unsupported tokenize fields or content");return;}
+        let .Some(ids)=family_util_encode(tok,content,special,vocab) else{m85_error(client,"400 Bad Request","tokenizer refused content");return;};
+        let out=std.json.encode(ids);m85_json_response(client,"200 OK","{\"tokens\":$out}");return;
+    }
+    if path=="/detokenize"{
+        let v=body.get_view("tokens")??std.json.Value.Null;
+        if body.len()!=1u64||!v.is_array()||v.len()>FAMILY_UTIL_CAP{m85_error(client,"400 Bad Request","tokens: a bounded list of token ids");return;}
+        let ids=Vec.with_capacity<u32>(v.len());
+        for i in 0u64..v.len(){
+            let x=v.at_view(i)??std.json.Value.Null;
+            let id=x.as_u64()??vocab;
+            if id>=vocab||x.as_bool() is .Some(_)||std.json.encode(x)!="$id"{m85_error(client,"400 Bad Request","tokens: integer ids in vocabulary required");return;}
+            ids.push(id.to_u32());
+        }
+        let cap=1048576u64;let buf=Vec.filled<u8>(cap,0u8);
+        let n=if ids.len()==0u64 {0i32} else {if glm{GlmTok.decode(tok,ids.view_of(),mut buf.items.slice_mut(0u64,cap))}else{FlashTok.decode(tok,ids.view_of(),mut buf.items.slice_mut(0u64,cap))}};
+        if n<0||n.to_u64()>cap{m85_error(client,"400 Bad Request","tokenizer refused ids");return;}
+        let out=std.json.encode(std.text.from_utf8_lossy(buf.view_of()[0u64..n.to_u64()]));
+        m85_json_response(client,"200 OK","{\"content\":$out}");return;
+    }
+    let count=path!="/apply-template";
+    let .Some(prompt)=family_util_render(tok,glm,body,alias,count) else{m85_error(client,"400 Bad Request","unsupported bounded family text template");return;};
+    if !count{
+        let out=std.json.encode(prompt);m85_json_response(client,"200 OK","{\"prompt\":$out}");return;
+    }
+    let .Some(ids)=family_util_encode(tok,prompt,true,vocab) else{m85_error(client,"400 Bad Request","tokenizer refused prompt");return;};
+    m85_json_response(client,"200 OK","{\"input_tokens\":${ids.len()}}");
+}

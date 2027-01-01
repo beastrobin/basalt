@@ -216,7 +216,7 @@ fn flash_open_real(path:str)->(u64,u64) needs {FlashTok,BB88Bridge,ChatHttp,std.
     fail Invalid {reason:"flashnext_real_unused"}
 }
 fn flash_serve_local(id:u64,pack:Pack,path:str,real:bool,alias_in:str)->u8
-    needs {PackIO,M175Pack,FlashTok,ChatHttp,BB88Bridge,std.sys.Env,NatTransport,std.sys.Stdio} fails {Invalid} {
+    needs {PackIO,M175Pack,FlashTok,GlmTok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,NatTransport,std.sys.Stdio} fails {Invalid} {
     if real && !flash_real_requested() {fail Invalid {reason:"flashnext_real_admission_not_qualified"};}
     if !flash_shape(pack.meta) {fail Invalid {reason:"flashnext_shape"};}
     let kv=pack.meta.get_view("gguf_kv") ?? std.json.Value.Null;
@@ -269,6 +269,9 @@ fn flash_serve_local(id:u64,pack:Pack,path:str,real:bool,alias_in:str)->u8
         } else if request.method=="POST" && request.path=="/v1/chat/completions" {
             if h==0u64 {m85_error(client,"503 Service Unavailable","Flash-Next unavailable");}
             else {h=flash_turn(h,client,std.text.from_utf8_slice(request.body.view_of()) ?? "",tok,tag,alias,load,path,real);}
+        } else if family_util_route(request.path) {
+            if request.method=="POST" {family_util_turn(tok,false,client,request.path,request.body.view_of(),alias);}
+            else {nt_405(client,"POST",false);}
         } else if request.path=="/v1/models" {nt_405(client,"GET",false);}
         else if request.path=="/v1/chat/completions" {nt_405(client,"POST",false);}
         else {m85_error(client,"404 Not Found","route unavailable");}

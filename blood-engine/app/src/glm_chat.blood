@@ -486,7 +486,7 @@ fn m89_glm_chat_turn( h: u64, client: u64, body: str, path: str, real: bool, glm
 }
 
 
-fn glm_serve_loop(listener:u64,h_in:u64,path:str,real:bool,tok:u64,load_ms:u64,port:u64,alias:str,eos:Vec<u64>) -> u8 needs {GlmTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} {
+fn glm_serve_loop(listener:u64,h_in:u64,path:str,real:bool,tok:u64,load_ms:u64,port:u64,alias:str,eos:Vec<u64>) -> u8 needs {GlmTok,FlashTok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} {
     let h=h_in;let tag=0u64;let status=0u8;
     while true {
         let client=ChatHttp.accept(listener,0u32);
@@ -506,6 +506,9 @@ fn glm_serve_loop(listener:u64,h_in:u64,path:str,real:bool,tok:u64,load_ms:u64,p
                 let (nh,_alive)=m89_glm_chat_turn(h,client,body,path,real,tok,tag,load_ms,eos,alias);
                 h=nh;
             }
+        } else if family_util_route(req.path) {
+            if req.method=="POST" {family_util_turn(tok,true,client,req.path,req.body.view_of(),alias);}
+            else {nt_405(client,"POST",false);}
         } else if req.path=="/v1/models" {nt_405(client,"GET",false);}
         else if req.path=="/v1/chat/completions" {nt_405(client,"POST",false);}
         else {m85_error(client,"404 Not Found","route unavailable");}
@@ -524,7 +527,7 @@ fn glm_launch_value(name:str, expected:str) -> bool needs {NatTransport} {
     (std.text.from_utf8_slice(data.view_of()[0u64..n.to_u64()]) ?? "")==expected
 }
 
-fn m89_glm_serve_local(path:str,real:bool,alias_in:str) -> u8 needs {PackIO,M175Pack,GlmTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError} {
+fn m89_glm_serve_local(path:str,real:bool,alias_in:str) -> u8 needs {PackIO,M175Pack,GlmTok,FlashTok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError} {
     if real && (!glm_launch_value("BLOOD_GLM_CHAT_BOUNDED","1") ||
                 !glm_launch_value("BLOOD_M89_EXPERT_CACHE","7200")) {
         fail Invalid {reason:"glm_real_requires_bounded_launch_profile"};
