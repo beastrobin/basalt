@@ -216,7 +216,7 @@ fn ink_turn(h:u64,tok:u64,marks:InkMarks,raw:[u8],client:u64,tag:u64,alias:str,p
     }};
     (h,true)
 }
-fn ink_serve(listener:u64,h_in:u64,path:str,real:bool,tok:u64,marks:InkMarks,port:u64,alias:str)->u8 needs {MuseTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport}{
+fn ink_serve(listener:u64,h_in:u64,path:str,real:bool,tok:u64,marks:InkMarks,port:u64,alias:str)->u8 needs {MuseTok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport}{
     let h=h_in;let tag=0u64;let status=0u8;
     let answer_room_zero=std.sys.Env.var("BLOOD_INKLING_ANSWER_ROOM").unwrap_or("")=="0";
     // No diagnostic with the stock unauthenticated mode. Keep raw auth
@@ -235,6 +235,9 @@ fn ink_serve(listener:u64,h_in:u64,path:str,real:bool,tok:u64,marks:InkMarks,por
             if h==0u64{m85_error(client,"503 Service Unavailable","Inkling2 bridge unavailable");}else{let aj=std.json.encode(alias);m85_json_response(client,"200 OK","{\"object\":\"list\",\"data\":[{\"id\":$aj,\"object\":\"model\"}]}");}
         }else if req.method=="POST"&&req.path=="/v1/chat/completions"{
             if h==0u64{m85_error(client,"503 Service Unavailable","Inkling2 bridge unavailable");}else{let (nh,_alive)=ink_turn(h,tok,marks,req.body.view_of(),client,tag,alias,path,real,answer_room_zero,diagnostic_ids);h=nh;}
+        }else if family_util_route(req.path){
+            if req.method=="POST"{ink_util_turn(tok,marks.vocab,client,req.path,req.body.view_of(),alias);}
+            else{nt_405(client,"POST",false);}
         }else if req.path=="/v1/models"{nt_405(client,"GET",false);}else if req.path=="/v1/chat/completions"{nt_405(client,"POST",false);}else{m85_error(client,"404 Not Found","route unavailable");}
         ChatHttp.close(client);
     }
@@ -272,7 +275,7 @@ fn ink_open_real(path:str)->(u64,u64) needs {MuseTok,BB88Bridge,ChatHttp,std.sys
     }
     fail Invalid{reason:"inkling_real_unused"}
 }
-fn m89_inkling_serve_local(path:str,real:bool,alias_in:str)->u8 needs {PackIO,M175Pack,MuseTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError}{
+fn m89_inkling_serve_local(path:str,real:bool,alias_in:str)->u8 needs {PackIO,M175Pack,MuseTok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError}{
     if real && !ink_real_requested(){fail Invalid{reason:"inkling_real_admission_not_qualified"};}
     if real && m175_native_packread(){fail Invalid{reason:"inkling_real_scoped_reader"};}
 
