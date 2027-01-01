@@ -216,47 +216,34 @@ fn nt_auth_matches(raw: [u8], hlen: u64, key: [u8], key_n: i64) -> bool {
     diff == 0u8
 }
 
-fn nt_recv_more(client: u64, mut buf: Vec<u8>, timeout_ms: u64) -> i64 needs { NatTransport } {
-    let chunk = Vec.filled<u8>(M136_RECV_CHUNK, 0u8);
-    let n = NatTransport.recv(client, mut chunk.items.slice_mut(0u64, M136_RECV_CHUNK), timeout_ms.to_u32());
-    if n > 0 {
-        for i in 0u64..n.to_u64() { buf.push(chunk[i]); }
-    }
-    n
+const M136_HEAD_TIMEOUT_MS: u64 = 30000
+const M136_PENDING_MAX: u64 = 16
+const M136_STEP_CHUNK: u64 = 8192
+struct NtIntake {
+    sock: u64, tag: u64, buf: Vec<u8>, req: NtReq, body_at: u64, total: u64,
+    started: u64, last_rx: u64, have_head: bool
+}
+fn nt_empty_req() -> NtReq { NtReq { method: "", path: "", version: "", body: Vec.new(), keep_alive: false } }
+fn nt_intake_new(sock: u64, tag: u64, move buf: Vec<u8>) -> NtIntake needs { NatTransport } {
+    let now = NatTransport.now_ms();
+    NtIntake { sock, tag, buf, req: nt_empty_req(), body_at: 0u64, total: 0u64, started: now, last_rx: now, have_head: false }
 }
 
-// Read one whole request (headers + body) off the connection. code 0 = ok; otherwise the HTTP
-// status to answer with. The remainder (pipelined bytes past this request) comes back with it.
-fn nt_read_request(client: u64, mut buf: Vec<u8>, port: u64, max_body: u64) -> (i32, NtReq, Vec<u8>) needs { NatTransport, std.sys.Env, std.sys.Stdio } {
-    let empty = NtReq { method: "", path: "", version: "", body: Vec.new(), keep_alive: false };
-    let crlf4 = std.bytes.of_str("\r\n\r\n");
-    let head_end = -1i64;
-    while head_end < 0 {
-        let pos = nt_find(buf.view_of(), crlf4.view_of(), 0u64);
-        if pos >= 0 {
-            // M311 (Astra P1): check the header cap AFTER the delimiter is found - a single recv can
-            // bring a complete header well over the cap, and the old loop only checked the cap on the
-            // "no delimiter yet" branch, skipping it for an oversized complete header.
-            if pos.to_u64() > M136_MAX_HEADER { return (431, empty, Vec.new()); }
-            head_end = pos;
-            break;
-        }
-        if buf.len() >= M136_MAX_HEADER { return (431, empty, Vec.new()); }
-        let n = nt_recv_more(client, mut buf, M136_READ_TIMEOUT_MS);
-        if n == 0 { return (400, empty, Vec.new()); }
-        if n < 0 { return (408, empty, Vec.new()); }
-    }
-    let header_bytes = buf.slice(0, head_end.to_u64());
+// Parse the header once. This is the shared semantic parser for synchronous and incremental intake.
+fn nt_parse_head(buf: Vec<u8>, head_end: u64, port: u64, max_body: u64) -> (i32, NtReq, u64)
+    needs { NatTransport, std.sys.Env, std.sys.Stdio } {
+    let empty = nt_empty_req();
+    let header_bytes = buf.slice(0, head_end);
     let header_text = std.text.from_utf8_lossy(header_bytes.view_of());
     let lines = header_text.split("\r\n");
-    if lines.len() == 0u64 { return (400, empty, Vec.new()); }
+    if lines.len() == 0u64 { return (400, empty, 0u64); }
     let first_line = lines[0].clone();
     let f = mr_fields(first_line);
-    if f.len() != 3u64 { return (400, empty, Vec.new()); }
+    if f.len() != 3u64 { return (400, empty, 0u64); }
     let method = f[0].clone();
     let path = f[1].clone();
     let version = f[2].clone();
-    if !version.starts_with("HTTP/1") { return (400, empty, Vec.new()); }
+    if !version.starts_with("HTTP/1") { return (400, empty, 0u64); }
     let host_exp = "127.0.0.1:$port";
     let origin_exp = "http://127.0.0.1:$port";
     let hosts = 0u64;
@@ -300,32 +287,80 @@ fn nt_read_request(client: u64, mut buf: Vec<u8>, port: u64, max_body: u64) -> (
         }
         i += 1u64;
     }
-    if code != 0 { return (code, empty, Vec.new()); }
-    if hosts != 1u64 { return (400, empty, Vec.new()); }
+    if code != 0 { return (code, empty, 0u64); }
+    if hosts != 1u64 { return (400, empty, 0u64); }
     // Auth is checked on the actual received bytes before reading the body.
     let key_name = std.bytes.of_str("BLOOD_M89_API_KEY");
     let key_out = Vec.filled<u8>(1024u64, 0u8);
     let key_n = NatTransport.get_env(key_name.view_of(), mut key_out.items.slice_mut(0u64, 1024u64));
-    if !nt_auth_matches(buf.view_of(), head_end.to_u64(), key_out.items.view_of(), key_n) {
-        return (401, empty, Vec.new());
+    if !nt_auth_matches(buf.view_of(), head_end, key_out.items.view_of(), key_n) {
+        return (401, empty, 0u64);
     }
-    if content_length > max_body { return (413, empty, Vec.new()); }
-    if content_length > 0u64 && !saw_ct { return (415, empty, Vec.new()); }
-    for j in 0u64..buf.len() { if buf[j] == 0u8 { return (400, empty, Vec.new()); } }
-    let header_total = head_end.to_u64() + 4u64;
-    let total = header_total + content_length;
-    let body: Vec<u8> = Vec.new();
-    if content_length > 0u64 {
-        while buf.len() < total {
-            let n = nt_recv_more(client, mut buf, M136_READ_TIMEOUT_MS);
-            if n == 0 { return (400, empty, Vec.new()); }
-            if n < 0 { return (408, empty, Vec.new()); }
+    if content_length > max_body { return (413, empty, 0u64); }
+    if content_length > 0u64 && !saw_ct { return (415, empty, 0u64); }
+    for j in 0u64..buf.len() { if buf[j] == 0u8 { return (400, empty, 0u64); } }
+    (0, NtReq { method, path, version, body: Vec.new(), keep_alive }, content_length)
+}
+
+// -2 pending, -1 peer gone, 0 complete, positive HTTP error.
+// One nonblocking recv at most when wait=false; serial uses the same parser under bounded waits.
+fn nt_intake_step(mut st: NtIntake, port: u64, max_body: u64, wait: bool) -> i32
+    needs { NatTransport, std.sys.Env, std.sys.Stdio } {
+    let now = NatTransport.now_ms();
+    if (!st.have_head && now - st.started >= M136_HEAD_TIMEOUT_MS) || now - st.last_rx >= M136_READ_TIMEOUT_MS { return 408; }
+    let received = false;
+    while true {
+        if !st.have_head {
+            let crlf4 = std.bytes.of_str("\r\n\r\n");
+            let pos = nt_find(st.buf.view_of(), crlf4.view_of(), 0u64);
+            if pos >= 0 {
+                let end = pos.to_u64();
+                if end > M136_MAX_HEADER { return 431; }
+                let (code, req, len) = nt_parse_head(st.buf, end, port, max_body);
+                if code != 0 { return code; }
+                st.req = req;
+                st.body_at = end + 4u64;
+                st.total = st.body_at + len;
+                st.have_head = true;
+            } else if st.buf.len() >= M136_MAX_HEADER { return 431; }
         }
-        body = buf.slice(header_total, total);
-        for b in body.view_of() { if b == 0u8 { return (400, empty, Vec.new()); } }
+        if st.have_head && st.buf.len() >= st.total {
+            st.req.body = st.buf.slice(st.body_at, st.total);
+            for b in st.req.body.view_of() { if b == 0u8 { return 400; } }
+            return 0;
+        }
+        if received { return -2; }
+        let chunk = Vec.filled<u8>(M136_STEP_CHUNK, 0u8);
+        let now = NatTransport.now_ms();
+        let left = if now - st.last_rx >= M136_READ_TIMEOUT_MS { 0u64 } else { M136_READ_TIMEOUT_MS - (now - st.last_rx) };
+        if !st.have_head {
+            let head_left = if now - st.started >= M136_HEAD_TIMEOUT_MS { 0u64 } else { M136_HEAD_TIMEOUT_MS - (now - st.started) };
+            if head_left < left { left = head_left; }
+        }
+        if left == 0u64 { return 408; }
+        let n = if wait { NatTransport.recv(st.sock, mut chunk.items.slice_mut(0u64, M136_STEP_CHUNK), left.to_u32()) }
+                else { NatTransport.recv_ready(st.sock, mut chunk.items.slice_mut(0u64, M136_STEP_CHUNK)) };
+        if n == 0 { return -1; }
+        if n == -2 { return -2; }
+        if n < 0 { return if wait { 408 } else { -1 }; }
+        for i in 0u64..n.to_u64() { st.buf.push(chunk[i]); }
+        st.last_rx = NatTransport.now_ms();
+        received = true;
     }
-    let rest = if buf.len() > total { buf.slice(total, buf.len()) } else { Vec.new() };
-    (0, NtReq { method, path, version, body, keep_alive }, rest)
+    -2
+}
+
+fn nt_read_request(client: u64, mut buf: Vec<u8>, port: u64, max_body: u64) -> (i32, NtReq, Vec<u8>)
+    needs { NatTransport, std.sys.Env, std.sys.Stdio } {
+    let st = nt_intake_new(client, 0u64, buf.clone());
+    while true {
+        let code = nt_intake_step(mut st, port, max_body, true);
+        if code == -2 { continue; }
+        if code != 0 { return (if code == -1 { 400 } else { code }, nt_empty_req(), Vec.new()); }
+        let rest = if st.buf.len() > st.total { st.buf.slice(st.total, st.buf.len()) } else { Vec.new() };
+        return (0, st.req, rest);
+    }
+    (400, nt_empty_req(), Vec.new())
 }
 
 fn nt_json(client: u64, status: str, body: str, keep: bool) needs { NatTransport } {

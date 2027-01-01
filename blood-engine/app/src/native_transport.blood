@@ -9,6 +9,9 @@ extern service NatTransport {
     fn port(server: u64) -> u64 = "nt_port";
     fn accept(server: u64, timeout_ms: u32) -> u64 = "nt_accept";
     fn recv(client: u64, mut data: [u8], timeout_ms: u32) -> i64 = "nt_recv";
+    fn recv_ready(client: u64, mut data: [u8]) -> i64 = "nt_recv_ready";
+    fn abort(client: u64) = "nt_abort";
+    fn intake_wait() = "nt_intake_wait";
     fn send(client: u64, data: [u8], timeout_ms: u32) -> i32 = "nt_send";
     fn close(client: u64) = "nt_close";
     fn now_ms() -> u64 = "nt_now_ms";

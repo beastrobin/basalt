@@ -282,22 +282,38 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
     let chat_context = m126_chat_context();
     let stop_ids = m89_stop_ids(reg, tok)?;
     let clients: Vec<M170Client> = Vec.new();
+    let pending: Vec<NtIntake> = Vec.new();
     let slot_busy: Vec<bool> = Vec.with_capacity(batch_n);
     let bi = 0u64;
     while bi < batch_n { slot_busy.push(false); bi += 1u64; }
     let tag_ctr = 0u64;
     let status = 0u8;
     while true {
-        // ---- accept phase: non-blocking drain (1 ms granularity). Each chat POST binds a free slot. ----
-        let ac = ChatHttp.accept(listener, 1u32);
-        while ac != 18446744073709551615u64 && ac != 0u64 {
-            tag_ctr += 1u64;
-            let tag = tag_ctr;
-            let rbuf: Vec<u8> = Vec.new();
-            let (code, req, _rest) = nt_read_request(ac, mut rbuf, port, 524288u64);
+        // A partial request owns only a bounded intake record, never a generation slot.
+        // Accept one, visit each pending reader once, then service every native ring.
+        if pending.len() < M136_PENDING_MAX {
+            let ac = ChatHttp.accept(listener, 1u32);
+            if ac != 0u64 && ac != 18446744073709551615u64 {
+                tag_ctr += 1u64;
+                pending.push(nt_intake_new(ac, tag_ctr, Vec.new()));
+            }
+        } else { NatTransport.intake_wait(); }
+        let next_pending: Vec<NtIntake> = Vec.new();
+        let pi = 0u64;
+        while pi < pending.len() {
+            let .Some(st) = pending.get_cloned(pi) else { pi += 1u64; continue; };
+            pi += 1u64;
+            let code = nt_intake_step(mut st, port, 524288u64, false);
+            if code == -2 { next_pending.push(st); continue; }
+            let ac = st.sock;
+            let tag = st.tag;
+            if code == -1 { NatTransport.abort(ac); continue; }
+            let req = st.req;
             if code != 0 {
                 nt_send_status_error(ac, code);
                 ChatHttp.close(ac);
+            } else if ChatHttp.connected(ac) != 1 {
+                NatTransport.abort(ac);
             } else if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
                 let model_state = m170_bridge_state(h);
                 if model_state != "loaded" {
@@ -514,6 +530,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         let t_req = ChatHttp.monotonic_ms() * 1_000_000u64;
                         let ids32: Vec<u32> = Vec.with_capacity(ids.len());
                         for id in ids { ids32.push(id.to_u32()); }
+                        if ChatHttp.connected(ac) != 1 { NatTransport.abort(ac); continue; }
                         let bound = 18446744073709551615u64;
                         let si = 0u64;
                         while si < batch_n && bound == 18446744073709551615u64 {
@@ -755,6 +772,10 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         // bind a free slot (role-tracked occupancy); the vision request enqueues to the
                         // slot's GENI inbox (m170tb_enqueue_embeds), the text request the bare enqueue.
                         let bound_slot = 18446744073709551615u64;
+                        if ChatHttp.connected(ac) != 1 {
+                            metrics = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64,0u64,"cancel");
+                            NatTransport.abort(ac); continue;
+                        }
                         let si2 = 0u64;
                         while si2 < batch_n && bound_slot == 18446744073709551615u64 {
                             if !slot_busy[si2] {
@@ -787,8 +808,10 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                         ChatHttp.close(ac); sock=0u64;
                                     }
                                 } else {
-                                    let _s = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
-                                    let _r = m85_sse_chunk(ac, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias);
+                                    if ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 || !m85_sse_chunk(ac, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias) {
+                                        let _crc = BB88Bridge.m170tb_cancel(h,bound_slot);
+                                        ChatHttp.close(ac); sock=0u64;
+                                    }
                                 }
                             }
                             let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx) };
@@ -803,10 +826,8 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 nt_405(ac, "GET", false);
                 ChatHttp.close(ac);
             }
-            let ac2 = ChatHttp.accept(listener, 1u32);
-            if ac2 == 18446744073709551615u64 || ac2 == 0u64 { break; }
-            ac = ac2;
         }
+        pending = next_pending;
         // ---- the step pass: ONE pass over EVERY active client. Poll THAT client's slot ring (its own
         // poll ownership), append the new tokens, forward the delta as SSE. The bridge's tb loop has
         // already run this pass's decode-ready slots through ONE stock decode_batch + ONE decode_kept
@@ -825,9 +846,14 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
             let cl_prompt_tokens = cl.prompt_tokens;
             // Closing a client requests cancellation but does NOT relinquish its native slot.
             // Keep polling/discarding its own ring until a terminal short poll shows no residue.
-            if cl.sock != 0u64 && (cl_stream||cl.tool_ctx is .Some(_)) && ChatHttp.connected(cl.sock) != 1 {
-                let _crc = BB88Bridge.m170tb_cancel(h, cl_slot);
-                ChatHttp.close(cl.sock);
+            if cl.sock != 0u64 && ChatHttp.connected(cl.sock) != 1 {
+                // An already admitted internal STOP is enough for the first
+                // native pass. Socket loss still forbids any continuation;
+                // a failed/invalid STOP or an active second pass must cancel.
+                if !cl.think_flow.first || !cl.think_flow.internal_stop || cl.think_flow.boundary==M170_BOUNDARY_BAD {
+                    let _crc = BB88Bridge.m170tb_cancel(h, cl_slot);
+                }
+                NatTransport.abort(cl.sock);
                 cl.sock = 0u64;
             }
             let tokbuf: Vec<u32> = Vec.filled<u32>(256u64, 0u32);
@@ -916,12 +942,12 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 }
                 if terminal&&cl.sock!=0u64&&cl.think_flow.first{
                     // Recheck the socket AFTER the drain, not only before it.
-                    if ChatHttp.connected(cl.sock)!=1{ChatHttp.close(cl.sock);cl.sock=0u64;}
+                    if ChatHttp.connected(cl.sock)!=1{NatTransport.abort(cl.sock);cl.sock=0u64;}
                     else if (state==2||(state==3&&cl.think_flow.internal_stop))&&cl.tool_ctx is .Some(tc){
                         let (next,extra,remain,err)=m170_think_continue(reg,tok,tc,cl.think_flow,cl.prompt_ids.view_of(),cl.gen.view_of(),cl.max_new,chat_context);
                         // Preparation may decode/re-encode a long reasoning prefix.
                         // Check ownership again immediately before the native enqueue.
-                        if ChatHttp.connected(cl.sock)!=1{ChatHttp.close(cl.sock);cl.sock=0u64;}
+                        if ChatHttp.connected(cl.sock)!=1{NatTransport.abort(cl.sock);cl.sock=0u64;}
                         else{
                             if err.is_empty()&&BB88Bridge.m170tb_enqueue(h,cl_slot,next.view_of(),remain)==0{
                                 if trace_forced_next{

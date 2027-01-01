@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -57,7 +58,7 @@ uint64_t nt_accept(uint64_t server, uint32_t timeout_ms) {
     if (c == INVALID_SOCKET) return 0;
     u_long nonblocking = 1;
     BOOL yes = TRUE;
-    ioctlsocket(c, FIONBIO, &nonblocking);
+    if (ioctlsocket(c, FIONBIO, &nonblocking) != 0) { closesocket(c); return 0; }
     setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char*)&yes, sizeof(yes));
     return (uint64_t)(uintptr_t)c;
 }
@@ -79,6 +80,16 @@ int64_t nt_recv(uint64_t client, uint8_t *buf, uint64_t cap, uint32_t timeout_ms
     if (n == SOCKET_ERROR) return -1;
     return n;
 }
+
+/* Nonblocking accepted sockets only. -2 means no data yet, not a timeout. */
+int64_t nt_recv_ready(uint64_t client, uint8_t *buf, uint64_t cap) {
+    if (!buf || !cap || cap > INT_MAX) return -1;
+    int n = recv((SOCKET)(uintptr_t)client, (char*)buf, (int)cap, 0);
+    if (n != SOCKET_ERROR) return n;
+    return WSAGetLastError() == WSAEWOULDBLOCK ? -2 : -1;
+}
+void nt_abort(uint64_t client) { closesocket((SOCKET)(uintptr_t)client); }
+void nt_intake_wait(void) { Sleep(1); }
 
 /* 1 = all sent, 0 = reset/failed/wait expired. */
 int32_t nt_send(uint64_t client, const uint8_t *data, uint64_t len, uint32_t timeout_ms) {
@@ -132,12 +143,11 @@ void nt_close(uint64_t client) {
 
 uint64_t nt_now_ms(void) { return GetTickCount64(); }
 
-/* 1 = still connected (no inbound data, WSAEWOULDBLOCK on peek); 0 = EOF/reset/data pending.
- * The m85_connected rule verbatim - the stream loop's client-gone probe. */
+/* 1 = connected (including pending input); 0 = EOF or socket error. */
 int32_t nt_connected(uint64_t client) {
     char byte;
     int n = recv((SOCKET)(uintptr_t)client, &byte, 1, MSG_PEEK);
-    return n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK;
+    return n > 0 || (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
 }
 
 /* M141: set a process env var (the config route injects BLOOD_M89_PORT / BLOOD_M126_CHAT_CONTEXT
