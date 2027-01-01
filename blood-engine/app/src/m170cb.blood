@@ -45,6 +45,7 @@ struct M170Client {
     max_new: u64,
     response_mode: bool,
     response_req: ResponsesRequest,
+    response_multi: Option<M170ResponseMultiCtx>,
     response_seq: u64,
     response_open: bool,
     response_text: Vec<u8>,
@@ -517,13 +518,18 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 ChatHttp.close(ac);
             } else if req.method == "POST" && req.path == "/v1/responses" {
                 let body = std.text.from_utf8_lossy(req.body.view_of());
-                let (rr, tool_req, parse_err) = m170_responses_request(body, alias);
+                let (rr, tool_req, multi_req, parse_err) = m170_responses_owner_request(body, alias);
                 if !parse_err.is_empty() {
                     m85_error(ac, "400 Bad Request", parse_err);
                     ChatHttp.close(ac);
                 } else {
-                    let (ids, tool_ctx, enc_err)=if tool_req is .Some(tr){m170_tools_prepare(reg,tok,tr)}else{
-                        let (p,e)=m170_responses_prompt(reg,tok,rr);let tc:Option<M170ToolCtx>=.None;(p,tc,e)
+                    let no_tc:Option<M170ToolCtx>=.None;let no_mc:Option<M170ResponseMultiCtx>=.None;
+                    let (ids,tool_ctx,multi_ctx,enc_err)=if multi_req is .Some(mr){
+                        let (p,c,e)=m170_multi_prepare(reg,tok,mr);(p,no_tc,c,e)
+                    }else if tool_req is .Some(tr){
+                        let (p,c,e)=m170_tools_prepare(reg,tok,tr);(p,c,no_mc,e)
+                    }else{
+                        let (p,e)=m170_responses_prompt(reg,tok,rr);(p,no_tc,no_mc,e)
                     };
                     if !enc_err.is_empty() {
                         m85_error(ac, "400 Bad Request", enc_err);
@@ -560,7 +566,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             }
                             let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, active: true,
                                 prompt_tokens: ids.len(), prompt_ids: ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req, t_first_ns: 0u64,
-                                max_new: rr.max_new, response_mode: true, response_req: rr, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(.None) };
+                                max_new: rr.max_new, response_mode: true, response_req: rr, response_multi: multi_ctx, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(.None) };
                             clients.push(cl);
                         }
                     }
@@ -825,7 +831,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                     }
                                 }
                             }
-                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx) };
+                            let cl = M170Client { sock: sock, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64, max_new: qmax_new, response_mode: false, response_req: m89_responses_empty(alias), response_multi: .None, response_seq: 0u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(tool_ctx) };
                             clients.push(cl);
                         }
                     }
@@ -914,7 +920,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     }else{cl.gen.push(tid);}
                     // Tool-bearing output is never emitted or decoded piecemeal;
                     // only the terminal fully drained ID vector may be validated.
-                    if cl.sock != 0u64 && cl_stream && !gone && !decode_failed && cl.tool_ctx is .None {
+                    if cl.sock != 0u64 && cl_stream && !gone && !decode_failed && cl.tool_ctx is .None && cl.response_multi is .None {
                         let piece = m85_token_bytes(reg, tok, tid) catch { Invalid { .. } => {
                             decode_failed = true; Vec.with_capacity(0u64)
                         } };
@@ -1008,7 +1014,9 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             m85_error(cl.sock, status_s, err);
                         }
                     } else {
-                        if cl.tool_ctx is .Some(tc){
+                        if cl.response_multi is .Some(mc){
+                            reason=m170_multi_finish(reg,tok,cl,mc,alias,is_stop,stop_ids);
+                        }else if cl.tool_ctx is .Some(tc){
                             reason=m170_responses_tool_finish(reg,tok,cl,tc,alias,is_stop,stop_ids);
                         }else{
                             let _ok = m170_responses_finish(reg, tok, mut cl, alias, is_stop);
