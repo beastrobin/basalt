@@ -1,6 +1,6 @@
 # Blood Basalt Engine (experimental, Windows / Blackwell)
 
-> **Current source preview:** [B.10 scope and validation](B10-PREVIEW.md), following [B.9](B9-PREVIEW.md), [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
+> **Current source preview:** [B.11 scope and validation](B11-PREVIEW.md), following [B.10](B10-PREVIEW.md), [B.9](B9-PREVIEW.md), [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
 > [B.3](B3-PREVIEW.md), [B.2](B2-PREVIEW.md) and [B.1](B1-PREVIEW.md). See [all releases](https://github.com/beastrobin/basalt/releases).
 > The old serial build instructions below are historical; use the current-source
 > build procedure instead. This is a source-only experimental release.
@@ -12,9 +12,9 @@ Build from the current clean committed checkout in a Windows x64 Visual Studio
 13.3, LLVM, CMake, Ninja, Git, Python, Blood 0.0.21 and matching standard store.
 Use the [native + media build and strict portable assembly procedure](B1-PREVIEW.md#reproducible-native-build-and-assembly)
 with the current checkout for a complete fresh build, not the older `build.ps1`
-archive workflow. The measured B.10 package uses the ordinary strict assembly
+archive workflow. The measured B.11 package uses the ordinary strict assembly
 with matching native, frontend and media source identities; B.6 was a separate
-frontend-only historical assembly. See [B.10](B10-PREVIEW.md). The
+frontend-only historical assembly. See [B.11](B11-PREVIEW.md). The
 current native build verifies the actual committed tokenizer source closure
 ([B.2](B2-PREVIEW.md)); install the external runtime dependencies separately.
 Run the appropriate model-free CPU checks before any real inference. The
@@ -28,7 +28,9 @@ tool-choice acceptance (`auto`, `none`, `required`, named; JSON/SSE and
 forced continuation as tested). [B.7](B7-PREVIEW.md) validates bounded HTTP
 intake isolation and disconnect cleanup for the tested real Qwen4 route.
 [B.8](B8-PREVIEW.md) documents the separate model-family bounded serial
-work and its evidence; do not infer a family-wide API acceptance.
+work and its evidence; [B.11](B11-PREVIEW.md) documents GLM5Next native
+ring and aggregate forward-state evidence. Do not infer a family-wide API
+acceptance from the separate native raw-token path.
 The concurrent Responses route supports bounded stateless text and one flat
 function with typed history; see [B.10](B10-PREVIEW.md). No Responses media,
 stored responses, reasoning tools or general API support is established. For `m170cb`, `BLOOD_M170_TENSOR_BATCH=4` selects the tested width;
