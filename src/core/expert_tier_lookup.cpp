@@ -713,7 +713,7 @@ bool ExpertTier::visit(int layer, const int32_t* ids, int k, bool* reading, std:
 }
 
 int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err) {
-    const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
+    const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k, std::min(blobs_.size(), (size_t) kMaxK));
     return (n > 0 || finish_reads(err)) ? n : -1;
 }
 

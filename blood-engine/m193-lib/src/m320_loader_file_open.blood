@@ -1,0 +1,76 @@
+// src/m320_loader_file_open.blood - M320: the Loader file open + handle-cache + ownership lifecycle.
+//
+// Ports the pure-integer host state of the Loader's file-handle open / cache / ownership lifecycle
+// (src/core/loader.cpp Loader::Impl::open :483-506, unbuffered() :532 and the close :386): which
+// descriptor backs each role, who owns the buffered descriptor, whether an open failed outright, and
+// whether the whole load stayed unbuffered. This is the loader file-cache open lifecycle behind every
+// model shard descriptor - distinct from M319 (the read_staged / read_direct read trajectory over the
+// already-open descriptors), from M318 (FileReads::read_direct, the expert-tier blobs read
+// asynchronously through platform::DirectFile) and from m210 / m213 / m216 (the load plan, the task
+// plan and the worker dispatch). M320 is how the Loader turns a (path, fd, owner, allow_direct)
+// request into a cached FileHandle with the right descriptor ownership.
+//
+// The open decision (Loader::Impl::open):
+//   - mode_key = (path, fd, owner != nullptr, allow_direct) keys the files map. A cache hit reuses the
+//     existing FileHandle and opens nothing again (no duplicate descriptor, no duplicate IO).
+//   - On a miss, fd >= 0 (the caller supplied a descriptor): the buffered role is the caller's fd
+//     (owns_buffered = false, the Loader must not close it) and the direct role is
+//     open_unbuffered(fd) when allow_direct, else none. fd < 0 (open by path): the buffered role is
+//     open_fd_utf8(path) (owns_buffered = true, the Loader closes it) and the direct role is
+//     open_unbuffered(path) when allow_direct, else none.
+//   - An open failed outright when neither role got a descriptor (direct < 0 and buffered < 0).
+//   - A descriptor that is not unbuffered (direct < 0) breaks the "every file opened unbuffered"
+//     invariant (all_direct = false), which together with buffered_bytes == 0 decides unbuffered().
+//
+// C keeps the actual IO and the descriptors: platform::open_unbuffered / platform::open_fd_utf8 /
+// platform::close_fd, the FileHandle's direct / buffered fds and owner, the files map and the
+// buffered_bytes atomic. Each descriptor is opened at most once per mode_key (the files map caches it),
+// so there is no descriptor or IO duplication beyond the stock.
+//
+// ABI (flat uint64):
+//   in[0]=has_fd in[8]=allow_direct in[16]=cached in[24]=direct_fd_ok in[32]=buffered_fd_ok
+//   out[0]=code out[8]=buffered_is_caller_fd out[16]=owns_buffered out[24]=both_failed out[32]=open_ok
+//   out[40]=all_direct_broken out[48]=cache_hit out[56]=marker 32002
+namespace bbm5a
+
+@export("m320_loader_file_open_plan")
+pub fn m320_loader_file_open_plan(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() != 40u64 || out.len() != 64u64 { return 1u64; }
+    m306_wr(mut out, 56u64, 0u64);
+    let has_fd = m306_rd(inp, 0);
+    let allow_direct = m306_rd(inp, 8);
+    let cached = m306_rd(inp, 16);
+    let direct_fd_ok = m306_rd(inp, 24);
+    let buffered_fd_ok = m306_rd(inp, 32);
+
+    if has_fd > 1u64 || allow_direct > 1u64 || cached > 1u64 ||
+       direct_fd_ok > 1u64 || buffered_fd_ok > 1u64 {
+        return 2u64;
+    }
+
+    // A cache hit reuses the existing FileHandle: nothing is opened again.
+    let cache_hit = cached;
+    // fd >= 0: the buffered role is the caller's descriptor (the Loader does not own it).
+    // fd < 0: the buffered role is opened from the path (the Loader owns it).
+    let buffered_is_caller_fd = has_fd;
+    let owns_buffered = 1u64 - has_fd;
+    // The direct role is opened unbuffered only when allow_direct; direct_fd_ok / buffered_fd_ok are
+    // the actual descriptor results (>= 0) the consumer measured.
+    // An open failed outright when neither role got a descriptor.
+    let direct_ok = direct_fd_ok;
+    let buffered_ok = buffered_fd_ok;
+    let both_failed = if direct_ok == 0u64 && buffered_ok == 0u64 { 1u64 } else { 0u64 };
+    let open_ok = 1u64 - both_failed;
+    // A descriptor that is not unbuffered breaks the "every file opened unbuffered" invariant.
+    let all_direct_broken = if direct_ok == 0u64 { 1u64 } else { 0u64 };
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, buffered_is_caller_fd);
+    m306_wr(mut out, 16u64, owns_buffered);
+    m306_wr(mut out, 24u64, both_failed);
+    m306_wr(mut out, 32u64, open_ok);
+    m306_wr(mut out, 40u64, all_direct_broken);
+    m306_wr(mut out, 48u64, cache_hit);
+    m306_wr(mut out, 56u64, 32002u64);
+    return 0;
+}

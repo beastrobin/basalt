@@ -83,6 +83,11 @@ extern uint64_t m318_complete_step_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t 
 extern uint64_t m318_direct_read_plan_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m319_loader_read_resolve_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t m319_loan_chunk_host(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m320_loader_file_open_plan(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m321_loader_staging_plan_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint32_t m321_loader_staging_plan_v2_abi(void);
+extern uint64_t m322_filedreads_consumer_plan_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
+extern uint64_t m323_loader_task_dispatch_plan_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf10_inkling2_session(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf11_qwen35_session(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf12_mistral5_execution_host(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);

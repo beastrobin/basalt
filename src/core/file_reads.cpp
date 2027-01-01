@@ -5,8 +5,10 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/core/m318_blood_direct_read.hpp"
+#include "basalt/core/m322_blood_filedreads_consumer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -92,17 +94,58 @@ bool FileReads::wait_one(const ReadState& state, std::string& err) {
     return false;
 }
 
-int FileReads::next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n) {
+int FileReads::next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n,
+                           std::size_t state_count) {
+    if (n <= 0) return 0;
+    if (!reading || !landed) return -1;
+    const auto state_at = [&](int i) -> const ReadState* {
+        // This is called only for an active entry in the observed prefix.
+        if (!states || !index || index[i]<0 || (std::size_t)index[i]>=state_count) return nullptr;
+        return &states[index[i]];
+    };
     for (;;) {
+#if defined(BLOOD_M322_FILEREADS_CONSUMER) && BLOOD_M322_FILEREADS_CONSUMER
+        if (n <= (int)m322::kMaxEntries && reading != landed && m322::blood_enabled()) {
+            std::array<uint64_t,m322::kMaxEntries> st{},rd{};
+            std::array<const ReadState*,m322::kMaxEntries> at{};
+            // Acquire only active entries, in order, and stop at the first
+            // failure. No state/index read for an inactive or suffix entry.
+            for (int i=0;i<n;++i) {
+                if (!reading[i]) continue;
+                rd[i]=1;
+                at[i]=state_at(i);
+                const auto v=at[i]?uint64_t(at[i]->load(std::memory_order_acquire)):2;
+                st[i]=v<=2?v:2;
+                if (st[i]==2) break;
+            }
+            m322::ConsumerMarkPlan plan;
+            if (!m322::filereads_consumer_plan(uint64_t(n),st.data(),rd.data(),plan))
+                plan=m322::stock_mark(uint64_t(n),st.data(),rd.data());
+            // Exactly the stock-observed prefix, including false mark at
+            // failure itself; no mutation after first failure. A failed
+            // ABI uses this same acquire snapshot, not a second sweep.
+            for (uint64_t i=0;i<plan.processed;++i) {
+                landed[i]=(plan.ready_mask&(uint64_t{1}<<i))!=0;
+                if (landed[i])reading[i]=false;
+            }
+            if (plan.failed)return -1;
+            if (plan.count||plan.first_pending_entry==m322::kNone)return int(plan.count);
+            const ReadState* pending=at[plan.first_pending_entry];
+            if (!pending)return -1;
+            if (std::string err; !wait_one(*pending,err))return -1;
+            continue;
+        }
+#endif
         const ReadState* first_pending = nullptr;
         int count = 0;
         for (int i = 0; i < n; ++i) {
             landed[i] = false;
             if (!reading[i]) continue;
-            const ReadState& state = states[index[i]];
-            switch (state.load(std::memory_order_acquire)) {
+            const ReadState* state = state_at(i);
+            if (!state)return -1;
+            switch (state->load(std::memory_order_acquire)) {
                 case State::Pending:
-                    if (!first_pending) first_pending = &state;
+                    if (!first_pending) first_pending = state;
                     break;
                 case State::Ready:
                     reading[i] = false;
@@ -110,6 +153,7 @@ int FileReads::next_landed(const ReadState* states, const int* index, bool* read
                     ++count;
                     break;
                 case State::Failed:
+                default:
                     return -1;
             }
         }

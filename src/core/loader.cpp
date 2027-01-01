@@ -5,6 +5,9 @@
 #include "basalt/core/m210_blood_plan.hpp"
 #include "basalt/core/m213_blood_task.hpp"
 #include "basalt/core/m216_blood_dispatch.hpp"
+#include "loader_file_cache.hpp"
+#include "loader_task_acquire.hpp"
+#include "basalt/core/m321_blood_loader_staging.hpp"
 #include "loader_read_io.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -301,12 +304,7 @@ std::vector<std::pair<std::string, uint64_t>> LoadPlan::counted_by_target(int ma
 
 namespace {
 
-struct FileHandle {
-    int direct = -1;     // reads around the file cache
-    int buffered = -1;   // ordinary reads: the fallback
-    bool owns_buffered = true;
-    std::shared_ptr<const platform::OpenedFile> owner;
-};
+using FileHandle = loader_file_cache::Cache<>::Handle;
 
 // A staging buffer: read target and, for a conversion, its output; guarded by the copy that last read from it.
 struct Slot {
@@ -340,7 +338,7 @@ struct DevState {
 
 struct Loader::Impl {
     int threads;
-    std::map<std::tuple<std::string, int, bool, bool>, FileHandle> files;
+    loader_file_cache::Cache<> files;
     std::vector<std::unique_ptr<Worker>> workers;
     bool pinned = false;
     bool pinned_unavailable = false;
@@ -381,10 +379,7 @@ struct Loader::Impl {
             }
         if (had) (void) cudaSetDevice(prev);   // the caller's device is as it was
         free_staging();
-        for (auto& [path, f] : files) {
-            if (f.direct >= 0) platform::close_fd(f.direct);
-            if (f.buffered >= 0 && f.owns_buffered) platform::close_fd(f.buffered);
-        }
+        // File cache closes its owned descriptors after streams/staging are released.
     }
 
     void free_staging() {
@@ -435,17 +430,40 @@ struct Loader::Impl {
     // `n` workers' slots for pieces of up to `piece` bytes: sized to the plan, so a small phase takes small buffers
     bool staging(int n, uint64_t piece, uint64_t out_piece, bool want_pinned, std::string& err) {
         if (n <= 0) return true;
-        const bool try_pinned = (want_pinned && !pinned_unavailable) || pinned;   // pinned memory serves host reads too
-        if ((int) workers.size() >= n && pinned == try_pinned && piece <= cap && out_piece <= out_cap) return true;
-        if (pinned != try_pinned || piece > cap) {
+        bool try_pinned = (want_pinned && !pinned_unavailable) || pinned;
+        bool already_sized = (int) workers.size() >= n && pinned == try_pinned && piece <= cap && out_piece <= out_cap;
+        uint64_t free_mode = (pinned != try_pinned || piece > cap) ? 2u : (out_piece > out_cap ? 1u : 0u);
+#if defined(BLOOD_M321_LOADER_STAGING) && BLOOD_M321_LOADER_STAGING
+        m321::StagingPlan plan;
+        // Resolve and validate all decisions against the untouched state before freeing anything.
+        const bool blood_plan = m321::blood_enabled() &&
+            m321::loader_staging_plan((uint64_t)n, piece, out_piece, want_pinned, pinned,
+                                      pinned_unavailable, cap, out_cap, (uint64_t)workers.size(), plan);
+        if (blood_plan) {
+            try_pinned = plan.try_pinned != 0;
+            already_sized = plan.already_sized != 0;
+            free_mode = plan.free_mode;
+        }
+#endif
+        if (already_sized) return true;
+        if (free_mode == 2u) {
             free_staging();
-        } else if (out_piece > out_cap) {
+        } else if (free_mode == 1u) {
             // Keep already-allocated raw staging intact and only grow conversion buffers.
             free_out_staging();
         }
-        const uint64_t want_cap = std::max(cap, piece);
-        const uint64_t want_out = std::max(out_cap, out_piece);
-        const size_t want_workers = std::max(workers.size(), (size_t) n);
+        uint64_t want_cap = std::max(cap, piece);
+        uint64_t want_out = std::max(out_cap, out_piece);
+        size_t want_workers = std::max(workers.size(), (size_t)n);
+        uint64_t raw_cap = want_cap + 2 * kAlign;
+#if defined(BLOOD_M321_LOADER_STAGING) && BLOOD_M321_LOADER_STAGING
+        if (blood_plan) {
+            want_cap = plan.want_cap;
+            want_out = plan.want_out;
+            want_workers = (size_t)plan.want_workers;
+            raw_cap = plan.raw_cap;
+        }
+#endif
         auto populate = [&](bool use_pinned) -> bool {
             pinned = use_pinned;
             cap = want_cap;
@@ -453,7 +471,7 @@ struct Loader::Impl {
             while (workers.size() < want_workers) workers.push_back(std::make_unique<Worker>());
             for (auto& w : workers)
                 for (Slot& s : w->slot) {
-                    if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign)) {
+                    if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, raw_cap)) {
                         free_staging();
                         return false;
                     }
@@ -481,28 +499,7 @@ struct Loader::Impl {
     }
 
     bool open(const LoadPlan::File& file, bool allow_direct, FileHandle*& out, std::string& err) {
-        const auto mode_key = std::make_tuple(file.path, file.fd, file.owner != nullptr, allow_direct);
-        auto it = files.find(mode_key);
-        if (it == files.end()) {
-            FileHandle f;
-            if (file.fd >= 0) {
-                f.direct = allow_direct ? platform::open_unbuffered(file.fd) : -1;
-                f.buffered = file.fd;
-                f.owns_buffered = false;
-                f.owner = file.owner;
-            } else {
-                f.direct = allow_direct ? platform::open_unbuffered(file.path) : -1;
-                f.buffered = platform::open_fd_utf8(file.path);
-            }
-            if (f.direct < 0 && f.buffered < 0) {
-                err = "cannot open " + (file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path);
-                return false;
-            }
-            it = files.emplace(mode_key, f).first;
-        }
-        if (it->second.direct < 0) all_direct = false;
-        out = &it->second;
-        return true;
+        return files.open(file.path, file.fd, file.owner, allow_direct, out, all_direct, err);
     }
 };
 
@@ -563,6 +560,10 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
 bool Loader::run(const LoadPlan& plan, std::string& err) {
     Impl& m = *impl_;
     if (plan.empty()) return true;
+    // Raw caller fds are valid only while the caller's run is in flight.
+    // The guard releases their Loader-owned direct descriptors on every
+    // return, after workers/copies finish; owner-backed/path handles persist.
+    [[maybe_unused]] auto borrowed = m.files.run_scope();
     // Check file ranges before merge/planning can add offsets.
     for (const auto& it : plan.items())
         if (it.from == nullptr && !loader_read_io::file_range(it.off,it.bytes)) {
@@ -814,19 +815,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     // queued after every card read (a RAM copy planned after the cards) wait for the cards.
     constexpr int kRamFirst = 3;
     const size_t early_end = device_tasks + early_ram;
-    auto take_ram = [&](bool early_only) -> size_t {   // the next RAM task, or none (rounds[0].size())
-        size_t i = ram_next.load();
-        for (;;) {
-            if (i >= rounds[0].size() || (early_only && i >= early_end)) return rounds[0].size();
-            if (ram_next.compare_exchange_weak(i, i + 1)) return i;
-        }
-    };
     auto take = [&](int wi, const std::vector<Task>& tasks, std::atomic<size_t>& next) -> size_t {
-        if (&tasks != &rounds[0] || device_tasks == 0) return next.fetch_add(1);
-        if (n_workers >= 2 * kRamFirst && wi >= n_workers - kRamFirst && next.load() < device_tasks)
-            if (const size_t i = take_ram(true); i < tasks.size()) return i;
-        if (const size_t i = next.fetch_add(1); i < device_tasks) return i;
-        return take_ram(false);
+        return loader_task_acquire::take((uint64_t) wi, (uint64_t) n_workers, (uint64_t) kRamFirst,
+            device_tasks, early_end, &tasks == &rounds[0], tasks.size(), next, ram_next);
     };
     std::atomic<bool> failed{false};
     std::mutex fail_mu;

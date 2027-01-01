@@ -1,0 +1,37 @@
+// M323 v2: pure worker acquisition path, versioned and checked. The C++
+// shared Loader helper owns every atomic and queue mutation.
+// in[8 u64]: version=2, wi, n_workers, kRamFirst, device_tasks,
+//            is_device_round, next_load, reserved=0
+// out[8 u64]: version=2, code=0, path, ram_first_worker, device_round,
+//             device_tasks_remain, reserved=0, marker=32312 (last).
+namespace bbm5a
+
+@export("m323_loader_task_dispatch_plan_v2")
+pub fn m323_loader_task_dispatch_plan_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() != 64u64 || out.len() != 64u64 { return 1u64; }
+    m306_wr(mut out, 56u64, 0u64);
+    let v = m306_rd(inp, 0);
+    let wi = m306_rd(inp, 8);
+    let n_workers = m306_rd(inp, 16);
+    let k_ram_first = m306_rd(inp, 24);
+    let device_tasks = m306_rd(inp, 32);
+    let dr = m306_rd(inp, 40);
+    let next_load = m306_rd(inp, 48);
+    let reserved = m306_rd(inp, 56);
+    if v != 2u64 || reserved != 0u64 || dr > 1u64 || n_workers == 0u64 ||
+       n_workers > 2147483647u64 || wi >= n_workers || k_ram_first == 0u64 ||
+       k_ram_first > 2147483647u64 { return 2u64; }
+    let device_round = if dr != 0u64 && device_tasks > 0u64 { 1u64 } else { 0u64 };
+    let ram_first_worker = if k_ram_first <= n_workers / 2u64 && wi >= n_workers - k_ram_first { 1u64 } else { 0u64 };
+    let device_tasks_remain = if next_load < device_tasks { 1u64 } else { 0u64 };
+    let path = if device_round == 0u64 { 0u64 } else if ram_first_worker != 0u64 && device_tasks_remain != 0u64 { 1u64 } else { 2u64 };
+    m306_wr(mut out, 0u64, 2u64);
+    m306_wr(mut out, 8u64, 0u64);
+    m306_wr(mut out, 16u64, path);
+    m306_wr(mut out, 24u64, ram_first_worker);
+    m306_wr(mut out, 32u64, device_round);
+    m306_wr(mut out, 40u64, device_tasks_remain);
+    m306_wr(mut out, 48u64, 0u64);
+    m306_wr(mut out, 56u64, 32312u64);
+    return 0u64;
+}

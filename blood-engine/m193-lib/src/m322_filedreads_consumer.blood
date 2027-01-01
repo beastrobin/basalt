@@ -1,0 +1,47 @@
+namespace bbm5a
+// M322 v2: ordered FileReads consumer sweep. Fixed bound 64, input
+// 8+16*n, output 56 bytes (code,count,first pending entry ordinal,
+// failure, processed prefix length, ready mask, marker32212).
+// No pointer/index crossing ABI; C acquires state and retains actual
+// wait/mark/destination ownership. Stop at first active failed entry.
+@export("m322_filedreads_consumer_plan_v2")
+pub fn m322_filedreads_consumer_plan_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if out.len() != 56u64 || inp.len() < 8u64 { return 1u64; }
+    m306_wr(mut out,48u64,0u64);
+    let n=m306_rd(inp,0u64);
+    if n>64u64 || inp.len()!=8u64+n*16u64 { return 2u64; }
+    let count=0u64;
+    let first=18446744073709551615u64;
+    let failed=0u64;
+    let processed=0u64;
+    let ready=0u64;
+    let i=0u64;
+    while i<n {
+        let base=8u64+i*16u64;
+        let reading=m306_rd(inp,base+8u64);
+        if reading>1u64 { return 2u64; }
+        processed=i+1u64;
+        if reading!=0u64 {
+            let state=m306_rd(inp,base);
+            if state>2u64 { return 2u64; }
+            if state==0u64 {
+                if first==18446744073709551615u64 { first=i; }
+            } else if state==1u64 {
+                count=count+1u64;
+                ready=ready|(1u64<<i);
+            } else {
+                failed=1u64;
+                break;
+            }
+        }
+        i=i+1u64;
+    }
+    m306_wr(mut out,0u64,0u64);
+    m306_wr(mut out,8u64,count);
+    m306_wr(mut out,16u64,first);
+    m306_wr(mut out,24u64,failed);
+    m306_wr(mut out,32u64,processed);
+    m306_wr(mut out,40u64,ready);
+    m306_wr(mut out,48u64,32212u64);
+    return 0u64;
+}

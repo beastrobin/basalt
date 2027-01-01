@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -57,7 +58,10 @@ public:
     /// Waits until more of the entries marked in `reading` have landed, and moves their marks to `landed`, which holds no
     /// others. Entry i of `n` is the blob of `states[index[i]]`; entries may share one. Returns how many landed, 0 when none
     /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
-    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
+    /// Inactive entries may have no valid index. The active index must lie in state_count when supplied;
+    /// legacy callers omitting it remain responsible for the state array extent.
+    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n,
+                    std::size_t state_count = static_cast<std::size_t>(-1));
 
 private:
     struct Piece {

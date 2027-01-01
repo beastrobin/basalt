@@ -69,7 +69,7 @@ units=[
 "mf39_mistral5_work_layout_batch_scratch_prompt_routing","mf40_gemma4_session_batch_adapter_planning",
 "mf41_ernie55_pack_loader_metadata","mf42_inkling2_cpu_experts_adapter_lifecycle",
 "mf43_qwen35_block_drafter_meta","mf44_ernie55_session_ring_lifecycle","mf45_inkling2_dflash2_dspark_host_planning",
-"m315_blood_direct_load","m316_blood_merge_table","m317_blood_vocab_unspell","m318_blood_direct_read","m319_blood_loader_read"]
+"m315_blood_direct_load","m316_blood_merge_table","m317_blood_vocab_unspell","m318_blood_direct_read","m319_blood_loader_read","m320_blood_loader_file_open","m321_blood_loader_staging","m322_blood_filedreads_consumer","m323_blood_loader_task_dispatch"]
 MF39="BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING"
 MF40="BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING"
 NATIVE_LATE={
@@ -78,6 +78,10 @@ NATIVE_LATE={
     "m317_blood_vocab_unspell":("tokenizer","BLOOD_M317_VOCAB_UNSPELL"),
     "m318_blood_direct_read":("core","BLOOD_M318_DIRECT_READ"),
     "m319_blood_loader_read":("core","BLOOD_M319_LOADER_READ"),
+    "m320_blood_loader_file_open":("core","BLOOD_M320_LOADER_FILE_OPEN"),
+    "m321_blood_loader_staging":("core","BLOOD_M321_LOADER_STAGING"),
+    "m322_blood_filedreads_consumer":("core","BLOOD_M322_FILEREADS_CONSUMER"),
+    "m323_blood_loader_task_dispatch":("core","BLOOD_M323_LOADER_TASK_DISPATCH"),
 }
 STRICT_FLAGS={MF39,MF40}|{v[1] for v in NATIVE_LATE.values()}
 def command_ok(rel,target,flags=()):
@@ -135,8 +139,8 @@ consumers=[
 ("models/qwen35/block_meta.cpp","model_qwen35","BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META"),
 ("core/expert_tier_direct.cpp","expert_tier","BLOOD_M315_DIRECT_LOAD"),
 ("program/tokenizer/bpe.cpp","tokenizer","BLOOD_M316_MERGE_TABLE BLOOD_M317_VOCAB_UNSPELL"),
-("core/file_reads.cpp","core","BLOOD_M318_DIRECT_READ"),
-("core/loader.cpp","core","BLOOD_M319_LOADER_READ")]
+("core/file_reads.cpp","core","BLOOD_M318_DIRECT_READ BLOOD_M322_FILEREADS_CONSUMER"),
+("core/loader.cpp","core","BLOOD_M319_LOADER_READ BLOOD_M320_LOADER_FILE_OPEN BLOOD_M321_LOADER_STAGING BLOOD_M323_LOADER_TASK_DISPATCH")]
 for p,t,flags in consumers:command_ok("src/"+p,t,flags.split())
 command_ok("blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp","bb88_bridge")
 mf39_compiled = mf40_compiled = False

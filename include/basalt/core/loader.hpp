@@ -100,8 +100,9 @@ struct LoadItem {
 /// An ordered list of items over a set of files.
 class LoadPlan {
 public:
-    /// A file of the plan: by path, or by a descriptor the caller keeps open (the loader reads around the file cache
-    /// through a descriptor of its own on the same file).
+    /// A file of the plan: by path, or by a descriptor the caller keeps open for Loader::run (the loader reads around
+    /// the file cache through a descriptor of its own on the same file). Raw borrowed descriptors are cached only within a run;
+    /// path opens and descriptors retained by their matching owner may stay cached for the Loader lifetime.
     struct File {
         std::string path;
         int fd = -1;

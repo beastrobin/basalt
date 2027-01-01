@@ -1,0 +1,102 @@
+// src/m321_loader_staging.blood - M321: the Loader staging-buffer ownership lifecycle.
+//
+// Ports the pure-integer host state of the Loader's file-read staging memory lifecycle
+// (src/core/loader.cpp Loader::Impl::staging :437-482, free_staging :391, free_out_staging :426 and
+// the alloc :410): whether staging is pinned, whether it is already sized for the request, whether a
+// re-plan must free the whole staging or only the conversion buffers (keeping the raw staging intact),
+// the grown capacities and worker count, and the pinned-to-pageable fallback. This is the staged
+// loader ownership behind every model shard read - the host staging buffers the workers read into and
+// convert from - distinct from M315 (the direct VRAM/SSD expert load / copy scheduling), M318
+// (FileReads::read_direct, the expert-tier blobs), M319 (the read_staged / read_direct read trajectory),
+// M320 (the file open / handle-cache / ownership lifecycle) and m213 (the task plan / staging mirror:
+// which host ranges are runs of whole device reads and share their staging). M321 is how the Loader
+// decides the staging buffer ownership / capacity / pinned state for a load.
+//
+// The staging decision (Loader::Impl::staging):
+//   - try_pinned = (want_pinned && !pinned_unavailable) || pinned: pinned memory serves host reads too,
+//     so once pinned is in use it stays; a previously-unavailable pinned path is not retried.
+//   - Already sized (early return): workers >= n and the pinned kind matches and piece <= cap and
+//     out_piece <= out_cap - the existing staging serves the request, nothing to free or grow.
+//   - A re-plan frees the WHOLE staging when the pinned kind changes or the raw piece outgrows cap
+//     (free_staging), or ONLY the conversion buffers when just the conversion piece outgrows out_cap
+//     (free_out_staging, keeping the already-allocated raw staging intact).
+//   - The grown capacities: want_cap = max(cap, piece), want_out = max(out_cap, out_piece),
+//     want_workers = max(workers, n); each raw slot is cap + 2*kAlign bytes (a staged read can round out
+//     up to one page at either end) and each conversion slot out_cap bytes.
+//   - The pinned-to-pageable fallback: under WSL2's ~1 GiB per-process pinned-memory ceiling prior host
+//     allocations can leave too little pinned headroom; a failed pinned populate falls back to aligned
+//     pageable staging (pinned_unavailable = true) instead of failing.
+//
+// C keeps the actual memory: cudaHostAlloc / cudaFreeHost (pinned) or platform::alloc_aligned /
+// platform::free_aligned (pageable), the Slot / Worker structs and the files map. Staging is memory, not
+// IO; each slot is allocated at most once per capacity (the s.raw == nullptr / s.out == nullptr guards),
+// so there is no duplicate allocation.
+//
+// ABI (flat uint64):
+//   in[0]=n in[8]=piece in[16]=out_piece in[24]=want_pinned in[32]=pinned in[40]=pinned_unavailable
+//   in[48]=cap in[56]=out_cap in[64]=workers
+//   out[0]=code out[8]=try_pinned out[16]=already_sized out[24]=free_mode out[32]=want_cap out[40]=want_out
+//   out[48]=want_workers out[56]=raw_cap out[64]=marker 32103
+//   free_mode: 0 = none, 1 = conversion-only (free_out_staging, keep raw), 2 = whole (free_staging)
+namespace bbm5a
+
+@export("m321_loader_staging_plan_v2")
+pub fn m321_loader_staging_plan_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() != 72u64 || out.len() != 72u64 { return 1u64; }
+    m306_wr(mut out, 64u64, 0u64);
+    let n = m306_rd(inp, 0);
+    let piece = m306_rd(inp, 8);
+    let out_piece = m306_rd(inp, 16);
+    let want_pinned = m306_rd(inp, 24);
+    let pinned = m306_rd(inp, 32);
+    let pinned_unavailable = m306_rd(inp, 40);
+    let cap = m306_rd(inp, 48);
+    let out_cap = m306_rd(inp, 56);
+    let workers = m306_rd(inp, 64);
+
+    let k_align = 4096u64;
+    if n == 0u64 || n > 2147483647u64 || workers > 2147483647u64 { return 2u64; }
+    if want_pinned > 1u64 || pinned > 1u64 || pinned_unavailable > 1u64 { return 2u64; }
+
+    // Pinned memory serves host reads too: once pinned is in use it stays; a previously-unavailable
+    // pinned path is not retried.
+    let try_pinned = if (want_pinned != 0u64 && pinned_unavailable == 0u64) || pinned != 0u64 { 1u64 } else { 0u64 };
+    // Already sized: the existing staging serves the request, nothing to free or grow.
+    let already_sized = if workers >= n && pinned == try_pinned && piece <= cap && out_piece <= out_cap { 1u64 } else { 0u64 };
+    // A re-plan frees the whole staging when the pinned kind changes or the raw piece outgrows cap,
+    // or only the conversion buffers when just the conversion piece outgrows out_cap (keep raw intact).
+    let free_mode = if pinned != try_pinned || piece > cap {
+        2u64
+    } else if out_piece > out_cap {
+        1u64
+    } else {
+        0u64
+    };
+    // The grown capacities / worker count; each raw slot is cap + 2*kAlign (a staged read can round out
+    // up to one page at either end).
+    // Maxima after the selected free: mode 2 resets all capacities/workers,
+    // mode 1 resets only out_cap. Plan is evaluated on the untouched pre-free state.
+    let want_cap = if free_mode == 2u64 { piece } else if cap > piece { cap } else { piece };
+    let want_out = if free_mode != 0u64 { out_piece } else if out_cap > out_piece { out_cap } else { out_piece };
+    let want_workers = if free_mode == 2u64 { n } else if workers > n { workers } else { n };
+    if want_cap > 0xFFFFFFFFFFFFFFFFu64 - 3u64 * k_align || want_out > 0xFFFFFFFFFFFFFFFFu64 - k_align { return 2u64; }
+    let raw_cap = want_cap + 2u64 * k_align;
+    // Actual allocator's pinned alignment and failure accounting arithmetic must fit.
+    if raw_cap > 0xFFFFFFFFFFFFFFFFu64 - want_out { return 2u64; }
+    let combined = raw_cap + want_out;
+    if combined > (0xFFFFFFFFFFFFFFFFu64 - 1048575u64) / (2u64 * want_workers) { return 2u64; }
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, try_pinned);
+    m306_wr(mut out, 16u64, already_sized);
+    m306_wr(mut out, 24u64, free_mode);
+    m306_wr(mut out, 32u64, want_cap);
+    m306_wr(mut out, 40u64, want_out);
+    m306_wr(mut out, 48u64, want_workers);
+    m306_wr(mut out, 56u64, raw_cap);
+    m306_wr(mut out, 64u64, 32103u64);
+    return 0;
+}
+
+@export("m321_loader_staging_plan_v2_abi")
+pub fn m321_loader_staging_plan_v2_abi() -> u32 { 2u32 }
