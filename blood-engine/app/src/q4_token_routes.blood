@@ -1,0 +1,117 @@
+namespace bbm5a
+
+// Stock utility route names, only on the verified qwen4exp chat owners.
+// Tokenization is CPU-only and uses their already-loaded tokenizer, never
+// a generation slot, media encoder, bridge load, or session-state change.
+fn q4_util_route(path:str)->bool {
+    path=="/tokenize"||path=="/detokenize"||path=="/apply-template"
+}
+
+// Python str.strip(), used by the stock assistant-history renderer, recognizes
+// this complete whitespace set. Blood trim() does not cover all of it.
+// Inspect UTF-8 boundaries only: the parsed string is already valid UTF-8.
+fn q4_stock_strip_space_at(b:[u8],i:u64)->bool {
+    if i>=b.len(){return false;}
+    let x=b[i];
+    if (x>=9u8&&x<=13u8)||(x>=28u8&&x<=32u8){return true;}
+    if b.len()-i<2u64{return false;}
+    let y=b[i+1u64];
+    if x==194u8&&(y==133u8||y==160u8){return true;}
+    if b.len()-i<3u64{return false;}
+    let z=b[i+2u64];
+    if x==225u8&&y==154u8&&z==128u8{return true;}
+    if x==226u8&&y==128u8&&((z>=128u8&&z<=138u8)||z==168u8||z==169u8||z==175u8){return true;}
+    if x==226u8&&y==129u8&&z==159u8{return true;}
+    x==227u8&&y==128u8&&z==128u8
+}
+
+fn q4_stock_strip_changes(text:str)->bool {
+    let b=std.bytes.of_str(text);
+    if b.len()==0u64{return false;}
+    if q4_stock_strip_space_at(b,0u64){return true;}
+    let i=b.len()-1u64;
+    // Start of the last UTF-8 character. Never walk before the string.
+    while i>0u64&&b[i]>=128u8&&b[i]<=191u8{i-=1u64;}
+    q4_stock_strip_space_at(b,i)
+}
+
+// Bounded plain Qwen4 template, using the ordinary text turn's exact
+// segment producer. Unsupported tool/media/schema/extra reasoning options
+// must be rejected rather than rendering silently different text.
+fn q4_util_template(body:std.json.Value,alias:str)->Option<Vec<(str,bool)>> {
+    if !body.is_object(){return .None;}
+    let messages=body.get_view("messages")??std.json.Value.Null;
+    if !messages.is_array()||messages.len()==0u64||messages.len()>CHAT_MAX_MESSAGES{return .None;}
+    let fields=1u64;
+    let thinking=true;
+    if body.get_view("model") is .Some(model){
+        fields+=1u64;
+        if (model.as_str()??"")!=alias{return .None;}
+    }
+    if body.get_view("enable_thinking") is .Some(t){
+        fields+=1u64;
+        let .Some(v)=t.as_bool() else{return .None;};
+        thinking=v;
+    }
+    // The existing plain generation owner supports the high/off effort prefix.
+    // Do not silently accept distinct stock xhigh/low/terse/preserve controls.
+    if body.get_view("reasoning_effort") is .Some(e){
+        fields+=1u64;
+        let .Some(level)=e.as_str() else{return .None;};
+        if (thinking&&level!="high")||(!thinking&&level!="off"){return .None;}
+    }
+    if body.len()!=fields{return .None;}
+    let total=0u64;
+    // Stock treats a final assistant prefill as continuation, which is not
+    // this ordinary generation template. Require a final user turn.
+    let last=messages.at_view(messages.len()-1u64)??std.json.Value.Null;
+    if ((last.get_view("role")??std.json.Value.Null).as_str()??"")!="user"{return .None;}
+    for i in 0u64..messages.len(){
+        let m=messages.at_view(i)??std.json.Value.Null;
+        if !m.is_object()||m.len()!=2u64{return .None;}
+        let role=(m.get_view("role")??std.json.Value.Null).as_str()??"";
+        // Stock frontend remaps later system messages to user; existing raw
+        // generation renderer does not. Refuse these on the exact subset.
+        if role=="system"&&i!=0u64{return .None;}
+        let c=m.get_view("content")??std.json.Value.Null;
+        let .Some(t)=c.as_str() else{return .None;};
+        if t.len()==0u64||t.len()>Q35_UTIL_CAP-total||t.contains("\0"){return .None;}
+        total+=t.len();
+        // Stock trims historical assistant outer boundaries. Do not claim a
+        // template unlike this generation lane's preserved-string history.
+        if role=="assistant"&&q4_stock_strip_changes(t){return .None;}
+    }
+    let .Some(turns)=m85_render_messages(messages) else{return .None;};
+    let segs:Vec<(str,bool)>=Vec.with_capacity(turns.len()+7u64);
+    let effort=if thinking{"Reasoning effort is set to high."}else{"Reasoning effort is set to off."};
+    segs.push(("<|im_start|>system\n",true));
+    segs.push((effort,false));
+    segs.push(("<|im_end|>\n",true));
+    for seg in turns{segs.push(seg.clone());}
+    segs.push(("<|im_start|>assistant\n",true));
+    segs.push(("<think>",true));
+    if !thinking{segs.push(("</think>",true));}
+    let size=0u64;
+    for seg in segs{size+=seg.0.len();if size>Q35_UTIL_CAP{return .None;}}
+    .Some(segs)
+}
+
+fn q4_util_turn(reg:[M180Slot],tok:u64,client:u64,path:str,raw:[u8],alias:str)
+    needs {ChatHttp,TextTok,M135Reg,std.sys.Env} {
+    // Raw utilities have no family template semantics. Reuse the existing
+    // checked tokenizer owner with the *current* model's registered tokenizer.
+    if path=="/tokenize"||path=="/detokenize"{
+        q35_util_turn(reg,tok,client,path,raw,alias);return;
+    }
+    let text=std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. }=>{m85_error(client,"400 Bad Request","invalid UTF-8");return;}
+    };
+    let body=std.json.Value.parse(text)??std.json.Value.Null;
+    let .Some(segs)=q4_util_template(body,alias) else{
+        m85_error(client,"400 Bad Request","unsupported or oversized Qwen4 text template");return;
+    };
+    let prompt:Vec<u8>=Vec.with_capacity(1024u64);
+    for seg in segs{m85_push(mut prompt,seg.0);}
+    let result=std.json.encode(std.text.from_utf8_lossy(prompt.view_of()));
+    m85_json_response(client,"200 OK","{\"prompt\":$result}");
+}
