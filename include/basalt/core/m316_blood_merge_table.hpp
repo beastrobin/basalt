@@ -14,9 +14,11 @@
 #pragma once
 
 #include <cstdint>
+#include "basalt/core/tokenizer_blood_abi.hpp"
 #include <vector>
 
 namespace basalt::core::m316 {
+using tokenizer_blood::Status;
 
 // One merge line's resolved token ids (rank order).
 struct RankIn {
@@ -35,6 +37,7 @@ struct RankPlan {
 
 struct Result {
     bool ok = false;
+    bool consumed = false;
     uint64_t code = 0;
     uint64_t cap = 0;   // the table size (power of two >= n_merges*2, min 1024)
     uint64_t mask = 0;  // cap - 1
@@ -46,6 +49,8 @@ bool merge_table_plan(uint64_t n_merges, const std::vector<RankIn>& ranks, Resul
 
 // Runtime opt-in gate: reads BLOOD_M316_MERGE_TABLE on every call (not a one-shot static).
 bool blood_enabled();
+Status last_status();
+void mark_consumed(Result& r);
 
 // Success-only counter: incremented only when the Blood plan was consumed (ok).
 std::uint64_t m316_calls();

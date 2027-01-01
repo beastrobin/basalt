@@ -23,7 +23,10 @@ MEDIA = {x + suffix for x in MODULES for suffix in ('.dll', '.lib')} | ALIASES |
 RUNTIME = NATIVE | {x + '.dll' for x in MODULES} | ALIASES
 WINDOWS = {'advapi32.dll', 'dxgi.dll', 'kernel32.dll', 'ws2_32.dll'}
 VC_RUNTIME = {'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'}
-PIN = '09a63c28966a905ba28752d74fd99a7ce970c961'
+TOKEN_WRAPPERS = ('m316_blood_merge_table','m317_blood_vocab_unspell','m324_blood_merges_parse')
+TOKEN_MACROS = ['BLOOD_M316_MERGE_TABLE=1','BLOOD_M317_VOCAB_UNSPELL=1','BLOOD_M324_MERGES_PARSE=1']
+TOKEN_CPP = ['src/program/tokenizer/'+x+'.cpp' for x in ('bpe','bpe_merge','pretok_qwen35','pretok_cased','unicode_flags')] + ['src/program/json_scan.cpp'] + ['src/core/'+x+'.cpp' for x in TOKEN_WRAPPERS]
+TOKEN_ARCHIVE = ('include/basalt','src/program/tokenizer','src/program/json_scan.cpp',*('src/core/'+x+'.cpp' for x in TOKEN_WRAPPERS))
 
 
 def require(cond, message):
@@ -96,6 +99,30 @@ def source_hash_matches(blob, expected):
                                 for x in (blob, lf, lf.replace(b'\n', b'\r\n'))}
 
 
+def verify_tokenizer(repo, commit, front, post):
+    expected = {}
+    for row in git(repo, 'ls-tree', '-r', '-z', commit, '--', *TOKEN_ARCHIVE).split(b'\0'):
+        if not row: continue
+        hdr, name = row.split(b'\t',1)
+        mode, kind, blob = hdr.decode().split()
+        require(mode in ('100644','100755') and kind=='blob', 'nonregular tokenizer source')
+        expected[name.decode()] = blob
+    rows = post['tokenizer_source_files']
+    require(set(expected) == set(rows) and set(TOKEN_CPP) <= set(rows), 'tokenizer source closure mismatch')
+    r = front / 'tokenizer-source'
+    require({x.relative_to(r).as_posix() for x in r.rglob('*') if x.is_file()} == set(rows), 'unexpected tokenizer source file')
+    for name, blob in expected.items():
+        relative_source(name)
+        row = rows[name]
+        require(row.get('git_blob') == blob and hashlib.sha256(git(repo, 'cat-file','blob',blob)).hexdigest() == row['sha256'], 'tokenizer committed blob mismatch: '+name)
+        checked(r/name,row)
+    build = post['tokenizer_build']
+    require(build == load(front/'tokenizer-build.json') and build.get('source') == commit
+            and build.get('macros') == TOKEN_MACROS
+            and build.get('sources') == TOKEN_CPP+['blood-engine/app/src/tokenizer_adapter.cpp']
+            and build.get('library_sha256') == post['native_lib_identity']['bb_qwen_tokenizer.lib']['sha256'],
+            'tokenizer actual compiler/source manifest mismatch')
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('native-build', 'media-build', 'output'):
@@ -165,8 +192,9 @@ def main():
     fc = exact_commit(repo, post['commit'])
     require(pre.get('status') == 'SOURCE_SNAPSHOT_MATCH' and post.get('status') == 'FRONTEND_STATIC_MATCH'
             and post.get('before_sha256') == digest(before)
-            and all(pre.get(k) == post.get(k) for k in ('commit', 'source_files', 'native_lib_identity', 'tokenizer_pin'))
-            and post.get('tokenizer_pin') == PIN, 'frontend pre/post source identity mismatch')
+            and all(pre.get(k) == post.get(k) for k in ('commit', 'source_files', 'native_lib_identity', 'tokenizer_pin', 'tokenizer_source_files', 'tokenizer_build'))
+            and post.get('tokenizer_pin') == fc, 'frontend pre/post source identity mismatch')
+    verify_tokenizer(repo, fc, front, post)
     if args.frontend_build:
         fi = load(front / 'frontend-only-identity.json')
         require(fi.get('native_built_commit') == nc and fi.get('frontend_source_commit') == fc
@@ -201,9 +229,10 @@ def main():
             'frontend import/static library identity incomplete')
     native_post = load(native / 'frontend-source-post.json')
     require(native_post.get('status') == 'FRONTEND_STATIC_MATCH' and native_post.get('commit') == nc
-            and native_post.get('tokenizer_pin') == PIN
+            and native_post.get('tokenizer_pin') == nc
             and native_post.get('before_sha256') == digest(native / 'frontend-source-pre.json'),
             'original native frontend receipt is incomplete')
+    verify_tokenizer(repo, nc, native/'app', native_post)
     for name, row in post['native_lib_identity'].items():
         checked(front / 'native' / name, row)
         original = checked(native / 'app' / 'native' / name, native_post['native_lib_identity'][name])
@@ -215,7 +244,8 @@ def main():
             # not a shared runtime DLL or import library. COFF build paths can
             # differ. Bind both independently built identities to the same exact
             # pinned source archive and unchanged committed adapter.
-            require(identity(front / 'tokenizer.tar') == identity(native / 'app' / 'tokenizer.tar')
+            require(post['tokenizer_source_files'] == native_post['tokenizer_source_files']
+                    and post['tokenizer_build']['macros'] == native_post['tokenizer_build']['macros']
                     and post['source_files']['src/tokenizer_adapter.cpp']['git_blob'] ==
                     native_post['source_files']['src/tokenizer_adapter.cpp']['git_blob'],
                     'frontend tokenizer source differs from original build')

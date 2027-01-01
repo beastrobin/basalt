@@ -1,0 +1,85 @@
+// Fixed, versioned FileReads host queue state. No IO, pointers or allocator.
+namespace bbm5a
+@export("m325_staged_batch_step_v2_abi")
+pub fn m325_staged_batch_step_v2_abi()->u32 {2u32}
+@export("m325_staged_batch_step_v2")
+pub fn m325_staged_batch_step_v2(mut inp:[u8],mut out:[u8],mut err:[u8])->u64 {
+    if inp.len()!=2368u64||out.len()!=1600u64{return 1u64;}
+    let d=96u64;let q=0u64;
+    while q<1600u64{m306_wr(mut out,q,0u64);q=q+8u64;}
+    let ev=m306_rd(inp,8);let n=m306_rd(inp,16);
+    let avail=m306_rd(inp,32);let next=m306_rd(inp,40);
+    let flight=m306_rd(inp,48);let comp=m306_rd(inp,56);
+    let f=64u64;let p=f+8u64*d;let a=p+8u64*d;
+    if m306_rd(inp,0)!=2u64||ev>2u64||n>2147483647u64||
+       m306_rd(inp,24)!=d||avail>d||next>n||flight>d||
+       avail+flight!=d||(ev!=1u64&&comp!=0u64){return 2u64;}
+    let j=0u64;
+    while j<d {
+        let b=m306_rd(inp,f+8u64*j);
+        if j>=avail{if b!=0u64{return 2u64;}}
+        else {
+            if b>=d{return 2u64;}
+            if m306_rd(inp,a+8u64*b)!=0u64{return 2u64;}
+            let k=0u64;
+            while k<j{if m306_rd(inp,f+8u64*k)==b{return 2u64;}
+                k=k+1u64;}
+        }
+        j=j+1u64;
+    }
+    let actual=0u64;let b=0u64;
+    while b<d {
+        let live=m306_rd(inp,a+8u64*b);let pi=m306_rd(inp,p+8u64*b);
+        if live>1u64{return 2u64;}
+        if live==0u64 {
+            if pi!=0u64{return 2u64;}
+            let seen=false;let k=0u64;
+            while k<avail{if m306_rd(inp,f+8u64*k)==b{seen=true;}
+                k=k+1u64;}
+            if !seen{return 2u64;}
+        } else {
+            if pi>=next{return 2u64;}
+            let k=0u64;
+            while k<b{if m306_rd(inp,a+8u64*k)!=0u64&&m306_rd(inp,p+8u64*k)==pi{return 2u64;}
+                k=k+1u64;}
+            actual=actual+1u64;
+        }
+        b=b+1u64;
+    }
+    if actual!=flight{return 2u64;}
+    let oa=avail;let on=next;let of=flight;let count=0u64;let range=0u64;
+    if ev==0u64 {
+        if avail==0u64||next==n{return 2u64;}
+        count=if avail<n-next{avail}else{n-next};
+        oa=avail-count;on=next+count;of=flight+count;
+        let k=0u64;
+        while k<count{
+            m306_wr(mut out,64u64+16u64*k,next+k);
+            m306_wr(mut out,72u64+16u64*k,m306_rd(inp,f+8u64*(avail-1u64-k)));
+            k=k+1u64;
+        }
+    }else if ev==1u64{
+        if flight==0u64||comp>=d{return 2u64;}
+        if m306_rd(inp,a+8u64*comp)==0u64{return 2u64;}
+        oa=avail+1u64;of=flight-1u64;count=1u64;
+        m306_wr(mut out,64u64,m306_rd(inp,p+8u64*comp));
+        m306_wr(mut out,72u64,comp);
+    }else{
+        if flight==0u64{return 2u64;}
+        oa=d;on=n;of=0u64;range=next;
+        let k=0u64;
+        while k<d{
+            if m306_rd(inp,a+8u64*k)!=0u64{
+                m306_wr(mut out,64u64+16u64*count,m306_rd(inp,p+8u64*k));
+                m306_wr(mut out,72u64+16u64*count,k);
+                count=count+1u64;
+            }
+            k=k+1u64;
+        }
+    }
+    m306_wr(mut out,8u64,2u64);m306_wr(mut out,16u64,oa);
+    m306_wr(mut out,24u64,on);m306_wr(mut out,32u64,of);
+    m306_wr(mut out,40u64,count);m306_wr(mut out,48u64,range);
+    m306_wr(mut out,56u64,32503u64);
+    return 0u64;
+}

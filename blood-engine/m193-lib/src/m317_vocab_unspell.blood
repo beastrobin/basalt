@@ -20,20 +20,34 @@
 //   in[0]=n_entries in[8]=text_len (the vocab_json text length)
 //   per-entry at in[16 + e*32], e in 0..n_entries-1 (4 u64): +0 key_off (into the text) +8 key_len +16 id +24 ty
 //   text at in[16 + n_entries*32 .. +text_len]
-//   out[0]=code out[8]=n_entries out[16]=max_id out[24]=marker 31702
+//   out[0]=code out[8]=n_entries out[16]=max_id out[24]=marker 31703
 //   per-entry plan at out[32 + e*32] (4 u64): +0 raw_off (into the out raw region) +8 raw_len +16 pure +24 special
 //   raw bytes at out[32 + n_entries*32 ..]
 namespace bbm5a
 
-@export("m317_vocab_unspell")
-pub fn m317_vocab_unspell(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+@export("m317_vocab_unspell_v2")
+pub fn m317_vocab_unspell_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len()<16u64||out.len()<32u64{return 1u64;}
+    m306_wr(mut out,24u64,0u64);
     let n_entries = m306_rd(inp, 0);
     let text_len = m306_rd(inp, 8);
-
-    if n_entries > 2000000 {
-        m306_wr(mut err, 0u64, 1u64);
-        return 1;
+    if n_entries>2000000u64{return 2u64;}
+    let ib=16u64+n_entries*32u64;
+    let rb=32u64+n_entries*32u64;
+    if inp.len()<ib||text_len!=inp.len()-ib||out.len()<rb{return 1u64;}
+    if text_len>(0xFFFFFFFFFFFFFFFFu64-64u64)/4u64{return 2u64;}
+    if out.len()-rb!=text_len*4u64+64u64{return 1u64;}
+    // Validate exact contiguous ranges and signed type domain prior to reads.
+    let total=0u64;let k=0u64;
+    while k<n_entries{
+        let p=16u64+k*32u64;
+        let off=m306_rd(inp,p);let len=m306_rd(inp,p+8u64);
+        let id=m306_rd(inp,p+16u64);let ty=m306_rd(inp,p+24u64);
+        if off!=total||len>text_len-total||id>2147483647u64{return 2u64;}
+        if ty>127u64&&ty<0xFFFFFFFFFFFFFF80u64{return 2u64;}
+        total=total+len;k=k+1u64;
     }
+    if total!=text_len{return 2u64;}
 
     // The byte-alphabet table from_cp[324]: from_cp[b] = b for a plain byte (33-126, 161-172, 174-255),
     // from_cp[256+k] = the k-th non-plain byte in order, -1 elsewhere. (bpe.cpp ByteAlphabet.)
@@ -62,7 +76,7 @@ pub fn m317_vocab_unspell(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
     let raw_base = plan_base + n_entries * 32u64;
 
     let raw_cur = 0u64;
-    let max_id = -1i64;
+    let max_id = 0xFFFFFFFFFFFFFFFFu64;
     let e = 0u64;
     while e < n_entries {
         let eb = entry_base + e * 32u64;
@@ -158,10 +172,7 @@ pub fn m317_vocab_unspell(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
             }
         }
 
-        let id_i = id.to_i64();
-        if id_i > max_id {
-            max_id = id_i;
-        }
+        if max_id==0xFFFFFFFFFFFFFFFFu64||id>max_id{max_id=id;}
         m306_wr(mut out, plan_base + e * 32u64, raw_off);
         m306_wr(mut out, plan_base + e * 32u64 + 8u64, raw_cur - raw_off);
         m306_wr(mut out, plan_base + e * 32u64 + 16u64, pure);
@@ -171,7 +182,7 @@ pub fn m317_vocab_unspell(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
 
     m306_wr(mut out, 0u64, 0u64);
     m306_wr(mut out, 8u64, n_entries);
-    m306_wr(mut out, 16u64, max_id.to_u64());
-    m306_wr(mut out, 24u64, 31702u64);
+    m306_wr(mut out, 16u64, max_id);
+    m306_wr(mut out, 24u64, 31703u64);
     return 0;
 }

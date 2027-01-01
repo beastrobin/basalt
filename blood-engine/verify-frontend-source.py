@@ -7,12 +7,48 @@ def sh(*cmd):
 
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 
+# Current public source snapshot: no stale upstream tokenizer archive substitution.
+TOKEN_WRAPPERS = ["m316_blood_merge_table", "m317_blood_vocab_unspell", "m324_blood_merges_parse"]
+TOKEN_MACROS = ["BLOOD_M316_MERGE_TABLE=1", "BLOOD_M317_VOCAB_UNSPELL=1", "BLOOD_M324_MERGES_PARSE=1"]
+TOKEN_CPP = ["src/program/tokenizer/" + name + ".cpp" for name in
+             ("bpe", "bpe_merge", "pretok_qwen35", "pretok_cased", "unicode_flags")] + ["src/program/json_scan.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
+TOKEN_ARCHIVE = ["include/basalt", "src/program/tokenizer", "src/program/json_scan.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
+
+def tokenizer_source(repo, commit, snap, nm):
+    tok = snap / "tokenizer-source"
+    expected = {}
+    for row in sh("git", "-C", repo, "ls-tree", "-r", "-z", commit, "--", *TOKEN_ARCHIVE).split(b"\0"):
+        if not row: continue
+        hdr, name = row.split(b"\t", 1); mode, kind, blob = hdr.decode().split()
+        if kind != "blob" or mode not in ("100644", "100755"): raise RuntimeError("nonregular tokenizer input")
+        expected[name.decode()] = blob
+    actual = {f.relative_to(tok).as_posix() for f in tok.rglob("*") if f.is_file()}
+    if set(expected) != actual or not set(TOKEN_CPP) <= actual:
+        raise RuntimeError("tokenizer archived source set mismatch")
+    files = {}
+    for rel, blob in sorted(expected.items()):
+        f = tok / rel
+        if f.is_symlink(): raise RuntimeError("tokenizer input symlink: " + rel)
+        b = f.read_bytes()
+        if hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest() != blob:
+            raise RuntimeError("tokenizer source blob mismatch: "+rel)
+        files[rel] = {"git_blob": blob, "sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)}
+    proof = json.loads((snap/"tokenizer-build.json").read_text(encoding="utf-8-sig"))
+    lib = snap/"native"/"bb_qwen_tokenizer.lib"
+    if proof.get("source") != commit or proof.get("sources") != TOKEN_CPP+["blood-engine/app/src/tokenizer_adapter.cpp"] or proof.get("macros") != TOKEN_MACROS or proof.get("library_sha256") != sha(lib) or not all(re.fullmatch("[0-9a-f]{64}", proof.get(x,"")) for x in ("compiler_sha256","librarian_sha256")):
+        raise RuntimeError("tokenizer build identity mismatch")
+    symbols = sh(nm, "--defined-only", lib).decode(errors="replace")
+    for rule in ("m316_calls","m317_calls","m324_calls","bb_qwen_tok_new"):
+        if not any(re.search(r"\bT\s+.*"+re.escape(rule),line) for line in symbols.splitlines()):
+            raise RuntimeError("tokenizer actual linked object symbol absent: "+rule)
+    return files, proof
+
 def main():
     a=argparse.ArgumentParser()
     for name in ("repo","commit","snapshot","out"): a.add_argument("--"+name, required=True)
     a.add_argument("--before")
     a.add_argument("--llvm-readobj")
-    a.add_argument("--tokenizer-pin",default="09a63c28966a905ba28752d74fd99a7ce970c961")
+    a.add_argument("--llvm-nm", required=True)
     p=a.parse_args()
     repo=pathlib.Path(p.repo).resolve(); src=repo/"blood-engine"/"app"; snap=pathlib.Path(p.snapshot).resolve()
     out=pathlib.Path(p.out).resolve()
@@ -43,21 +79,20 @@ def main():
     package=(snap/"package.blood").read_text(encoding="utf-8-sig")
     main_src=(snap/"src/main.blood").read_text(encoding="utf-8-sig")
     if not re.search(r'\bentry:\s*"bbm5a\.main"',package) or "bb_qwen_tokenizer" not in package or "Ws2_32" not in package or "m89chat" not in main_src: raise RuntimeError("wrong package/entry")
-    # Native adapter takes exact current app src; stock tokenizer source archive must be
-    # verified independently via git pin before compiling/rebuilding these libraries.
+    token_files, token_build = tokenizer_source(repo, commit, snap, p.llvm_nm)
     native={}
     for stem in ["bb_qwen_tokenizer"]+(["m299_video"] if '"m299_video"' in package else []):
         f=snap/"native"/(stem+".lib")
         if not f.is_file(): raise RuntimeError("missing source-built app native dependency: "+stem)
         native[f.name]={"sha256":sha(f),"bytes":f.stat().st_size}
-    result={"status":"SOURCE_SNAPSHOT_MATCH","commit":commit,"source_files":files,"native_lib_identity":native,"tokenizer_pin":p.tokenizer_pin,"scope":"frontend source snapshot and exact native library identity; not proof of native library provenance, compiler invocation or actual execution"}
+    result={"status":"SOURCE_SNAPSHOT_MATCH","commit":commit,"source_files":files,"native_lib_identity":native,"tokenizer_pin":commit,"tokenizer_source_files":token_files,"tokenizer_build":token_build,"scope":"frontend source snapshot and exact native library identity; not proof of native library provenance, compiler invocation or actual execution"}
     exe=snap/"blood-basalt.exe"
     if not p.before:
         if exe.exists() or (snap/"blood-store").exists() or (snap/".blood").exists():
             raise RuntimeError("pre-build snapshot requires no prior exe/database/cache")
     else:
         pre=json.loads(pathlib.Path(p.before).read_text(encoding="utf-8-sig"))
-        for key in ("commit","source_files","native_lib_identity","tokenizer_pin"):
+        for key in ("commit","source_files","native_lib_identity","tokenizer_pin","tokenizer_source_files","tokenizer_build"):
             if result[key]!=pre[key]: raise RuntimeError("pre/post input changed: "+key)
         if pre.get("status")!="SOURCE_SNAPSHOT_MATCH": raise RuntimeError("pre receipt invalid")
         if not exe.is_file() or not p.llvm_readobj: raise RuntimeError("post-build EXE and llvm-readobj required")

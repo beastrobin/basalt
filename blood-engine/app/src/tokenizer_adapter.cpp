@@ -1,7 +1,12 @@
-// Adapt the pinned Basalt BPE tokenizer without giving it a file or GPU handle.
+// Adapt the current committed Basalt BPE tokenizer without giving it a file or GPU handle.
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "pretok_cased.hpp"
+#include "basalt/core/m316_blood_merge_table.hpp"
+#include "basalt/core/m317_blood_vocab_unspell.hpp"
+#include "basalt/core/m324_blood_merges_parse.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string_view>
@@ -21,6 +26,15 @@ extern "C" uint64_t bb_qwen_tok_new(const char *vocab, size_t vocab_len,
         std::string err;
         if (!tok->load({vocab, vocab_len}, {merges, merges_len}, {types, types_len}, err) ||
             tok->vocab_size() != 248320) return 0;
+        const char* trace = std::getenv("BLOOD_B2_LOADER_TRACE");
+        if (trace && std::strcmp(trace, "1") == 0) {
+            using namespace basalt::core;
+            std::fprintf(stderr, "b2 frontend tokenizer m316=%llu m317=%llu m324=%llu\n",
+                (unsigned long long)m316::m316_calls(),
+                (unsigned long long)m317::m317_calls(),
+                (unsigned long long)m324::m324_calls());
+            std::fflush(stderr);
+        }
         return (uint64_t)(uintptr_t)tok.release();
     } catch (...) { return 0; }
 }

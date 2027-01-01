@@ -42,14 +42,21 @@ target_compile_definitions(tiers PRIVATE BLOOD_M309_EXPERT_CACHE=1)
 target_compile_definitions(expert_tier PRIVATE BLOOD_M310_TIER_RECLAIM=1 BLOOD_M311_FETCH_SCRATCH=1 BLOOD_M315_DIRECT_LOAD=1)
 # These five wrappers have exactly one owner in the ordinary target graph.
 # Their runtime consumers are compiled in the SAME respective targets.
-target_compile_definitions(tokenizer PRIVATE BLOOD_M316_MERGE_TABLE=1 BLOOD_M317_VOCAB_UNSPELL=1)
+get_target_property(_m324_prior tokenizer SOURCES)
+set(_m324_source src/core/m324_blood_merges_parse.cpp)
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_m324_source}" OR _m324_source IN_LIST _m324_prior)
+  message(FATAL_ERROR "Missing or duplicate M324 v3 tokenizer unit")
+endif()
+target_sources(tokenizer PRIVATE ${_m324_source})
+target_compile_definitions(tokenizer PRIVATE BLOOD_M316_MERGE_TABLE=1 BLOOD_M317_VOCAB_UNSPELL=1 BLOOD_M324_MERGES_PARSE=1)
 # B2 loader decisions use the core consumer target. Never register duplicate units.
 get_target_property(_b2_prior core SOURCES)
 set(_b2_sources
   src/core/m320_blood_loader_file_open.cpp
   src/core/m321_blood_loader_staging.cpp
   src/core/m322_blood_filedreads_consumer.cpp
-  src/core/m323_blood_loader_task_dispatch.cpp)
+  src/core/m323_blood_loader_task_dispatch.cpp
+  src/core/m325_blood_staged_batch.cpp)
 foreach(_src IN LISTS _b2_sources)
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" OR _src IN_LIST _b2_prior)
     message(FATAL_ERROR "Missing or duplicate B2 loader unit: ${_src}")
@@ -58,7 +65,7 @@ endforeach()
 target_sources(core PRIVATE ${_b2_sources})
 target_compile_definitions(core PRIVATE BLOOD_M318_DIRECT_READ=1 BLOOD_M319_LOADER_READ=1
   BLOOD_M320_LOADER_FILE_OPEN=1 BLOOD_M321_LOADER_STAGING=1
-  BLOOD_M322_FILEREADS_CONSUMER=1 BLOOD_M323_LOADER_TASK_DISPATCH=1)
+  BLOOD_M322_FILEREADS_CONSUMER=1 BLOOD_M323_LOADER_TASK_DISPATCH=1 BLOOD_M325_STAGED_BATCH=1)
 target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION=1
   BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE=1)
 target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE=1 BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1)

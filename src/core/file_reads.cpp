@@ -6,6 +6,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/core/m318_blood_direct_read.hpp"
 #include "basalt/core/m322_blood_filedreads_consumer.hpp"
+#include "basalt/core/m325_blood_staged_batch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -278,22 +279,56 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     int free_buf[kDepth];
     int available = kDepth;
     for (int i = 0; i < kDepth; ++i) free_buf[i] = i;
+#if defined(BLOOD_M325_STAGED_BATCH) && BLOOD_M325_STAGED_BATCH
+    static_assert(kDepth == m325::depth);
+    const bool m325_on = m325::blood_enabled();
+    const auto queue_plan = [&](m325::Event ev, int buf, m325::Plan& p) {
+        return m325_on && m325::resolve(m325::snapshot(ev, pieces_.size(),
+            available, next, in_flight, buf, free_buf, piece_of, active), p);
+    };
+#endif
     const auto refill = [&]() {
         while (available && next < pieces_.size()) {
             platform::ReadRequest requests[kDepth];
-            const size_t count = std::min((size_t) available, pieces_.size() - next);
+            size_t count = std::min((size_t) available, pieces_.size() - next);
+#if defined(BLOOD_M325_STAGED_BATCH) && BLOOD_M325_STAGED_BATCH
+            m325::Plan p;
+            const bool planned = queue_plan(m325::Event::Refill, 0, p);
+            if (planned) count = (size_t)p.count;
+#endif
             for (size_t j = 0; j < count; ++j) {
-                const int buf = free_buf[available - 1 - (int) j];
-                const Piece& pc = pieces_[next + j];
+                int buf = free_buf[available - 1 - (int) j];
+                size_t pi = next + j;
+#if defined(BLOOD_M325_STAGED_BATCH) && BLOOD_M325_STAGED_BATCH
+                if (planned) { buf = (int)p.buffer[j]; pi = (size_t)p.piece[j]; }
+#endif
+                const Piece& pc = pieces_[pi];
                 uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
                 requests[j] = {pc.at, into, pc.length, (uint64_t) buf};
             }
             const size_t queued = direct_.submit_batch(requests, count, err);
-            for (size_t j = 0; j < queued; ++j) {
-                const int buf = free_buf[--available];
-                piece_of[buf] = (int) next++;
-                active[buf] = true;
-                ++in_flight;
+#if defined(BLOOD_M325_STAGED_BATCH) && BLOOD_M325_STAGED_BATCH
+            if (planned) {
+                // The OS owns the actual accepted prefix. Never assume a full submit.
+                for (size_t j = 0; j < queued; ++j) {
+                    const int buf = (int)p.buffer[j];
+                    piece_of[buf] = (int)p.piece[j];
+                    active[buf] = true;
+                }
+                if (queued == count) {
+                    available = (int)p.available; next = (size_t)p.next; in_flight = (int)p.in_flight;
+                } else {
+                    available -= (int)queued; next += queued; in_flight += (int)queued;
+                }
+            } else
+#endif
+            {
+                for (size_t j = 0; j < queued; ++j) {
+                    const int buf = free_buf[--available];
+                    piece_of[buf] = (int) next++;
+                    active[buf] = true;
+                    ++in_flight;
+                }
             }
             if (queued < count) by_cache(pieces_[next++]);
         }
@@ -304,6 +339,18 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         const int n = direct_.wait(done, kDepth, -1);
         if (n <= 0) {
             direct_.close();
+#if defined(BLOOD_M325_STAGED_BATCH) && BLOOD_M325_STAGED_BATCH
+            m325::Plan p;
+            if (queue_plan(m325::Event::WaitFail, 0, p)) {
+                for (size_t j = 0; j < p.count; ++j) {
+                    by_cache(pieces_[(size_t)p.piece[j]]);
+                    active[(size_t)p.buffer[j]] = false;
+                }
+                for (size_t pi = (size_t)p.range_start; pi < p.next; ++pi) by_cache(pieces_[pi]);
+                available = (int)p.available; next = (size_t)p.next; in_flight = (int)p.in_flight;
+                break;
+            }
+#endif
             for (int buf = 0; buf < kDepth; ++buf) {
                 if (active[buf]) {
                     by_cache(pieces_[(size_t) piece_of[buf]]);
@@ -318,9 +365,26 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             if (done[c].tag >= (uint64_t) kDepth) continue;
             const int buf = (int) done[c].tag;
             if (!active[buf]) continue;
-            const Piece& p = pieces_[(size_t) piece_of[buf]];
+            size_t pi = (size_t)piece_of[buf];
+            int ret_buf = buf;
+            int available_after = available + 1;
+            int flight_after = in_flight - 1;
+#if defined(BLOOD_M325_STAGED_BATCH) && BLOOD_M325_STAGED_BATCH
+            m325::Plan queue;
+            // Resolve from the still-active pre-completion snapshot.
+            if (queue_plan(m325::Event::Completion, buf, queue)) {
+                pi = (size_t)queue.piece[0]; ret_buf = (int)queue.buffer[0];
+                available_after = (int)queue.available; flight_after = (int)queue.in_flight;
+                next = (size_t)queue.next;
+            }
+#endif
+            const Piece& p = pieces_[pi];
             active[buf] = false;
-            --in_flight;
+            in_flight = flight_after;
+            const auto return_buffer = [&]() {
+                free_buf[available] = ret_buf;
+                available = available_after;
+            };
 #if defined(BLOOD_M318_DIRECT_READ) && BLOOD_M318_DIRECT_READ
             if (m318_planned) {
                 m318::StepResult st;
@@ -348,7 +412,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                             landed(p, pread_ok);
                         }
                     }
-                    free_buf[available++] = buf;
+                    return_buffer();
                     continue;
                 }
                 // No state/IO changed: use the exact stock completion below.
@@ -360,7 +424,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                 landed(p, true);
             }
             else by_cache(p);
-            free_buf[available++] = buf;
+            return_buffer();
         }
         refill();
     }

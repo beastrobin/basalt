@@ -1,0 +1,277 @@
+// M324 v3: exact merge rank plan, checked extents, one reusable 4096-byte scratch.
+namespace bbm5a
+
+fn m324_hash(src: [u8], off: u64, n: u64) -> u64 {
+    let h = 0xCBF29CE484222325u64;
+    let i = 0u64;
+    while i < n {
+        // FNV-1a: h = (h ^ byte) * prime. Blood's native u64 `*` traps on overflow, so the wrap goes
+        // through m316_mul (32-bit split), matching the stock C++ u64 multiply exactly.
+        h = m316_mul(h ^ src[off + i].to_u64(), 0x100000001B3u64);
+        i = i + 1u64;
+    }
+    return h;
+}
+
+// A bounded valid-UTF8 piece; malformed or oversized pieces defer to stock.
+fn m324_unspell(src: [u8], off: u64, n: u64, mut buf: [u8], dst_off: u64, alph_base: u64) -> u64 {
+    let none = 0xFFFFFFFFFFFFFFFFu64;
+    if n > 1024u64 || off > src.len() || n > src.len() - off { return none; }
+    let i = 0u64;
+    let out_n = 0u64;
+    while i < n {
+        let b = src[off + i].to_u64();
+        let adv = if b < 128u64 { 1u64 } else if b >= 194u64 && b <= 223u64 { 2u64 }
+                  else if b >= 224u64 && b <= 239u64 { 3u64 }
+                  else if b >= 240u64 && b <= 244u64 { 4u64 } else { 0u64 };
+        if adv == 0u64 || adv > n - i { return none; }
+        let cp = if adv == 1u64 { b } else if adv == 2u64 { b & 31u64 }
+                 else if adv == 3u64 { b & 15u64 } else { b & 7u64 };
+        let j = 1u64;
+        while j < adv {
+            let c = src[off + i + j].to_u64();
+            if c < 128u64 || c > 191u64 { return none; }
+            cp = (cp << 6u64) | (c & 63u64);
+            j += 1u64;
+        }
+        if (adv == 2u64 && cp < 128u64) || (adv == 3u64 && cp < 2048u64)
+           || (adv == 4u64 && cp < 65536u64) || (cp >= 55296u64 && cp <= 57343u64)
+           || cp > 1114111u64 { return none; }
+        let fb = if cp < 324u64 { m306_rd(buf, alph_base + cp * 8u64) } else { none };
+        if fb != none {
+            buf[dst_off + out_n] = fb.to_u8();
+            out_n += 1u64;
+        } else {
+            let k = 0u64;
+            while k < adv { buf[dst_off + out_n + k] = src[off + i + k]; k += 1u64; }
+            out_n += adv;
+        }
+        i += adv;
+    }
+    return out_n;
+}
+
+// Look up a byte string (in `out` at bytes_off, length bytes_len) in the by_bytes map; returns the vocab
+// id, or UINT64_MAX when no entry matches.
+fn m324_lookup(out: [u8], map_base: u64, map_mask: u64, inp: [u8], vocab_raw_base: u64, bytes_off: u64, bytes_len: u64) -> u64 {
+    let empty_id = 0xFFFFFFFFFFFFFFFFu64;
+    let h = m324_hash(out, bytes_off, bytes_len);
+    let slot = h & map_mask;
+    loop {
+        let cid = m306_rd(out, map_base + slot * 32u64);
+        if cid == empty_id { return empty_id; }
+        let c_off = m306_rd(out, map_base + slot * 32u64 + 8u64);
+        let c_len = m306_rd(out, map_base + slot * 32u64 + 16u64);
+        if c_len == bytes_len {
+            let same = true;
+            let bi = 0u64;
+            while same && bi < bytes_len {
+                if out[bytes_off + bi].to_u64() != inp[vocab_raw_base + c_off + bi].to_u64() { same = false; }
+                bi = bi + 1u64;
+            }
+            if same { return cid; }
+        }
+        slot = (slot + 1u64) & map_mask;
+    }
+}
+
+@export("m324_merges_parse_plan_v3")
+pub fn m324_merges_parse_plan_v3(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 32u64 || out.len() < 48u64 { return 1u64; }
+    m306_wr(mut out, 32u64, 0u64);
+    m306_wr(mut out, 40u64, 0u64);
+    let n_vocab = m306_rd(inp, 0);
+    let merges_len = m306_rd(inp, 8);
+    let vocab_raw_len = m306_rd(inp, 16);
+    let abi_version = m306_rd(inp, 24);
+    // versioned ABI: the caller must announce version 2; a wrong version is refused, not guessed.
+    if abi_version != 3u64 { m306_wr(mut out, 40u64, abi_version); return 2; }
+    // checked sizes.
+    if n_vocab == 0 || n_vocab > 1000000 || merges_len > 16777216 || vocab_raw_len > 134217728 { return 1; }
+
+    let entry_base = 32u64;
+    let vocab_raw_base = entry_base + n_vocab * 32u64;
+    let merges_base = vocab_raw_base + vocab_raw_len;
+    if merges_base + merges_len != inp.len() { return 1u64; }
+    let n_merges = 0u64;
+    let mi = 0u64;
+    while mi < merges_len {
+        if inp[merges_base + mi].to_u64() == 10u64 { n_merges += 1u64; }
+        mi += 1u64;
+    }
+    if merges_len > 0u64 { n_merges += 1u64; }
+    if n_merges > 1000001u64 { return 2u64; }
+
+    // out layout: header [0,48), alphabet [48, 48+324*8), map slots, ranks, scratch.
+    let alph_base = 48u64;
+    let map_base = alph_base + 324u64 * 8u64;
+    let map_cap = 1024u64;
+    while map_cap < n_vocab * 2u64 { map_cap = map_cap * 2u64; }
+    let map_mask = map_cap - 1u64;
+    let ranks_base = map_base + map_cap * 32u64;
+    let scratch_base = ranks_base + n_merges * 24u64;
+    if out.len() != scratch_base + 4096u64 { return 1u64; }
+
+    // the byte alphabet from_cp[324] (bpe.cpp:27-37).
+    let a = 0u64;
+    while a < 324u64 {
+        m306_wr(mut out, alph_base + a * 8u64, 0xFFFFFFFFFFFFFFFFu64);
+        a = a + 1u64;
+    }
+    let nx = 256u64;
+    let b = 0u64;
+    while b < 256u64 {
+        let plain = (b >= 33u64 && b <= 126u64) || (b >= 161u64 && b <= 172u64) || (b >= 174u64 && b <= 255u64);
+        if plain {
+            m306_wr(mut out, alph_base + b * 8u64, b);
+        } else {
+            m306_wr(mut out, alph_base + nx * 8u64, b);
+            nx = nx + 1u64;
+        }
+        b = b + 1u64;
+    }
+
+    // the by_bytes map: open-addressed, slot = {id, raw_off, raw_len, pure} (32 bytes), empty id = all-ones.
+    let empty_id = 0xFFFFFFFFFFFFFFFFu64;
+    let s = 0u64;
+    while s < map_cap {
+        m306_wr(mut out, map_base + s * 32u64, empty_id);
+        s = s + 1u64;
+    }
+    // insert each vocab entry; a pure token wins a bytes collision (bpe.cpp:458-461).
+    let e = 0u64;
+    let prior_id = 0u64;
+    while e < n_vocab {
+        let eb = entry_base + e * 32u64;
+        let id = m306_rd(inp, eb);
+        let raw_off = m306_rd(inp, eb + 8u64);
+        let raw_len = m306_rd(inp, eb + 16u64);
+        let pure = m306_rd(inp, eb + 24u64);
+        // checked: the entry's id and its raw bytes lie inside the inputs.
+        if id >= 0x80000000u64 || pure > 1u64 || raw_off > vocab_raw_len
+           || raw_len > vocab_raw_len - raw_off || (e > 0u64 && id <= prior_id) { return 1u64; }
+        prior_id = id;
+        let h = m324_hash(inp, vocab_raw_base + raw_off, raw_len);
+        let slot = h & map_mask;
+        let placed = false;
+        while !placed {
+            let cid = m306_rd(out, map_base + slot * 32u64);
+            if cid == empty_id {
+                m306_wr(mut out, map_base + slot * 32u64, id);
+                m306_wr(mut out, map_base + slot * 32u64 + 8u64, raw_off);
+                m306_wr(mut out, map_base + slot * 32u64 + 16u64, raw_len);
+                m306_wr(mut out, map_base + slot * 32u64 + 24u64, pure);
+                placed = true;
+            } else {
+                let c_off = m306_rd(out, map_base + slot * 32u64 + 8u64);
+                let c_len = m306_rd(out, map_base + slot * 32u64 + 16u64);
+                let same = c_len == raw_len;
+                let bi = 0u64;
+                while same && bi < raw_len {
+                    if inp[vocab_raw_base + raw_off + bi].to_u64() != inp[vocab_raw_base + c_off + bi].to_u64() {
+                        same = false;
+                    }
+                    bi = bi + 1u64;
+                }
+                if same {
+                    // bytes collision: a pure token wins over an impure one.
+                    if pure == 1u64 && m306_rd(out, map_base + slot * 32u64 + 24u64) != 1u64 {
+                        m306_wr(mut out, map_base + slot * 32u64, id);
+                        m306_wr(mut out, map_base + slot * 32u64 + 8u64, raw_off);
+                        m306_wr(mut out, map_base + slot * 32u64 + 16u64, raw_len);
+                        m306_wr(mut out, map_base + slot * 32u64 + 24u64, pure);
+                    }
+                    placed = true;
+                } else {
+                    slot = (slot + 1u64) & map_mask;
+                }
+            }
+        }
+        e = e + 1u64;
+    }
+
+    // parse the merge lines, unspell, look up, emit ranks. bad_rank stays UINT64_MAX while every line
+    // parses and every lookup succeeds; the first failure (a bad pair, a merge naming / making a token
+    // outside the vocabulary, or a piece too long for the bounded scratch) records its rank and stops, so
+    // the bridge fails closed to the stock parse rather than consuming a partial rank set.
+    let rank = 0u64;
+    let p = 0u64;
+    let bad_rank = 0xFFFFFFFFFFFFFFFFu64;
+    let int32_max = 0x7FFFFFFFu64;
+    while p < merges_len {
+        let line_start = p;
+        let sp_ptr = 0xFFFFFFFFFFFFFFFFu64;
+        let bad_pair = false;
+        while p < merges_len && inp[merges_base + p].to_u64() != 0x0Au64 {
+            if inp[merges_base + p].to_u64() == 0x20u64 {
+                if sp_ptr == 0xFFFFFFFFFFFFFFFFu64 { sp_ptr = p; }
+                else { bad_pair = true; }
+            }
+            p = p + 1u64;
+        }
+        let line_end = p;
+        if p < merges_len { p = p + 1u64; }
+        let line_end2 = line_end;
+        if line_end > line_start && inp[merges_base + line_end - 1u64].to_u64() == 0x0Du64 {
+            line_end2 = line_end - 1u64;
+        }
+        if sp_ptr == 0xFFFFFFFFFFFFFFFFu64 || sp_ptr >= line_end2 || bad_pair {
+            bad_rank = rank;
+            break;
+        }
+        let lhs_len = sp_ptr - line_start;
+        let rhs_off = sp_ptr + 1u64;
+        let rhs_len = line_end2 - rhs_off;
+        let rk = scratch_base;
+        let lv_off = rk;
+        let rv_off = rk + 1024u64;
+        let mv_off = rk + 2048u64;
+        let ln = m324_unspell(inp, merges_base + line_start, lhs_len, mut out, lv_off, alph_base);
+        let rn = m324_unspell(inp, merges_base + rhs_off, rhs_len, mut out, rv_off, alph_base);
+        // bounded scratch: a piece whose unspell exceeds its slot fails the rank (the stock std::string
+        // path handles long lines; the bridge falls back to it).
+        if ln > 1024u64 || rn > 1024u64 {
+            bad_rank = rank;
+            break;
+        }
+        // merged = lv ++ rv.
+        let ci = 0u64;
+        while ci < ln {
+            out[mv_off + ci] = out[lv_off + ci];
+            ci = ci + 1u64;
+        }
+        let cj = 0u64;
+        while cj < rn {
+            out[mv_off + ln + cj] = out[rv_off + cj];
+            cj = cj + 1u64;
+        }
+        let mv_len = ln + rn;
+        // look up li, ri, mi; membership + int32 range checked.
+        let li = m324_lookup(out, map_base, map_mask, inp, vocab_raw_base, lv_off, ln);
+        let ri = m324_lookup(out, map_base, map_mask, inp, vocab_raw_base, rv_off, rn);
+        let m_i = m324_lookup(out, map_base, map_mask, inp, vocab_raw_base, mv_off, mv_len);
+        if li == empty_id || ri == empty_id || m_i == empty_id
+            || li > int32_max || ri > int32_max || m_i > int32_max {
+            bad_rank = rank;
+            break;
+        }
+        let rb = ranks_base + rank * 24u64;
+        m306_wr(mut out, rb, li);
+        m306_wr(mut out, rb + 8u64, ri);
+        m306_wr(mut out, rb + 16u64, m_i);
+        rank = rank + 1u64;
+    }
+    // exact counts: the ranks parsed never exceed the newline-based merge count.
+    if rank > n_merges { return 1; }
+
+    m306_wr(mut out, 0u64, 0u64);
+    m306_wr(mut out, 8u64, n_merges);
+    m306_wr(mut out, 16u64, rank);
+    m306_wr(mut out, 24u64, bad_rank);
+    m306_wr(mut out, 32u64, 32403u64);
+    m306_wr(mut out, 40u64, 3u64);
+    if bad_rank != 0xFFFFFFFFFFFFFFFFu64 { return 2u64; }
+    return 0u64;
+}
+@export("m324_merges_parse_plan_v3_abi")
+pub fn m324_merges_parse_plan_v3_abi() -> u32 { 3u32 }

@@ -95,6 +95,8 @@ bool Scan::integer(int64_t& v) {
     while (i < n) {
         const unsigned d = (unsigned) (unsigned char) data[i] - (unsigned) '0';
         if (d > 9u) break;
+        // The result is int64_t. Never let oversized JSON digits wrap into a token id.
+        if (acc > (uint64_t(INT64_MAX) - d) / 10u) return false;
         acc = acc * 10u + d;
         ++i;
     }

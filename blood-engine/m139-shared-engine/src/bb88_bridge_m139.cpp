@@ -36,6 +36,17 @@
 #include "basalt/core/mf39_mistral5_work_layout_batch_scratch_prompt_routing.hpp"
 #include "basalt/core/mf40_gemma4_session_batch_adapter_planning.hpp"
 #include "basalt/core/m306_blood_restore.hpp"
+#include "basalt/core/m315_blood_direct_load.hpp"
+#include "basalt/core/m316_blood_merge_table.hpp"
+#include "basalt/core/m317_blood_vocab_unspell.hpp"
+#include "basalt/core/m318_blood_direct_read.hpp"
+#include "basalt/core/m319_blood_loader_read.hpp"
+#include "basalt/core/m320_blood_loader_file_open.hpp"
+#include "basalt/core/m321_blood_loader_staging.hpp"
+#include "basalt/core/m322_blood_filedreads_consumer.hpp"
+#include "basalt/core/m323_blood_loader_task_dispatch.hpp"
+#include "basalt/core/m324_blood_merges_parse.hpp"
+#include "basalt/core/m325_blood_staged_batch.hpp"
 
 #include "models/qwen4exp/adapter.hpp"               // run_engine (src/models/qwen4exp/adapter.hpp:13)
 #include "models/qwen4exp/load/context.hpp"          // generate::Context (the load phase's view)
@@ -1793,13 +1804,39 @@ static int bb88_cb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
 // Prompt reads stay per-slot prefill_chunk in this increment (stock batches prompt reads inside
 // its rounds via the SlotWin machinery - the next increment). Each slot keeps its own request
 // identity, KV/GDN/PLE (its Session), ring (poll), cancel and state.
+// B.2 private validation opt-in: read-only process-wide success counters. No
+// path, model input, token data, GPU identity or other environment is logged.
+// These snapshots are not throughput metrics or evidence of unexercised branches.
+static void bb88_b2_loader_trace(const char* phase) {
+    using namespace basalt::core;
+    std::fprintf(stderr,
+        "b2 loader phase=%s m315=%llu m316=%llu m317=%llu m318=%llu m319=%llu m320=%llu m321=%llu m322=%llu m323=%llu m324=%llu m325=%llu\n",
+        phase,
+        (unsigned long long)m315::m315_calls(),
+        (unsigned long long)m316::m316_calls(),
+        (unsigned long long)m317::m317_calls(),
+        (unsigned long long)m318::m318_calls(),
+        (unsigned long long)m319_loader::m319_calls(),
+        (unsigned long long)m320::m320_calls(),
+        (unsigned long long)m321::m321_calls(),
+        (unsigned long long)m322::m322_calls(),
+        (unsigned long long)m323::m323_calls(),
+        (unsigned long long)m324::m324_calls(),
+        (unsigned long long)m325::calls());
+    std::fflush(stderr);
+}
+
 static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Session>>& sessions) {
+    const char* b2_trace_env = std::getenv("BLOOD_B2_LOADER_TRACE");
+    const bool b2_trace = b2_trace_env != nullptr && std::strcmp(b2_trace_env, "1") == 0;
+    if (b2_trace) bb88_b2_loader_trace("ready");
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     const int N = b->tb_n;
     std::string tb_fail;   // M238: the batch-decode failure reason (kept verbatim); fail-fast below.
     while (true) {
         bool any_busy = false;
+        bool b2_drained = false;
         {
             std::unique_lock<std::mutex> g(b->m);
             b->tb_handoff.before_pass(b->cv, g, [&] {
@@ -2052,7 +2089,11 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                 for (int s = 0; s < N; ++s)
                     bb88_tb_text::terminalize(*sessions[s], *b->slots[s], b->cb_active, 3);
             }
+            b2_drained = b2_trace && active_at_start > 0 &&
+                b->cb_active.load(std::memory_order_acquire) == 0 && tb_fail.empty() &&
+                !b->quit.load(std::memory_order_acquire);
         }
+        if (b2_drained) bb88_b2_loader_trace("requests_drained");
         // M238 fail-fast: the batch decode failed - the REAL underlying error is in b->err (kept
         // verbatim). Mark the bridge FAILED and leave tb_loop so the hook unwinds cleanly
         // (engine.at_exit) instead of limping on with every slot failed and the chat hanging.

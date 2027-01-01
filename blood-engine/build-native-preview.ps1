@@ -67,8 +67,7 @@ if($BuildCpuArtifacts){
     $nm=Join-Path $llvm 'llvm-nm.exe'
     $bloodVersion=(& $blood --version)
     if($LASTEXITCODE -ne 0 -or $bloodVersion -notmatch '^blood 0\.0\.21\b'){throw 'Expected Blood 0.0.21.'}
-    $pin='09a63c28966a905ba28752d74fd99a7ce970c961'
-    Checked $git @('-C',$repo,'cat-file','-e',"$pin^{commit}")
+    Checked $git @('-C',$repo,'cat-file','-e',"$head^{commit}")
 }
 $native=Join-Path $root 'native'
 $sidecars=Join-Path $native 'blood-sidecars'
@@ -166,10 +165,10 @@ try {
     Checked $blood @('--db',(Join-Path $m193 'blood-store'),'build','bbm5a.main','--emit','cdylib','--emit-header',(Join-Path $m193 'm193.h'),'--release','--opt','1','-o',(Join-Path $m193 'blood_m193.dll'))
 } finally {Pop-Location}
 CopyBuildFile (Join-Path $m193 'blood_m193.dll') (Join-Path $app 'blood_m193.dll')
-# The tokenizer is rebuilt from the pinned public upstream source, never
-# copied from a prebuilt local library.
+# Build the current committed B.2 tokenizer and its accepted Blood ABI wrappers.
+# The original Qwen ignore_merges encoding mode stays in the adapter.
 $appNative=Join-Path $app 'native'
-$tokRoot=Join-Path $app 'upstream-tokenizer'
+$tokRoot=Join-Path $app 'tokenizer-source'
 NewBuildDirectory $appNative
 NewBuildDirectory $tokRoot
 NewBuildDirectory (Join-Path $app 'src')
@@ -177,25 +176,36 @@ CopyBuildFile (Join-Path $PSScriptRoot 'app/package.blood') (Join-Path $app 'pac
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app/src') -File |
     ForEach-Object {CopyBuildFile $_.FullName (Join-Path (Join-Path $app 'src') $_.Name)}
 $archive=Join-Path $app 'tokenizer.tar'
-Checked $git @('-C',$repo,'archive','--format=tar','-o',$archive,$pin,'include/basalt','src/program/tokenizer','src/program/json_scan.cpp')
+$tokWrappers=@('m316_blood_merge_table','m317_blood_vocab_unspell','m324_blood_merges_parse')
+$tokFlags=@('BLOOD_M316_MERGE_TABLE=1','BLOOD_M317_VOCAB_UNSPELL=1','BLOOD_M324_MERGES_PARSE=1')
+$tokCpp=@('src/program/tokenizer/bpe.cpp','src/program/tokenizer/bpe_merge.cpp',
+    'src/program/tokenizer/pretok_qwen35.cpp','src/program/tokenizer/pretok_cased.cpp',
+    'src/program/tokenizer/unicode_flags.cpp','src/program/json_scan.cpp')
+$tokCpp+=@($tokWrappers|ForEach-Object {"src/core/$_.cpp"})
+Checked $git (@('-c','core.autocrlf=false','-c','core.eol=lf','-C',$repo,'archive','--format=tar','-o',$archive,$head,'include/basalt','src/program/tokenizer','src/program/json_scan.cpp')+
+    @($tokWrappers|ForEach-Object {"src/core/$_.cpp"}))
 Checked (Get-Command tar.exe -ErrorAction Stop).Source @('-xf',$archive,'-C',$tokRoot)
 $tok=Join-Path $tokRoot 'src/program/tokenizer'
-$names=@('bpe','bpe_merge','pretok_qwen35','pretok_cased','unicode_flags')
-$cpp=@($names | ForEach-Object {Join-Path $tok "$_.cpp"})
-$cpp+=(Join-Path $tokRoot 'src/program/json_scan.cpp'),(Join-Path $app 'src/tokenizer_adapter.cpp')
-Checked $cl (@('/nologo','/c','/std:c++20','/EHsc','/MD','/O2','/utf-8',"/I$tokRoot/include","/I$tok","/Fo$appNative/")+$cpp)
-$objs=@(($names+@('json_scan','tokenizer_adapter')) | ForEach-Object {Join-Path $appNative "$_.obj"})
+$cpp=@($tokCpp|ForEach-Object {Join-Path $tokRoot $_})+(Join-Path $app 'src/tokenizer_adapter.cpp')
+$defines=@($tokFlags|ForEach-Object {"/D$_"})
+Checked $cl (@('/nologo','/c','/std:c++20','/EHsc','/MD','/O2','/utf-8',"/I$tokRoot/include","/I$tokRoot/src","/I$tok","/Fo$appNative/")+$defines+$cpp)
+$objs=@($cpp|ForEach-Object {Join-Path $appNative (([IO.Path]::GetFileNameWithoutExtension($_))+'.obj')})
 Checked $lib (@('/nologo',"/OUT:$appNative/bb_qwen_tokenizer.lib")+$objs)
+[ordered]@{source=$head;macros=$tokFlags;sources=($tokCpp+@('blood-engine/app/src/tokenizer_adapter.cpp'));
+    compiler_sha256=(Get-FileHash -LiteralPath $cl).Hash.ToLowerInvariant();
+    librarian_sha256=(Get-FileHash -LiteralPath $lib).Hash.ToLowerInvariant();
+    library_sha256=(Get-FileHash -LiteralPath (Join-Path $appNative 'bb_qwen_tokenizer.lib')).Hash.ToLowerInvariant()} |
+    ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $app 'tokenizer-build.json') -Encoding utf8
 CopyBuildFile (Join-Path $sidecars 'm299_video.lib') (Join-Path $appNative 'm299_video.lib')
 $verifyFrontend=Join-Path $PSScriptRoot 'verify-frontend-source.py'
 $frontendPre=Join-Path $root 'frontend-source-pre.json'
-Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--out',$frontendPre)
+Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--llvm-nm',$nm,'--out',$frontendPre)
 Push-Location $app
 try {
     Checked $blood @('--db',(Join-Path $app 'blood-store'),'check')
     Checked $blood @('--db',(Join-Path $app 'blood-store'),'build','bbm5a.main','--release','--opt','1','-o',(Join-Path $app 'blood-basalt.exe'))
 } finally {Pop-Location}
-Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--before',$frontendPre,'--llvm-readobj',(Join-Path $llvm 'llvm-readobj.exe'),'--out',(Join-Path $root 'frontend-source-post.json'))
+Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--llvm-nm',$nm,'--before',$frontendPre,'--llvm-readobj',(Join-Path $llvm 'llvm-readobj.exe'),'--out',(Join-Path $root 'frontend-source-post.json'))
 Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--require-sidecars','--out',(Join-Path $root 'source-provenance-with-sidecars.json'))
 if($BuildBridge){
     $env:Path=$developerPath

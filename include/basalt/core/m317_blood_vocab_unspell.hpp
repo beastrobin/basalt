@@ -13,10 +13,12 @@
 #pragma once
 
 #include <cstdint>
+#include "basalt/core/tokenizer_blood_abi.hpp"
 #include <string>
 #include <vector>
 
 namespace basalt::core::m317 {
+using tokenizer_blood::Status;
 
 // One vocab.json entry as C hands it to Blood: the key bytes (a range into the text buffer), the token id and
 // the token type (types[uid], or -1 when the id is outside types).
@@ -36,6 +38,7 @@ struct EntryPlan {
 
 struct Result {
     bool ok = false;
+    bool consumed = false;
     uint64_t code = 0;
     uint64_t n_entries = 0;
     uint64_t max_id = 0;   // ~0 (i.e. -1) for an empty vocabulary
@@ -47,6 +50,8 @@ bool vocab_unspell_plan(const std::string& text, const std::vector<EntryIn>& ent
 
 // Runtime opt-in gate: reads BLOOD_M317_VOCAB_UNSPELL on every call (not a one-shot static).
 bool blood_enabled();
+Status last_status();
+void mark_consumed(Result& r);
 
 // Success-only counter: incremented only when the Blood plan was consumed (ok).
 std::uint64_t m317_calls();

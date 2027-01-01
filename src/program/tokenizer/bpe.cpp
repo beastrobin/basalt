@@ -10,8 +10,10 @@
 #include "basalt/program/json_scan.hpp"
 #include "unicode_flags.hpp"
 #include "bpe_pair.hpp"
+#include "bpe_byte_alphabet.hpp"
 #include "basalt/core/m316_blood_merge_table.hpp"
 #include "basalt/core/m317_blood_vocab_unspell.hpp"
+#include "basalt/core/m324_blood_merges_parse.hpp"
 
 #include <vector>
 
@@ -23,84 +25,7 @@ constexpr size_t kMemoMaxEntries = 200000;   // pieces remembered
 constexpr size_t kMemoMaxPiece = 64;         // longer pieces are merged each time
 static_assert(kMemoMaxPiece <= 255);
 
-// the byte-level spelling: a printable byte stands for itself, the others for U+0100 upward in byte order
-struct ByteAlphabet {
-    int16_t from_cp[324];
-    ByteAlphabet() {
-        for (auto& v : from_cp) v = -1;
-        uint32_t next = 256;
-        for (int b = 0; b < 256; ++b) {
-            const bool plain = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-            from_cp[plain ? (uint32_t) b : next++] = (int16_t) b;
-        }
-    }
-};
-
-const ByteAlphabet& byte_alphabet() {
-    static const ByteAlphabet alpha;
-    return alpha;
-}
-
-bool is_pure_byte_alphabet(std::string_view key, const ByteAlphabet& alpha) {
-    for (size_t i = 0; i < key.size();) {
-        const uint32_t cp = json::next_cp(key, i);
-        if (cp >= 324 || alpha.from_cp[cp] < 0) return false;
-    }
-    return true;
-}
-
-// Decodes the pure byte-alphabet prefix of `s[0..n)` into `dst`, advancing `out_n` and returning the input index stopped at.
-inline size_t unspell_pure_prefix(const char* s, size_t n, char* dst, size_t& out_n, const ByteAlphabet& alpha) {
-    size_t i = 0;
-    while (i < n) {
-        const uint8_t b = (uint8_t) s[i];
-        if ((unsigned) (b - 33u) <= 93u) {
-            dst[out_n++] = (char) b;
-            ++i;
-        } else if ((unsigned) (b - 0xC2u) <= 3u && i + 1 < n) {
-            const uint32_t cp = ((uint32_t) (b & 0x1F) << 6) | ((uint8_t) s[i + 1] & 0x3F);
-            if (cp < 324 && alpha.from_cp[cp] >= 0) {
-                dst[out_n++] = (char) alpha.from_cp[cp];
-                i += 2;
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    return i;
-}
-
-// `key` spelled in the byte alphabet back to bytes; false if a character is outside the alphabet (the key then stands
-// for its own UTF-8 bytes)
-bool unspell(std::string_view key, std::string& out, const ByteAlphabet& alpha) {
-    const size_t n = key.size();
-    size_t i = 0;
-    if (n <= 32) {
-        char buf[32] = {};
-        size_t out_n = 0;
-        i = unspell_pure_prefix(key.data(), n, buf, out_n, alpha);
-        out.assign(buf, out_n);
-        if (i == n) return true;
-    } else if (n <= 256) {
-        char buf[256] = {};
-        size_t out_n = 0;
-        i = unspell_pure_prefix(key.data(), n, buf, out_n, alpha);
-        out.assign(buf, out_n);
-        if (i == n) return true;
-    } else {
-        out.clear();
-        out.reserve(n);
-    }
-    bool pure = true;
-    while (i < n) {
-        const uint32_t cp = json::next_cp(key, i);
-        if (cp < 324 && alpha.from_cp[cp] >= 0) out += (char) alpha.from_cp[cp];
-        else { pure = false; json::put_utf8(out, cp); }
-    }
-    return pure;
-}
+using namespace byte_spell;
 
 // Unspells `key` directly into `dst` (caller guarantees at least `2 * key.size()` bytes). Returns bytes written.
 size_t unspell_raw(std::string_view key, char* dst, const ByteAlphabet& alpha) {
@@ -319,6 +244,11 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
                     err = "vocab.json: bad entry";
                     return false;
                 }
+                // Every id is later stored as int32_t and indexes the raw
+                // table. Reject negative or nonrepresentable IDs before either path.
+                if (id < 0 || id > INT32_MAX) {
+                    raw_.clear(); special_.clear(); err = "vocab.json: token id outside int32 range"; return false;
+                }
                 ventries.push_back({std::string(key_sv), id,
                                     (size_t) id < types.size() ? (int) types[(size_t) id] : -1});
             } while (sc.eat(','));
@@ -341,9 +271,15 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
             text += ve.key;
         }
         basalt::core::m317::Result mr;
-        if (basalt::core::m317::vocab_unspell_plan(text, entries, mr)) {
-            const int64_t max_id_b = (int64_t) mr.max_id;
-            if (max_id_b < 0) { raw_.clear(); special_.clear(); err = "vocab.json: empty"; return false; }
+        int64_t expected_max = -1;
+        for (const auto& ve : ventries) expected_max = std::max(expected_max, ve.id);
+        if (basalt::core::m317::vocab_unspell_plan(text, entries, mr) &&
+            mr.ok && mr.n_entries == ventries.size() && mr.entries.size() == ventries.size() &&
+            expected_max >= 0 && mr.max_id == (uint64_t)expected_max &&
+            mr.max_id < raw_.max_size() && mr.max_id < special_.max_size() &&
+            mr.max_id < have.max_size()) {
+            // Plan's full semantic validation precedes any consumer allocation.
+            const int64_t max_id_b = expected_max;
             raw_.assign((size_t) max_id_b + 1, std::string());
             special_.assign((size_t) max_id_b + 1, 0);
             have.assign((size_t) max_id_b + 1, 0);
@@ -359,6 +295,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
             }
             max_id = max_id_b;
             m317_built = true;
+            basalt::core::m317::mark_consumed(mr);
         }
     }
     if (!m317_built) {
@@ -496,9 +433,56 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     size_t n_merges = 0;
     for (char c : merges_txt) n_merges += c == '\n';
     n_merges += merges_txt.empty() ? 0 : 1;
+    if (n_merges > UINT32_MAX) { err = "merges.txt: too many ranks"; return false; }
     std::string l, r;
     std::vector<basalt::core::m316::RankIn> m316_ranks;
     m316_ranks.reserve(n_merges);
+#if defined(BLOOD_M324_MERGES_PARSE) && BLOOD_M324_MERGES_PARSE
+    // The Blood m324 merges parse: line splitting + byte-alphabet unspell + by_bytes lookup, feeding the
+    // ranks below. The vocab is the by_bytes set (entries with have[id] != 0) with their raw bytes; a
+    // Blood failure (including a membership check the stock loop would reject) falls back to the stock
+    // parse, which then produces the identical ranks and the identical error.
+    bool m324_built = false;
+    if (!spm_ && basalt::core::m324::blood_enabled()) {
+        std::string vocab_raw;
+        std::vector<basalt::core::m324::VocabEntry> m324_vocab;
+        for (size_t id = 0; id < raw_.size(); ++id) {
+            if (!have[id]) continue;
+            m324_vocab.push_back({(uint64_t) id, (uint64_t) vocab_raw.size(), (uint64_t) raw_[id].size(), (uint64_t)(have[id] == 2 ? 1 : 0)});
+            vocab_raw += raw_[id];
+        }
+        basalt::core::m324::Result mr;
+        if (basalt::core::m324::merges_parse_plan(m324_vocab, vocab_raw, std::string(merges_txt), mr)) {
+            // Verify the plan's exact canonical ids against the actual stock byte-alphabet and map.
+            // The plan stays entirely uncommitted until every line matches (including duplicate aliases).
+            size_t at=0, rank=0; bool valid=true;
+            std::string lhs_raw,rhs_raw,merged;
+            while(at<merges_txt.size() && valid) {
+                size_t end=merges_txt.find('\n',at);
+                if(end==std::string_view::npos)end=merges_txt.size();
+                std::string_view line=merges_txt.substr(at,end-at);
+                if(!line.empty()&&line.back()=='\r')line.remove_suffix(1);
+                const size_t sp=line.find(' ');
+                if(sp==std::string_view::npos||line.find(' ',sp+1)!=std::string_view::npos||
+                   rank>=mr.ranks.size()||sp>1024||line.size()-sp-1>1024){valid=false;break;}
+                unspell(line.substr(0,sp),lhs_raw,alpha);
+                unspell(line.substr(sp+1),rhs_raw,alpha);
+                merged=lhs_raw;merged+=rhs_raw;
+                const auto& rk=mr.ranks[rank++];
+                valid=by_bytes.find(lhs_raw,raw_)>=0&&by_bytes.find(rhs_raw,raw_)>=0&&by_bytes.find(merged,raw_)>=0&&
+                      (uint64_t)by_bytes.find(lhs_raw,raw_)==rk.li&&
+                      (uint64_t)by_bytes.find(rhs_raw,raw_)==rk.ri&&
+                      (uint64_t)by_bytes.find(merged,raw_)==rk.mi;
+                at=end<merges_txt.size()?end+1:end;
+            }
+            if(valid&&rank==mr.ranks.size()){
+                for(const auto& rk:mr.ranks)m316_ranks.push_back({(int64_t)rk.li,(int64_t)rk.ri,(int64_t)rk.mi});
+                n_merges=mr.n_merges; m324_built=true; basalt::core::m324::consumed();
+            } else basalt::core::m324::rejected();
+        }
+    }
+    if (!m324_built) {
+#endif
     uint32_t rank = 0;
     const char* mp = merges_txt.data();
     const char* const mend = mp + merges_txt.size();
@@ -552,22 +536,39 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         }
         m316_ranks.push_back({li, ri, mi});
     }
+#if defined(BLOOD_M324_MERGES_PARSE) && BLOOD_M324_MERGES_PARSE
+    }   // !m324_built: the stock merges parse
+#endif
+    // Both stock and Blood consume the same checked capacity. M324's
+    // canonical parse may supply the ranks above; never trust an ABI cap.
+    if (n_merges > UINT32_MAX || m316_ranks.size() > n_merges ||
+        n_merges > SIZE_MAX/2) { err = "merges.txt: table size overflow"; return false; }
+    size_t stock_cap = 1024;
+    while (stock_cap < n_merges * 2) {
+        if (stock_cap > SIZE_MAX/2) { err = "merges.txt: table size overflow"; return false; }
+        stock_cap *= 2;
+    }
+    if (stock_cap > merges_.max_size()) { err = "merges.txt: table size overflow"; return false; }
 #if defined(BLOOD_M316_MERGE_TABLE) && BLOOD_M316_MERGE_TABLE
     bool m316_built = false;
     if (basalt::core::m316::blood_enabled()) {
         basalt::core::m316::Result mr;
-        if (basalt::core::m316::merge_table_plan(n_merges, m316_ranks, mr)) {
-            merges_.assign(mr.cap, Merge());
+        if (basalt::core::m316::merge_table_plan(n_merges, m316_ranks, mr) &&
+            mr.ok && mr.cap == stock_cap && mr.mask == stock_cap-1 && mr.ranks.size() == m316_ranks.size() &&
+            std::all_of(mr.ranks.begin(), mr.ranks.end(), [&](const auto& v) {
+                return v.slot < stock_cap && v.rank < m316_ranks.size() && v.result <= INT32_MAX;
+            })) {
+            merges_.assign(stock_cap, Merge());
             merge_mask_ = mr.mask;
             for (size_t i = 0; i < mr.ranks.size(); ++i) {
                 merges_[mr.ranks[i].slot] = {mr.ranks[i].key, (uint32_t) mr.ranks[i].rank, (int32_t) mr.ranks[i].result};
             }
             m316_built = true;
+            basalt::core::m316::mark_consumed(mr);
         }
     }
     if (!m316_built) {
-        size_t cap = 1024;
-        while (cap < n_merges * 2) cap <<= 1;
+        const size_t cap = stock_cap;
         merges_.assign(cap, Merge());
         merge_mask_ = cap - 1;
         for (size_t i = 0; i < m316_ranks.size(); ++i) {
@@ -578,8 +579,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         }
     }
 #else
-    size_t cap = 1024;
-    while (cap < n_merges * 2) cap <<= 1;
+    const size_t cap = stock_cap;
     merges_.assign(cap, Merge());
     merge_mask_ = cap - 1;
     for (size_t i = 0; i < m316_ranks.size(); ++i) {
