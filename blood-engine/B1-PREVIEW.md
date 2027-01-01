@@ -22,8 +22,8 @@ relative to upstream. The 95% upstream performance target is not yet claimed.
 
 Requirements: Windows x64, NVIDIA CUDA Toolkit 13.3 / Blackwell SM120, a Visual
 Studio 2022 x64 developer shell, CMake/Ninja, Git, Python, LLVM clang/lld-link,
-Blood 0.0.21 and its matching standard store. Supply installed tool locations;
-no model download and no GPU inference occurs during compilation.
+Blood 0.0.21 and its matching standard store. Supply installed tool locations (LLVMRoot may be the installation root or its bin directory);
+no model download and no GPU inference occurs during compilation. The pinned upstream commit must be present in the local Git history (do not use a shallow checkout missing it).
 
 From the repository root:
 
@@ -39,7 +39,7 @@ build directory and pass the installed tool paths:
 
 The script is intended to regenerate the Blood policy DLL, layer-normalization
 DLL, three media planning sidecars and Blood frontend; the two-pass ABI
-entry-symbol checks must succeed. Add -BuildBridge to also compile the native
+entry-symbol checks must succeed. The frontend pre/post receipts verify the exact package and source snapshot, native library identities, and the compiled PE route/import markers; they are not a substitute for runtime tests. Add -BuildBridge to also compile the native
 bridge from the new source tree; it may take several minutes. All artifacts and
 receipts remain under the ignored build directory. The legacy vision encoder
 pipeline (and its graph/host-op DLLs) is not yet covered by this new build

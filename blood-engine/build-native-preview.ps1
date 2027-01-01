@@ -40,6 +40,30 @@ $head=(& $git -C $repo rev-parse HEAD).Trim()
 if($LASTEXITCODE -ne 0 -or !$head -or (& $git -C $repo status --porcelain --untracked-files=no)){
     throw 'Build requires a clean committed source checkout.'
 }
+# Resolve and validate CPU toolchain paths before creating any output tree. An
+# LLVM installation root or its bin directory is accepted, never guessed.
+if($BuildCpuArtifacts){
+    if(!$BloodExe -or !$BloodStdStore -or !$LLVMRoot){throw 'Specify BloodExe, BloodStdStore and LLVMRoot.'}
+    if(!(Test-Path -LiteralPath $BloodExe -PathType Leaf)){throw 'BloodExe must be the installed blood.exe file.'}
+    if(!(Test-Path -LiteralPath $BloodStdStore -PathType Container)){throw 'BloodStdStore must be the matching standard store directory.'}
+    if(!(Test-Path -LiteralPath $LLVMRoot -PathType Container)){throw 'LLVMRoot must be an LLVM installation directory or its bin directory.'}
+    $blood=(Resolve-Path -LiteralPath $BloodExe).Path
+    $env:BLOOD_STD_STORE=(Resolve-Path -LiteralPath $BloodStdStore).Path
+    $llvmRootResolved=(Resolve-Path -LiteralPath $LLVMRoot).Path
+    $llvmCandidates=@($llvmRootResolved,(Join-Path $llvmRootResolved 'bin')) | Where-Object {
+        $candidate=$_
+        @('clang.exe','lld-link.exe','llvm-nm.exe','llvm-readobj.exe' | Where-Object {!(Test-Path -LiteralPath (Join-Path $candidate $_) -PathType Leaf)}).Count -eq 0
+    }
+    if(@($llvmCandidates).Count -ne 1){throw 'LLVMRoot must identify exactly one bin directory containing clang, lld-link, llvm-nm and llvm-readobj.'}
+    $llvm=@($llvmCandidates)[0]
+    $env:BLOOD_CC=Join-Path $llvm 'clang.exe'
+    $env:Path="$llvm;$env:Path"
+    $nm=Join-Path $llvm 'llvm-nm.exe'
+    $bloodVersion=(& $blood --version)
+    if($LASTEXITCODE -ne 0 -or $bloodVersion -notmatch '^blood 0\.0\.21\b'){throw 'Expected Blood 0.0.21.'}
+    $pin='09a63c28966a905ba28752d74fd99a7ce970c961'
+    Checked $git @('-C',$repo,'cat-file','-e',"$pin^{commit}")
+}
 $native=Join-Path $root 'native'
 $sidecars=Join-Path $native 'blood-sidecars'
 $app=Join-Path $root 'app'
@@ -61,14 +85,6 @@ if(!$BuildCpuArtifacts){
     Write-Output "Configure-only source graph: $native"
     return
 }
-if(!$BloodExe -or !$BloodStdStore -or !$LLVMRoot){throw 'Specify BloodExe, BloodStdStore and LLVMRoot.'}
-$blood=(Resolve-Path -LiteralPath $BloodExe).Path
-$env:BLOOD_STD_STORE=(Resolve-Path -LiteralPath $BloodStdStore).Path
-$llvm=(Resolve-Path -LiteralPath $LLVMRoot).Path
-$env:BLOOD_CC=Join-Path $llvm 'clang.exe'
-$env:Path="$llvm;$env:Path"
-$nm=Join-Path $llvm 'llvm-nm.exe'
-if((& $blood --version) -notmatch '^blood 0\.0\.21\b'){throw 'Expected Blood 0.0.21.'}
 $components=Join-Path $root 'components'
 NewBuildDirectory $components
 function BuildSidecar([string]$name,[string]$package,[string]$entry,[string[]]$files,[string]$abi,[bool]$import){
@@ -137,7 +153,6 @@ CopyBuildFile (Join-Path $PSScriptRoot 'app/package.blood') (Join-Path $app 'pac
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app/src') -File |
     ForEach-Object {CopyBuildFile $_.FullName (Join-Path (Join-Path $app 'src') $_.Name)}
 $archive=Join-Path $app 'tokenizer.tar'
-$pin='09a63c28966a905ba28752d74fd99a7ce970c961'
 Checked $git @('-C',$repo,'archive','--format=tar','-o',$archive,$pin,'include/basalt','src/program/tokenizer','src/program/json_scan.cpp')
 Checked (Get-Command tar.exe -ErrorAction Stop).Source @('-xf',$archive,'-C',$tokRoot)
 $tok=Join-Path $tokRoot 'src/program/tokenizer'
@@ -148,11 +163,15 @@ Checked $cl (@('/nologo','/c','/std:c++20','/EHsc','/MD','/O2','/utf-8',"/I$tokR
 $objs=@(($names+@('json_scan','tokenizer_adapter')) | ForEach-Object {Join-Path $appNative "$_.obj"})
 Checked $lib (@('/nologo',"/OUT:$appNative/bb_qwen_tokenizer.lib")+$objs)
 CopyBuildFile (Join-Path $sidecars 'm299_video.lib') (Join-Path $appNative 'm299_video.lib')
+$verifyFrontend=Join-Path $PSScriptRoot 'verify-frontend-source.py'
+$frontendPre=Join-Path $root 'frontend-source-pre.json'
+Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--out',$frontendPre)
 Push-Location $app
 try {
     Checked $blood @('--db',(Join-Path $app 'blood-store'),'check')
     Checked $blood @('--db',(Join-Path $app 'blood-store'),'build','bbm5a.main','--release','--opt','1','-o',(Join-Path $app 'blood-basalt.exe'))
 } finally {Pop-Location}
+Checked $py @('-B',$verifyFrontend,'--repo',$repo,'--commit',$head,'--snapshot',$app,'--before',$frontendPre,'--llvm-readobj',(Join-Path $llvm 'llvm-readobj.exe'),'--out',(Join-Path $root 'frontend-source-post.json'))
 Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--require-sidecars','--out',(Join-Path $root 'source-provenance-with-sidecars.json'))
 if($BuildBridge){
     Checked $cmake @('--build',$native,'--target','bb88_bridge','--parallel',"$Jobs")
