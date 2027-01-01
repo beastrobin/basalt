@@ -37,7 +37,9 @@ foreach(_src IN LISTS _blood_candidate_sources)
 endforeach()
 target_sources(core_host PRIVATE ${_blood_candidate_sources})
 # Header inline decisions require consistent macro across linked consumers.
-target_compile_definitions(core_host PUBLIC BLOOD_M306_RESTORE_PREDICATES=1 BLOOD_SOL_QWEN_SLOT_KV=1)
+target_compile_definitions(core_host PUBLIC BLOOD_M306_RESTORE_PREDICATES=1)
+target_compile_definitions(core_host PRIVATE BLOOD_SOL_QWEN_SLOT_KV=1)
+target_compile_definitions(model_qwen4exp PRIVATE BLOOD_SOL_QWEN_SLOT_KV=1)
 target_compile_definitions(core_host PRIVATE BLOOD_B3_CONVERSATION_POLICY=1 BLOOD_M311_FETCH_SCRATCH=1
   BLOOD_MF39_MISTRAL5_WORK_LAYOUT_BATCH_SCRATCH_PROMPT_ROUTING=1 BLOOD_MF40_GEMMA4_SESSION_BATCH_ADAPTER_PLANNING=1
   BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META=1 BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
