@@ -1,0 +1,353 @@
+namespace bbm5a
+
+// M134: the pure-Blood request scheduling state machine - the CPU twin of the original Basalt
+// serve scheduler (serve/engine/slots.py AdmissionQueue + the service_turn FIFO + the max-running
+// slots). BOOKKEEPING ONLY: a slot is a number, "running" means "admitted"; there is no GPU batch,
+// no real four-way concurrency and no engine here. The next phase binds these ids/slots to real
+// sessions/slots; until then this is the admission brain the server lane will drive.
+//
+// Mirrored Basalt semantics:
+//   - FIFO admission: the oldest waiter takes the next free slot (AdmissionQueue.may_go), strict
+//     ticket order, no reordering - a head that does not fit blocks the queue behind it
+//     (head-of-line), the same shape as the KV-room queue where only the oldest waiter asks.
+//   - max_running slots (4 in the production config; a parameter here).
+//   - budgets: per-request context (prompt_tokens + max_new <= context, refused at submit - the
+//     service's 400-ish check) AND a global in-flight token budget across all running requests.
+//   - safe cancel: a queued request leaves the line at once (finish "cancel", completion 0, as
+//     service.py does); a RUNNING request is only marked - it keeps its slot until the engine
+//     finishes, then complete retires it as CANCELLED. A slot is never yanked mid-decode.
+//   - queue full: submit refused (the 503-ish outcome); nothing is ever silently dropped.
+//   - complete and fail release the slot + the budget and the admission loop promotes the next
+//     oldest immediately (Basalt: a slot end lets the oldest waiter ask at once).
+//   - independent request ids: monotonic from 1, never reused across any lifecycle state.
+//
+// Determinism: no clock, no randomness, no IO - every outcome is a function of the call sequence.
+//
+// Blood ownership: mutators take `move s` (linear consumption - the caller rebinds s to the
+// result), readers take `s` by read borrow (the caller's scheduler survives). Vec fields are
+// cloned into owned locals for the rebuilds (Vec has no indexed remove).
+
+const NS_QUEUED: u8 = 1u8
+const NS_RUNNING: u8 = 2u8
+const NS_DONE: u8 = 3u8
+const NS_CANCELLED: u8 = 4u8
+const NS_FAILED: u8 = 5u8
+
+// ns_submit outcomes
+const NS_OK: u8 = 0u8
+const NS_REJECT_BUDGET: u8 = 1u8      // prompt+max_new over the context, or a zero-sized request
+const NS_REJECT_QUEUE_FULL: u8 = 2u8  // the waiting line is full (queue_max counts WAITING requests)
+
+// lifecycle operation outcomes
+const NS_NOT_FOUND: u8 = 10u8         // unknown id (never submitted, or unknown to this scheduler)
+const NS_ALREADY: u8 = 11u8           // the request is already terminal
+const NS_CANCEL_MARKED: u8 = 12u8     // a running request was marked; its slot holds until completion
+const NS_BAD_STATE: u8 = 13u8         // the operation does not apply in the current state
+
+struct NsRequest {
+    id: u64,
+    prompt_tokens: u64,
+    max_new: u64,
+    state: u8,
+    cancelled: bool,
+    slot: u64,          // 0 while queued; 1..max_running while running
+}
+
+struct NsScheduler {
+    max_running: u64,
+    queue_max: u64,
+    context: u64,
+    token_budget: u64,   // the total in-flight (prompt+max_new) across running requests
+    next_id: u64,
+    waiters: Vec<NsRequest>,
+    running: Vec<NsRequest>,
+    // terminal records (id, state) - the release bookkeeping the tests verify against; a real
+    // service would ring-buffer these, here they are unbounded but pure.
+    finished_ids: Vec<u64>,
+    finished_states: Vec<u8>,
+}
+
+fn ns_new(max_running: u64, queue_max: u64, context: u64, token_budget: u64) -> Option<NsScheduler> {
+    if max_running == 0u64 || queue_max == 0u64 || context == 0u64 || token_budget == 0u64 {
+        return .None;
+    }
+    .Some(NsScheduler {
+        max_running: max_running, queue_max: queue_max, context: context, token_budget: token_budget,
+        next_id: 1u64, waiters: Vec.new(), running: Vec.new(),
+        finished_ids: Vec.new(), finished_states: Vec.new(),
+    })
+}
+
+// --- readers (read-borrow param; the caller's scheduler survives every call) ---
+
+fn ns_budget_used(running: Vec<NsRequest>) -> u64 {
+    let used = 0u64;
+    let i = 0u64;
+    while i < running.len() {
+        used += running[i].prompt_tokens + running[i].max_new;
+        i += 1u64;
+    }
+    used
+}
+
+fn ns_free_slots(max_running: u64, running: Vec<NsRequest>) -> u64 { max_running - running.len() }
+
+// the lowest slot number (1..max_running) no running request holds; max_running+1 when full
+fn ns_free_slot(running: Vec<NsRequest>, max_running: u64) -> u64 {
+    let n = 1u64;
+    while n <= max_running {
+        let held = false;
+        let k = 0u64;
+        while k < running.len() {
+            if running[k].slot == n { held = true; }
+            k += 1u64;
+        }
+        if !held { return n; }
+        n += 1u64;
+    }
+    max_running + 1u64
+}
+
+fn ns_find_running(running: Vec<NsRequest>, id: u64) -> (u64, bool) {
+    let i = 0u64;
+    while i < running.len() {
+        if running[i].id == id { return (i, true); }
+        i += 1u64;
+    }
+    (0u64, false)
+}
+
+fn ns_find_waiter(waiters: Vec<NsRequest>, id: u64) -> (u64, bool) {
+    let i = 0u64;
+    while i < waiters.len() {
+        if waiters[i].id == id { return (i, true); }
+        i += 1u64;
+    }
+    (0u64, false)
+}
+
+fn ns_id_in_waiters(waiters: Vec<NsRequest>, id: u64) -> bool {
+    let i = 0u64;
+    while i < waiters.len() {
+        if waiters[i].id == id { return true; }
+        i += 1u64;
+    }
+    false
+}
+
+fn ns_id_in_ids(ids: Vec<u64>, id: u64) -> bool {
+    let i = 0u64;
+    while i < ids.len() {
+        if ids[i] == id { return true; }
+        i += 1u64;
+    }
+    false
+}
+
+// 0 = unknown id; otherwise the lifecycle state wherever the request lives now
+fn ns_state_of(s: NsScheduler, id: u64) -> u8 {
+    let i = 0u64;
+    while i < s.waiters.len() {
+        if s.waiters[i].id == id { return s.waiters[i].state; }
+        i += 1u64;
+    }
+    i = 0u64;
+    while i < s.running.len() {
+        if s.running[i].id == id { return s.running[i].state; }
+        i += 1u64;
+    }
+    let k = 0u64;
+    while k < s.finished_ids.len() {
+        if s.finished_ids[k] == id { return s.finished_states[k]; }
+        k += 1u64;
+    }
+    0u8
+}
+
+fn ns_running_ids(s: NsScheduler) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(s.running.len());
+    let i = 0u64;
+    while i < s.running.len() {
+        let .Some(r) = s.running.get_cloned(i) else { continue; };
+        ids.push(r.id);
+        i += 1u64;
+    }
+    ids
+}
+
+fn ns_waiter_ids(s: NsScheduler) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(s.waiters.len());
+    let i = 0u64;
+    while i < s.waiters.len() {
+        let .Some(w) = s.waiters.get_cloned(i) else { continue; };
+        ids.push(w.id);
+        i += 1u64;
+    }
+    ids
+}
+
+// (queued, running, free_slots, budget_used, budget_total)
+fn ns_status(s: NsScheduler) -> (u64, u64, u64, u64, u64) {
+    (s.waiters.len(), s.running.len(), ns_free_slots(s.max_running, s.running), ns_budget_used(s.running), s.token_budget)
+}
+
+// --- mutators (move s: linear consumption; the caller rebinds s to the result) ---
+
+fn ns_retire(move s: NsScheduler, r: NsRequest, state: u8) -> NsScheduler {
+    let fi = s.finished_ids.clone();
+    let fs = s.finished_states.clone();
+    fi.push(r.id);
+    fs.push(state);
+    s.finished_ids = fi;
+    s.finished_states = fs;
+    s
+}
+
+// Strict FIFO admission: while a slot is free and the token budget fits the OLDEST waiter, the
+// oldest takes the lowest free slot. A head that does not fit blocks the line behind it - no
+// reordering, no skipping (Basalt's may_go + the room queue's "only the oldest asks").
+fn ns_admit_loop(move s: NsScheduler) -> NsScheduler {
+    let w = s.waiters.clone();
+    let r = s.running.clone();
+    let max_running = s.max_running;
+    let token_budget = s.token_budget;
+    while r.len() < max_running && w.len() > 0u64 {
+        let .Some(head) = w.get_cloned(0u64) else { break; };
+        let reserved = head.prompt_tokens + head.max_new;
+        if ns_budget_used(r) + reserved > token_budget { break; }
+        // Vec has no indexed remove: rebuild without the head.
+        let rest: Vec<NsRequest> = Vec.with_capacity(w.len());
+        let i = 1u64;
+        while i < w.len() {
+            let .Some(x) = w.get_cloned(i) else { continue; };
+            rest.push(x);
+            i += 1u64;
+        }
+        w = rest;
+        let slot = ns_free_slot(r, max_running);
+        r.push(NsRequest {
+            id: head.id, prompt_tokens: head.prompt_tokens, max_new: head.max_new,
+            state: NS_RUNNING, cancelled: false, slot: slot,
+        });
+    }
+    s.waiters = w;
+    s.running = r;
+    s
+}
+
+// submit: validate against the context, refuse a full line, take the next id, join the FIFO,
+// then admit as far as the slots and the budget allow. (scheduler, outcome, id); id is 0 on a refusal.
+fn ns_submit(move s: NsScheduler, prompt_tokens: u64, max_new: u64) -> (NsScheduler, u8, u64) {
+    if prompt_tokens == 0u64 || max_new == 0u64 || prompt_tokens + max_new > s.context {
+        return (s, NS_REJECT_BUDGET, 0u64);
+    }
+    if s.waiters.len() >= s.queue_max {
+        return (s, NS_REJECT_QUEUE_FULL, 0u64);
+    }
+    let id = s.next_id;
+    s.next_id = id + 1u64;
+    let w = s.waiters.clone();
+    w.push(NsRequest {
+        id: id, prompt_tokens: prompt_tokens, max_new: max_new,
+        state: NS_QUEUED, cancelled: false, slot: 0u64,
+    });
+    s.waiters = w;
+    let s2 = ns_admit_loop(move s);
+    return (s2, NS_OK, id);
+}
+
+// running -> a terminal state, releasing the slot + the budget; the line then promotes at once.
+// A queued request is NS_BAD_STATE (its error path is ns_cancel); terminal NS_ALREADY; unknown NS_NOT_FOUND.
+fn ns_release(move s: NsScheduler, id: u64, state: u8) -> (NsScheduler, u8) {
+    let waiters = s.waiters.clone();
+    let r = s.running.clone();
+    let (idx, found) = ns_find_running(r, id);
+    if !found {
+        if ns_id_in_waiters(waiters, id) { return (s, NS_BAD_STATE); }
+        if ns_id_in_ids(s.finished_ids, id) { return (s, NS_ALREADY); }
+        return (s, NS_NOT_FOUND);
+    }
+    let .Some(rm) = r.get_cloned(idx) else { return (s, NS_NOT_FOUND); };
+    let rest: Vec<NsRequest> = Vec.with_capacity(r.len());
+    let k = 0u64;
+    while k < r.len() {
+        if k != idx {
+            let .Some(x) = r.get_cloned(k) else { continue; };
+            rest.push(x);
+        }
+        k += 1u64;
+    }
+    r = rest;
+    let final_state = if rm.cancelled && state == NS_DONE { NS_CANCELLED } else { state };
+    let fi = s.finished_ids.clone();
+    let fs = s.finished_states.clone();
+    fi.push(rm.id);
+    fs.push(final_state);
+    s.running = r;
+    s.finished_ids = fi;
+    s.finished_states = fs;
+    let s2 = ns_admit_loop(move s);
+    return (s2, NS_OK);
+}
+
+// completion: a running request finished (its cancel mark, if any, retires it as CANCELLED).
+fn ns_complete(move s: NsScheduler, id: u64) -> (NsScheduler, u8) {
+    ns_release(move s, id, NS_DONE)
+}
+
+// error release: a running request failed; the slot + budget go back at once.
+fn ns_fail(move s: NsScheduler, id: u64) -> (NsScheduler, u8) {
+    ns_release(move s, id, NS_FAILED)
+}
+
+// safe cancel: queued -> leaves the line now (CANCELLED, completion 0, Basalt service.py);
+// running -> marked, slot held until the engine finishes (then ns_complete retires it CANCELLED);
+// terminal -> NS_ALREADY; unknown -> NS_NOT_FOUND.
+fn ns_cancel(move s: NsScheduler, id: u64) -> (NsScheduler, u8) {
+    let w = s.waiters.clone();
+    let (wi, wfound) = ns_find_waiter(w, id);
+    if wfound {
+        let .Some(r) = w.get_cloned(wi) else { return (s, NS_NOT_FOUND); };
+        let rest: Vec<NsRequest> = Vec.with_capacity(w.len());
+        let k = 0u64;
+        while k < w.len() {
+            if k != wi {
+                let .Some(x) = w.get_cloned(k) else { continue; };
+                rest.push(x);
+            }
+            k += 1u64;
+        }
+        let fi = s.finished_ids.clone();
+        let fs = s.finished_states.clone();
+        fi.push(r.id);
+        fs.push(NS_CANCELLED);
+        s.waiters = rest;
+        s.finished_ids = fi;
+        s.finished_states = fs;
+        return (s, NS_OK);
+    }
+    let r = s.running.clone();
+    let (ri, rfound) = ns_find_running(r, id);
+    if rfound {
+        if r[ri].cancelled { return (s, NS_ALREADY); }
+        let rest2: Vec<NsRequest> = Vec.with_capacity(r.len());
+        let k = 0u64;
+        while k < r.len() {
+            if k == ri {
+                // built inline: a named `marked` moved inside the loop reads as use_after_move
+                rest2.push(NsRequest {
+                    id: r[ri].id, prompt_tokens: r[ri].prompt_tokens, max_new: r[ri].max_new,
+                    state: r[ri].state, cancelled: true, slot: r[ri].slot,
+                });
+            } else {
+                let .Some(x) = r.get_cloned(k) else { continue; };
+                rest2.push(x);
+            }
+            k += 1u64;
+        }
+        s.running = rest2;
+        return (s, NS_CANCEL_MARKED);
+    }
+    if ns_id_in_ids(s.finished_ids, id) { return (s, NS_ALREADY); }
+    return (s, NS_NOT_FOUND);
+}

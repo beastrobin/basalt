@@ -2,6 +2,7 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/mf22_museglimmer_decode_forward_prompt.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
@@ -49,6 +50,18 @@ void Session::drain_split_prompt_error(const char* reason) const {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
+    // MF22: the prefill chunk validate in pure Blood under BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT (mode 5):
+    // stale && pos > 0 -> stale(); pos + n_tokens > context -> Refused "museglimmer: the prompt runs past the context".
+#ifdef BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf22::blood_mf22_enabled()) {
+        auto v = basalt::core::mf22::blood_prefill_chunk_validate((int64_t) r.n_tokens, (int64_t) r.pos, stale_,
+                (int64_t) m_.context());
+        if (basalt::core::mf22::last_status() == basalt::core::mf22::Mf22Status::Ok && !v.ok) {
+            if (v.error_code == 1) return stale();
+            if (v.error_code == 2) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
+        }
+    }
+#endif
     if (stale_ && r.pos > 0) return stale();
     keep_before(r.pos);
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};

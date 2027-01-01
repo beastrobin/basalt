@@ -1,0 +1,344 @@
+namespace bbm5a
+
+// M151: the concurrent opt-in mock lane. N independent bb88 mock session handles (the M138
+// mode-aware gate, kMockBridgeMax=16 - each handle is its own bb88_bridge* with its OWN worker
+// thread, mailbox, ring[4096] and stats) driven by the M134 scheduler (FIFO admission, the waiting
+// line, the queue-full refusal) and the M138 slot manager's step pass: ONE pass polls EVERY active
+// handle, so four requests on four bridges generate CONCURRENTLY with token-level interleaving -
+// a pass collects the new tokens from several requests at once and forwards each request's delta to
+// its own client socket. The HTTP layer is the M136 NT parser (nt_read_request / ChatHttp /
+// NatTransport); the telemetry is the M140/M142 NmMetrics (per-tag tracks); the config alias /
+// health / metrics routes are the M149 ones. The DEFAULT m89chat serial lane is untouched - this is
+// the separate m151mock role (POSitional `PACK 0 m151mock`), CPU mock only (CUDA_VISIBLE_DEVICES=-1;
+// the mock tokens are synthetic, NOT real GPU concurrency and NOT shared weights). The REAL arm
+// stays single-bridge (g_busy untouched); real shared-Engine/KV multi-slot needs the actual card.
+
+struct M151Client {
+    sock: u64,
+    req_id: u64,            // the M134 scheduler id
+    tag: u64,
+    created: u64,
+    stream: bool,
+    gen_sent: u64,          // tokens already streamed to this client
+    active: bool,           // still generating (vs finished / closed)
+    prompt_tokens: u64,
+    prompt_ids: Vec<u64>,
+    pending: std.bytes.Bytes,   // the per-client UTF-8 coalescing tail (m85_emit_token_piece)
+    t_req_ns: u64,
+    t_first_ns: u64,
+}
+
+// one chat request's prompt encode (the effort turn + the message segments), shared by submit
+fn m151_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>, str) needs { TextTok, M135Reg, std.sys.Env } {
+    let prompt_ids: Vec<u64> = Vec.with_capacity(256u64);
+    let prefix_err = "";
+    if !qreq.has_tools {
+        let effort_text = if qreq.enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
+        let effort_turn: Vec<(str, bool)> = Vec.with_capacity(3u64);
+        effort_turn.push(("<|im_start|>system\n", true));
+        effort_turn.push((effort_text, false));
+        effort_turn.push(("<|im_end|>\n", true));
+        let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+        for id in pids { prompt_ids.push(id); }
+        prefix_err = perr;
+    }
+    let (content_ids, enc_err) = m85_try_encode_segments(reg, tok, qreq.segments);
+    for id in content_ids { prompt_ids.push(id); }
+    (prompt_ids, if prefix_err != "" { prefix_err } else { enc_err })
+}
+
+fn m151_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u64, eos: u64,
+                   load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
+                   move mgr: NsSlotManager, move metrics: NmMetrics) -> u8
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    let chat_context = m126_chat_context();
+    let stop_ids = m89_stop_ids(reg, tok)?;
+    let clients: Vec<M151Client> = Vec.new();
+    let tag_ctr = 0u64;
+    let status = 0u8;
+    while true {
+        // ---- the accept phase: drain the pending connections at 1 ms granularity (a non-blocking
+        // accept, NOT the serial lane's blocking one). Each new chat POST is submitted to the
+        // scheduler (admitted -> a free handle binds it on the next step; queued -> the waiting
+        // line; queue full -> 503). The GET routes answer at once. ----
+        let ac = ChatHttp.accept(listener, 1u32);
+        while ac != 18446744073709551615u64 && ac != 0u64 {
+            tag_ctr += 1u64;
+            let tag = tag_ctr;
+            let rbuf: Vec<u8> = Vec.new();
+            let (code, req, _rest) = nt_read_request(ac, mut rbuf, port, 524288u64);
+            if code != 0 {
+                nt_send_status_error(ac, code);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
+                let alias_j = std.json.encode(alias);
+                let rm_j = std.json.encode(reg_model);
+                let rq_j = std.json.encode(reg_quant);
+                let (st_wait, st_run, _st_free, _st_budget, _st_tokb) = ns_status(mgr.sched);
+                let state_l = if !mgr.open { "unloaded" } else { "loaded" };
+                let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"},\"status\":{\"value\":\"$state_l\"},\"x_m151\":{\"running\":$st_run,\"waiting\":$st_wait}}]}";
+                m85_json_response(ac, "200 OK", models_body);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path == "/health" && req.body.len() == 0u64 {
+                let (st_wait, st_run, st_slots, _st_budget, _st_tokb) = ns_status(mgr.sched);
+                let health_body = "{\"status\":\"ok\",\"service\":\"m151-mock\",\"mock\":true,\"model_state\":\"loaded\",\"running\":$st_run,\"waiting\":$st_wait,\"slots\":$st_slots}";
+                nt_json(ac, "200 OK", health_body, false);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path.starts_with("/metrics") && req.body.len() == 0u64 {
+                let is_prom = req.path.contains("format=prometheus") || req.path.contains("format=prom") || req.path.contains("format=openmetrics");
+                if is_prom {
+                    let prom = nm_render_prometheus(metrics);
+                    let plen = prom.len();
+                    let conn = if req.keep_alive { "keep-alive" } else { "close" };
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: $plen\r\nConnection: $conn\r\nCache-Control: no-store\r\n\r\n";
+                    let _h1 = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                    let _h2 = ChatHttp.send(ac, std.bytes.of_str(prom), M136_SEND_TIMEOUT_MS);
+                } else {
+                    let json_body = nm_render_json(metrics);
+                    nt_json(ac, "200 OK", json_body, req.keep_alive);
+                }
+                ChatHttp.close(ac);
+            } else if req.method == "POST" && req.path == "/v1/chat/completions" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                let parsed = m85_parse_request(body, M126_CHAT_MAX_NEW, alias);
+                if parsed is .None {
+                    m85_error(ac, "400 Bad Request", M85_BAD_REQUEST_HINT);
+                    ChatHttp.close(ac);
+                } else {
+                    let .Some(qreq) = parsed else { ChatHttp.close(ac); continue; };
+                    let (prompt_ids, enc_err) = m151_encode_prompt(reg, tok, qreq);
+                    if enc_err != "" {
+                        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        metrics = m;
+                        m85_error(ac, "500 Internal Server Error", "tokenizer encode failed");
+                        ChatHttp.close(ac);
+                    } else if prompt_ids.len() == 0u64 || prompt_ids.len() + qreq.max_new > chat_context {
+                        let m2 = nm_kv_refused_admit(metrics);
+                        metrics = nm_finish(m2, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        m85_error(ac, "400 Bad Request", "prompt plus max_tokens exceeds the chat context ($chat_context)");
+                        ChatHttp.close(ac);
+                    } else {
+                        let created = ChatHttp.epoch();
+                        let t_req = ChatHttp.monotonic_ms();
+                        let prompt_u32: Vec<u32> = Vec.with_capacity(prompt_ids.len());
+                        let pi = 0u64;
+                        while pi < prompt_ids.len() { prompt_u32.push(prompt_ids[pi].to_u32()); pi += 1u64; }
+                        let (mgr2, outcome, rid) = ns_slots_submit(mgr, prompt_u32, qreq.max_new);
+                        mgr = mgr2;
+                        if outcome == 0u8 {  // NS_OK: admitted (running) or queued (waiting)
+                            metrics = nm_submit(metrics, tag, t_req * 1_000_000u64);
+                            if qreq.stream {
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+                                let _s = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                                let _r = m85_sse_chunk(ac, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias);
+                            }
+                            let cl = M151Client { sock: ac, req_id: rid, tag: tag, created: created, stream: qreq.stream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64 };
+                            clients.push(cl);
+                        } else if outcome == 2u8 {  // NS_REJECT_QUEUE_FULL
+                            let m2 = nm_queue_refused_full(metrics);
+                            metrics = nm_finish(m2, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                            m85_error(ac, "503 Service Unavailable", "the m151 mock lane queue is full; retry after a slot frees");
+                            ChatHttp.close(ac);
+                        } else {  // NS_REJECT_BUDGET
+                            metrics = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                            m85_error(ac, "400 Bad Request", "prompt plus max_tokens exceeds the in-flight budget");
+                            ChatHttp.close(ac);
+                        }
+                    }
+                }
+            } else if req.method == "GET" {
+                m85_error(ac, "404 Not Found", "route unavailable");
+                ChatHttp.close(ac);
+            } else {
+                nt_405(ac, "GET", false);
+                ChatHttp.close(ac);
+            }
+            let ac2 = ChatHttp.accept(listener, 1u32);
+            // rebind the drain variable through a fresh scope iteration
+            if ac2 == 18446744073709551615u64 || ac2 == 0u64 { break; }
+            // inline: handle ac2 by recursing the body is awkward in Blood, so loop via a let-shadow
+            // (the outer while re-enters); simplest: treat ac2 as the next ac by assigning.
+            ac = ac2;
+        }
+        // ---- the step pass: ONE pass over EVERY handle. Active handles are polled (new tokens
+        // appended to their request's gen; DONE/CANCELLED retire through the scheduler and free the
+        // handle; FAILED recovers THAT handle alone). Free handles bind the next admitted unbound
+        // request (FIFO) and enqueue it. This is the token-level interleaving. ----
+        let (mgr2, _rc, _tn) = ns_slots_step(mgr);
+        mgr = mgr2;
+        // ---- per client: forward the new tokens as SSE deltas, finish on drain, cancel a gone
+        // client without touching the others ----
+        let clients2: Vec<M151Client> = Vec.new();
+        let i = 0u64;
+        while i < clients.len() {
+            let .Some(cl) = clients.get_cloned(i) else { i += 1u64; continue; };
+            i += 1u64;
+            if !cl.active { continue; }
+            let (ri, found) = ns_slots_find(mgr.reqs.clone(), cl.req_id);
+            if !found { clients2.push(cl); continue; }
+            let .Some(r) = mgr.reqs.get_cloned(ri) else { clients2.push(cl); continue; };
+            let gen = r.gen.clone();
+            let cl_sock = cl.sock;
+            let cl_tag = cl.tag;
+            let cl_created = cl.created;
+            let cl_stream = cl.stream;
+            let cl_prompt_tokens = cl.prompt_tokens;
+            // a gone client: cancel ONLY this request (the scheduler mark + the real bb_m89_cancel
+            // on its own handle); the other bridges keep running.
+            if cl_stream && ChatHttp.connected(cl_sock) != 1 {
+                let (mgr3, _co) = ns_slots_cancel(mgr, cl.req_id);
+                mgr = mgr3;
+                let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                metrics = nm_finish(metrics, cl_tag, now, gen.len(), "cancel");
+                metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
+                ChatHttp.close(cl_sock);
+                continue;
+            }
+            // the new tokens since the last pass -> this client's SSE deltas (UTF-8 coalesced)
+            if gen.len() > cl.gen_sent {
+                let j = cl.gen_sent;
+                let gone = false;
+                while j < gen.len() && !gone {
+                    let tid = gen[j].to_u64();
+                    let piece = m85_token_bytes(reg, tok, tid)?;
+                    if cl_stream {
+                        let (eok, _edn) = m85_emit_token_piece(cl_sock, cl_tag, cl_created, piece, mut cl.pending, alias);
+                        if !eok { gone = true; }
+                    }
+                    j += 1u64;
+                }
+                cl.gen_sent = j;
+                if cl.t_first_ns == 0u64 { cl.t_first_ns = ChatHttp.monotonic_ms() * 1_000_000u64; }
+                if gone {
+                    let (mgr3, _co) = ns_slots_cancel(mgr, cl.req_id);
+                    mgr = mgr3;
+                    let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                    metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                    metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                    metrics = nm_finish(metrics, cl_tag, now, gen.len(), "cancel");
+                    metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
+                    ChatHttp.close(cl_sock);
+                    continue;
+                }
+            }
+            // drained -> finish this request
+            if r.phase == 2u8 {  // NSPH_DRAINED
+                let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                let gen_count = gen.len();
+                let prompt_len = cl_prompt_tokens;
+                let total = prompt_len + gen_count;
+                let gen64: Vec<u64> = Vec.with_capacity(gen_count);
+                let gi = 0u64;
+                while gi < gen.len() { gen64.push(gen[gi].to_u64()); gi += 1u64; }
+                let is_stop = gen_count > 0u64 && m89_is_stop(stop_ids, gen64[gen_count - 1u64]);
+                let cancelled = r.cancelled_mark;
+                let finish_s = if cancelled { "\"cancel\"" } else if is_stop { "\"stop\"" } else { "\"length\"" };
+                let reason = if cancelled { "cancel" } else if is_stop { "stop" } else { "length" };
+                let model_j = std.json.encode(alias);
+                if cl_stream {
+                    if !cl.pending.is_empty() {
+                        let lossy = std.json.encode(std.text.from_utf8_lossy(cl.pending.view_of()));
+                        let _f = m85_sse_chunk(cl_sock, cl_tag, cl_created, "{\"content\":$lossy}", alias);
+                        cl.pending.clear();
+                    }
+                    let fin_line = "data: {\"id\":\"chatcmpl-m85-$cl_tag\",\"object\":\"chat.completion.chunk\",\"created\":$cl_created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish_s}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+                    let _s = ChatHttp.send(cl_sock, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+                    let _d = ChatHttp.send(cl_sock, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+                } else {
+                    let content = decoded_text(reg, tok, gen64.view_of(), 0i32)?;
+                    let content_j = std.json.encode(content);
+                    let prompt_ids_j = std.json.encode(cl.prompt_ids);
+                    let gen_ids_j = std.json.encode(gen64);
+                    let request_ms = (now - cl.t_req_ns) / 1_000_000u64;
+                    let body = "{\"id\":\"chatcmpl-m85-$cl_tag\",\"object\":\"chat.completion\",\"created\":$cl_created,\"model\":$model_j,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content_j},\"finish_reason\":$finish_s}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish_s,\"load_ms\":$load_ms,\"request_ms\":$request_ms}}";
+                    m85_json_response(cl_sock, "200 OK", body);
+                }
+                metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                metrics = nm_finish(metrics, cl_tag, now, gen_count, reason);
+                metrics = nm_add_prompt_tokens(metrics, prompt_len);
+                ChatHttp.close(cl_sock);
+                cl.active = false;
+            }
+            if cl.active { clients2.push(cl); }
+        }
+        clients = clients2;
+        // the live running/waiting mirror the real scheduler state
+        let (st_wait, st_run, _st_free, _st_budget, _st_tokb) = ns_status(mgr.sched);
+        metrics = nm_set_live(metrics, st_run, st_wait);
+    }
+    return status;
+}
+
+fn m151_env_u64(name: str, dflt: u64) -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var(name);
+    let s = v.unwrap_or("");
+    if s.len() == 0u64 { return dflt; }
+    let parsed = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => dflt };
+    if parsed == 0u64 { return dflt; }
+    return parsed;
+}
+
+fn m151_serve_local(path: str, real: bool, alias: str) -> u8
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, MuseTok, GemmaTok, MistralTok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    let layout_text = "";
+    for entry in pack.sections {
+        if entry.name == "experts.layout" {
+            let lraw = if use_m175 { m175_read(id, entry.offset, entry.bytes)? } else { range(id, entry.offset, entry.bytes)? };
+            layout_text = utf8(lraw.view_of())?;
+            break;
+        }
+    }
+    let rid = mr_identify(pack.meta, layout_text);
+    let eff_alias = if alias.len() > 0u64 { alias.clone() } else { CHAT_MODEL };
+    let chat_arch = "";
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(a) { chat_arch = a.as_str() ?? ""; }
+    }
+    if chat_arch != "qwen4exp" {
+        fail Invalid { reason: "m151_mock_lane: the concurrent mock lane serves qwen4exp (this pack names '$chat_arch')" };
+    }
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let tok = tokenizer_for(mut reg, id, pack)?;
+    defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
+    let eos = EMBED_VOCAB;
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("tokenizer.ggml.eos_token_id") is .Some(stop) {
+            eos = stop.as_u64() ?? EMBED_VOCAB;
+        }
+    }
+    // the lane sizing: env knobs, default 4 concurrent handles / 4 running / 8 queued
+    let n_handles = m151_env_u64("BLOOD_M151_HANDLES", 4u64);
+    if n_handles == 0u64 || n_handles > 16u64 { n_handles = 4u64; }
+    let max_running = m151_env_u64("BLOOD_M151_MAX_RUNNING", 4u64);
+    if max_running == 0u64 || max_running > 16u64 { max_running = 4u64; }
+    let queue_max = m151_env_u64("BLOOD_M151_QUEUE", 8u64);
+    if n_handles < max_running { n_handles = max_running; }
+    let chat_context = m126_chat_context();
+    let (mgr, orci) = ns_slots_open(n_handles, chat_context, M126_CHAT_MAX_NEW_CAP, queue_max, max_running);
+    if orci != 0 { fail Invalid { reason: "m151_slots_open_rc=$orci" }; }
+    let metrics = nm_new(eff_alias.clone(), chat_context, max_running);
+    let port = m136_resolve_port().to_u64();
+    if port == 0u64 { let _c = ns_slots_close(mgr); fail Invalid { reason: "loopback_listen" }; }
+    let listener = ChatHttp.listen(port.to_u32());
+    if listener == 0u64 { let _c = ns_slots_close(mgr); fail Invalid { reason: "loopback_listen" }; }
+    defer { ChatHttp.close(listener); }
+    let banner = "M151 concurrent mock lane (N=$n_handles independent bb88 mock bridges, M134 scheduler max_running=$max_running queue=$queue_max, token-level interleaving, synthetic tokens no CUDA) listening on http://127.0.0.1:$port\n";
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed { let _c = ns_slots_close(mgr); return 4u8; }
+    let status = m151_serve_loop(reg.view_of(), listener, path, real, tok, eos, 0u64, port, eff_alias, rid.model.clone(), rid.quant.clone(), mgr, metrics)?;
+    // serve_loop consumes the slot manager and runs until the process is killed (the mock lane is a
+    // forever server); the handles die with the process, so there is no reachable close here.
+    return status;
+}

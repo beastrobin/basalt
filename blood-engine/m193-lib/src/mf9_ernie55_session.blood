@@ -1,0 +1,212 @@
+namespace bbm5a
+
+// MF9: the ERNIE-5.5 session cache / context planning in pure Blood (ernie55 context_policy.hpp + cache_layout.hpp
+// + session.cpp are the consumers). Blood is the decision-maker for the ERNIE-5.5-Flash cache planning -- the DSA
+// bytes per position (the elastic MLA-DSA KV + indexer-K), the bytes per context position across all HCA + MLA-DSA
+// layers, the positions each session backs at start (the elastic base), the startup positions (the bases or the
+// --kv-pool floor), the startup KV bytes (the fixed HCA compressed rows + the elastic MLA-DSA caches), and the
+// context plan (the --max-context range + the free-VRAM check); C keeps the device memory, the CUDA streams and the
+// model state. This is the ERNIE-5.5 session/cache/lifecycle/geometry module (the cache sizing + the context plan),
+// not covered by M265 (DeepSeek v4) and not the tier rules. ERNIE-5.5 has no local pack yet (the user is downloading
+// it via Xunlei; download incomplete -> not opened / loaded), so this is verified on CPU with a synthetic geometry /
+// fixture only -- GPU unverified. The decisions:
+//   dsa_bytes_per_position   - context_policy.hpp:23-26: n_dsa * (dsa_row_bytes(fp8, kv_lora, rope) + idx_row_bytes(fp8, idx_dim)).
+//   bytes_per_position       - context_policy.hpp:29-35: hca_per_pos + dsa_bytes_per_position, hca_per_pos = n_hca *
+//                              ((hca_row + hca_ratio - 1) / hca_ratio), hca_row = hca_row_bytes(fp8, head_dim).
+//   dsa_base_positions       - context_policy.hpp:39-41: min(asked, sessions > 1 ? kElasticKvBaseBatch : kElasticKvBase).
+//   startup_positions        - context_policy.hpp:45-49: max(max(sessions,1) * dsa_base_positions(asked, sessions), held),
+//                              held = kv_floor == kKvFloorFull ? whole : min(kv_floor, whole), whole = max(sessions,1) * asked.
+//   startup_kv_bytes         - context_policy.hpp:53-60: hca_comp + base * dsa_bytes_per_position, hca_comp = n_hca *
+//                              (asked / max(1, hca_ratio) + 2) * hca_row, base = dsa_base_positions(asked, sessions).
+//   plan_context             - context_policy.hpp:82-99: asked < 1024 || asked > max_pos -> error 1; kv_bytes =
+//                              startup_kv_bytes; free_vram > 0 && kv_bytes > free_vram / 2 -> error 2; else ok.
+// Constants mirror ernie55 cache_layout.hpp (kHcaFp8RowBytes 608, kDsaFp8RowBytes 656, kIdxFp4RowBytes 68,
+// kMlaQkRope 64), elastic_kv.hpp (kElasticKvBase 32768, kElasticKvBaseBatch 4096), kv_floor.hpp (kKvFloorFull -1).
+// Sizes use mf9_wide_mul (shift-add, exact mod 2^64, proven in MF3) since n_dsa * (dsa_row + idx_row) / n_hca *
+// (asked / hca_ratio + 2) * hca_row / base * dsa_bytes_per_position cross 2^31 / 2^32 (long-context 262K +
+// multi-session multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF9_K_HCA_FP8_ROW: u64 = 608u64     // cache_layout.hpp kHcaFp8RowBytes (448 nope + 28 scales + 128 rope = 604 -> 608 aligned)
+const MF9_K_DSA_FP8_ROW: u64 = 656u64     // cache_layout.hpp kDsaFp8RowBytes (512 latent + 16 scales + 128 rope = 656)
+const MF9_K_IDX_FP4_ROW: u64 = 68u64      // cache_layout.hpp kIdxFp4RowBytes (64 nibbles + 4 scales = 68)
+const MF9_K_ELASTIC_KV_BASE: i64 = 32768i64    // elastic_kv.hpp kElasticKvBase (cells a session backs at start, solo)
+const MF9_K_ELASTIC_KV_BASE_BATCH: i64 = 4096i64  // elastic_kv.hpp kElasticKvBaseBatch (per session of a model's slots)
+const MF9_K_KV_FLOOR_FULL: i64 = -1i64          // kv_floor.hpp kKvFloorFull (the floor is everything the pool could need)
+const MF9_K_MIN_CONTEXT: i64 = 1024i64          // context_policy.hpp plan_context: asked < 1024 -> out of range
+
+fn mf9_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf9_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf9_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n_dsa * (dsa_row + idx_row) /
+// n_hca * (asked / hca_ratio + 2) * hca_row / base * dsa_bytes_per_position cross 2^31 / 2^32 (long-context 262K +
+// multi-session multi-GiB).
+fn mf9_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf9_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf9_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+// dsa_row_bytes(fp8, kv_lora, rope) / idx_row_bytes(fp8, idx_dim) / hca_row_bytes(fp8, head_dim) -- cache_layout.hpp.
+fn mf9_dsa_row(fp8: bool, kv_lora: u64, rope: u64) -> u64 {
+    if fp8 { MF9_K_DSA_FP8_ROW } else { mf9_wide_mul(kv_lora + rope, 2u64) }
+}
+fn mf9_idx_row(fp8: bool, idx_dim: u64) -> u64 {
+    if fp8 { MF9_K_IDX_FP4_ROW } else { mf9_wide_mul(idx_dim, 2u64) }
+}
+fn mf9_hca_row(fp8: bool, head_dim: u64) -> u64 {
+    if fp8 { MF9_K_HCA_FP8_ROW } else { mf9_wide_mul(head_dim, 2u64) }
+}
+// dsa_base_positions(asked, sessions) = min(asked, sessions > 1 ? kElasticKvBaseBatch : kElasticKvBase).
+fn mf9_dsa_base(asked: i64, sessions: i64) -> i64 {
+    let base = if sessions > 1i64 { MF9_K_ELASTIC_KV_BASE_BATCH } else { MF9_K_ELASTIC_KV_BASE };
+    mf9_min_i(asked, base)
+}
+
+@export("mf9_ernie55_session")
+pub fn mf9_ernie55_session(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf9: input too short"); return 1u64; }
+    let mode = mf9_rd(inp, 0u64);
+
+    if mode == 0u64 {   // dsa_bytes_per_position(n_dsa, mla_kv_lora, mla_rope, idx_dim, fp8).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf9: dsa_bytes_per_position input too short"); return 1u64; }
+        let n_dsa = mf9_rd(inp, 8u64);
+        let mla_kv_lora = mf9_rd(inp, 16u64);
+        let mla_rope = mf9_rd(inp, 24u64);
+        let idx_dim = mf9_rd(inp, 32u64);
+        let fp8 = mf9_rd(inp, 40u64) != 0u64;
+        // n_dsa * (dsa_row_bytes(fp8, kv_lora, rope) + idx_row_bytes(fp8, idx_dim)).
+        let row = mf9_dsa_row(fp8, mla_kv_lora, mla_rope) + mf9_idx_row(fp8, idx_dim);
+        mf9_wr(mut out, 0u64, mf9_wide_mul(n_dsa, row));
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // bytes_per_position(n_hca, n_dsa, hca_ratio, hca_head_dim, mla_kv_lora, mla_rope, idx_dim, fp8).
+        if inp.len() < 72u64 { m193_write_str(mut err, "mf9: bytes_per_position input too short"); return 1u64; }
+        let n_hca = mf9_rd(inp, 8u64);
+        let n_dsa = mf9_rd(inp, 16u64);
+        let hca_ratio = mf9_rd(inp, 24u64);
+        let hca_head_dim = mf9_rd(inp, 32u64);
+        let mla_kv_lora = mf9_rd(inp, 40u64);
+        let mla_rope = mf9_rd(inp, 48u64);
+        let idx_dim = mf9_rd(inp, 56u64);
+        let fp8 = mf9_rd(inp, 64u64) != 0u64;
+        // hca_per_pos = n_hca * ((hca_row + hca_ratio - 1) / hca_ratio); + dsa_bytes_per_position.
+        let hca_row = mf9_hca_row(fp8, hca_head_dim);
+        let hca_per_pos = mf9_wide_mul(n_hca, (hca_row + hca_ratio - 1u64) / hca_ratio);
+        let dsa_row = mf9_dsa_row(fp8, mla_kv_lora, mla_rope) + mf9_idx_row(fp8, idx_dim);
+        let dsa_per_pos = mf9_wide_mul(n_dsa, dsa_row);
+        mf9_wr(mut out, 0u64, hca_per_pos + dsa_per_pos);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // dsa_base_positions(asked, sessions) = min(asked, sessions > 1 ? kElasticKvBaseBatch : kElasticKvBase).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf9: dsa_base_positions input too short"); return 1u64; }
+        let asked = mf9_rd(inp, 8u64).to_i64();
+        let sessions = mf9_rd(inp, 16u64).to_i64();
+        mf9_wr(mut out, 0u64, mf9_dsa_base(asked, sessions).to_u64());
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // startup_positions(asked, sessions, kv_floor).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf9: startup_positions input too short"); return 1u64; }
+        let asked = mf9_rd(inp, 8u64).to_i64();
+        let sessions = mf9_rd(inp, 16u64).to_i64();
+        let kv_floor = mf9_rd(inp, 24u64).to_i64();
+        let ns = mf9_max_i(sessions, 1i64);
+        let whole = mf9_wide_mul(ns.to_u64(), asked.to_u64()).to_i64();
+        let held = if kv_floor == MF9_K_KV_FLOOR_FULL { whole } else { mf9_min_i(kv_floor, whole) };
+        let base = mf9_dsa_base(asked, sessions);
+        let bases = mf9_wide_mul(ns.to_u64(), base.to_u64()).to_i64();
+        mf9_wr(mut out, 0u64, mf9_max_i(bases, held).to_u64());
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // startup_kv_bytes(asked, n_hca, n_dsa, hca_ratio, hca_head_dim, mla_kv_lora, mla_rope, idx_dim, fp8, sessions).
+        if inp.len() < 88u64 { m193_write_str(mut err, "mf9: startup_kv_bytes input too short"); return 1u64; }
+        let asked = mf9_rd(inp, 8u64);
+        let n_hca = mf9_rd(inp, 16u64);
+        let n_dsa = mf9_rd(inp, 24u64);
+        let hca_ratio = mf9_rd(inp, 32u64);
+        let hca_head_dim = mf9_rd(inp, 40u64);
+        let mla_kv_lora = mf9_rd(inp, 48u64);
+        let mla_rope = mf9_rd(inp, 56u64);
+        let idx_dim = mf9_rd(inp, 64u64);
+        let fp8 = mf9_rd(inp, 72u64) != 0u64;
+        let sessions = mf9_rd(inp, 80u64).to_i64();
+        // hca_comp = n_hca * (asked / max(1, hca_ratio) + 2) * hca_row; + base * dsa_bytes_per_position.
+        let hca_row = mf9_hca_row(fp8, hca_head_dim);
+        let hr = if hca_ratio > 0u64 { hca_ratio } else { 1u64 };
+        let hca_comp = mf9_wide_mul(n_hca, mf9_wide_mul(asked / hr + 2u64, hca_row));
+        let base = mf9_dsa_base(asked.to_i64(), sessions).to_u64();
+        let dsa_row = mf9_dsa_row(fp8, mla_kv_lora, mla_rope) + mf9_idx_row(fp8, idx_dim);
+        let dsa_bpp = mf9_wide_mul(n_dsa, dsa_row);
+        mf9_wr(mut out, 0u64, hca_comp + mf9_wide_mul(base, dsa_bpp));
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // plan_context(asked, max_pos, free_vram, n_hca, n_dsa, hca_ratio, hca_head_dim, mla_kv_lora, mla_rope, idx_dim, fp8, sessions).
+        if inp.len() < 104u64 { m193_write_str(mut err, "mf9: plan_context input too short"); return 1u64; }
+        let asked = mf9_rd(inp, 8u64).to_i64();
+        let max_pos = mf9_rd(inp, 16u64).to_i64();
+        let free_vram = mf9_rd(inp, 24u64);
+        let n_hca = mf9_rd(inp, 32u64);
+        let n_dsa = mf9_rd(inp, 40u64);
+        let hca_ratio = mf9_rd(inp, 48u64);
+        let hca_head_dim = mf9_rd(inp, 56u64);
+        let mla_kv_lora = mf9_rd(inp, 64u64);
+        let mla_rope = mf9_rd(inp, 72u64);
+        let idx_dim = mf9_rd(inp, 80u64);
+        let fp8 = mf9_rd(inp, 88u64) != 0u64;
+        let sessions = mf9_rd(inp, 96u64).to_i64();
+        // asked < 1024 || asked > max_pos -> error 1 (context = 0, kv_bytes = 0, the stock Plan default); else
+        // context = asked, kv_bytes = startup_kv_bytes; free_vram > 0 && kv_bytes > free_vram / 2 -> error 2.
+        let e = 0i64;
+        let kv_bytes = 0u64;
+        if asked < MF9_K_MIN_CONTEXT || asked > max_pos {
+            e = 1i64;
+        } else {
+            let hca_row = mf9_hca_row(fp8, hca_head_dim);
+            let hr = if hca_ratio > 0u64 { hca_ratio } else { 1u64 };
+            let hca_comp = mf9_wide_mul(n_hca, mf9_wide_mul(asked.to_u64() / hr + 2u64, hca_row));
+            let base = mf9_dsa_base(asked, sessions).to_u64();
+            let dsa_row = mf9_dsa_row(fp8, mla_kv_lora, mla_rope) + mf9_idx_row(fp8, idx_dim);
+            let dsa_bpp = mf9_wide_mul(n_dsa, dsa_row);
+            kv_bytes = hca_comp + mf9_wide_mul(base, dsa_bpp);
+            if free_vram > 0u64 && kv_bytes > free_vram / 2u64 { e = 2i64; }
+        }
+        let context_out = if e == 1i64 { 0i64 } else { asked };
+        mf9_wr(mut out, 0u64, context_out.to_u64());
+        mf9_wr(mut out, 8u64, kv_bytes);
+        mf9_wr(mut out, 16u64, e.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf9: unknown mode");
+    return 1u64;
+}

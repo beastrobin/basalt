@@ -1,0 +1,181 @@
+namespace bbm5a
+
+// M222: the conversation container's host header / section boundary planning and parsing in pure
+// Blood - the write-side offset layout (write_container: table_offset / hash_offset / the per-section
+// offsets / file_bytes / payload_at) and the read-side boundary validation (read_index: the header
+// consistency arithmetic, hash_end / meta_end, the per-section offset / first_hash / block run and
+// the next_hash == hash_count check). The container HASH stays the M214 native XXH64 (seeds 7 / 11 /
+// 13, per-block kind*131+index) - untouched; C keeps the magic / version / one / header_bytes
+// checks, the M214 hash verification, the conversation count sanity and the actual file reads.
+// The stock conversation_store_format consumes this under BLOOD_M222_CONV_LAYOUT=1; a missing DLL
+// or a Blood boundary error fails closed.
+//
+// Input `in` (little-endian u64), in[0] = mode:
+//   mode 0 (plan):   [8] n_sections, [16] kAlign, [24] hash_count, [32..] section_bytes[n].
+//                    out: [0] table_offset, [8] hash_offset, [16..] section_offset[n],
+//                         [16+8n] file_bytes, [24+8n] payload_at.
+//   mode 1 (parse header): [8] file_bytes, [16] n_sections, [24] kAlign, [32] table_offset,
+//                    [40] table_bytes, [48] hash_offset, [56] hash_count.
+//                    out: [0] ok, [8] hash_end, [16] meta_end, [24] err_code.
+//   mode 2 (parse sections): [8] file_bytes, [16] n_sections, [24] kAlign, [32] kBlock,
+//                    [40] hash_count, [48] meta_end, [56..] section_offset[n],
+//                    [56+8n] section_bytes[n], [56+16n] section_first_hash[n].
+//                    out: [0] ok, [8] next_hash, [16] err_code.
+// err_code: 1 inconsistent header, 2 truncated file, 3 inconsistent section table,
+//           4 truncated payload, 5 inconsistent block hashes.
+
+const M222_MAX: u64 = 18446744073709551615u64
+
+fn m222_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m222_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// align_up(x, a) = ceil(x / a) * a. The caller guards x <= M222_MAX - (a - 1) so x + a - 1 does not
+// overflow (Blood's u64 + wraps silently to 0 on overflow, so the guard is load-bearing).
+fn m222_align_up(x: u64, a: u64) -> u64 {
+    (x + (a - 1u64)) / a * a
+}
+
+// blocks_of(bytes, kblock): the number of kBlock-sized hash blocks `bytes` spans (0 bytes -> 0).
+fn m222_blocks_of(bytes: u64, kblock: u64) -> u64 {
+    if bytes == 0u64 { return 0u64; }
+    (bytes - 1u64) / kblock + 1u64
+}
+
+@export("m222_conv_layout")
+pub fn m222_conv_layout(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m222: input too short"); return 1u64; }
+    let mode = m222_rd(inp, 0u64);
+
+    if mode == 0u64 {   // plan: the write-side offset layout (write_container).
+        if inp.len() < 32u64 { m193_write_str(mut err, "m222: plan input too short"); return 1u64; }
+        let n = m222_rd(inp, 8u64);
+        let kalign = m222_rd(inp, 16u64);
+        let hash_count = m222_rd(inp, 24u64);
+        let section_size = m222_rd(inp, 32u64);
+        if inp.len() < 40u64 + n * 8u64 { m193_write_str(mut err, "m222: plan section bytes truncated"); return 1u64; }
+        let table_offset = kalign;
+        let table_bytes = n * section_size;
+        let hash_offset = m222_align_up(table_offset + table_bytes, kalign);
+        let at0 = m222_align_up(hash_offset + hash_count * 8u64, kalign);
+        let payload_at = at0;
+        let at = at0;
+        let si = 0u64;
+        while si < n {
+            let bytes = m222_rd(inp, 40u64 + si * 8u64);
+            m222_wr(mut out, 16u64 + si * 8u64, at);
+            at = m222_align_up(at + bytes, kalign);
+            si += 1;
+        }
+        m222_wr(mut out, 0u64, table_offset);
+        m222_wr(mut out, 8u64, hash_offset);
+        m222_wr(mut out, 16u64 + n * 8u64, at);          // file_bytes
+        m222_wr(mut out, 24u64 + n * 8u64, payload_at);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // parse header: the read-side header boundary consistency + hash_end / meta_end.
+        if inp.len() < 72u64 { m193_write_str(mut err, "m222: header parse input too short"); return 1u64; }
+        let file_bytes = m222_rd(inp, 8u64);
+        let n = m222_rd(inp, 16u64);
+        let kalign = m222_rd(inp, 24u64);
+        let table_offset = m222_rd(inp, 32u64);
+        let table_bytes = m222_rd(inp, 40u64);
+        let hash_offset = m222_rd(inp, 48u64);
+        let hash_count = m222_rd(inp, 56u64);
+        let section_size = m222_rd(inp, 64u64);
+        // header consistency arithmetic (the stock "inconsistent header" checks that are boundary math).
+        if n == 0u64 || n > 100000u64 || table_offset != kalign || table_bytes != n * section_size ||
+            hash_offset != m222_align_up(table_offset + table_bytes, kalign) || hash_count > file_bytes / 8u64 {
+            m222_wr(mut out, 0u64, 0u64);
+            m222_wr(mut out, 24u64, 1u64);   // inconsistent header
+            return 0u64;
+        }
+        // hash_end = hash_offset + hash_count * 8 (checked: hash_count <= file_bytes / 8 so the product
+        // is bounded; the sum is guarded against overflow).
+        let hc8 = hash_count * 8u64;
+        if hash_offset > (M222_MAX - hc8) {
+            m222_wr(mut out, 0u64, 0u64);
+            m222_wr(mut out, 24u64, 2u64);   // truncated file
+            return 0u64;
+        }
+        let hash_end = hash_offset + hc8;
+        if hash_end > file_bytes || hash_end > (M222_MAX - (kalign - 1u64)) {
+            m222_wr(mut out, 0u64, 0u64);
+            m222_wr(mut out, 24u64, 2u64);   // truncated file
+            return 0u64;
+        }
+        let meta_end = m222_align_up(hash_end, kalign);
+        if meta_end > file_bytes {
+            m222_wr(mut out, 0u64, 0u64);
+            m222_wr(mut out, 24u64, 2u64);   // truncated file
+            return 0u64;
+        }
+        m222_wr(mut out, 0u64, 1u64);
+        m222_wr(mut out, 8u64, hash_end);
+        m222_wr(mut out, 16u64, meta_end);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // parse sections: the read-side per-section boundary run + next_hash == hash_count.
+        if inp.len() < 64u64 { m193_write_str(mut err, "m222: section parse input too short"); return 1u64; }
+        let file_bytes = m222_rd(inp, 8u64);
+        let n = m222_rd(inp, 16u64);
+        let kalign = m222_rd(inp, 24u64);
+        let kblock = m222_rd(inp, 32u64);
+        let hash_count = m222_rd(inp, 40u64);
+        let meta_end = m222_rd(inp, 48u64);
+        if inp.len() < 56u64 + n * 24u64 { m193_write_str(mut err, "m222: section parse input truncated"); return 1u64; }
+        let at = meta_end;
+        let next_hash = 0u64;
+        let si = 0u64;
+        while si < n {
+            let s_offset = m222_rd(inp, 56u64 + si * 8u64);
+            let s_bytes = m222_rd(inp, 56u64 + (n + si) * 8u64);
+            let s_first_hash = m222_rd(inp, 56u64 + (2u64 * n + si) * 8u64);
+            let nb = m222_blocks_of(s_bytes, kblock);
+            if s_offset % kalign != 0u64 || s_offset < at || s_bytes > file_bytes || s_offset > (file_bytes - s_bytes) ||
+                s_offset > (M222_MAX - (kalign - 1u64)) || s_first_hash != next_hash || nb > (hash_count - next_hash) {
+                m222_wr(mut out, 0u64, 0u64);
+                m222_wr(mut out, 8u64, next_hash);
+                m222_wr(mut out, 16u64, 3u64);   // inconsistent section table
+                return 0u64;
+            }
+            next_hash = next_hash + nb;
+            at = m222_align_up(s_offset + s_bytes, kalign);
+            if at > file_bytes {
+                m222_wr(mut out, 0u64, 0u64);
+                m222_wr(mut out, 8u64, next_hash);
+                m222_wr(mut out, 16u64, 4u64);   // truncated payload
+                return 0u64;
+            }
+            si += 1;
+        }
+        if next_hash != hash_count {
+            m222_wr(mut out, 0u64, 0u64);
+            m222_wr(mut out, 8u64, next_hash);
+            m222_wr(mut out, 16u64, 5u64);   // inconsistent block hashes
+            return 0u64;
+        }
+        m222_wr(mut out, 0u64, 1u64);
+        m222_wr(mut out, 8u64, next_hash);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m222: unknown mode");
+    return 1u64;
+}

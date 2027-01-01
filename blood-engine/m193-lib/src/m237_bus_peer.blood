@@ -1,0 +1,293 @@
+namespace bbm5a
+
+// M237: the expert tiers' dual-card bus split and peer placement in pure Blood - how a decode window's
+// misses split between the CPU, the main card's PCIe link and the peer card's link (bus_count,
+// adaptive_bus_count, cold_bus_split, update_bus_share, bus_regime, adaptive_peer_bus_count) and where
+// the peer cards hold the layers' second-card homes (split_homes smooth weighted round robin,
+// layer_slots proportional per-layer slots, split_layers contiguous blocks). Blood is the
+// decision-maker; C keeps the irreplaceable device memory, the PCIe copies, the CUDA streams and the
+// ExpertTier / DecodeWindowBusController state. Constants: kBusShareInit 0.50, kBusShareMin 0.15,
+// kBusShareMax 0.95, kBusShareStep 0.005, kBusShareFastStep 0.025, kBusShareFastObs 24,
+// kBusSmallMaxTokens 2.
+//
+// Input `in` (little-endian), `in[0]` = mode. Floats are IEEE bits (f32 in the low 32 of a u64, f64 in
+// a u64).
+//   mode 0 (bus_count): [8] pinned, [16] file. out [0] bus.
+//   mode 1 (adaptive_bus_count): [8] pinned, [16] file, [24] share (f32 bits). out [0] bus.
+//   mode 2 (cold_bus_split): [8] copyable, [16] cpu_only, [24] share (f32), [32] probe.
+//        out [0] copies, [8] observe.
+//   mode 3 (update_bus_share): [8] share (f32), [16] bus_busy, [24] obs. out [0] new share (f32).
+//   mode 4 (bus_regime): [8] n_tokens. out [0] regime.
+//   mode 5 (adaptive_peer_bus_count): [8] bus, [16] link0 (f64), [24] link1 (f64). out [0] peer bus.
+//   mode 6 (split_homes): [8] n, [16] per[n] (i64), [24 + n*8] weight[n] (f64). out [0] total, [8] n,
+//        [16] per[n] (i64), [24 + n*8] card[n] (u8 in the low byte), [32 + n*8] at[n] (i64).
+//   mode 8 (layer_slots): [8] per_layer (i64), [16] n, [24] lo (i64), [32] hi (i64), [40] weights[n]
+//        (f32). out [0] n, [8] slots[n] (i64).
+//   mode 9 (split_layers): [8] n_layers, [16] n_cards. out [0] n_cards, [8] lo[n], [8 + n*8] hi[n].
+
+const M237_BUS_SHARE_INIT: f32 = 0.50f32
+const M237_BUS_SHARE_MIN: f32 = 0.15f32
+const M237_BUS_SHARE_MAX: f32 = 0.95f32
+const M237_BUS_SHARE_STEP: f32 = 0.005f32
+const M237_BUS_SHARE_FAST_STEP: f32 = 0.025f32
+const M237_BUS_SHARE_FAST_OBS: u64 = 24u64
+const M237_BUS_SMALL_MAX_TOKENS: u64 = 2u64
+
+fn m237_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m237_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// f32 from the low 32 bits of a u64; f32 back to a u64.
+fn m237_f32(bits: u64) -> f32 { return f32.from_bits(bits.to_u32()); }
+fn m237_f32_bits(f: f32) -> u64 { return f.to_bits().to_u64(); }
+fn m237_f64(bits: u64) -> f64 { return f64.from_bits(bits); }
+fn m237_f64_bits(d: f64) -> u64 { return d.to_bits(); }
+
+fn m237_clamp32(x: f32, lo: f32, hi: f32) -> f32 {
+    let v = if x < lo { lo } else { x };
+    if v > hi { hi } else { v }
+}
+
+@export("m237_bus_peer")
+pub fn m237_bus_peer(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m237: input too short"); return 1u64; }
+    let mode = m237_rd(inp, 0u64);
+
+    if mode == 0u64 {   // bus_count: misses go half to the CPU (rounded up) and the rest to the bus; the file-backed ones can only go to the CPU.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m237: bus_count input too short"); return 1u64; }
+        let pinned = m237_rd(inp, 8u64).to_i64();
+        let file = m237_rd(inp, 16u64).to_i64();
+        let m = pinned + file;
+        let half = (m + 1i64) / 2i64;
+        let cpu = if half > file { half } else { file };
+        let n = m - cpu;
+        let bus = if n < 0i64 { 0i64 } else if n > pinned { pinned } else { n };
+        m237_wr(mut out, 0u64, bus.to_u64());
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // adaptive_bus_count: at `share` instead of the even split.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m237: adaptive_bus_count input too short"); return 1u64; }
+        let pinned = m237_rd(inp, 8u64).to_i64();
+        let file = m237_rd(inp, 16u64).to_i64();
+        let s = m237_clamp32(m237_f32(m237_rd(inp, 24u64)), M237_BUS_SHARE_MIN, M237_BUS_SHARE_MAX);
+        let m = pinned + file;
+        let mf = (m.to_f32()) * s;
+        let want_bus = if s > 0.55f32 { (mf + 0.5f32).to_i64() } else { mf.to_i64() };
+        let wb = if want_bus == 0i64 && pinned > 0i64 && m >= 2i64 { 1i64 } else { want_bus };
+        let cpu_rest = m - wb;
+        let cpu = if file > cpu_rest { file } else { cpu_rest };
+        let n = m - cpu;
+        let bus = if n < 0i64 { 0i64 } else if n > pinned { pinned } else { n };
+        m237_wr(mut out, 0u64, bus.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // cold_bus_split: split the remaining cold reads between the bus and the CPU.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m237: cold_bus_split input too short"); return 1u64; }
+        let copyable = m237_rd(inp, 8u64).to_i64();
+        let cpu_only = m237_rd(inp, 16u64).to_i64();
+        let share = m237_f32(m237_rd(inp, 24u64));
+        let probe = m237_rd(inp, 32u64) != 0u64;
+        let n = copyable + cpu_only;
+        let round = if probe || share > 0.55f32 { 0.5f32 } else { 0.0f32 };
+        let want = ((n.to_f32()) * share + round).to_i64();
+        let observe = probe && want > 0i64 && want <= copyable && n >= 2i64;
+        let copies = if observe && want == n { n - 1i64 } else if copyable < want { copyable } else { want };
+        m237_wr(mut out, 0u64, copies.to_u64());
+        m237_wr(mut out, 8u64, if observe { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // update_bus_share: the share shrinks when the bus was busy, grows when idle.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m237: update_bus_share input too short"); return 1u64; }
+        let share = m237_f32(m237_rd(inp, 8u64));
+        let bus_busy = m237_rd(inp, 16u64) != 0u64;
+        let obs = m237_rd(inp, 24u64);
+        let step = if obs < M237_BUS_SHARE_FAST_OBS { M237_BUS_SHARE_FAST_STEP } else { M237_BUS_SHARE_STEP };
+        let next = if bus_busy { share - step } else { share + step };
+        m237_wr(mut out, 0u64, m237_f32_bits(m237_clamp32(next, M237_BUS_SHARE_MIN, M237_BUS_SHARE_MAX)));
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // bus_regime
+        if inp.len() < 16u64 { m193_write_str(mut err, "m237: bus_regime input too short"); return 1u64; }
+        let n_tokens = m237_rd(inp, 8u64);
+        m237_wr(mut out, 0u64, if n_tokens <= M237_BUS_SMALL_MAX_TOKENS { 0u64 } else { 1u64 });
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // adaptive_peer_bus_count: split the bus's misses between the two cards' links by their rates.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m237: adaptive_peer_bus_count input too short"); return 1u64; }
+        let bus = m237_rd(inp, 8u64).to_i64();
+        let link0 = m237_f64(m237_rd(inp, 16u64));
+        let link1 = m237_f64(m237_rd(inp, 24u64));
+        if bus < 2i64 { m237_wr(mut out, 0u64, 0u64); return 0u64; }
+        if link0 <= 0.0f64 || link1 <= 0.0f64 { m237_wr(mut out, 0u64, (bus / 2i64).to_u64()); return 0u64; }
+        let share = link1 / (link0 + link1);
+        let n = (bus.to_f64() * share + 1e-9f64).to_i64();
+        let cl = if n < 0i64 { 0i64 } else if n > bus - 1i64 { bus - 1i64 } else { n };
+        m237_wr(mut out, 0u64, cl.to_u64());
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // split_homes: the hottest peer ranks go round the cards by smooth weighted round robin.
+        if inp.len() < 16u64 { m193_write_str(mut err, "m237: split_homes input too short"); return 1u64; }
+        let n = m237_rd(inp, 8u64);
+        let per_base = 16u64;
+        let weight_base = per_base + n * 8u64;
+        if inp.len() < weight_base + n * 8u64 { m193_write_str(mut err, "m237: split_homes arrays truncated"); return 1u64; }
+        let total = 0i64;
+        let i = 0u64;
+        while i < n { total += m237_rd(inp, per_base + i * 8u64).to_i64(); i += 1u64; }
+        // out layout: [0] total, [8] n, per[n] @ per_base, card[total] @ card_base, at[total] @ at_base;
+        // scratch w / credit / used (n each) after at[]. card / at hold `total` entries (the summed per).
+        let card_base = per_base + n * 8u64;
+        let at_base = card_base + total.to_u64() * 8u64;
+        let w_base = at_base + total.to_u64() * 8u64;
+        let credit_base = w_base + n * 8u64;
+        let used_base = credit_base + n * 8u64;
+        let j = 0u64;
+        while j < n {
+            let per_c = m237_rd(inp, per_base + j * 8u64).to_i64();
+            let w = m237_f64(m237_rd(inp, weight_base + j * 8u64));
+            let wv = if w > 0.0f64 { w } else { per_c.to_f64() };
+            m237_wr(mut out, w_base + j * 8u64, m237_f64_bits(wv));
+            m237_wr(mut out, credit_base + j * 8u64, 0u64);
+            m237_wr(mut out, used_base + j * 8u64, 0u64);
+            m237_wr(mut out, per_base + j * 8u64, per_c.to_u64());   // per[] echoed to out
+            j += 1u64;
+        }
+        let r = 0i64;
+        while r < total {
+            let live = 0.0f64;
+            let c = 0u64;
+            while c < n {
+                if m237_rd(out, used_base + c * 8u64).to_i64() < m237_rd(out, per_base + c * 8u64).to_i64() {
+                    let w = m237_f64(m237_rd(out, w_base + c * 8u64));
+                    m237_wr(mut out, credit_base + c * 8u64, m237_f64_bits(m237_f64(m237_rd(out, credit_base + c * 8u64)) + w));
+                    live += w;
+                }
+                c += 1u64;
+            }
+            let best = n;
+            let best_credit = 0.0f64;
+            let c2 = 0u64;
+            while c2 < n {
+                if m237_rd(out, used_base + c2 * 8u64).to_i64() < m237_rd(out, per_base + c2 * 8u64).to_i64() {
+                    let cr = m237_f64(m237_rd(out, credit_base + c2 * 8u64));
+                    if best == n || cr > best_credit { best = c2; best_credit = cr; }
+                }
+                c2 += 1u64;
+            }
+            m237_wr(mut out, credit_base + best * 8u64, m237_f64_bits(m237_f64(m237_rd(out, credit_base + best * 8u64)) - live));
+            let used_best = m237_rd(out, used_base + best * 8u64).to_i64();
+            m237_wr(mut out, card_base + r.to_u64() * 8u64, best);
+            m237_wr(mut out, at_base + r.to_u64() * 8u64, used_best.to_u64());
+            m237_wr(mut out, used_base + best * 8u64, (used_best + 1i64).to_u64());
+            r += 1i64;
+        }
+        m237_wr(mut out, 0u64, total.to_u64());
+        m237_wr(mut out, 8u64, n);
+        return 0u64;
+    }
+
+    if mode == 8u64 {   // layer_slots: slots per layer in proportion to weights, within [lo, hi].
+        if inp.len() < 40u64 { m193_write_str(mut err, "m237: layer_slots input too short"); return 1u64; }
+        let per_layer = m237_rd(inp, 8u64).to_i64();
+        let n = m237_rd(inp, 16u64);
+        let lo = m237_rd(inp, 24u64).to_i64();
+        let hi = m237_rd(inp, 32u64).to_i64();
+        let weights_base = 40u64;
+        if inp.len() < weights_base + n * 8u64 { m193_write_str(mut err, "m237: layer_slots weights truncated"); return 1u64; }
+        let total = per_layer * (n.to_i64());
+        let sum = 0.0f64;
+        let i = 0u64;
+        while i < n {
+            let w = m237_f32(m237_rd(inp, weights_base + i * 8u64));
+            if w > 0.0f32 { sum += w.to_f64(); }
+            i += 1u64;
+        }
+        // exact[] (f64) + out[] (i64) scratch at out[64 + ...] / out[64 + n*8 + ...].
+        let exact_base = 64u64;
+        let slots_base = exact_base + n * 8u64;
+        let have = 0i64;
+        let j = 0u64;
+        while j < n {
+            let w = m237_f32(m237_rd(inp, weights_base + j * 8u64));
+            let exact = if sum > 0.0f64 { (total.to_f64() * (if w > 0.0f32 { w.to_f64() } else { 0.0f64 })) / sum } else { per_layer.to_f64() };
+            m237_wr(mut out, exact_base + j * 8u64, m237_f64_bits(exact));
+            let e = exact.to_i64();
+            let cl = if e < lo { lo } else if e > hi { hi } else { e };
+            m237_wr(mut out, slots_base + j * 8u64, cl.to_u64());
+            have += cl;
+            j += 1u64;
+        }
+        // hand the slots left to the layers furthest below their exact share (the lower layer first on a tie).
+        while have != total {
+            let up = have < total;
+            let pick = n;
+            let gap = 0.0f64;
+            let l = 0u64;
+            while l < n {
+                let cur = m237_rd(out, slots_base + l * 8u64).to_i64();
+                if (up && cur >= hi) || (!up && cur <= lo) { l += 1u64; continue; }
+                let exact = m237_f64(m237_rd(out, exact_base + l * 8u64));
+                let g = if up { exact - cur.to_f64() } else { cur.to_f64() - exact };
+                if pick == n || g > gap { pick = l; gap = g; }
+                l += 1u64;
+            }
+            if pick == n { break; }
+            let cur = m237_rd(out, slots_base + pick * 8u64).to_i64();
+            m237_wr(mut out, slots_base + pick * 8u64, (if up { cur + 1i64 } else { cur - 1i64 }).to_u64());
+            have = if up { have + 1i64 } else { have - 1i64 };
+        }
+        m237_wr(mut out, 0u64, n);
+        // slots at out[8 + ...]: copy the scratch slots[] to out[8 + j*8].
+        let s = 0u64;
+        while s < n { m237_wr(mut out, 8u64 + s * 8u64, m237_rd(out, slots_base + s * 8u64)); s += 1u64; }
+        return 0u64;
+    }
+
+    if mode == 9u64 {   // split_layers: contiguous blocks, the larger ones first.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m237: split_layers input too short"); return 1u64; }
+        let n_layers = m237_rd(inp, 8u64);
+        let n_cards = m237_rd(inp, 16u64);
+        let each = n_layers / n_cards;
+        let extra = n_layers % n_cards;
+        let lo_base = 24u64;
+        let hi_base = lo_base + n_cards * 8u64;
+        let at = 0u64;
+        let c = 0u64;
+        while c < n_cards {
+            m237_wr(mut out, lo_base + c * 8u64, at);
+            at += each + (if c < extra { 1u64 } else { 0u64 });
+            m237_wr(mut out, hi_base + c * 8u64, at);
+            c += 1u64;
+        }
+        m237_wr(mut out, 0u64, n_cards);
+        m237_wr(mut out, 8u64, 0u64);   // lo/hi at out[24 + ...] and out[24 + n*8 + ...]; mirror to out[8 + ...] / out[8 + n*8 + ...]
+        let l = 0u64;
+        while l < n_cards { m237_wr(mut out, 8u64 + l * 8u64, m237_rd(out, lo_base + l * 8u64)); l += 1u64; }
+        let h = 0u64;
+        while h < n_cards { m237_wr(mut out, 8u64 + n_cards * 8u64 + h * 8u64, m237_rd(out, hi_base + h * 8u64)); h += 1u64; }
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m237: unknown mode");
+    return 1u64;
+}

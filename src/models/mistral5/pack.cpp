@@ -1,6 +1,7 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 
+#include "basalt/core/m197_blood_experts.hpp"
 #include "basalt/model/pack_json.hpp"
 
 #include <algorithm>
@@ -144,9 +145,36 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
     if (!p.file.read("experts.layout", text, err)) return false;
-    std::istringstream in(std::string(text.begin(), text.end()));
-    std::string line;
+    const std::string layout(text.begin(), text.end());
     const int n_layers = g.n_moe + (g.mtp_layers > 0 ? 1 : 0);
+#ifdef _WIN32
+    if (core::m197::blood_experts_enabled()) {
+        // M197: the experts.layout schedule comes from the pure Blood plan across the thinnest ABI;
+        // a missing DLL or a Blood error fails closed here, before any expert weight is read. The
+        // geometry's n_layers (n_moe + the MTP block, when it has one) is authoritative. Mistral's
+        // MXFP4 type policy stays in the loader, applied to the Blood schedule - the Blood parser is
+        // type-generic (it mirrors gemma4's parse, which has no type check).
+        std::vector<int64_t> gu, dt;
+        std::vector<uint64_t> off, by;
+        uint64_t n_expert = 0, total = 0;
+        if (!core::m197::blood_experts_plan(layout, (int64_t) n_layers, gu, dt, off, by, n_expert,
+                                            total, err)) {
+            return false;
+        }
+        p.experts.assign((size_t) n_layers, ExpertLayer{});
+        for (int l = 0; l < n_layers; ++l) {
+            if (gu[(size_t) l] != kTypeMxfp4 || dt[(size_t) l] != kTypeMxfp4) {
+                err = "experts.layout: bad line (layer " + std::to_string(l) + " type)";
+                return false;
+            }
+            p.experts[(size_t) l] = {(int) gu[(size_t) l], (int) dt[(size_t) l], off[(size_t) l],
+                                     by[(size_t) l]};
+        }
+        return true;
+    }
+#endif
+    std::istringstream in(layout);
+    std::string line;
     p.experts.assign((size_t) n_layers, ExpertLayer{});
     std::vector<bool> seen((size_t) n_layers, false);
     while (std::getline(in, line)) {

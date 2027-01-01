@@ -1,5 +1,6 @@
 // src/core/expert_tier.cpp - the routed-expert tiers.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/m233_blood_tier.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -568,7 +569,16 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     update_est_ram(plan_home_swaps(p.any_per_expert, est_ram_bytes, p.swap_ram_room));
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (core::policy::look_half_life(s_.victim_half_life, homes_, frozen()) > 0) looks_.assign(stamp_.size(), 0);
+#ifdef _WIN32
+    // M233: the look half-life (whether the RAM tier shares the card's lookup history) is the pure
+    // Blood decision under opt-in.
+    const int look_hl = m233::blood_tier_policy_enabled()
+                            ? m233::blood_look_half_life(s_.victim_half_life, homes_.file, homes_.ram, frozen())
+                            : core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
+#else
+    const int look_hl = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
+#endif
+    if (look_hl > 0) looks_.assign(stamp_.size(), 0);
     if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
@@ -673,7 +683,15 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const uint64_t cache_room = free > reads.planned_ram_bytes ? free - reads.planned_ram_bytes : 0;
         const uint64_t spilled = spill().bytes / (uint64_t) n_layers_ * (uint64_t) std::max(n_layers_, s_.profile_layers);
         const platform::FileCache cache =
+#ifdef _WIN32
+            // M233: how the tier refills experts from the file is the pure Blood decision under opt-in.
+            m233::blood_tier_policy_enabled()
+                ? (platform::FileCache) m233::blood_refill_cache(ram_given, split_stage() || !peers_.empty(), spilled,
+                                                                 cache_room)
+                : core::policy::refill_cache(ram_given, split_stage() || !peers_.empty(), spilled, cache_room);
+#else
             core::policy::refill_cache(ram_given, split_stage() || !peers_.empty(), spilled, cache_room);
+#endif
         if (!reads_.open(s_.path, s_.fd, err, cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
         // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit

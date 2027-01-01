@@ -1,0 +1,211 @@
+namespace bbm5a
+
+// M225: the ElasticArray's host resize / growth / trim / reservation policy in pure Blood - the
+// reservation an open lays down (the bytes rounded up to the granule, the step the granules x step_granules),
+// the span a grow maps (the bytes rounded up to the step, capped by the reservation), the growth a grow
+// needs beyond what is backed, the bytes a trim can reclaim (the whole exclusive extents past the kept
+// range), the trim's decision (how many extents come off the back, where backed_ lands) and the ensure
+// chunking (the per-extent cap, the page count, the fresh bytes a grow needs from the device). Blood is
+// the decision-maker; C keeps the irreplaceable VMM reserve / map / unmap / create, the cudaMalloc, the
+// device synchronize, the page handles and the extents_ vector.
+//
+// Input `in` (little-endian), `in[0]` = mode:
+//   mode 0 (open_reservation): [8] bytes, [16] granule, [24] step_granules.
+//        out [0] res, [8] step, [16] ok.
+//   mode 1 (span):  [8] bytes, [16] reserved, [24] gran, [32] step, [40] flags(bit0 has_base, bit1 plain).
+//        out [0] span.
+//   mode 2 (growth):[8] bytes, [16] backed, [24] reserved, [32] gran, [40] step, [48] flags.
+//        out [0] growth.
+//   mode 3 (reclaimable): [8] n_extents, [16] bytes, [24] flags(bit0 unusable, bit1 plain, bit2 has_base),
+//        [32] extents[n] each (off u64, bytes u64, exclusive u64 0/1). out [0] freed.
+//   mode 4 (trim_policy): [8] n_extents, [16] bytes, [24] backed, [32] flags(unusable/plain/has_base),
+//        [40] extents[n] each (off u64, bytes u64). out [0] n_trim, [8] new_backed.
+//   mode 5 (ensure_chunk): [8] n, [16] gran, [24] step, [32] flags(bit0 has_reservoir, bit1 shareable,
+//        bit2 host_vmm), [40] free_pages. out [0] max_chunk, [8] chunk_cap, [16] pages, [24] fresh.
+
+const M225_MAX_EXTENT: u64 = 8388608u64   // 8 MiB
+
+fn m225_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m225_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn m225_flag(flags: u64, bit: u64) -> bool {
+    (flags >> bit) & 1u64 != 0u64
+}
+
+// span: the bytes a grow maps (rounded up to the step, capped by the reservation); 0 for a plain array,
+// no base, no granule / step, no bytes, or bytes past the reservation.
+fn m225_span(bytes: u64, reserved: u64, gran: u64, step: u64, has_base: bool, plain: bool) -> u64 {
+    if !has_base || plain || gran == 0u64 || step == 0u64 || bytes == 0u64 || bytes > reserved { return 0u64; }
+    // round up to the step; when bytes + step - 1 would wrap past the reservation's ceiling, the whole
+    // reservation is the span.
+    let t = bytes + (step - 1u64);
+    let rounded = if t >= bytes { t / step * step } else { reserved };
+    if rounded < reserved { rounded } else { reserved }
+}
+
+@export("m225_elastic_policy")
+pub fn m225_elastic_policy(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m225: input too short"); return 1u64; }
+    let mode = m225_rd(inp, 0u64);
+
+    if mode == 0u64 {   // open_reservation: the bytes rounded up to the granule, the step.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m225: reservation input too short"); return 1u64; }
+        let bytes = m225_rd(inp, 8u64);
+        let granule = m225_rd(inp, 16u64);
+        let step_granules = m225_rd(inp, 24u64);
+        if granule == 0u64 || bytes + (granule - 1u64) < bytes {
+            // bytes + granule - 1 wrapped below bytes: the bytes leave no room to round up to the granule.
+            m225_wr(mut out, 0u64, 0u64); m225_wr(mut out, 8u64, 0u64); m225_wr(mut out, 16u64, 0u64);
+            return 0u64;
+        }
+        let mult = if step_granules > 0u64 { step_granules } else { 1u64 };
+        // the step is the granule x step_granules; when that product would wrap past the reservation's
+        // ceiling, the step is the granule.
+        let step = if granule * mult >= granule { granule * mult } else { granule };
+        let res = (bytes + (granule - 1u64)) / granule * granule;
+        m225_wr(mut out, 0u64, res);
+        m225_wr(mut out, 8u64, step);
+        m225_wr(mut out, 16u64, 1u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // span
+        if inp.len() < 48u64 { m193_write_str(mut err, "m225: span input too short"); return 1u64; }
+        let bytes = m225_rd(inp, 8u64);
+        let reserved = m225_rd(inp, 16u64);
+        let gran = m225_rd(inp, 24u64);
+        let step = m225_rd(inp, 32u64);
+        let flags = m225_rd(inp, 40u64);
+        let s = m225_span(bytes, reserved, gran, step, m225_flag(flags, 0u64), m225_flag(flags, 1u64));
+        m225_wr(mut out, 0u64, s);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // growth: the span a grow needs beyond what is backed.
+        if inp.len() < 56u64 { m193_write_str(mut err, "m225: growth input too short"); return 1u64; }
+        let bytes = m225_rd(inp, 8u64);
+        let backed = m225_rd(inp, 16u64);
+        let reserved = m225_rd(inp, 24u64);
+        let gran = m225_rd(inp, 32u64);
+        let step = m225_rd(inp, 40u64);
+        let flags = m225_rd(inp, 48u64);
+        if bytes <= backed { m225_wr(mut out, 0u64, 0u64); return 0u64; }
+        let target = m225_span(bytes, reserved, gran, step, m225_flag(flags, 0u64), m225_flag(flags, 1u64));
+        let g = if target > backed { target - backed } else { 0u64 };
+        m225_wr(mut out, 0u64, g);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // reclaimable: the whole exclusive extents past the kept range.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m225: reclaimable input too short"); return 1u64; }
+        let n = m225_rd(inp, 8u64);
+        let bytes = m225_rd(inp, 16u64);
+        let flags = m225_rd(inp, 24u64);
+        if m225_flag(flags, 0u64) || m225_flag(flags, 1u64) || !m225_flag(flags, 2u64) {
+            m225_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        let base = 32u64;
+        if inp.len() < base + n * 24u64 { m193_write_str(mut err, "m225: reclaimable extents truncated"); return 1u64; }
+        // from the back, while the extent lies past the kept range and its page is exclusive, its bytes are reclaimable.
+        let freed = 0u64;
+        let i = n;
+        while i > 0u64 {
+            i -= 1u64;
+            let off = m225_rd(inp, base + i * 24u64);
+            let eb = m225_rd(inp, base + i * 24u64 + 8u64);
+            let exclusive = m225_rd(inp, base + i * 24u64 + 16u64) != 0u64;
+            if off < bytes { break; }
+            if exclusive { freed = freed + eb; }
+        }
+        m225_wr(mut out, 0u64, freed);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // trim_policy: how many extents come off the back, where backed_ lands.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m225: trim input too short"); return 1u64; }
+        let n = m225_rd(inp, 8u64);
+        let bytes = m225_rd(inp, 16u64);
+        let backed = m225_rd(inp, 24u64);
+        let flags = m225_rd(inp, 32u64);
+        let base = 40u64;
+        if inp.len() < base + n * 16u64 { m193_write_str(mut err, "m225: trim extents truncated"); return 1u64; }
+        // guard: unusable / plain / no base / no extents / the back extent lies before the kept range -> no trim.
+        if m225_flag(flags, 0u64) || m225_flag(flags, 1u64) || !m225_flag(flags, 2u64) || n == 0u64 {
+            m225_wr(mut out, 0u64, 0u64); m225_wr(mut out, 8u64, backed);
+            return 0u64;
+        }
+        let back_off = m225_rd(inp, base + (n - 1u64) * 16u64);
+        if back_off < bytes {
+            m225_wr(mut out, 0u64, 0u64); m225_wr(mut out, 8u64, backed);
+            return 0u64;
+        }
+        // the extents from the back whose offset lies past the kept range come off.
+        let n_trim = 0u64;
+        let i = n;
+        while i > 0u64 {
+            i -= 1u64;
+            let off = m225_rd(inp, base + i * 16u64);
+            if off < bytes { break; }
+            n_trim += 1u64;
+        }
+        // backed_ lands at the last kept extent's end (0 when every extent came off).
+        let new_backed = if n_trim >= n {
+            0u64
+        } else {
+            let kept = n - 1u64 - n_trim;
+            let kept_off = m225_rd(inp, base + kept * 16u64);
+            let kept_bytes = m225_rd(inp, base + kept * 16u64 + 8u64);
+            let end = kept_off + kept_bytes;
+            if backed < end { backed } else { end }
+        };
+        m225_wr(mut out, 0u64, n_trim);
+        m225_wr(mut out, 8u64, new_backed);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // ensure_chunk: the per-extent cap, the page count, the fresh bytes a grow needs.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m225: chunk input too short"); return 1u64; }
+        let n = m225_rd(inp, 8u64);
+        let gran = m225_rd(inp, 16u64);
+        let step = m225_rd(inp, 24u64);
+        let flags = m225_rd(inp, 32u64);
+        let free_pages = m225_rd(inp, 40u64);
+        let has_res = m225_flag(flags, 0u64);
+        let shareable = m225_flag(flags, 1u64);
+        let host_vmm = m225_flag(flags, 2u64);
+        let max_chunk = if step >= M225_MAX_EXTENT { step } else { (M225_MAX_EXTENT + step - 1u64) / step * step };
+        let chunk_cap = if has_res || shareable { gran } else { max_chunk };
+        let pages = if chunk_cap > 0u64 { (n + chunk_cap - 1u64) / chunk_cap } else { 0u64 };
+        let fresh = if host_vmm {
+            0u64
+        } else if has_res {
+            if pages > free_pages { (pages - free_pages) * gran } else { 0u64 }
+        } else {
+            n
+        };
+        m225_wr(mut out, 0u64, max_chunk);
+        m225_wr(mut out, 8u64, chunk_cap);
+        m225_wr(mut out, 16u64, pages);
+        m225_wr(mut out, 24u64, fresh);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m225: unknown mode");
+    return 1u64;
+}

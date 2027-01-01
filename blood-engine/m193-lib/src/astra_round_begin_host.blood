@@ -1,0 +1,184 @@
+namespace bbm5a
+
+// Astra P0 (M325): the qwen4exp Engine::round_begin phased host scheduling in pure Blood (batch.cpp:27-204).
+// Blood is the decision-maker for the round's host planning; C++ keeps the actual device / OS / CUDA operations
+// (finish_loan_return, ba_join, the thread task submission, xq_advance, xq_round, adapt, res_upload, apply_pending,
+// trims_due_apply, room_take, pipe_give_back, release_kept_own, the verifier queries zero_doorbell / batch_streamed /
+// batch_rows_held, the timing and the logging). KEY DEPENDENCY (astra-host-final §1): ba_join, apply_pending and
+// xq_advance can each change the basis for the later decisions, so the round is planned in PHASES - the consumer
+// re-captures the state between ba_join / apply_pending / xq_advance and re-plans (mode 1), never from one
+// round-start snapshot. The pipeline admission reason keeps the EXACT stock order 1 -> 2 -> 3 -> 7 -> 4/5/6 with
+// the first failing verifier (why_v) and the row count (why_r). No new CUDA kernels. The expert choice / cache
+// layout / swap algorithm stay C++. This is BEYOND the M320 Astra P1 batch window assembly + the M321 Astra P2
+// session_cells + the M319 loans request_chunk. M292 untouched (OFF both arms).
+//
+// mode 0 (the round phase plan). in[8]=loan_return_pending, in[16]=pipe_since_upkeep_gt0, in[24]=pipe_since_upkeep_ge_jobs,
+//   in[32]=keep_own, in[40]=batch_adapt, in[48]=any_loan_out, in[56]=xq_stage_ne0, in[64]=ba_job, in[72]=pending_empty,
+//   in[80]=multi_gpu, in[88]=usage_nonempty, in[96]=adapt_every (i64), in[104]=ba_win (i64), in[112]=bt_windows (i64),
+//   in[120]=running (i64), in[128]=give_back_due.
+//   out[0]=do_finish_loan_return, out[8]=bt_drain_inc, out[16]=bt_drain_upkeep_inc, out[24]=do_release_kept,
+//   out[32]=slots_running, out[40]=kv_keep_routed, out[48]=do_give_back, out[56]=adaptive_branch (0=none,
+//   1=batch_adapt, 2=multi_gpu split), out[64]=stats_256, out[72]=stats_2000.
+// mode 1 (the adaptive re-plan, after re-capturing ba_join / xq_advance). in[8]=ba_job, in[16]=xq_stage (i64, after
+//   re-capture), in[24]=was_xq_stage (i64, before xq_advance, for the 1->2 copy trigger), in[32]=pending_empty,
+//   in[40]=ba_win (i64, already incremented), in[48]=adapt_every (i64), in[56]=multi_gpu, in[64]=usage_nonempty,
+//   in[72]=branch (0=none, 1=batch_adapt, 2=multi_gpu).
+//   out[0]=do_ba_join, out[8]=do_xq_advance, out[16]=copy_trigger (was==1 && stage==2), out[24]=do_xq_round,
+//   out[32]=do_adapt, out[40]=do_res_upload.
+// mode 2 (the pipeline admission reason, EXACT stock order 1->2->3->7->4/5/6). in[8]=pipe_batch_on, in[16]=n_stages
+//   (i64), in[24]=vision_imgs_any, in[32]=xq_stage_ne0, in[40]=ba_job, in[48]=pending_nonempty, in[56]=pipe_experts_home,
+//   in[64]=max_t (i64), in[72]=verifier_off (data: per verifier k=0..3 a stride of 16 + max_t*8 bytes =
+//   [zero_doorbell u64, batch_streamed u64, batch_rows_held[1..=max_t] u64 each]).
+//   out[0]=why, out[8]=why_v (the first failing verifier, u64 max when none), out[16]=why_r (the row count for why=6),
+//   out[24]=pipe_ok.
+
+fn rb_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn rb_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn rb_rd64s(b: [u8], at: u64) -> i64 { rb_rd(b, at).to_i64() }
+
+@export("astra_round_begin_host")
+pub fn astra_round_begin_host(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "astra-round: input too short"); return 1u64; }
+    let mode = rb_rd(inp, 0u64);
+
+    if mode == 0u64 {   // the round phase plan.
+        if inp.len() < 136u64 { m193_write_str(mut err, "astra-round: mode 0 header too short"); return 1u64; }
+        let loan_return_pending = rb_rd(inp, 8u64) != 0u64;
+        let pipe_since_upkeep_gt0 = rb_rd(inp, 16u64) != 0u64;
+        let pipe_since_upkeep_ge_jobs = rb_rd(inp, 24u64) != 0u64;
+        let keep_own = rb_rd(inp, 32u64) != 0u64;
+        let batch_adapt = rb_rd(inp, 40u64) != 0u64;
+        let any_loan_out = rb_rd(inp, 48u64) != 0u64;
+        let xq_stage_ne0 = rb_rd(inp, 56u64) != 0u64;
+        let ba_job = rb_rd(inp, 64u64) != 0u64;
+        let pending_empty = rb_rd(inp, 72u64) != 0u64;
+        let multi_gpu = rb_rd(inp, 80u64) != 0u64;
+        let usage_nonempty = rb_rd(inp, 88u64) != 0u64;
+        let adapt_every = rb_rd64s(inp, 96u64);
+        let ba_win = rb_rd64s(inp, 104u64);
+        let bt_windows = rb_rd64s(inp, 112u64);
+        let running = rb_rd64s(inp, 120u64);
+        let give_back_due = rb_rd(inp, 128u64) != 0u64;
+        // the loan return runs first (before the adaptive round ranks); a failure there ends the round.
+        rb_wr(mut out, 0u64, if loan_return_pending { 1u64 } else { 0u64 });
+        // the pipe upkeep drain count: a count here is exactly one drain; the upkeep counter only at the job bound.
+        rb_wr(mut out, 8u64, if pipe_since_upkeep_gt0 { 1u64 } else { 0u64 });
+        rb_wr(mut out, 16u64, if pipe_since_upkeep_gt0 && pipe_since_upkeep_ge_jobs { 1u64 } else { 0u64 });
+        // the kept buffers release only while no read is open (!keep_own).
+        rb_wr(mut out, 24u64, if !keep_own { 1u64 } else { 0u64 });
+        // slots_running_ = running; kv_keep_routed = running > 1 (a fit while slots decode keeps their routed experts).
+        rb_wr(mut out, 32u64, running.to_u64());
+        rb_wr(mut out, 40u64, if running > 1i64 { 1u64 } else { 0u64 });
+        // give_back_due_ -> pipe_give_back (C++ runs it).
+        rb_wr(mut out, 48u64, if give_back_due { 1u64 } else { 0u64 });
+        // the adaptive branch: batch_adapt && !any_loan_out wins; else the multi_gpu layer split (usage non-empty, adapt_every > 0).
+        let branch: u64 = if batch_adapt && !any_loan_out { 1u64 }
+            else if multi_gpu && usage_nonempty && adapt_every > 0i64 { 2u64 }
+            else { 0u64 };
+        rb_wr(mut out, 56u64, branch);
+        // the 256-window stats trigger (the engine's share reset) + the 2000-window adapt stats trigger.
+        rb_wr(mut out, 64u64, if bt_windows >= 256i64 { 1u64 } else { 0u64 });
+        rb_wr(mut out, 72u64, if ba_win > 0i64 && ba_win % 2000i64 == 0i64 { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // the adaptive re-plan (after re-capturing ba_join / xq_advance).
+        if inp.len() < 80u64 { m193_write_str(mut err, "astra-round: mode 1 header too short"); return 1u64; }
+        let ba_job = rb_rd(inp, 8u64) != 0u64;
+        let xq_stage = rb_rd64s(inp, 16u64);
+        let was_xq_stage = rb_rd64s(inp, 24u64);
+        let pending_empty = rb_rd(inp, 32u64) != 0u64;
+        let ba_win = rb_rd64s(inp, 40u64);
+        let adapt_every = rb_rd64s(inp, 48u64);
+        let multi_gpu = rb_rd(inp, 56u64) != 0u64;
+        let usage_nonempty = rb_rd(inp, 64u64) != 0u64;
+        let branch = rb_rd(inp, 72u64);
+        // the batch_adapt branch: ba_join when a job is in flight; then xq_advance when a stage is in progress (the
+        // 1->2 transition triggers the async post-launch copies), else a new round at the adapt_every boundary.
+        let do_ba_join: u64 = if branch == 1u64 && ba_job { 1u64 } else { 0u64 };
+        let do_xq_advance: u64 = if branch == 1u64 && xq_stage != 0i64 { 1u64 } else { 0u64 };
+        let copy_trigger: u64 = if branch == 1u64 && was_xq_stage == 1i64 && xq_stage == 2i64 { 1u64 } else { 0u64 };
+        let do_xq_round: u64 = if branch == 1u64 && xq_stage == 0i64 && adapt_every > 0i64 && ba_win % adapt_every == 0i64 { 1u64 } else { 0u64 };
+        // the multi_gpu layer-split branch: a new round at the adapt_every boundary only when nothing is pending.
+        let do_adapt: u64 = if branch == 2u64 && adapt_every > 0i64 && ba_win % adapt_every == 0i64 && pending_empty { 1u64 } else { 0u64 };
+        // res_upload follows a successful adapt that left experts evicted (pending non-empty after).
+        rb_wr(mut out, 0u64, do_ba_join);
+        rb_wr(mut out, 8u64, do_xq_advance);
+        rb_wr(mut out, 16u64, copy_trigger);
+        rb_wr(mut out, 24u64, do_xq_round);
+        rb_wr(mut out, 32u64, do_adapt);
+        rb_wr(mut out, 40u64, 0u64);   // do_res_upload: the C++ sets it from pending-after-adapt (not a Blood decision).
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // the pipeline admission reason, EXACT stock order 1 -> 2 -> 3 -> 7 -> 4/5/6.
+        if inp.len() < 80u64 { m193_write_str(mut err, "astra-round: mode 2 header too short"); return 1u64; }
+        let pipe_batch_on = rb_rd(inp, 8u64) != 0u64;
+        let n_stages = rb_rd64s(inp, 16u64);
+        let vision_imgs_any = rb_rd(inp, 24u64) != 0u64;
+        let xq_stage_ne0 = rb_rd(inp, 32u64) != 0u64;
+        let ba_job = rb_rd(inp, 40u64) != 0u64;
+        let pending_nonempty = rb_rd(inp, 48u64) != 0u64;
+        let pipe_experts_home = rb_rd(inp, 56u64) != 0u64;
+        let max_t = rb_rd64s(inp, 64u64);
+        let v_off = rb_rd(inp, 72u64);
+        // the EXACT stock order: 1 (no second chain) -> 2 (pictures loaded) -> 3 (a swap in flight) -> 7 (experts out
+        // of VRAM) -> then per verifier k=0..3: 4 (not zero-doorbell) / 5 (K/V streamed) / 6 (a row count's graphs not
+        // captured, why_r = the first R whose graphs are not held). why_v = the first failing verifier.
+        let why = 0i64;
+        let why_v = -1i64;
+        let why_r = 0i64;
+        if !pipe_batch_on || n_stages != 2i64 { why = 1; }
+        else if vision_imgs_any { why = 2; }
+        else if xq_stage_ne0 || ba_job || pending_nonempty { why = 3; }
+        else if !pipe_experts_home { why = 7; }
+        else {
+            let stride = 16u64 + max_t.to_u64() * 8u64;   // per verifier: [zd, bs, rh_1..rh_maxt]
+            let k = 0i64;
+            while k < 4i64 && why == 0i64 {
+                let base = v_off + k.to_u64() * stride;
+                let zd = rb_rd(inp, base) != 0u64;
+                let bs = rb_rd(inp, base + 8u64) != 0u64;
+                if !zd { why = 4; }
+                else if bs { why = 5; }
+                else {
+                    let r = 1i64;
+                    while r <= max_t && why == 0i64 {
+                        // batch_rows_held(R): a non-zero u64 means the row count R's graphs ARE held; stock is
+                        // `if (!batch_rows_held(R)) { why = 6; why_r = R; }` so the consumer passes held as 1/0 and
+                        // Blood marks why=6 on the first NOT held.
+                        let held = rb_rd(inp, base + 16u64 + (r - 1).to_u64() * 8u64) != 0u64;
+                        if !held { why = 6; why_r = r; }
+                        r += 1;
+                    }
+                }
+                if why != 0i64 { why_v = k; }
+                k += 1;
+            }
+        }
+        rb_wr(mut out, 0u64, why.to_u64());
+        rb_wr(mut out, 8u64, if why_v < 0i64 { 18446744073709551615u64 } else { why_v.to_u64() });   // -1 -> u64 max (none)
+        rb_wr(mut out, 16u64, why_r.to_u64());
+        rb_wr(mut out, 24u64, if why == 0i64 { 1u64 } else { 0u64 });   // pipe_ok_ = why == 0
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "astra-round: unknown mode");
+    return 1u64;
+}

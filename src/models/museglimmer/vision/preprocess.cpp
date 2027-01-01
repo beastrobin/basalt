@@ -8,6 +8,16 @@
 #include <cmath>
 #include <cstdio>
 
+// M299: the Blood-ified Muse Glimmer video routing (m299_video.dll, bbm299v). The Blood code does
+// the window_order spatial windowing + the sample_frames temporal frame sampling; the C++ keeps the
+// order/windows/idx vectors. The real consumers: the Muse Glimmer session_prompt.cpp (sample_frames)
+// + the Muse Glimmer encoder.cpp (window_order).
+extern "C" {
+int64_t m299v_window_order_c(int64_t gh, int64_t gw, int64_t window, int64_t order_ptr, int64_t order_cap, int64_t windows_ptr, int64_t windows_cap);
+int64_t m299v_windows_n();
+int64_t m299v_sample_frames_c(int64_t total, double src_fps, double fps, int64_t max_frames, int64_t temporal, int64_t idx_ptr, int64_t idx_cap);
+}
+
 namespace basalt::models::museglimmer::vision {
 
 namespace {
@@ -227,39 +237,33 @@ void patch_rows(const Rgb& a, const Rgb* b, std::vector<float>& out) {
 }
 
 void window_order(int gh, int gw, int window, std::vector<int32_t>& order, std::vector<int>& windows) {
-    order.clear();
-    windows.clear();
-    const int nh = (gh + window - gh % window) / window, nw = (gw + window - gw % window) / window;   // the reference pads a
-    for (int wy = 0; wy < nh; ++wy)                                                                   // whole extra window
-        for (int wx = 0; wx < nw; ++wx) {
-            int count = 0;
-            for (int y = wy * window; y < std::min(gh, (wy + 1) * window); ++y)
-                for (int x = wx * window; x < std::min(gw, (wx + 1) * window); ++x) {
-                    order.push_back(y * gw + x);
-                    ++count;
-                }
-            if (count) windows.push_back(count);
-        }
+    // M299: the Blood-ified spatial windowing (m299_video.dll, bbm299v). The Blood code does the
+    // gh x gw grid split into `window`-sized windows (the reference pads a whole extra window), each
+    // window's patch order y*gw+x + the per-window patch count; the C++ keeps the order/windows
+    // vectors. The per-call state is thread_local, so concurrent Muse Glimmer sessions never cross.
+    const int64_t ocap = (int64_t)gh * gw + 16;
+    const int64_t wcap = (int64_t)((gh + window - 1) / window) * ((gw + window - 1) / window) + 16;
+    std::vector<int32_t> order_buf((size_t)ocap, 0);
+    std::vector<int> windows_buf((size_t)wcap, 0);
+    const int64_t on = m299v_window_order_c(gh, gw, window, (int64_t)(uintptr_t)order_buf.data(), ocap,
+                                            (int64_t)(uintptr_t)windows_buf.data(), wcap);
+    const int64_t wn = m299v_windows_n();
+    order.assign(order_buf.data(), order_buf.data() + on);
+    windows.assign(windows_buf.data(), windows_buf.data() + wn);
 }
 
 double sample_rate(double asked, const Geometry& g) { return asked > 0 ? asked : g.video_fps; }
 
 std::vector<int64_t> sample_frames(int64_t total, double src_fps, double fps, int max_frames, int temporal) {
-    if (src_fps <= 0) src_fps = 24;
-    int64_t n = std::min<int64_t>({(int64_t) (total * fps / src_fps), (int64_t) max_frames, total});
-    n = std::max<int64_t>(temporal, n / temporal * temporal);
-    n = std::min(n, total);
-    std::vector<int64_t> idx;
-    if (n <= 0) return idx;
-    // torch.linspace(0, total - 1, n, dtype=float64), then truncated: start + i * step, the second half from the end
-    const double start = 0.0, end = (double) (total - 1);
-    const double step = n > 1 ? (end - start) / (double) (n - 1) : 0.0;
-    const int64_t half = n / 2;
-    for (int64_t i = 0; i < n; ++i) {
-        const double v = i < half ? start + step * (double) i : end - step * (double) (n - 1 - i);
-        idx.push_back((int64_t) v);
-    }
-    return idx;
+    // M299: the Blood-ified temporal frame sampling (m299_video.dll, bbm299v). The Blood code does
+    // the n computation (min(total*fps/src_fps, max_frames, total) rounded up to a multiple of
+    // `temporal`) + the torch.linspace-style frame indices (the first half from the start / the
+    // second half from the end); the C++ keeps the idx vector. The per-call state is thread_local.
+    const int64_t cap = std::max<int64_t>(temporal, total) + 16;
+    std::vector<int64_t> idx_buf((size_t)cap, 0);
+    const int64_t n = m299v_sample_frames_c(total, src_fps, fps, max_frames, temporal,
+                                            (int64_t)(uintptr_t)idx_buf.data(), cap);
+    return std::vector<int64_t>(idx_buf.data(), idx_buf.data() + n);
 }
 
 std::string group_label(double t) {

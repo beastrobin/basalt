@@ -10,6 +10,7 @@
 #include "basalt/model/batch_window.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/model.hpp"
+#include "basalt/core/mf30_museglimmer_split_routing.hpp"
 
 #include <cuda_runtime.h>
 
@@ -39,6 +40,19 @@ inline void abandon_capture(cudaStream_t stream) {
 // Only enqueue a wait after the corresponding graph and its completion event were submitted.
 template<class Launch, class Wait>
 bool launch_split(int cards, Launch launch, Wait wait) {
+    // MF30: the launch split route in pure Blood under BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING (mode 5): for c step cards:
+    // launch(c) + wait(c, (c + 1) % cards); then launch(cards) the optional head back on the main card (the split run
+    // host routing).
+#ifdef BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING
+    if (basalt::core::mf30::blood_mf30_enabled()) {
+        auto route = basalt::core::mf30::blood_launch_split_route((uint64_t) cards);
+        if (basalt::core::mf30::last_status() == basalt::core::mf30::Mf30Status::Ok) {
+            for (uint64_t c = 0; c < route.loop_launches; ++c)
+                if (!launch((int) c) || !wait((int) c, (int) ((c + 1) % route.wait_ring_size))) return false;
+            return launch(cards);
+        }
+    }
+#endif
     for (int c = 0; c < cards; ++c)
         if (!launch(c) || !wait(c, (c + 1) % cards)) return false;
     return launch(cards);   // optional head and drafter taps back on the main card

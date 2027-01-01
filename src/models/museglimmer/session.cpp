@@ -2,6 +2,7 @@
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/mf34_museglimmer_session_host_control.hpp"  // MF34: the Muse Glimmer session.cpp host control in pure Blood
 
 namespace basalt::models::museglimmer {
 
@@ -25,7 +26,19 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
                 bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
-    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd;
+    // MF34: the lay_shared QG / reuse / B in pure Blood under BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL (mode 0/1/2):
+    // QG = 2 * (n_head * hd) + 2 * n_kv * hd; reuse = text_split && sessions == 1 && R > kRows && R * vocab_rows <=
+    // kChunk * E; B = main ? (blog ? R : kRows) : 0. When blood Ok, the blood result is used (actual returned values);
+    // else stock.
+    int64_t QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
+#ifdef BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL
+    if (basalt::core::mf34::blood_mf34_enabled()) {
+        auto qg = basalt::core::mf34::blood_lay_shared_QG((uint64_t) g.n_head, (uint64_t) g.hd, (uint64_t) g.n_kv);
+        if (basalt::core::mf34::last_status() == basalt::core::mf34::Mf34Status::Ok)
+            QG = (int64_t) qg;
+    }
+#endif
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
     s.qg = f(R * QG), s.qp = f(R * qd);
@@ -40,9 +53,24 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     // A lone text split keeps its prompt buffers resident and stages host KV separately.
     // Its head runs between prompts. The image encoder can park these planes, so never
     // capture a pointer into them with vision enabled.
-    const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
+    bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
+#ifdef BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL
+    if (basalt::core::mf34::blood_mf34_enabled()) {
+        auto r = basalt::core::mf34::blood_lay_shared_reuse(text_split, (uint64_t) sessions, (uint64_t) R, (uint64_t) kRows,
+                (uint64_t) g.vocab_rows(), (uint64_t) kChunk, (uint64_t) E);
+        if (basalt::core::mf34::last_status() == basalt::core::mf34::Mf34Status::Ok)
+            reuse = r != 0;
+    }
+#endif
     const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
-    const int64_t B = main ? (blog ? R : kRows) : 0;
+    int64_t B = main ? (blog ? R : kRows) : 0;
+#ifdef BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL
+    if (basalt::core::mf34::blood_mf34_enabled()) {
+        auto b = basalt::core::mf34::blood_lay_shared_B(main, blog, (uint64_t) R, (uint64_t) kRows);
+        if (basalt::core::mf34::last_status() == basalt::core::mf34::Mf34Status::Ok)
+            B = (int64_t) b;
+    }
+#endif
     const int64_t attn = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);   // (attn_rows' groups)
     const int64_t hraw = main && !reuse ? R * g.vocab_rows() : 0;
     float* battn = nullptr;
@@ -96,7 +124,18 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
 template <class A>
 void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int rows, A&& a) {
     pick = (int32_t*) a(4 * kBatchRows);   // the leader can draw the whole batch
-    lp = (float*) a((bk::row_logprobs_scratch_floats(rows, g.n_vocab) + (size_t) rows * bk::kLogprobStride) * 4);
+    // MF34: the lay_own lp bytes in pure Blood under BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL (mode 3): lp_bytes =
+    // (row_logprobs_scratch_floats(rows, n_vocab) + rows * kLogprobStride) * 4. When blood Ok, the blood lp_bytes is used
+    // (actual returned values); else stock.
+    size_t lp_bytes = (bk::row_logprobs_scratch_floats(rows, g.n_vocab) + (size_t) rows * bk::kLogprobStride) * 4;
+#ifdef BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL
+    if (basalt::core::mf34::blood_mf34_enabled()) {
+        auto lp_b = basalt::core::mf34::blood_lay_own_lp_bytes((uint64_t) rows, (uint64_t) g.n_vocab);
+        if (basalt::core::mf34::last_status() == basalt::core::mf34::Mf34Status::Ok)
+            lp_bytes = (size_t) lp_b;
+    }
+#endif
+    lp = (float*) a(lp_bytes);
     const DraftGeometry& d = g.draft;
     if (!ds || d.layers == 0) return;
     ds->cells = draft_ring_cells(d);
@@ -120,7 +159,17 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
         sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
         return mark;
     };
-    const int slots = kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1 ? 1 : 0);
+    // MF34: the attach slots in pure Blood under BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL (mode 4): slots =
+    // kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1 ? 1 : 0). When blood Ok, the blood slots is used
+    // (actual returned values); else stock.
+    int slots = kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1 ? 1 : 0);
+#ifdef BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL
+    if (basalt::core::mf34::blood_mf34_enabled()) {
+        auto s = basalt::core::mf34::blood_attach_slots((int64_t) kv_stage_slots, kv_host_vmm, (uint64_t) sessions);
+        if (basalt::core::mf34::last_status() == basalt::core::mf34::Mf34Status::Ok)
+            slots = (int) s;
+    }
+#endif
     const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     {
         Shared s;
@@ -167,8 +216,20 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
         return p;
     };
     const int n_slots = (m.kv_host_vmm() && window) ? m.kv_stage_slots() : 0;
-    const bool alias = main && m.kv_alias_prompt();
-    const int alloc_slots = alias ? 0 : n_slots;
+    // MF34: the Shared::init alias in pure Blood under BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL (mode 5): alias = main
+    // && kv_alias_prompt; alloc_slots = alias ? 0 : n_slots. When blood Ok, the blood alias/alloc_slots is used (actual
+    // returned values); else stock.
+    bool alias = main && m.kv_alias_prompt();
+    int alloc_slots = alias ? 0 : n_slots;
+#ifdef BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL
+    if (basalt::core::mf34::blood_mf34_enabled()) {
+        auto v = basalt::core::mf34::blood_shared_init_alias(main, m.kv_alias_prompt(), (uint64_t) n_slots);
+        if (basalt::core::mf34::last_status() == basalt::core::mf34::Mf34Status::Ok) {
+            alias = v.alias;
+            alloc_slots = (int) v.alloc_slots;
+        }
+    }
+#endif
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
@@ -338,8 +399,21 @@ bool Session::init(std::string& err) {
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
-    if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
-        cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
+    // MF34: the Session::init pipe_ev in pure Blood under BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL (mode 6): pipe_ev =
+    // cards == 2 && device_of(0) != device_of(1) && sessions > 1. When blood Ok, the blood pipe_ev condition is used
+    // (actual returned values); else stock.
+    bool need_pipe_ev;
+#ifdef BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL
+    if (basalt::core::mf34::blood_mf34_enabled()) {
+        auto pipe_ev = basalt::core::mf34::blood_session_init_pipe_ev((uint64_t) m_.cut().cards(),
+                m_.device_of(0) != m_.device_of(1), (uint64_t) m_.sessions());
+        need_pipe_ev = basalt::core::mf34::last_status() == basalt::core::mf34::Mf34Status::Ok
+                ? (pipe_ev != 0)
+                : (m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1);
+    } else
+#endif
+    need_pipe_ev = (m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1);
+    if (ok && need_pipe_ev && cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
         ok = false;
     if (!ok) {
         cudaGetLastError();

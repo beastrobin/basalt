@@ -1,0 +1,210 @@
+namespace bbm5a
+
+// MF13: the Qwen3.8 dense runtime session state / continuation / cache lifecycle in pure Blood (dense:: Session --
+// src/dense/session_state.cpp running_state / running_restored / cells_plan + session_decode.cpp decode_window +
+// session.cpp init_state + session_internal.hpp max_window are the consumers). Blood is the decision-maker for the
+// dense session's state / continuation / cache lifecycle -- the running state's checkpoints (the recurrent state, the
+// drafter's state, the block drafter's ring), the restore (its head must match the position, else the cells are
+// dropped), the cells copy plan (two sessions of the same model, same drafter, same block, same dctx cap, same dk/dv
+// sizes), the decode window validation (a window of 1..kWindow rows within the context), the session's device bytes
+// (the GDN recurrent state + the block drafter's ring, less the alt card's share) and the max window -- C keeps the
+// GPU kernel / launch and the OS IO. This is the dense:: session state / continuation / cache lifecycle (the dense
+// stack's session, not the core ElasticArray / KvPool which are already in Blood as m248_kv_admission /
+// m228_pool_policy); MF11 did the Qwen3.5 / Qwen3.8 dense loader memory plan / sizing, this is the dense session's
+// state / continuation / cache lifecycle. The decisions:
+//   running_state_validate     - session_state.cpp:15-57: pos < 0 || pos > cells_valid -> fail "checkpoint past valid
+//                                KV cells"; W = block ? min(dflash_window, dctx_cap) : 0; valid = clamp(pos - dctx_from,
+//                                0, min(W, pos)); gdn_bytes = n_gdn * gdn_floats * 4; drafter_bytes = n_embd * 4.
+//   running_restored_validate  - session_state.cpp:59-83: pos < 0 || pos > cells_valid || h1 != pos || h3 < 0 || h3 > W
+//                                || h3 > pos || !coordinates || (h7 != 0 && h7 != 1) -> fail "restoring the state
+//                                failed: its head does not match the position", cells_valid_out = 0, dctx_from = pos;
+//                                else dctx_from = pos - h3, cells_valid_out = pos.
+//   cells_plan_validate        - session_state.cpp:85-88: positions < 0 || positions > from_cells_valid || positions >
+//                                max_context || !drafter_match || !block_match || !dctx_cap_match -> false.
+//   decode_window_validate     - session_decode.cpp:8-12: n_tokens < 1 || n_tokens > kWindow -> fail "a decode window
+//                                of N rows"; pos < 0 || pos > max_context - n_tokens -> fail "the window passes the
+//                                context"; kv_back_pos = pos + n_tokens.
+//   session_device_bytes       - session.cpp:9-29: dev_bytes = session_bytes_val - (alt ? 0 : ng * gdn_floats * 4) +
+//                                blockbytes (the session's device state on the card: the GDN recurrent state + the
+//                                block drafter's ring, less the alt card's share; with the KV pool the arena holds no
+//                                cells). gdn_floats = gdn_state * HV * gdn_state + C * 3; C = conv_channels = 2 *
+//                                gdn_k_heads * gdn_state + gdn_v_heads * gdn_state.
+//   max_window                 - session_internal.hpp:55-57: block_or_drafter ? clamp(spec, 1, kWindow) : 1.
+// Sizes use mf13_wide_mul (shift-add, exact mod 2^64, proven in MF3) since n_gdn * gdn_floats * 4 / n_embd * 4 / ng *
+// gdn_floats * 4 / gdn_state * HV * gdn_state / C * 3 cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF13_K_WINDOW: i64 = 32i64   // session_internal.hpp kWindow (rows one session's decode window holds)
+
+fn mf13_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf13_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf13_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n_gdn * gdn_floats * 4 / n_embd
+// * 4 / ng * gdn_floats * 4 / gdn_state * HV * gdn_state / C * 3 cross 2^31 / 2^32 (long-context + multi-slot
+// multi-GiB).
+fn mf13_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf13_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf13_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn mf13_clamp_i(v: i64, lo: i64, hi: i64) -> i64 { mf13_min_i(mf13_max_i(v, lo), hi) }
+
+@export("mf13_dense_session_state")
+pub fn mf13_dense_session_state(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf13: input too short"); return 1u64; }
+    let mode = mf13_rd(inp, 0u64);
+
+    if mode == 0u64 {   // running_state_validate(pos, cells_valid, n_gdn, gdn_floats, n_embd, block, dflash_window, dctx_cap, dctx_from).
+        if inp.len() < 80u64 { m193_write_str(mut err, "mf13: running_state_validate input too short"); return 1u64; }
+        let pos = mf13_rd(inp, 8u64).to_i64();
+        let cells_valid = mf13_rd(inp, 16u64).to_i64();
+        let n_gdn = mf13_rd(inp, 24u64);
+        let gdn_floats = mf13_rd(inp, 32u64);
+        let n_embd = mf13_rd(inp, 40u64);
+        let block = mf13_rd(inp, 48u64) != 0u64;
+        let dflash_window = mf13_rd(inp, 56u64).to_i64();
+        let dctx_cap = mf13_rd(inp, 64u64).to_i64();
+        let dctx_from = mf13_rd(inp, 72u64).to_i64();
+        // pos < 0 || pos > cells_valid -> fail "checkpoint past valid KV cells".
+        if pos < 0i64 || pos > cells_valid {
+            mf13_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf13_wr(mut out, 8u64, 1u64);   // error_code = 1
+            mf13_wr(mut out, 16u64, 0u64);  // valid = 0
+            mf13_wr(mut out, 24u64, 0u64);  // gdn_bytes = 0
+            mf13_wr(mut out, 32u64, 0u64);  // drafter_bytes = 0
+            return 0u64;
+        }
+        // W = block ? min(dflash_window, dctx_cap) : 0; valid = clamp(pos - dctx_from, 0, min(W, pos)).
+        let W = if block { mf13_min_i(dflash_window, dctx_cap) } else { 0i64 };
+        let valid = mf13_clamp_i(pos - dctx_from, 0i64, mf13_min_i(W, pos));
+        // gdn_bytes = n_gdn * gdn_floats * 4; drafter_bytes = n_embd * 4.
+        let gdn_bytes = mf13_wide_mul(mf13_wide_mul(n_gdn, gdn_floats), 4u64);
+        let drafter_bytes = mf13_wide_mul(n_embd, 4u64);
+        mf13_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf13_wr(mut out, 8u64, 0u64);   // error_code = 0
+        mf13_wr(mut out, 16u64, valid.to_u64());
+        mf13_wr(mut out, 24u64, gdn_bytes);
+        mf13_wr(mut out, 32u64, drafter_bytes);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // running_restored_validate(pos, cells_valid, h1, h3, W, coordinates, h7).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf13: running_restored_validate input too short"); return 1u64; }
+        let pos = mf13_rd(inp, 8u64).to_i64();
+        let cells_valid = mf13_rd(inp, 16u64).to_i64();
+        let h1 = mf13_rd(inp, 24u64).to_i64();
+        let h3 = mf13_rd(inp, 32u64).to_i64();
+        let W = mf13_rd(inp, 40u64).to_i64();
+        let coordinates = mf13_rd(inp, 48u64) != 0u64;
+        let h7 = mf13_rd(inp, 56u64).to_i64();
+        // pos < 0 || pos > cells_valid || h1 != pos || h3 < 0 || h3 > W || h3 > pos || !coordinates || (h7 != 0 && h7 != 1) -> fail.
+        if pos < 0i64 || pos > cells_valid || h1 != pos || h3 < 0i64 || h3 > W || h3 > pos || !coordinates ||
+           (h7 != 0i64 && h7 != 1i64) {
+            mf13_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf13_wr(mut out, 8u64, 1u64);   // error_code = 1
+            mf13_wr(mut out, 16u64, 0u64);  // cells_valid_out = 0
+            mf13_wr(mut out, 24u64, pos.to_u64());   // dctx_from = pos
+            return 0u64;
+        }
+        // else: dctx_from = pos - h3; cells_valid_out = pos.
+        mf13_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf13_wr(mut out, 8u64, 0u64);   // error_code = 0
+        mf13_wr(mut out, 16u64, pos.to_u64());   // cells_valid_out = pos
+        mf13_wr(mut out, 24u64, (pos - h3).to_u64());   // dctx_from = pos - h3
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // cells_plan_validate(positions, from_cells_valid, max_context, drafter_match, block_match, dctx_cap_match).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf13: cells_plan_validate input too short"); return 1u64; }
+        let positions = mf13_rd(inp, 8u64).to_i64();
+        let from_cells_valid = mf13_rd(inp, 16u64).to_i64();
+        let max_context = mf13_rd(inp, 24u64).to_i64();
+        let drafter_match = mf13_rd(inp, 32u64) != 0u64;
+        let block_match = mf13_rd(inp, 40u64) != 0u64;
+        let dctx_cap_match = mf13_rd(inp, 48u64) != 0u64;
+        // positions < 0 || positions > from_cells_valid || positions > max_context || !drafter_match || !block_match || !dctx_cap_match -> false.
+        let ok = if positions < 0i64 || positions > from_cells_valid || positions > max_context || !drafter_match ||
+                     !block_match || !dctx_cap_match { 0i64 } else { 1i64 };
+        mf13_wr(mut out, 0u64, ok.to_u64());   // ok
+        mf13_wr(mut out, 8u64, if ok == 1i64 { 0u64 } else { 1u64 });   // error_code
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // decode_window_validate(n_tokens, pos, max_context, kWindow).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf13: decode_window_validate input too short"); return 1u64; }
+        let n_tokens = mf13_rd(inp, 8u64).to_i64();
+        let pos = mf13_rd(inp, 16u64).to_i64();
+        let max_context = mf13_rd(inp, 24u64).to_i64();
+        let kWindow = mf13_rd(inp, 32u64).to_i64();
+        // n_tokens < 1 || n_tokens > kWindow -> fail "a decode window of N rows"; pos < 0 || pos > max_context - n_tokens -> fail "the window passes the context".
+        if n_tokens < 1i64 || n_tokens > kWindow {
+            mf13_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf13_wr(mut out, 8u64, 1u64);   // error_code = 1
+            mf13_wr(mut out, 16u64, 0u64);  // kv_back_pos = 0
+            return 0u64;
+        }
+        if pos < 0i64 || pos > max_context - n_tokens {
+            mf13_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf13_wr(mut out, 8u64, 2u64);   // error_code = 2
+            mf13_wr(mut out, 16u64, 0u64);  // kv_back_pos = 0
+            return 0u64;
+        }
+        mf13_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf13_wr(mut out, 8u64, 0u64);   // error_code = 0
+        mf13_wr(mut out, 16u64, (pos + n_tokens).to_u64());   // kv_back_pos = pos + n_tokens
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // session_device_bytes(session_bytes_val, alt, ng, gdn_floats, blockbytes).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf13: session_device_bytes input too short"); return 1u64; }
+        let session_bytes_val = mf13_rd(inp, 8u64);
+        let alt = mf13_rd(inp, 16u64) != 0u64;
+        let ng = mf13_rd(inp, 24u64);
+        let gdn_floats = mf13_rd(inp, 32u64);
+        let blockbytes = mf13_rd(inp, 40u64);
+        // dev_bytes = session_bytes_val - (alt ? 0 : ng * gdn_floats * 4) + blockbytes.
+        let gdn_share = 0u64;
+        if !alt { gdn_share = mf13_wide_mul(mf13_wide_mul(ng, gdn_floats), 4u64); }
+        mf13_wr(mut out, 0u64, session_bytes_val - gdn_share + blockbytes);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // max_window(block_or_drafter, spec, kWindow).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf13: max_window input too short"); return 1u64; }
+        let block_or_drafter = mf13_rd(inp, 8u64) != 0u64;
+        let spec = mf13_rd(inp, 16u64).to_i64();
+        let kWindow = mf13_rd(inp, 24u64).to_i64();
+        // block_or_drafter ? clamp(spec, 1, kWindow) : 1.
+        let mw = if block_or_drafter { mf13_clamp_i(spec, 1i64, kWindow) } else { 1i64 };
+        mf13_wr(mut out, 0u64, mw.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf13: unknown mode");
+    return 1u64;
+}

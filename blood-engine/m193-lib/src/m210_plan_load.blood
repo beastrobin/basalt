@@ -1,0 +1,238 @@
+namespace bbm5a
+
+// M210: the LoadPlan host planning decisions in pure Blood - the read-queue / range planning
+// (LoadPlan::add's adjacent merge), the conversion byte arithmetic (conv_out_bytes / conv_unit),
+// the per-item validation the stock Loader::run does before any CUDA (host/dev destination
+// exclusivity, a device source copied as is, the file index, whole-element conversion ranges), the
+// plan byte totals (plan_file_bytes / plan_host_bytes / counted), and the host-memory admission
+// (should_keep_page_cache: the OS page cache vs O_DIRECT decision). C keeps only the platform
+// memory queries (host_available_memory / ram_usable / cgroup) and the CUDA / pinned transfer /
+// actual weight reads; it passes the memory inputs here and gets the planning decisions back.
+//
+// Conv enum (loader.hpp): Copy=0, Bf16High=1, ToF16=2, WidenF16=3, Bf16ToF32=4, Bf16ToQ8_0=5,
+// Bf16ToQ4_0=6.
+//
+// Input `in` (little-endian u64):
+//   [0] n_items, [8] n_files, [16] avail_mem (ram_usable hm, for extra_host <= avail),
+//   [24] avail_ram (ram_usable physical, for page_cache_fits), [32] cg_lim (cgroup limit),
+//   [40] kPageCacheMinBytes, [48] kPageCacheMarginBytes,
+//   [56] n_items x 104B item records:
+//     file(i64), off, bytes, from(addr,0=null), from_device(i64), host(addr,0=null), dev(addr,0=null),
+//     device(i64), conv, count(kOut=~0 or value), part(addr id,0=null), span(addr id), ready(addr id).
+//
+// Output `out`:
+//   [0] n_merged, [8] plan_file_bytes, [16] plan_host_bytes, [24] counted, [32] keep_page_cache(0/1),
+//   [40] n_merged x 104B merged item records (same layout as the input records).
+
+const M210_ITEM_SZ: u64 = 104u64
+const M210_KOUT: u64 = 18446744073709551615u64   // LoadItem::kOut (~0ull)
+const M210_U64MAX: u64 = 18446744073709551615u64
+
+fn m210_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m210_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// the bytes of one source element (of a block, for a block format) - conv_unit (loader.cpp).
+fn m210_conv_unit(conv: u64) -> u64 {
+    if conv == 1u64 || conv == 2u64 {   // Bf16High, ToF16
+        return 4u64;
+    }
+    if conv == 3u64 || conv == 4u64 {   // WidenF16, Bf16ToF32
+        return 2u64;
+    }
+    if conv == 5u64 || conv == 6u64 {   // Bf16ToQ8_0, Bf16ToQ4_0
+        return 64u64;
+    }
+    1u64                                 // Copy
+}
+
+// the bytes a converted range of `in` file bytes takes at its destination - conv_out_bytes.
+fn m210_conv_out(conv: u64, inp: u64) -> u64 {
+    if conv == 1u64 || conv == 2u64 {   // Bf16High, ToF16: f32 -> 16 bits
+        return inp / 2u64;
+    }
+    if conv == 3u64 || conv == 4u64 {   // WidenF16, Bf16ToF32: -> f32
+        return inp * 2u64;
+    }
+    if conv == 5u64 {                    // Bf16ToQ8_0: 34 bytes per 32 elements
+        return inp / 64u64 * 34u64;
+    }
+    if conv == 6u64 {                    // Bf16ToQ4_0: 18 bytes per 32 elements
+        return inp / 64u64 * 18u64;
+    }
+    inp                                   // Copy
+}
+
+struct M210Item {
+    file: i64,
+    off: u64,
+    bytes: u64,
+    from: u64,        // address, 0 = null
+    from_device: i64,
+    host: u64,        // address, 0 = null
+    dev: u64,         // address, 0 = null
+    device: i64,
+    conv: u64,
+    count: u64,
+    part: u64,        // address id, 0 = null
+    span: u64,        // address id
+    ready: u64,       // address id
+}
+
+@export("m210_plan_load")
+pub fn m210_plan_load(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 56u64 { m193_write_str(mut err, "m210: input too short"); return 1u64; }
+    let n_items = m210_rd(inp, 0u64);
+    let n_files = m210_rd(inp, 8u64);
+    let avail_mem = m210_rd(inp, 16u64);
+    let avail_ram = m210_rd(inp, 24u64);
+    let cg_lim = m210_rd(inp, 32u64);
+    let kmin = m210_rd(inp, 40u64);
+    let kmargin = m210_rd(inp, 48u64);
+    let base = 56u64;
+    if inp.len() < base + n_items * M210_ITEM_SZ { m193_write_str(mut err, "m210: item records truncated"); return 1u64; }
+
+    // ---- parse the items, resolving count == kOut to conv_out_bytes (LoadPlan::add does this).
+    let items: Vec<M210Item> = Vec.with_capacity(n_items);
+    let ii = 0u64;
+    while ii < n_items {
+        let r = base + ii * M210_ITEM_SZ;
+        let bytes = m210_rd(inp, r + 16u64);
+        let conv = m210_rd(inp, r + 64u64);
+        let count = m210_rd(inp, r + 72u64);
+        if count == M210_KOUT { count = m210_conv_out(conv, bytes); }
+        if bytes != 0u64 {   // LoadPlan::add skips a zero-byte item.
+            items.push(M210Item {
+                file: m210_rd(inp, r).to_i64(),
+                off: m210_rd(inp, r + 8u64),
+                bytes: bytes,
+                from: m210_rd(inp, r + 24u64),
+                from_device: m210_rd(inp, r + 32u64).to_i64(),
+                host: m210_rd(inp, r + 40u64),
+                dev: m210_rd(inp, r + 48u64),
+                device: m210_rd(inp, r + 56u64).to_i64(),
+                conv: conv,
+                count: count,
+                part: m210_rd(inp, r + 80u64),
+                span: m210_rd(inp, r + 88u64),
+                ready: m210_rd(inp, r + 96u64),
+            });
+        }
+        ii += 1;
+    }
+
+    // ---- the adjacent merge (LoadPlan::add): a host item adjacent to the last in the file and in
+    // memory, with the same conversion, part, span and completion, extends it. Only host items join
+    // (two device allocations that touch are still two).
+    let merged: Vec<M210Item> = Vec.with_capacity(items.len());
+    let mi = 0u64;
+    while mi < items.len() {
+        let it = items[mi];
+        if merged.len() == 0u64 {
+            merged.push(it);
+        } else {
+            let p = merged[merged.len() - 1u64];
+            let out_p = m210_conv_out(p.conv, p.bytes);
+            let same_dst = p.host != 0u64 && it.host != 0u64 && p.host + out_p == it.host;
+            let same_src = p.from == 0u64 && it.from == 0u64 && p.file == it.file && p.off + p.bytes == it.off;
+            if same_src && same_dst && p.conv == it.conv && p.part == it.part && p.span == it.span
+                && p.ready == it.ready {
+                let pm = p;
+                pm.bytes = pm.bytes + it.bytes;
+                pm.count = pm.count + it.count;
+                merged[merged.len() - 1u64] = pm;
+            } else {
+                merged.push(it);
+            }
+        }
+        mi += 1;
+    }
+
+    // ---- the stock Loader::run per-item validation (fail closed, before any CUDA).
+    let vi = 0u64;
+    while vi < merged.len() {
+        let it = merged[vi];
+        let has_host = it.host != 0u64;
+        let has_dev = it.dev != 0u64;
+        if has_host == has_dev { m193_write_str(mut err, "load plan: an item needs one destination"); return 1u64; }
+        if it.from_device >= 0i64 && it.conv != 0u64 { m193_write_str(mut err, "load plan: a device source is copied as is"); return 1u64; }
+        if it.from == 0u64 && (it.file < 0i64 || it.file >= n_files.to_i64()) { m193_write_str(mut err, "load plan: an item names no file"); return 1u64; }
+        if it.bytes % m210_conv_unit(it.conv) != 0u64 { m193_write_str(mut err, "load plan: a converted range is not whole elements"); return 1u64; }
+        vi += 1;
+    }
+
+    // ---- plan byte totals (Loader::run). plan_file_bytes counts the file reads; the staging-mirror
+    // adjustment is run-internal (C keeps it), so this is the plain sum for file-read items.
+    let plan_file_bytes = 0u64;
+    let plan_host_bytes = 0u64;
+    let counted = 0u64;
+    let ti = 0u64;
+    while ti < merged.len() {
+        let it = merged[ti];
+        if it.from == 0u64 {
+            plan_file_bytes = plan_file_bytes + it.bytes;
+            if it.host != 0u64 { plan_host_bytes = plan_host_bytes + m210_conv_out(it.conv, it.bytes); }
+        }
+        counted = counted + it.count;
+        ti += 1;
+    }
+
+    // ---- host-memory admission (should_keep_page_cache): the OS page cache vs O_DIRECT.
+    // page_cache_fits: file < kmin -> false; overflow guards; need = file + extra + margin;
+    // available >= need && cgroup_limit >= need. should_keep: file >= kmin && extra <= avail_mem
+    // && page_cache_fits(file, extra, avail_ram, cg_lim).
+    let keep = 0u64;
+    if plan_file_bytes >= kmin {
+        let fits = false;
+        if plan_host_bytes <= M210_U64MAX - plan_file_bytes {
+            let sum = plan_file_bytes + plan_host_bytes;
+            if kmargin <= M210_U64MAX - sum {
+                let need = sum + kmargin;
+                fits = avail_ram >= need && cg_lim >= need;
+            }
+        }
+        if plan_host_bytes <= avail_mem && fits { keep = 1u64; }
+    }
+
+    // ---- output.
+    m210_wr(mut out, 0u64, merged.len());
+    m210_wr(mut out, 8u64, plan_file_bytes);
+    m210_wr(mut out, 16u64, plan_host_bytes);
+    m210_wr(mut out, 24u64, counted);
+    m210_wr(mut out, 32u64, keep);
+    let ob = 40u64;
+    let oi = 0u64;
+    while oi < merged.len() {
+        let it = merged[oi];
+        let r = ob + oi * M210_ITEM_SZ;
+        m210_wr(mut out, r, it.file.to_u64());
+        m210_wr(mut out, r + 8u64, it.off);
+        m210_wr(mut out, r + 16u64, it.bytes);
+        m210_wr(mut out, r + 24u64, it.from);
+        m210_wr(mut out, r + 32u64, it.from_device.to_u64());
+        m210_wr(mut out, r + 40u64, it.host);
+        m210_wr(mut out, r + 48u64, it.dev);
+        m210_wr(mut out, r + 56u64, it.device.to_u64());
+        m210_wr(mut out, r + 64u64, it.conv);
+        m210_wr(mut out, r + 72u64, it.count);
+        m210_wr(mut out, r + 80u64, it.part);
+        m210_wr(mut out, r + 88u64, it.span);
+        m210_wr(mut out, r + 96u64, it.ready);
+        oi += 1;
+    }
+    0u64
+}

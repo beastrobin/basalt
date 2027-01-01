@@ -1,0 +1,189 @@
+namespace bbm5a
+
+// MF17: the Inkling-2-Mini true continuation / prefill / decode host control in pure Blood (inkling2
+// session_decode.cpp decode_window / session_forward.cpp refresh_tally / run_layer / session_prompt.cpp
+// prefill_chunk are the consumers). Blood is the decision-maker for the Inkling-2 session's continuation / prefill /
+// decode host control -- the decode window's validate (the empty window / the window starts past valid cells / the
+// stale rings / the window runs past the context), the prefill chunk's validate (the prompt starts past valid cells /
+// the stale rings / the prompt runs past the context / a read beside the windows is one prompt-path piece of the
+// grid), the expert tally refresh (the expert pairs, the dirty flag, the tally_h size), the layer visit's rows (the
+// rows * E), the decode window's chunks (the kWindowRows granule, the last chunk's rows) and the lookups increment
+// (the n * n_used * visits). C keeps the GPU kernel / launch and the OS IO (the cudaMalloc / cudaMemcpyAsync /
+// cudaMemsetAsync / the layer visits / the forward / the settle / the rebalance / the loan / the draft). This is the
+// Inkling-2 true continuation / prefill / decode host control (the inkling2 session, BEYOND MF16's session_state.cpp
+// caches_usable / count_backed / drop_stale_read_ahead / ensure_positions / running_state / cells_bytes and MF10's
+// session / layer-split / cache planning); MF16 did the Inkling-2 session's state / checkpoint / KV restore, MF10
+// did the session / layer-split / cache planning, this is the Inkling-2 session's own continuation / prefill / decode
+// Source provenance comment omitted.
+// pack is read-only metadata (not loaded), the formulas are geometry-driven. The decisions:
+//   decode_window_validate      - session_decode.cpp:6-50: n_tokens < 1 -> error "inkling2: an empty window"; pos < 0
+//                            || pos > cells_valid -> error "inkling2: the window starts past valid cells"; stale &&
+//                            pos > 0 -> stale; pos + n_tokens > context -> Refused "inkling2: the window runs past the
+//                            context".
+//   prefill_chunk_validate      - session_prompt.cpp:6-58: pos < 0 || pos > cells_valid || n_tokens < 0 -> error
+//                            "inkling2: the prompt starts past valid cells"; stale && pos > 0 -> stale; pos + n_tokens
+//                            > context -> Refused "inkling2: the prompt runs past the context"; beside && (piece !=
+//                            n_tokens || !staged) -> error "inkling2: a read beside the windows is one prompt-path
+//                            piece of the grid".
+//   refresh_tally_expert_pairs  - session_forward.cpp:30-46: n = expert_pairs(); if !tally_dirty && tally_h_size == n
+//                            -> ok, n (the tally is fresh); else ok, n (the tally is refreshed, tally_h assigned n).
+//   run_layer_rows              - session_forward.cpp:52-75: RE = rows * E (the layer visit's rows * the experts).
+//   decode_window_chunks        - session_decode.cpp:32-50: for t0 = 0..n_tokens step kWindowRows: n = min(kWindowRows,
+//                            n_tokens - t0); last = t0 + n == n_tokens. n_chunks = (n_tokens + kWindowRows - 1) /
+//                            kWindowRows; last_chunk_rows = n_tokens - (n_chunks - 1) * kWindowRows.
+//   lookups_increment           - session_decode.cpp:50: lookups = n * n_used * visits_size (the decode window's
+//                            lookups increment).
+// Constants: kWindowRows (the window rows granule), kRebalanceRows. Sizes use mf17_wide_mul (shift-add, exact mod
+// 2^64, proven in MF3) since n * n_used * visits_size / rows * E cross 2^31 / 2^32 (long-context + multi-slot
+// multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf17_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf17_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf17_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n * n_used * visits_size /
+// rows * E cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+fn mf17_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf17_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+@export("mf17_inkling2_decode_forward_prompt")
+pub fn mf17_inkling2_decode_forward_prompt(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf17: input too short"); return 1u64; }
+    let mode = mf17_rd(inp, 0u64);
+
+    if mode == 0u64 {   // decode_window_validate(n_tokens, pos, cells_valid, context, stale, pos_gt_0).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf17: decode_window_validate input too short"); return 1u64; }
+        let n_tokens = mf17_rd(inp, 8u64).to_i64();
+        let pos = mf17_rd(inp, 16u64).to_i64();
+        let cells_valid = mf17_rd(inp, 24u64).to_i64();
+        let context = mf17_rd(inp, 32u64).to_i64();
+        let stale = mf17_rd(inp, 40u64) != 0u64;
+        let pos_gt_0 = mf17_rd(inp, 48u64) != 0u64;
+        // n_tokens < 1 -> error_code 1 "inkling2: an empty window"; pos < 0 || pos > cells_valid -> error_code 2
+        // "inkling2: the window starts past valid cells"; stale && pos > 0 -> error_code 3 stale; pos + n_tokens >
+        // context -> error_code 4 Refused "inkling2: the window runs past the context".
+        if n_tokens < 1i64 {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if pos < 0i64 || pos > cells_valid {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if stale && pos_gt_0 {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        if pos + n_tokens > context {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 4u64); return 0u64;
+        }
+        mf17_wr(mut out, 0u64, 1u64); mf17_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // prefill_chunk_validate(pos, cells_valid, n_tokens, context, stale, pos_gt_0, beside, staged, piece_eq, grid).
+        if inp.len() < 88u64 { m193_write_str(mut err, "mf17: prefill_chunk_validate input too short"); return 1u64; }
+        let pos = mf17_rd(inp, 8u64).to_i64();
+        let cells_valid = mf17_rd(inp, 16u64).to_i64();
+        let n_tokens = mf17_rd(inp, 24u64).to_i64();
+        let context = mf17_rd(inp, 32u64).to_i64();
+        let stale = mf17_rd(inp, 40u64) != 0u64;
+        let pos_gt_0 = mf17_rd(inp, 48u64) != 0u64;
+        let beside = mf17_rd(inp, 56u64) != 0u64;
+        let staged = mf17_rd(inp, 64u64) != 0u64;
+        let piece_eq = mf17_rd(inp, 72u64) != 0u64;
+        let grid = mf17_rd(inp, 80u64) != 0u64;
+        // pos < 0 || pos > cells_valid || n_tokens < 0 -> error_code 1 "inkling2: the prompt starts past valid cells";
+        // stale && pos > 0 -> error_code 2 stale; pos + n_tokens > context -> error_code 3 Refused "inkling2: the
+        // prompt runs past the context"; beside && (piece != n_tokens || !staged) -> error_code 4 "inkling2: a read
+        // beside the windows is one prompt-path piece of the grid".
+        if pos < 0i64 || pos > cells_valid || n_tokens < 0i64 {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if stale && pos_gt_0 {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if pos + n_tokens > context {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        if beside && (!piece_eq || !staged) {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 4u64); return 0u64;
+        }
+        mf17_wr(mut out, 0u64, 1u64); mf17_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // refresh_tally_expert_pairs(n_expert, tally_dirty, tally_h_size).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf17: refresh_tally_expert_pairs input too short"); return 1u64; }
+        let n_expert = mf17_rd(inp, 8u64);
+        let tally_dirty = mf17_rd(inp, 16u64) != 0u64;
+        let tally_h_size = mf17_rd(inp, 24u64);
+        // n = expert_pairs(); if !tally_dirty && tally_h_size == n -> ok, n (the tally is fresh); else ok, n (the
+        // tally is refreshed, tally_h assigned n).
+        mf17_wr(mut out, 0u64, 1u64);   // ok = 1 (the refresh always succeeds)
+        mf17_wr(mut out, 8u64, n_expert);   // n = expert_pairs
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // run_layer_rows(rows, E).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf17: run_layer_rows input too short"); return 1u64; }
+        let rows = mf17_rd(inp, 8u64);
+        let E = mf17_rd(inp, 16u64);
+        // RE = rows * E (the layer visit's rows * the experts).
+        mf17_wr(mut out, 0u64, mf17_wide_mul(rows, E));
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // decode_window_chunks(n_tokens, kWindowRows).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf17: decode_window_chunks input too short"); return 1u64; }
+        let n_tokens = mf17_rd(inp, 8u64).to_i64();
+        let kWindowRows = mf17_rd(inp, 16u64).to_i64();
+        // for t0 = 0..n_tokens step kWindowRows: n = min(kWindowRows, n_tokens - t0); last = t0 + n == n_tokens.
+        // n_chunks = (n_tokens + kWindowRows - 1) / kWindowRows; last_chunk_rows = n_tokens - (n_chunks - 1) * kWindowRows.
+        if n_tokens <= 0i64 || kWindowRows <= 0i64 {
+            mf17_wr(mut out, 0u64, 0u64); mf17_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        let n_chunks = (n_tokens + kWindowRows - 1i64) / kWindowRows;
+        let last_chunk_rows = n_tokens - (n_chunks - 1i64) * kWindowRows;
+        mf17_wr(mut out, 0u64, n_chunks.to_u64());
+        mf17_wr(mut out, 8u64, last_chunk_rows.to_u64());
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // lookups_increment(n, n_used, visits_size).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf17: lookups_increment input too short"); return 1u64; }
+        let n = mf17_rd(inp, 8u64);
+        let n_used = mf17_rd(inp, 16u64);
+        let visits_size = mf17_rd(inp, 24u64);
+        // lookups = n * n_used * visits_size (the decode window's lookups increment).
+        mf17_wr(mut out, 0u64, mf17_wide_mul(mf17_wide_mul(n, n_used), visits_size));
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf17: unknown mode");
+    return 1u64;
+}

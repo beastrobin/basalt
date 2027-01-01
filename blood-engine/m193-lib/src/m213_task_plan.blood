@@ -1,0 +1,294 @@
+namespace bbm5a
+
+// M213: the Loader::run CPU-only task planning in pure Blood - the staging mirror computation
+// (which host ranges are runs of whole device reads and share their staging), the piece split
+// (each item into kChunk pieces, kChunk/4 for a converted range), the card ordering (a stable sort
+// of the device reads by card rank: the main card first, then the others by ordinal, plan order
+// within a card), the ready ownership (the completion handles a file-to-host read's pieces count
+// down) and the two rounds (device reads + the host reads that follow them, then the memory copies
+// whose sources those reads fill). C keeps the CUDA / pinned transfer, the staging buffers and the
+// actual reads; it hands the merged item queue + main_card + the chunk constants here and gets the
+// task queue back.
+//
+// Input `in` (little-endian u64):
+//   [0] n_items, [8] main_card (i64), [16] kChunk, [24] kAlign, [32] threads, [40] n_files,
+//   [48] n_items x 104B item records (the m210 layout: file, off, bytes, from, from_device, host,
+//        dev, device, conv, count, part, span_addr, ready_addr).
+//
+// Output `out`:
+//   [0] n_round0, [8] n_round1, [16] piece, [24] out_piece, [32] device_bytes, [40] early_ram,
+//   [48] last_card_item, [56] n_workers, [64] device_tasks, [72] n_ready,
+//   [80] n_round0 x 24B tasks (item u64, off u64, len u64),
+//   then n_round1 x 24B tasks,
+//   then n_ready x 16B (ready_addr u64, count u64),
+//   then n_items x 16B mirror (dst u64, src_item u64).
+
+const M213_TASK_SZ: u64 = 24u64
+const M213_U64MAX: u64 = 18446744073709551615u64
+
+struct M213Task { item: u64, off: u64, len: u64 }
+struct M213Mirror { dst: u64, src: u64 }
+
+@export("m213_task_plan")
+pub fn m213_task_plan(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 48u64 { m193_write_str(mut err, "m213: input too short"); return 1u64; }
+    let n_items = m210_rd(inp, 0u64);
+    let main_card = m210_rd(inp, 8u64).to_i64();
+    let kchunk = m210_rd(inp, 16u64);
+    let _kalign = m210_rd(inp, 24u64);
+    let threads = m210_rd(inp, 32u64);
+    let base = 48u64;
+    if inp.len() < base + n_items * M210_ITEM_SZ { m193_write_str(mut err, "m213: item records truncated"); return 1u64; }
+
+    // ---- parse the items.
+    let items: Vec<M210Item> = Vec.with_capacity(n_items);
+    let ii = 0u64;
+    while ii < n_items {
+        let r = base + ii * M210_ITEM_SZ;
+        items.push(M210Item {
+            file: m210_rd(inp, r).to_i64(),
+            off: m210_rd(inp, r + 8u64),
+            bytes: m210_rd(inp, r + 16u64),
+            from: m210_rd(inp, r + 24u64),
+            from_device: m210_rd(inp, r + 32u64).to_i64(),
+            host: m210_rd(inp, r + 40u64),
+            dev: m210_rd(inp, r + 48u64),
+            device: m210_rd(inp, r + 56u64).to_i64(),
+            conv: m210_rd(inp, r + 64u64),
+            count: m210_rd(inp, r + 72u64),
+            part: m210_rd(inp, r + 80u64),
+            span: m210_rd(inp, r + 88u64),
+            ready: m210_rd(inp, r + 96u64),
+        });
+        ii += 1;
+    }
+
+    // ---- the staging mirror (mirrors()): a host range that is a run of whole device reads shares
+    // their staging. gpu maps (file, off) -> the device read; a host item fully covered by a
+    // contiguous run of device reads mirrors them.
+    let mirror: Vec<M213Mirror> = Vec.with_capacity(n_items);
+    let mi = 0u64;
+    while mi < n_items { mirror.push(M213Mirror { dst: 0u64, src: 0u64 }); mi += 1; }
+    let has_host = false;
+    let hi = 0u64;
+    while hi < n_items {
+        if items[hi].host != 0u64 && items[hi].from == 0u64 { has_host = true; }
+        hi += 1;
+    }
+    if has_host {
+        // gpu: (file, off) -> item index, for the device reads.
+        let gpu_file: Vec<i64> = Vec.new();
+        let gpu_off: Vec<u64> = Vec.new();
+        let gpu_idx: Vec<u64> = Vec.new();
+        let gi = 0u64;
+        while gi < n_items {
+            let it = items[gi];
+            if it.from != 0u64 || it.from_device >= 0i64 || it.conv != 0u64 || it.bytes == 0u64 {
+                gi += 1;
+                continue;
+            }
+            if it.dev != 0u64 {
+                gpu_file.push(it.file);
+                gpu_off.push(it.off);
+                gpu_idx.push(gi);
+            }
+            gi += 1;
+        }
+        let ri = 0u64;
+        while ri < n_items {
+            let it = items[ri];
+            if it.from != 0u64 || it.from_device >= 0i64 || it.conv != 0u64 || it.bytes == 0u64
+                || it.off > M213_U64MAX - it.bytes {
+                ri += 1;
+                continue;
+            }
+            if it.dev != 0u64 { ri += 1; continue; }
+            if it.count != it.bytes || it.span != 0u64 { ri += 1; continue; }
+            // walk the host range, finding the contiguous device reads that cover it.
+            let run: Vec<u64> = Vec.new();
+            let offset = 0u64;
+            let ok = true;
+            while offset < it.bytes {
+                let want_off = it.off + offset;
+                let found = -1i64;
+                let fj = 0u64;
+                while fj < gpu_file.len() {
+                    if gpu_file[fj] == it.file && gpu_off[fj] == want_off { found = gpu_idx[fj].to_i64(); break; }
+                    fj += 1;
+                }
+                if found < 0i64 { ok = false; break; }
+                let f = found.to_u64();
+                if mirror[f].dst != 0u64 { ok = false; break; }
+                let n = items[f].bytes;
+                if n > it.bytes - offset { ok = false; break; }
+                run.push(f);
+                offset += n;
+            }
+            if !ok || offset != it.bytes { ri += 1; continue; }
+            mirror[ri] = M213Mirror { dst: it.host, src: ri };
+            let rj = 0u64;
+            while rj < run.len() {
+                let j = run[rj];
+                mirror[j] = M213Mirror { dst: it.host + (items[j].off - it.off), src: ri };
+                rj += 1;
+            }
+            ri += 1;
+        }
+    }
+
+    // ---- the task split: last card read, then each item into kChunk pieces (kChunk/4 for a
+    // converted range), into round 0 (device reads), round 1 (memory copies) or host_reads (file to
+    // host, no device); the ready handles a file-to-host read's pieces count down.
+    let last_card_item = 0u64;
+    let lci = 0u64;
+    while lci < n_items {
+        if items[lci].from == 0u64 && items[lci].dev != 0u64 { last_card_item = lci; }
+        lci += 1;
+    }
+    let round0: Vec<M213Task> = Vec.new();   // device reads (then the host reads appended)
+    let round1: Vec<M213Task> = Vec.new();   // memory copies
+    let host_reads: Vec<M213Task> = Vec.new();
+    let piece = 0u64;
+    let out_piece = 0u64;
+    let device_bytes = 0u64;
+    let early_ram = 0u64;
+    let ready_addr: Vec<u64> = Vec.new();
+    let ready_count: Vec<u64> = Vec.new();
+    let ti = 0u64;
+    while ti < n_items {
+        let it = items[ti];
+        if it.host != 0u64 && mirror[ti].dst != 0u64 { ti += 1; continue; }   // its device tasks place this range
+        let step = if it.conv == 0u64 { kchunk } else { kchunk / 4u64 };
+        let from_file = it.from == 0u64;
+        let has_ready = it.ready != 0u64 && from_file && it.host != 0u64;
+        if from_file && it.dev != 0u64 { device_bytes = device_bytes + it.bytes; }
+        let off = 0u64;
+        while off < it.bytes {
+            let len = if step < it.bytes - off { step } else { it.bytes - off };
+            let t = M213Task { item: ti, off: off, len: len };
+            if !from_file {
+                round1.push(t);
+            } else if it.dev != 0u64 {
+                round0.push(t);
+            } else {
+                host_reads.push(t);
+                if ti < last_card_item { early_ram = host_reads.len(); }
+            }
+            if len > piece { piece = len; }
+            if it.conv != 0u64 {
+                let ob = m210_conv_out(it.conv, len);
+                if ob > out_piece { out_piece = ob; }
+            }
+            if has_ready {
+                // count the pieces per ready handle (the completion counts down).
+                let found = false;
+                let k = 0u64;
+                while k < ready_addr.len() {
+                    if ready_addr[k] == it.ready { ready_count[k] = ready_count[k] + 1u64; found = true; break; }
+                    k += 1;
+                }
+                if !found { ready_addr.push(it.ready); ready_count.push(1u64); }
+            }
+            off += len;
+        }
+        ti += 1;
+    }
+
+    // ---- the card ordering: a stable sort of the device reads by card rank (the main card first,
+    // then the others by ordinal; plan order within a card). Bucket by rank, ascending, stable.
+    let min_rank = 0i64;
+    let max_rank = 0i64;
+    if round0.len() > 0u64 {
+        let d0 = items[round0[0].item].device;
+        min_rank = if d0 == main_card { -1i64 } else { d0 };
+        max_rank = min_rank;
+        let ri = 0u64;
+        while ri < round0.len() {
+            let d = items[round0[ri].item].device;
+            let r = if d == main_card { -1i64 } else { d };
+            if r < min_rank { min_rank = r; }
+            if r > max_rank { max_rank = r; }
+            ri += 1;
+        }
+        let sorted: Vec<M213Task> = Vec.with_capacity(round0.len());
+        let rank = min_rank;
+        while rank <= max_rank {
+            let ri = 0u64;
+            while ri < round0.len() {
+                let d = items[round0[ri].item].device;
+                let r = if d == main_card { -1i64 } else { d };
+                if r == rank { let t = round0[ri]; sorted.push(t); }
+                ri += 1;
+            }
+            rank += 1;
+        }
+        round0 = sorted;
+    }
+    let device_tasks = round0.len();
+    // the host reads follow the card reads in round 0.
+    let hr = 0u64;
+    while hr < host_reads.len() { let t = host_reads[hr]; round0.push(t); hr += 1; }
+    let r0 = round0.len();
+    let r1 = round1.len();
+    let n_workers = if r0 > r1 { r0 } else { r1 };   // max(round0, round1), capped by threads below
+    if n_workers > threads { n_workers = threads; }
+    // emit the ready handles sorted by address (the stock planning emits them in map order).
+    let si = 1u64;
+    while si < ready_addr.len() {
+        let a = ready_addr[si];
+        let c = ready_count[si];
+        let j = si;
+        while j > 0u64 && ready_addr[j - 1u64] > a {
+            ready_addr[j] = ready_addr[j - 1u64];
+            ready_count[j] = ready_count[j - 1u64];
+            j -= 1;
+        }
+        ready_addr[j] = a;
+        ready_count[j] = c;
+        si += 1;
+    }
+
+    // ---- output.
+    m210_wr(mut out, 0u64, round0.len());
+    m210_wr(mut out, 8u64, round1.len());
+    m210_wr(mut out, 16u64, piece);
+    m210_wr(mut out, 24u64, out_piece);
+    m210_wr(mut out, 32u64, device_bytes);
+    m210_wr(mut out, 40u64, early_ram);
+    m210_wr(mut out, 48u64, last_card_item);
+    m210_wr(mut out, 56u64, n_workers);
+    m210_wr(mut out, 64u64, device_tasks);
+    m210_wr(mut out, 72u64, ready_addr.len());
+    let p = 80u64;
+    let oi = 0u64;
+    while oi < round0.len() {
+        m210_wr(mut out, p, round0[oi].item);
+        m210_wr(mut out, p + 8u64, round0[oi].off);
+        m210_wr(mut out, p + 16u64, round0[oi].len);
+        p += M213_TASK_SZ;
+        oi += 1;
+    }
+    let ri = 0u64;
+    while ri < round1.len() {
+        m210_wr(mut out, p, round1[ri].item);
+        m210_wr(mut out, p + 8u64, round1[ri].off);
+        m210_wr(mut out, p + 16u64, round1[ri].len);
+        p += M213_TASK_SZ;
+        ri += 1;
+    }
+    let di = 0u64;
+    while di < ready_addr.len() {
+        m210_wr(mut out, p, ready_addr[di]);
+        m210_wr(mut out, p + 8u64, ready_count[di]);
+        p += 16u64;
+        di += 1;
+    }
+    let mi = 0u64;
+    while mi < n_items {
+        m210_wr(mut out, p, mirror[mi].dst);
+        m210_wr(mut out, p + 8u64, mirror[mi].src);
+        p += 16u64;
+        mi += 1;
+    }
+    0u64
+}

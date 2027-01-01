@@ -1,0 +1,86 @@
+namespace bbm5a
+
+// MF43: the Qwen3.5 DFlash 2 block drafter's shape metadata in pure Blood (block_meta.cpp block_meta_targets_ok /
+// targets_ok / conv_ok / block validate / n_blocks validate / heads validate / head_dim validate / topk_rank_window validate).
+// Blood is the decision-maker for the Qwen3.5 block drafter's shape metadata (BEYOND MF11's Qwen3.5 loaded.cpp device bytes /
+// split free + memory_plan.cpp per-layer session bytes / MoE layer bytes / plan_load's need / per-layer copies). The block
+// drafter's shape metadata (the targets_ok: the target layers validation; the conv_ok: the conv kernel validation; the block
+// validate: d.block < 2 || d.block > 16; the n_blocks validate: n_blocks <= 0; the heads validate: n_kv <= 0 || n_head <= 0
+// || n_head % n_kv != 0 || n_head / n_kv > 8; the head_dim validate: head_dim != 128 && head_dim != 256; the topk_rank_window
+// validate: top_k <= 0 || top_k > 64 || rank <= 0 || window <= 0). The stock consumer is src/models/qwen35/block_meta.cpp
+// (block_meta). Blood decides the block drafter's shape metadata; C keeps the actual GGUF meta reading (the gg.get / the
+// MetaValue / the target_layers / the conv_kernel / the block_size / the mask_token_id / the selector_rank / the
+// selector_top_k / the sliding_window / the attention.head_count / the attention.head_count_kv / the attention.key_length /
+// the rope.freq_base / the attention.layer_norm_rms_epsilon / the block_count). This is the Qwen3.5 block drafter's shape
+// metadata (BEYOND MF11). Pure Blood output actually consumed (the blood result is used when Ok; else stock). Legal varied
+// sentinel + mixed failure actual macro ON/OFF syntax. CPU-only, no GPU/model/production/CUDA kernels/BF16/download/push/
+// Source provenance comment omitted.
+//   block_meta_targets_ok   - block_meta.cpp:24-25: !target_layers_empty && all_targets_in_range -> 1 (ok); else 0 (the
+//                         targets_ok: the target layers validation; all_targets_in_range = every tl >= 0 && tl < n_layers).
+//   block_meta_conv_ok      - block_meta.cpp:26-27: (ck == 0 && conv_group == 0) || (ck == 2 && conv_group > 0 && H %
+//                         conv_group == 0) -> 1 (ok); else 0 (the conv_ok: the conv kernel validation).
+//   block_meta_validate_block - block_meta.cpp:28: block < 2 || block > 16 -> 1 (fail); else 0 (pass) (the block validate).
+//   block_meta_validate_nblocks - block_meta.cpp:28: n_blocks <= 0 -> 1 (fail); else 0 (pass) (the n_blocks validate).
+//   block_meta_validate_heads - block_meta.cpp:29: n_kv <= 0 || n_head <= 0 || n_head % n_kv != 0 || n_head / n_kv > 8 -> 1
+//                         (fail); else 0 (pass) (the heads validate).
+//   block_meta_validate_head_dim - block_meta.cpp:30: head_dim != 128 && head_dim != 256 -> 1 (fail); else 0 (pass) (the
+//                         head_dim validate).
+//   block_meta_validate_topk_rank_window - block_meta.cpp:30-31: top_k <= 0 || top_k > 64 || rank <= 0 || window <= 0 -> 1
+//                         (fail); else 0 (pass) (the top_k/rank/window validate).
+// Constants: block range 2..16, head_dim 128/256, top_k 1..64. Inputs: target_layers_empty / all_targets_in_range / ck /
+// conv_group / H / block / n_blocks / n_kv / n_head / head_dim / top_k / rank / window.
+
+fn mf43_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf43_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn mf43_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf43_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+// V2 fixed 32-byte input [mode,a,b,c], exact 16-byte output [value, marker].
+@export("mf43_qwen35_block_drafter_meta_v2")
+pub fn mf43_qwen35_block_drafter_meta_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() != 32u64 || out.len() != 16u64 { return 1u64; }
+    let mode = mf43_rd(inp, 0u64);
+    let u = mf43_rd(inp, 8u64);
+    let v = mf43_rd(inp, 16u64);
+    let w = mf43_rd(inp, 24u64);
+    let a = u.to_i64();
+    let b = v.to_i64();
+    let c = w.to_i64();
+    let answer = false;
+    if mode == 0u64 {
+        if u > 1u64 || v > 1u64 { return 2u64; }
+        answer = u == 0u64 && v == 1u64;
+    } else if mode == 1u64 {
+        answer = (a == 0i64 && b == 0i64) || (a == 2i64 && b > 0i64 && c % b == 0i64);
+    } else if mode == 2u64 {
+        answer = a < 2i64 || a > 16i64;
+    } else if mode == 3u64 {
+        answer = a <= 0i64;
+    } else if mode == 4u64 {
+        if a <= 0i64 || b <= 0i64 { answer = true; }
+        else { answer = b % a != 0i64 || b / a > 8i64; }
+    } else if mode == 5u64 {
+        answer = a != 128i64 && a != 256i64;
+    } else if mode == 6u64 {
+        answer = a <= 0i64 || a > 64i64 || b <= 0i64 || c <= 0i64;
+    } else { return 2u64; }
+    mf43_wr(mut out, 0u64, if answer { 1u64 } else { 0u64 });
+    mf43_wr(mut out, 8u64, 43002u64);
+    0u64
+}

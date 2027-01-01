@@ -1,9 +1,18 @@
 // src/core/tier_policy.cpp - where the experts live: the splits, the homes and the caps of the tiers (tier_policy.hpp).
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/m236_blood_tier_budget.hpp"
 
 namespace basalt::core::policy {
 
 Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, int ram_cap) {
+#ifdef _WIN32
+    // M236: where a layer's experts live is the pure Blood decision under opt-in; the stock C++ plan is
+    // the default. C keeps the device memory, the file reads and the CUDA handles.
+    if (m236::blood_tier_budget_enabled()) {
+        const auto h = m236::blood_plan_homes(n_expert, main_slots, peer_slots, ram_slots, ram_cap);
+        return Homes{h.main, h.peer, h.ram, h.file};
+    }
+#endif
     Homes h;
     h.peer = peer_slots < n_expert ? peer_slots : n_expert;
     const int left = n_expert - h.peer;
@@ -17,6 +26,10 @@ Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, in
 }
 
 uint64_t scale_share(uint64_t total, uint64_t part, uint64_t whole) {
+#ifdef _WIN32
+    // M236: the overflow-safe proportional share is the pure Blood decision under opt-in.
+    if (m236::blood_tier_budget_enabled()) return m236::blood_scale_share(total, part, whole);
+#endif
     if (total == 0 || part == 0 || whole == 0) return 0;
     if (part >= whole) return total;
     if (part <= UINT64_MAX / total) return (total * part) / whole;
@@ -41,6 +54,15 @@ uint64_t scale_share(uint64_t total, uint64_t part, uint64_t whole) {
 }
 
 std::vector<uint64_t> split_ram_budgets(const std::vector<SplitRamStage>& stages, uint64_t total_ram_bytes) {
+#ifdef _WIN32
+    // M236: the host RAM budget across the split stages is the pure Blood decision under opt-in.
+    if (m236::blood_tier_budget_enabled()) {
+        std::vector<m236::SplitRamStage> s;
+        s.reserve(stages.size());
+        for (const auto& st : stages) s.push_back({st.demand_bytes, st.one_each_ram});
+        return m236::blood_split_ram_budgets(s, total_ram_bytes);
+    }
+#endif
     const size_t n = stages.size();
     std::vector<uint64_t> out(n, 0);
     if (n == 0 || total_ram_bytes == 0) return out;
@@ -92,6 +114,12 @@ std::vector<uint64_t> split_ram_budgets(const std::vector<SplitRamStage>& stages
 
 uint64_t v8_cap_places(int n_expert, int main_homes, int peer_slots, uint64_t slice_room,
                        uint64_t compact_ram_total, uint64_t one_each_ram, uint64_t main_homes_bytes) {
+#ifdef _WIN32
+    // M236: the v8 per-expert cap is the pure Blood decision under opt-in.
+    if (m236::blood_tier_budget_enabled())
+        return m236::blood_v8_cap_places(n_expert, main_homes, peer_slots, slice_room, compact_ram_total,
+                                         one_each_ram, main_homes_bytes);
+#endif
     if (slice_room < compact_ram_total) return one_each_ram > 0 ? slice_room / one_each_ram : 0;
     const uint64_t excess = slice_room - compact_ram_total;
     const int left = n_expert - (peer_slots < n_expert ? peer_slots : n_expert);
@@ -113,6 +141,12 @@ uint64_t v8_cap_places(int n_expert, int main_homes, int peer_slots, uint64_t sl
 }
 
 int unified_file_cache_slots(int n_expert, int main_homes, int peer_slots, int top_k) {
+#ifdef _WIN32
+    // M236: the target pinned RAM slots per layer on a unified-memory GPU are the pure Blood decision
+    // under opt-in.
+    if (m236::blood_tier_budget_enabled())
+        return m236::blood_unified_file_cache_slots(n_expert, main_homes, peer_slots, top_k);
+#endif
     const int left = n_expert - (peer_slots < n_expert ? peer_slots : n_expert);
     if (left <= 0 || main_homes >= left) return 0;
     const int min_main = top_k > 1 ? top_k : 1;
@@ -127,6 +161,13 @@ int unified_file_cache_slots(int n_expert, int main_homes, int peer_slots, int t
 
 int unified_carve_homes(uint64_t host_avail, int main_homes, uint64_t one_each_gpu, uint64_t one_each_ram,
                         uint64_t gpu_reserve, uint64_t tier_reserve, int want_ram, int min_main) {
+#ifdef _WIN32
+    // M236: the main-card home slots to yield on a unified-memory GPU are the pure Blood decision
+    // under opt-in (the Blood mode inlines the unified_ram_need_avail / unified_ram_available budget).
+    if (m236::blood_tier_budget_enabled())
+        return m236::blood_unified_carve_homes(host_avail, main_homes, one_each_gpu, one_each_ram, gpu_reserve,
+                                               tier_reserve, want_ram, min_main);
+#endif
     if (want_ram <= 0 || main_homes <= min_main || one_each_gpu == 0 || one_each_ram == 0) return 0;
     const uint64_t need_avail = unified_ram_need_avail(tier_reserve, one_each_ram, want_ram);
     const uint64_t cur_avail = unified_ram_available(host_avail, main_homes, one_each_gpu, gpu_reserve);
@@ -139,6 +180,14 @@ int unified_carve_homes(uint64_t host_avail, int main_homes, uint64_t one_each_g
 
 PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room,
                           const std::vector<uint64_t>& reserves, int n_expert, int& homes) {
+#ifdef _WIN32
+    // M241: the contiguous peer layer block split (DP + binary search for the most second-card homes)
+    // is the pure Blood decision under opt-in.
+    if (m241::blood_peer_block_enabled()) {
+        const auto b = m241::blood_split_by_bytes(layer_bytes, room, reserves, n_expert, homes);
+        return PeerBlocks{b.lo, b.hi};
+    }
+#endif
     const int L = (int) layer_bytes.size(), n = (int) room.size();
     auto fill = [&](uint64_t h, PeerBlocks& b) {
         // from[c][i]: where card c-1's block starts when the first c cards hold exactly the first i layers, -1: cannot
@@ -191,6 +240,13 @@ PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::v
 }
 
 PeerSplit split_homes(const std::vector<int>& per, const std::vector<double>& weight) {
+#ifdef _WIN32
+    // M237: the smooth weighted round-robin peer home split is the pure Blood decision under opt-in.
+    if (m237::blood_bus_peer_enabled()) {
+        const auto s = m237::blood_split_homes(per, weight);
+        return PeerSplit{s.per, s.card, s.at};
+    }
+#endif
     PeerSplit s;
     s.per = per;
     const size_t n = per.size();
@@ -219,6 +275,20 @@ PeerSplit split_homes(const std::vector<int>& per, const std::vector<double>& we
 int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<uint64_t>>& ranked_bytes,
                        const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
                        const std::vector<uint64_t>& reserve, int n_expert, uint64_t read_past) {
+#ifdef _WIN32
+    // M241: the exact uniform peer homes per layer (each slot sized to its expert's 256-aligned blob)
+    // are the pure Blood decision under opt-in.
+    if (m241::blood_peer_block_enabled()) {
+        const int L = (int) ranked_bytes.size();
+        std::vector<uint64_t> flat;
+        flat.reserve((size_t) L * (size_t) n_expert);
+        for (int l = 0; l < L; ++l)
+            for (int r = 0; r < n_expert; ++r)
+                flat.push_back(l < (int) ranked_bytes[l].size() ? ranked_bytes[l][(size_t) r] : 0);
+        return m241::blood_compact_peer_slots(blocks.lo, blocks.hi, flat, L, n_expert, rank_offset, room, reserve,
+                                              read_past);
+    }
+#endif
     if (blocks.lo.empty() || blocks.lo.size() != blocks.hi.size() || blocks.lo.size() != room.size() ||
         blocks.lo.size() != reserve.size() || n_expert <= 0)
         return 0;
@@ -250,6 +320,10 @@ int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<u
 }
 
 std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi) {
+#ifdef _WIN32
+    // M237: the proportional per-layer slots are the pure Blood decision under opt-in.
+    if (m237::blood_bus_peer_enabled()) return m237::blood_layer_slots(per_layer, weights, lo, hi);
+#endif
     const size_t n = weights.size();
     std::vector<int64_t> out(n, 0);
     if (n == 0) return out;

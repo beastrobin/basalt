@@ -7,6 +7,10 @@
 #include "basalt/log.hpp"
 #include "expert_tier_internal.hpp"
 
+#if defined(BLOOD_M311_FETCH_SCRATCH) && BLOOD_M311_FETCH_SCRATCH
+#include "basalt/core/m311_blood_fetch_scratch.hpp"
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -23,31 +27,61 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
-    const uint64_t headroom = after_reclaim ? (64ull << 20) : (192ull << 20);
-    const uint64_t keep = free_floor_ + headroom;
-    if (free_b <= keep) return;
-    const uint64_t avail = free_b - keep;
-    const uint64_t max_blob = fetch_scratch_max_blob_;
-    const uint64_t want_bank = ((uint64_t) s_.fetch_scratch * max_blob) & ~uint64_t(255u);
-    if (want_bank < max_blob) return;
-    const uint64_t min_bank = std::min<uint64_t>(want_bank, uint64_t{4} * max_blob);
+
     int banks = 0;
     uint64_t bank_bytes = 0;
-    if (avail >= 2 * want_bank) {
-        banks = 2;
-        bank_bytes = want_bank;
-    } else if (s_.admit_uses == 0 && avail >= 2 * min_bank) {
-        banks = 2;
-        bank_bytes = (avail / 2) & ~uint64_t(255u);
-    } else if (avail >= want_bank) {
-        banks = 1;
-        bank_bytes = want_bank;
-    } else if (avail >= min_bank) {
-        banks = 1;
-        bank_bytes = avail & ~uint64_t(255u);
-    } else {
-        return;
+    bool decided = false;
+
+#if defined(BLOOD_M311_FETCH_SCRATCH) && BLOOD_M311_FETCH_SCRATCH
+    // M311: the bank-size host decision (headroom / keep / avail / want_bank / min_bank / banks /
+    // bank_bytes / total_alloc) is computed in pure Blood. code==1 is the stock's early return (no banks);
+    // code==0 hands back the banks to allocate. A missing DLL, a Blood error or a native trap fails closed
+    // to the stock arithmetic below. C keeps the device halves (the device_memory query above, the
+    // cudaEventCreateWithFlags / cudaMalloc / cudaGetLastError / cudaEventDestroy below).
+    if (basalt::core::m311::blood_enabled()) {
+        basalt::core::m311::Result r;
+        if (basalt::core::m311::fetch_scratch_plan(
+                free_b, free_floor_, after_reclaim, (uint64_t) s_.fetch_scratch, fetch_scratch_max_blob_,
+                (uint64_t) s_.admit_uses, direct_vram_ssd_, s_.diag_tier_frozen, cover_,
+                reads_.is_open(), s_.fetch_spill_hits, r) && r.ok) {
+            if (r.code == 0 && r.banks >= 1 && r.banks <= 2) {
+                banks = (int) r.banks;
+                bank_bytes = r.bank_bytes;
+                decided = true;
+            } else if (r.code == 1) {
+                return;  // validated early return: the stock would allocate no banks
+            }
+        }
+        // !ok: fall through to the stock arithmetic.
     }
+#endif
+
+    if (!decided) {
+        const uint64_t headroom = after_reclaim ? (64ull << 20) : (192ull << 20);
+        const uint64_t keep = free_floor_ + headroom;
+        if (free_b <= keep) return;
+        const uint64_t avail = free_b - keep;
+        const uint64_t max_blob = fetch_scratch_max_blob_;
+        const uint64_t want_bank = ((uint64_t) s_.fetch_scratch * max_blob) & ~uint64_t(255u);
+        if (want_bank < max_blob) return;
+        const uint64_t min_bank = std::min<uint64_t>(want_bank, uint64_t{4} * max_blob);
+        if (avail >= 2 * want_bank) {
+            banks = 2;
+            bank_bytes = want_bank;
+        } else if (s_.admit_uses == 0 && avail >= 2 * min_bank) {
+            banks = 2;
+            bank_bytes = (avail / 2) & ~uint64_t(255u);
+        } else if (avail >= want_bank) {
+            banks = 1;
+            bank_bytes = want_bank;
+        } else if (avail >= min_bank) {
+            banks = 1;
+            bank_bytes = avail & ~uint64_t(255u);
+        } else {
+            return;
+        }
+    }
+
     const size_t total_alloc = (size_t) banks * (size_t) bank_bytes;
     bool ev_ok = true;
     for (int i = 0; i < banks; ++i)

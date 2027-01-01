@@ -1,0 +1,461 @@
+namespace bbm5a
+
+// M140: the native Blood telemetry component. Pure Blood, no Python service, no engine - it reads
+// the REAL figures the M134 scheduler (running/waiting/finished/cancelled/error), the M138 per-session
+// bb88_stats (prompt_tokens/emitted/cancelled/requests) and the M139 shared_info produce, plus
+// wall-clock timings from std.sys.Clock.now() (monotonic ns), and renders them in the stock Basalt
+// /metrics wire format: the Prometheus 0.0.4 text exposition (serve/prometheus.py's _Builder:
+// basalt_* names, # HELP/# TYPE once per family, histogram _bucket{le}/_sum/_count, label escaping,
+// the or-0 semantics) and the JSON metrics dict (serve/service_status.py's metrics():
+// engine/live/totals/peaks/queue_limits).
+//
+// Only REAL figures. TTFT / e2e / tpot / queue-time / tok_s are measured from the monotonic clock on
+// the actual mock run (real wall time; the mock tokens are synthetic, the timings are not). GPU VRAM
+// / power / temperature, the real KV cache bytes, the expert pool, the conversation cache and the
+// host RAM are NOT available on a CPU mock and are OMITTED (Basalt emits them only when the engine
+// supplied a value) - never a fabricated zero. The honest zeros Basalt always emits (prefix-cache
+// hits with no cache, draft tokens with speculation off, the queue-timeout and KV-grow refusals with
+// no such mechanism) are reported as 0 because 0 is true.
+//
+// CP3 integration surface: nm_new / nm_submit / nm_read / nm_first_token / nm_finish / nm_set_live /
+// nm_add_prompt_tokens / nm_refused_* / nm_set_state / nm_set_tok_s feed the collector; the engine
+// (or the test driver) calls them from the real request lifecycle; nm_render_prometheus and
+// nm_render_json answer a scrape. The model label is the MODEL NAME (e.g. "qwen4exp"), never the
+// weight path; no user prompt text ever enters the metrics.
+
+// ---- a cumulative Prometheus histogram over fixed bounds (integer nanoseconds) ----
+struct NmHist {
+    bns: Vec<u64>,      // the bucket upper bounds, in ns
+    bstr: Vec<str>,     // their Prometheus display strings (Basalt's _num of the float bound)
+    counts: Vec<u64>,   // counts.len() == bns.len() + 1; counts[i] = samples <= bns[i]; counts[last] = total
+    sum_ns: u64,
+    count: u64,
+}
+
+fn nm_hist_new(move bns: Vec<u64>, move bstr: Vec<str>) -> NmHist {
+    let n = bns.len();
+    NmHist { bns: bns, bstr: bstr, counts: Vec.filled<u64>(n + 1u64, 0u64), sum_ns: 0u64, count: 0u64 }
+}
+
+// observe one sample (ns), as Basalt's Histogram.observe: sum += v; count++; every bucket whose
+// bound >= v gets +1; the +Inf bucket (counts[last]) always gets +1.
+fn nm_hist_observe(move h: NmHist, v_ns: u64) -> NmHist {
+    let counts = h.counts.clone();
+    let i = 0u64;
+    while i < h.bns.len() {
+        if v_ns <= h.bns[i] { counts[i] = counts[i] + 1u64; }
+        i += 1u64;
+    }
+    let last = h.bns.len();
+    counts[last] = counts[last] + 1u64;
+    NmHist { bns: h.bns, bstr: h.bstr, counts: counts, sum_ns: h.sum_ns + v_ns, count: h.count + 1u64 }
+}
+
+// ---- per-request timing track (arrival -> prompt read -> first token -> finish) ----
+struct NmReqTrack {
+    id: u64,
+    arrival_ns: u64,
+    read_ns: u64,       // 0 = the prompt read has not started
+    first_ns: u64,      // 0 = no token yet
+    gen_tokens: u64,
+    finished: bool,
+}
+
+// ---- the collector ----
+struct NmMetrics {
+    model: str,
+    max_context: u64,
+    running: u64,
+    waiting: u64,
+    slots: u64,
+    running_peak: u64,
+    waiting_peak: u64,
+    finished_length: u64,
+    finished_stop: u64,
+    finished_cancel: u64,
+    finished_error: u64,
+    requests_submitted: u64,
+    requests_done: u64,
+    prompt_tokens: u64,
+    generation_tokens: u64,
+    reused_tokens: u64,
+    queue_refused_full: u64,
+    queue_refused_timeout: u64,
+    kv_refused_admit: u64,
+    kv_refused_grow: u64,
+    ttft: NmHist,
+    e2e: NmHist,
+    tpot: NmHist,
+    queue: NmHist,
+    prompt_seconds_ns: u64,
+    decode_seconds_ns: u64,
+    tok_s_milli: u64,
+    prefill_tok_s_milli: u64,
+    state: str,
+    tracks: Vec<NmReqTrack>,
+}
+
+fn nm_ttft_buckets() -> (Vec<u64>, Vec<str>) {
+    let bns: Vec<u64> = [10_000_000u64, 25_000_000u64, 50_000_000u64, 100_000_000u64, 250_000_000u64,
+                         500_000_000u64, 1_000_000_000u64, 2_500_000_000u64, 5_000_000_000u64,
+                         10_000_000_000u64, 30_000_000_000u64, 60_000_000_000u64];
+    let bstr: Vec<str> = ["0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60"];
+    (bns, bstr)
+}
+
+fn nm_e2e_buckets() -> (Vec<u64>, Vec<str>) {
+    let bns: Vec<u64> = [100_000_000u64, 250_000_000u64, 500_000_000u64, 1_000_000_000u64, 2_500_000_000u64,
+                         5_000_000_000u64, 10_000_000_000u64, 30_000_000_000u64, 60_000_000_000u64,
+                         120_000_000_000u64, 300_000_000_000u64];
+    let bstr: Vec<str> = ["0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60", "120", "300"];
+    (bns, bstr)
+}
+
+fn nm_tpot_buckets() -> (Vec<u64>, Vec<str>) {
+    let bns: Vec<u64> = [2_000_000u64, 5_000_000u64, 10_000_000u64, 20_000_000u64, 50_000_000u64,
+                         100_000_000u64, 250_000_000u64, 500_000_000u64, 1_000_000_000u64];
+    let bstr: Vec<str> = ["0.002", "0.005", "0.01", "0.02", "0.05", "0.1", "0.25", "0.5", "1"];
+    (bns, bstr)
+}
+
+fn nm_queue_buckets() -> (Vec<u64>, Vec<str>) {
+    let bns: Vec<u64> = [10_000_000u64, 25_000_000u64, 50_000_000u64, 100_000_000u64, 250_000_000u64,
+                         500_000_000u64, 1_000_000_000u64, 2_500_000_000u64, 5_000_000_000u64,
+                         10_000_000_000u64, 20_000_000_000u64, 30_000_000_000u64, 60_000_000_000u64,
+                         120_000_000_000u64, 300_000_000_000u64, 600_000_000_000u64];
+    let bstr: Vec<str> = ["0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "20",
+                          "30", "60", "120", "300", "600"];
+    (bns, bstr)
+}
+
+fn nm_new(move model: str, move max_context: u64, move slots: u64) -> NmMetrics {
+    let (tbn, tbs) = nm_ttft_buckets();
+    let (ebn, ebs) = nm_e2e_buckets();
+    let (pbn, pbs) = nm_tpot_buckets();
+    let (qbn, qbs) = nm_queue_buckets();
+    NmMetrics {
+        model: model, max_context: max_context, running: 0u64, waiting: 0u64, slots: slots,
+        running_peak: 0u64, waiting_peak: 0u64,
+        finished_length: 0u64, finished_stop: 0u64, finished_cancel: 0u64, finished_error: 0u64,
+        requests_submitted: 0u64, requests_done: 0u64,
+        prompt_tokens: 0u64, generation_tokens: 0u64, reused_tokens: 0u64,
+        queue_refused_full: 0u64, queue_refused_timeout: 0u64, kv_refused_admit: 0u64, kv_refused_grow: 0u64,
+        ttft: nm_hist_new(tbn, tbs), e2e: nm_hist_new(ebn, ebs), tpot: nm_hist_new(pbn, pbs), queue: nm_hist_new(qbn, qbs),
+        prompt_seconds_ns: 0u64, decode_seconds_ns: 0u64, tok_s_milli: 0u64, prefill_tok_s_milli: 0u64,
+        state: "idle", tracks: Vec.new(),
+    }
+}
+
+fn nm_submit(move m: NmMetrics, id: u64, arrival_ns: u64) -> NmMetrics {
+    let tracks = m.tracks.clone();
+    tracks.push(NmReqTrack { id: id, arrival_ns: arrival_ns, read_ns: 0u64, first_ns: 0u64, gen_tokens: 0u64, finished: false });
+    NmMetrics { requests_submitted: m.requests_submitted + 1u64, tracks: tracks, ..m }
+}
+
+fn nm_find(tracks: Vec<NmReqTrack>, id: u64) -> u64 {
+    let i = 0u64;
+    while i < tracks.len() {
+        if tracks[i].id == id { return i; }
+        i += 1u64;
+    }
+    tracks.len()
+}
+
+fn nm_track_set(tracks: Vec<NmReqTrack>, idx: u64, id: u64, arrival_ns: u64, read_ns: u64,
+                first_ns: u64, gen_tokens: u64, finished: bool) -> Vec<NmReqTrack> {
+    let out: Vec<NmReqTrack> = Vec.with_capacity(tracks.len());
+    let k = 0u64;
+    while k < tracks.len() {
+        if k == idx {
+            out.push(NmReqTrack { id: id, arrival_ns: arrival_ns, read_ns: read_ns, first_ns: first_ns,
+                                  gen_tokens: gen_tokens, finished: finished });
+        } else {
+            let .Some(t) = tracks.get_cloned(k) else { continue; };
+            out.push(t);
+        }
+        k += 1u64;
+    }
+    out
+}
+
+// the prompt read starts (admitted + enqueued on its session).
+fn nm_read(move m: NmMetrics, id: u64, read_ns: u64) -> NmMetrics {
+    let idx = nm_find(m.tracks, id);
+    if idx >= m.tracks.len() { return m; }
+    let .Some(t) = m.tracks.get_cloned(idx) else { return m; };
+    let queue_ns = if read_ns > t.arrival_ns { read_ns - t.arrival_ns } else { 0u64 };
+    let tracks = nm_track_set(m.tracks, idx, t.id, t.arrival_ns, read_ns, t.first_ns, t.gen_tokens, t.finished);
+    NmMetrics { queue: nm_hist_observe(m.queue, queue_ns), tracks: tracks, ..m }
+}
+
+// the first token arrived.
+fn nm_first_token(move m: NmMetrics, id: u64, first_ns: u64) -> NmMetrics {
+    let idx = nm_find(m.tracks, id);
+    if idx >= m.tracks.len() { return m; }
+    let .Some(t) = m.tracks.get_cloned(idx) else { return m; };
+    let ttft_ns = if first_ns > t.arrival_ns { first_ns - t.arrival_ns } else { 0u64 };
+    let tracks = nm_track_set(m.tracks, idx, t.id, t.arrival_ns, t.read_ns, first_ns, t.gen_tokens, t.finished);
+    NmMetrics { ttft: nm_hist_observe(m.ttft, ttft_ns), tracks: tracks, ..m }
+}
+
+// the request finished. reason: "length" / "stop" / "cancel" / "error".
+fn nm_finish(move m: NmMetrics, id: u64, end_ns: u64, gen_tokens: u64, reason: str) -> NmMetrics {
+    let idx = nm_find(m.tracks, id);
+    if idx >= m.tracks.len() { return m; }
+    let .Some(t) = m.tracks.get_cloned(idx) else { return m; };
+    let e2e_ns = if end_ns > t.arrival_ns { end_ns - t.arrival_ns } else { 0u64 };
+    let decode_ns = if t.read_ns != 0u64 && end_ns > t.read_ns { end_ns - t.read_ns } else { 0u64 };
+    let m2 = NmMetrics { e2e: nm_hist_observe(m.e2e, e2e_ns), decode_seconds_ns: m.decode_seconds_ns + decode_ns, ..m };
+    let m3 = if gen_tokens > 0u64 && decode_ns > 0u64 {
+        let tpot_ns = decode_ns / gen_tokens;
+        NmMetrics { tpot: nm_hist_observe(m2.tpot, tpot_ns), ..m2 }
+    } else { m2 };
+    let (fl, fs, fc, fe) = if reason == "stop" { (m3.finished_length, m3.finished_stop + 1u64, m3.finished_cancel, m3.finished_error) }
+        else if reason == "cancel" { (m3.finished_length, m3.finished_stop, m3.finished_cancel + 1u64, m3.finished_error) }
+        else if reason == "error" { (m3.finished_length, m3.finished_stop, m3.finished_cancel, m3.finished_error + 1u64) }
+        else { (m3.finished_length + 1u64, m3.finished_stop, m3.finished_cancel, m3.finished_error) };
+    let tracks = nm_track_set(m3.tracks, idx, t.id, t.arrival_ns, t.read_ns, t.first_ns, gen_tokens, true);
+    NmMetrics { finished_length: fl, finished_stop: fs, finished_cancel: fc, finished_error: fe,
+                requests_done: m3.requests_done + 1u64, generation_tokens: m3.generation_tokens + gen_tokens,
+                tracks: tracks, ..m3 }
+}
+
+// the live gauges + the high-water marks (Basalt raises the peaks at every scrape).
+fn nm_set_live(move m: NmMetrics, running: u64, waiting: u64) -> NmMetrics {
+    let rp = if running > m.running_peak { running } else { m.running_peak };
+    let wp = if waiting > m.waiting_peak { waiting } else { m.waiting_peak };
+    NmMetrics { running: running, waiting: waiting, running_peak: rp, waiting_peak: wp, ..m }
+}
+
+fn nm_add_prompt_tokens(move m: NmMetrics, delta: u64) -> NmMetrics {
+    NmMetrics { prompt_tokens: m.prompt_tokens + delta, ..m }
+}
+
+fn nm_queue_refused_full(move m: NmMetrics) -> NmMetrics {
+    NmMetrics { queue_refused_full: m.queue_refused_full + 1u64, ..m }
+}
+
+fn nm_kv_refused_admit(move m: NmMetrics) -> NmMetrics {
+    NmMetrics { kv_refused_admit: m.kv_refused_admit + 1u64, ..m }
+}
+
+fn nm_set_state(move m: NmMetrics, move state: str) -> NmMetrics {
+    NmMetrics { state: state, ..m }
+}
+
+// the live decode throughput: tokens per second x1000 (milli), from the real wall clock.
+fn nm_set_tok_s(move m: NmMetrics, gen_tokens: u64, dur_ns: u64) -> NmMetrics {
+    let milli = if dur_ns > 0u64 { gen_tokens * 1_000_000_000_000u64 / dur_ns } else { 0u64 };
+    NmMetrics { tok_s_milli: milli, ..m }
+}
+
+// ---- rendering helpers (Basalt's _num / _esc / _labels semantics) ----
+fn pow10(n: u64) -> u64 {
+    let r = 1u64;
+    let i = 0u64;
+    while i < n { r *= 10u64; i += 1u64; }
+    r
+}
+
+fn nm_esc(v: str) -> str {
+    let a = v.replace("\\", "\\\\");
+    let b = a.replace("\"", "\\\"");
+    b.replace("\n", "\\n")
+}
+
+fn nm_labels(pairs: Vec<(str, str)>) -> str {
+    if pairs.len() == 0u64 { return ""; }
+    let out = "";
+    let i = 0u64;
+    while i < pairs.len() {
+        let .Some((k, v)) = pairs.get_cloned(i) else { i += 1u64; continue; };
+        let ek = nm_esc(k);
+        let ev = nm_esc(v);
+        let sep = if i == 0u64 { "" } else { "," };
+        out = "${out}$sep$ek=\"$ev\"";
+        i += 1u64;
+    }
+    "{${out}}"
+}
+
+// an integer nanosecond duration as a Prometheus decimal seconds string (Basalt's _num of the
+// float): whole part, then a fixed 9-digit fraction (a whole number loses the point).
+fn nm_ns_to_s(ns: u64) -> str {
+    let whole = ns / 1_000_000_000u64;
+    let frac = ns % 1_000_000_000u64;
+    if frac == 0u64 { return "$whole"; }
+    let acc = "";
+    let d = 9u64;
+    while d > 0u64 {
+        let digit = (frac / pow10(d - 1u64)) % 10u64;
+        acc = "$acc$digit";
+        d -= 1u64;
+    }
+    "$whole.$acc"
+}
+
+// a x1000-scaled value (milli) as a decimal string with a fixed 3-digit fraction.
+fn nm_milli_to_s(milli: u64) -> str {
+    let whole = milli / 1000u64;
+    let frac = milli % 1000u64;
+    if frac == 0u64 { return "$whole"; }
+    let acc = "";
+    let d = 3u64;
+    while d > 0u64 {
+        let digit = (frac / pow10(d - 1u64)) % 10u64;
+        acc = "$acc$digit";
+        d -= 1u64;
+    }
+    "$whole.$acc"
+}
+
+fn nm_ml(model: str) -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = Vec.with_capacity(1u64);
+    v.push(("model_name", "$model"));
+    v
+}
+
+fn nm_label2(model: str, l2k: str, l2v: str) -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = Vec.with_capacity(2u64);
+    v.push(("model_name", "$model"));
+    v.push(("$l2k", "$l2v"));
+    v
+}
+
+fn nm_hist_render(name: str, help: str, model: str, mls: str, h: NmHist) -> str {
+    let out = "# HELP $name $help\n# TYPE $name histogram\n";
+    let i = 0u64;
+    while i < h.bns.len() {
+        let .Some(bstr) = h.bstr.get_cloned(i) else { i += 1u64; continue; };
+        let .Some(cnt) = h.counts.get_cloned(i) else { i += 1u64; continue; };
+        let l = nm_labels(nm_label2(model, "le", bstr));
+        out = "${out}${name}_bucket$l $cnt\n";
+        i += 1u64;
+    }
+    let last = h.counts.len() - 1u64;
+    let .Some(tot) = h.counts.get_cloned(last) else { return out; };
+    let l_inf = nm_labels(nm_label2(model, "le", "+Inf"));
+    out = "${out}${name}_bucket$l_inf $tot\n";
+    let sum_s = nm_ns_to_s(h.sum_ns);
+    let cnt = h.count;
+    out = "${out}${name}_sum$mls $sum_s\n";
+    out = "${out}${name}_count$mls $cnt\n";
+    out
+}
+
+// ---- the Prometheus 0.0.4 text exposition (Basalt's render_prometheus, real figures only) ----
+fn nm_render_prometheus(m: NmMetrics) -> str {
+    let model = m.model;
+    let mls = nm_labels(nm_ml(model));
+    let running = m.running;
+    let waiting = m.waiting;
+    let slots = m.slots;
+    let running_peak = m.running_peak;
+    let waiting_peak = m.waiting_peak;
+    let prompt_tokens = m.prompt_tokens;
+    let generation_tokens = m.generation_tokens;
+    let reused_tokens = m.reused_tokens;
+    let finished_cancel = m.finished_cancel;
+    let finished_error = m.finished_error;
+    let finished_length = m.finished_length;
+    let finished_stop = m.finished_stop;
+    let queue_refused_full = m.queue_refused_full;
+    let queue_refused_timeout = m.queue_refused_timeout;
+    let kv_refused_admit = m.kv_refused_admit;
+    let kv_refused_grow = m.kv_refused_grow;
+    let max_context = m.max_context;
+    let state = m.state;
+    let tok_s = nm_milli_to_s(m.tok_s_milli);
+    let prefill = nm_milli_to_s(m.prefill_tok_s_milli);
+    let prompt_s = nm_ns_to_s(m.prompt_seconds_ns);
+    let decode_s = nm_ns_to_s(m.decode_seconds_ns);
+    let l_cancel = nm_labels(nm_label2(model, "finished_reason", "cancel"));
+    let l_error = nm_labels(nm_label2(model, "finished_reason", "error"));
+    let l_length = nm_labels(nm_label2(model, "finished_reason", "length"));
+    let l_stop = nm_labels(nm_label2(model, "finished_reason", "stop"));
+    let lp_full: Vec<(str, str)> = [("reason", "full")];
+    let lp_timeout: Vec<(str, str)> = [("reason", "timeout")];
+    let l_full = nm_labels(lp_full);
+    let l_timeout = nm_labels(lp_timeout);
+    let l_admit = nm_labels(nm_label2(model, "reason", "admit"));
+    let l_grow = nm_labels(nm_label2(model, "reason", "grow"));
+    let st_idle = nm_labels(nm_label2(model, "state", "idle"));
+    let st_read = nm_labels(nm_label2(model, "state", "reading"));
+    let st_gen = nm_labels(nm_label2(model, "state", "generating"));
+    let st_load = nm_labels(nm_label2(model, "state", "loading"));
+    let st_asleep = nm_labels(nm_label2(model, "state", "asleep"));
+    let st_unloaded = nm_labels(nm_label2(model, "state", "unloaded"));
+    let if_idle = if state == "idle" { 1u64 } else { 0u64 };
+    let if_read = if state == "reading" { 1u64 } else { 0u64 };
+    let if_gen = if state == "generating" { 1u64 } else { 0u64 };
+    let if_load = if state == "loading" { 1u64 } else { 0u64 };
+    let if_asleep = if state == "asleep" { 1u64 } else { 0u64 };
+    let if_unloaded = if state == "unloaded" { 1u64 } else { 0u64 };
+
+    let out = "";
+    out = "${out}# HELP basalt_requests_running Number of requests currently running.\n# TYPE basalt_requests_running gauge\nbasalt_requests_running$mls $running\n";
+    out = "${out}# HELP basalt_requests_waiting Number of requests waiting to be processed.\n# TYPE basalt_requests_waiting gauge\nbasalt_requests_waiting$mls $waiting\n";
+    out = "${out}# HELP basalt_request_slots Number of requests the model can run at once (its batch slots).\n# TYPE basalt_request_slots gauge\nbasalt_request_slots$mls $slots\n";
+    out = "${out}# HELP basalt_requests_running_peak The most basalt_requests_running has been since the server started.\n# TYPE basalt_requests_running_peak gauge\nbasalt_requests_running_peak$mls $running_peak\n";
+    out = "${out}# HELP basalt_requests_waiting_peak The most basalt_requests_waiting has been since the server started.\n# TYPE basalt_requests_waiting_peak gauge\nbasalt_requests_waiting_peak$mls $waiting_peak\n";
+    out = "${out}# HELP basalt_prompt_tokens_total Number of prefill tokens processed.\n# TYPE basalt_prompt_tokens_total counter\nbasalt_prompt_tokens_total$mls $prompt_tokens\n";
+    out = "${out}# HELP basalt_generation_tokens_total Number of generation tokens processed.\n# TYPE basalt_generation_tokens_total counter\nbasalt_generation_tokens_total$mls $generation_tokens\n";
+    out = "${out}# HELP basalt_prefix_cache_hit_tokens_total Number of prefix cache hit tokens.\n# TYPE basalt_prefix_cache_hit_tokens_total counter\nbasalt_prefix_cache_hit_tokens_total$mls $reused_tokens\n";
+    out = "${out}# HELP basalt_prefix_cache_query_tokens_total Number of prefix cache queried tokens.\n# TYPE basalt_prefix_cache_query_tokens_total counter\nbasalt_prefix_cache_query_tokens_total$mls $prompt_tokens\n";
+    out = "${out}# HELP basalt_requests_finished_total Count of finished requests by finish reason.\n# TYPE basalt_requests_finished_total counter\n";
+    if finished_cancel > 0u64 { out = "${out}basalt_requests_finished_total$l_cancel $finished_cancel\n"; }
+    if finished_error > 0u64 { out = "${out}basalt_requests_finished_total$l_error $finished_error\n"; }
+    if finished_length > 0u64 { out = "${out}basalt_requests_finished_total$l_length $finished_length\n"; }
+    if finished_stop > 0u64 { out = "${out}basalt_requests_finished_total$l_stop $finished_stop\n"; }
+    out = "${out}# HELP basalt_queue_refused_total Requests the queue limits answered: full (429) or timeout (503).\n# TYPE basalt_queue_refused_total counter\n";
+    out = "${out}basalt_queue_refused_total$l_full $queue_refused_full\n";
+    out = "${out}basalt_queue_refused_total$l_timeout $queue_refused_timeout\n";
+    out = "${out}# HELP basalt_kv_refused_total Requests answered with an error because the KV pool had no room: admit (a 400) or grow.\n# TYPE basalt_kv_refused_total counter\n";
+    out = "${out}basalt_kv_refused_total$l_admit $kv_refused_admit\n";
+    out = "${out}basalt_kv_refused_total$l_grow $kv_refused_grow\n";
+    out = "${out}# HELP basalt_draft_tokens_total Total number of speculative draft tokens proposed.\n# TYPE basalt_draft_tokens_total counter\nbasalt_draft_tokens_total$mls 0\n";
+    out = "${out}# HELP basalt_draft_tokens_accepted_total Total number of speculative draft tokens accepted.\n# TYPE basalt_draft_tokens_accepted_total counter\nbasalt_draft_tokens_accepted_total$mls 0\n";
+    let h_ttft = nm_hist_render("basalt_time_to_first_token_seconds", "Histogram of time to first token in seconds.", model, mls, m.ttft);
+    out = "${out}$h_ttft";
+    let h_e2e = nm_hist_render("basalt_request_duration_seconds", "Histogram of end to end request latency in seconds.", model, mls, m.e2e);
+    out = "${out}$h_e2e";
+    let h_tpot = nm_hist_render("basalt_time_per_output_token_seconds", "Histogram of time per output token in seconds.", model, mls, m.tpot);
+    out = "${out}$h_tpot";
+    let h_queue = nm_hist_render("basalt_request_queue_time_seconds", "Histogram of time from a request's arrival to the start of its prompt read in seconds.", model, mls, m.queue);
+    out = "${out}$h_queue";
+    out = "${out}# HELP basalt_model_state Current model state (1 for active state).\n# TYPE basalt_model_state gauge\n";
+    out = "${out}basalt_model_state$st_idle $if_idle\n";
+    out = "${out}basalt_model_state$st_read $if_read\n";
+    out = "${out}basalt_model_state$st_gen $if_gen\n";
+    out = "${out}basalt_model_state$st_load $if_load\n";
+    out = "${out}basalt_model_state$st_asleep $if_asleep\n";
+    out = "${out}basalt_model_state$st_unloaded $if_unloaded\n";
+    out = "${out}# HELP basalt_decode_tokens_per_second Current live decode throughput in tokens per second.\n# TYPE basalt_decode_tokens_per_second gauge\nbasalt_decode_tokens_per_second$mls $tok_s\n";
+    out = "${out}# HELP basalt_prefill_tokens_per_second Current live prefill throughput in tokens per second.\n# TYPE basalt_prefill_tokens_per_second gauge\nbasalt_prefill_tokens_per_second$mls $prefill\n";
+    out = "${out}# HELP basalt_max_context_tokens Configured maximum context length in tokens.\n# TYPE basalt_max_context_tokens gauge\nbasalt_max_context_tokens$mls $max_context\n";
+    out = "${out}# HELP basalt_prompt_seconds_total Total time spent in prompt processing in seconds.\n# TYPE basalt_prompt_seconds_total counter\nbasalt_prompt_seconds_total$mls $prompt_s\n";
+    out = "${out}# HELP basalt_decode_seconds_total Total time spent in token generation in seconds.\n# TYPE basalt_decode_seconds_total counter\nbasalt_decode_seconds_total$mls $decode_s\n";
+    out
+}
+
+// ---- the JSON metrics dict (Basalt's service_status.metrics(), real figures only) ----
+fn nm_render_json(m: NmMetrics) -> str {
+    let model = m.model;
+    let state = m.state;
+    let max_context = m.max_context;
+    let running = m.running;
+    let waiting = m.waiting;
+    let slots = m.slots;
+    let tok_s = nm_milli_to_s(m.tok_s_milli);
+    let requests_done = m.requests_done;
+    let prompt_tokens = m.prompt_tokens;
+    let reused_tokens = m.reused_tokens;
+    let generation_tokens = m.generation_tokens;
+    let prompt_ms = m.prompt_seconds_ns / 1_000_000u64;
+    let decode_ms = m.decode_seconds_ns / 1_000_000u64;
+    let running_peak = m.running_peak;
+    let waiting_peak = m.waiting_peak;
+    let queue_refused_full = m.queue_refused_full;
+    let queue_refused_timeout = m.queue_refused_timeout;
+    "{\"engine\":{\"model\":\"$model\",\"max_context\":$max_context},\"live\":{\"state\":\"$state\",\"queued\":$waiting,\"slots\":{\"total\":$slots,\"active\":$running,\"queue_depth\":$waiting},\"tok_s\":$tok_s},\"totals\":{\"requests\":$requests_done,\"prompt\":$prompt_tokens,\"reused\":$reused_tokens,\"written\":$generation_tokens,\"prompt_ms\":$prompt_ms,\"decode_ms\":$decode_ms,\"since\":0},\"peaks\":{\"running\":$running_peak,\"waiting\":$waiting_peak},\"queue_limits\":{\"refused\":{\"full\":$queue_refused_full,\"timeout\":$queue_refused_timeout}}}"
+}

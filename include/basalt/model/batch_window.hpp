@@ -26,7 +26,7 @@ struct BatchWindow {
     int64_t max_pos = 0;              ///< the last position any row takes
 
     /// False with `err` for an empty window, more than `cap` rows in all (or more segments than a WindowSegs holds), or a
-    /// window past `context`.
+    /// window past `context` or the device int32 position range. An over-cap or overflowing batch is refused before any token copy.
     bool build(const DecodeRequest* reqs, int n, int cap, int64_t context, std::string& err);
 
     /// The segment table kernels take.

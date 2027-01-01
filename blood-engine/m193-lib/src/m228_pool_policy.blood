@@ -1,0 +1,251 @@
+namespace bbm5a
+
+// M228: the conversation checkpoint pool's slot reclaim / eviction / ownership host policy in pure
+// Blood - which block a take owns (an exactly-sized block, a locked one first, else the smallest
+// reserved piece that holds it, locked first, splitting off the taken range and leaving the rest as a
+// piece when at least kMinBytes remains, else a fresh allocation), what a give coalesces and keeps (a
+// piece's own bytes, joined with the free pieces beside it in its reserved block; a non-reserved block
+// kept while fewer than kMaxBlocks are kept beyond the reserved ones, else dropped), the bytes
+// release_pooled reclaims (the non-reserved blocks), and how many checkpoint states fit the reserved
+// pieces (states_in_piece: the kAlign-rounded step past the kMinBytes tail). Blood is the decision-
+// maker; C keeps the irreplaceable operator new / delete, the page pin / unpin, the memset, the
+// blocks / reserved / locked / out maps and the mutex.
+//
+// Input `in` (little-endian), `in[0]` = mode. A block record is (ptr u64, bytes u64, locked u64,
+// reserved u64) = 32 bytes; a lean block record is (bytes u64, reserved u64) = 16 bytes.
+//   mode 0 (take_ownership): [8] bytes, [16] kMinBytes, [24] kAlign, [32] n_blocks, [40] blocks[n] (32B).
+//        out [0] action(0 new, 1 exact block, 2 reserved piece), [8] block_index, [16] take_bytes,
+//            [24] split(0/1), [32] result_ptr.
+//   mode 1 (give_coalesce): [8] ptr, [16] bytes, [24] is_piece, [32] kMaxBlocks, [40] kMinBytes,
+//        [48] kAlign, [56] n_blocks, [64] blocks[n] (ptr, bytes, reserved; 24B each).
+//        out [0] coalesced_lo, [8] coalesced_hi, [16] action(0 drop, 1 pool), [24] reserved_piece.
+//   mode 2 (release_pooled): [8] n_blocks, [16] blocks[n] (bytes, reserved; 16B).
+//        out [0] reclaim_bytes, [8] n_reclaimed.
+//   mode 3 (states_in_piece): [8] piece_bytes, [16] bytes, [24] kMinBytes, [32] kAlign.
+//        out [0] states.
+//   mode 4 (reserved_states): [8] bytes, [16] kMinBytes, [24] kAlign, [32] n_blocks,
+//        [40] blocks[n] (bytes, reserved; 16B). out [0] states.
+
+const M228_NEW: u64 = 0u64
+const M228_EXACT: u64 = 1u64
+const M228_PIECE: u64 = 2u64
+const M228_DROP: u64 = 0u64
+const M228_POOL: u64 = 1u64
+
+fn m228_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m228_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// states_in_piece: how many simultaneous allocations of `bytes` fit in one free reserved piece of
+// `piece_bytes` (the kAlign-rounded step past the kMinBytes tail).
+fn m228_states_in_piece(piece_bytes: u64, bytes: u64, kMinBytes: u64, kAlign: u64) -> u64 {
+    if bytes == 0u64 || piece_bytes < bytes { return 0u64; }
+    let tail = if bytes > kMinBytes { bytes } else { kMinBytes };
+    if piece_bytes < tail { return 1u64; }
+    // bytes > ~0 - (kAlign - 1): the kAlign rounding would wrap; one state.
+    if bytes + (kAlign - 1u64) < bytes { return 1u64; }
+    let step = (bytes + kAlign - 1u64) / kAlign * kAlign;
+    1u64 + (piece_bytes - tail) / step
+}
+
+@export("m228_pool_policy")
+pub fn m228_pool_policy(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m228: input too short"); return 1u64; }
+    let mode = m228_rd(inp, 0u64);
+
+    if mode == 0u64 {   // take_ownership: which block a take owns, and the split.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m228: take input too short"); return 1u64; }
+        let bytes = m228_rd(inp, 8u64);
+        let kMinBytes = m228_rd(inp, 16u64);
+        let kAlign = m228_rd(inp, 24u64);
+        let n = m228_rd(inp, 32u64);
+        let base = 40u64;
+        if inp.len() < base + n * 32u64 { m193_write_str(mut err, "m228: take blocks truncated"); return 1u64; }
+        // an exactly-sized block first (a locked one before any), else the smallest reserved piece that
+        // holds it (a locked one first, then the smaller).
+        let at = n;   // n == none yet
+        let i = 0u64;
+        while i < n {
+            let bbytes = m228_rd(inp, base + i * 32u64 + 8u64);
+            let locked = m228_rd(inp, base + i * 32u64 + 16u64) != 0u64;
+            if bbytes != bytes { i += 1; continue; }
+            if locked { at = i; break; }
+            if at == n { at = i; }
+            i += 1;
+        }
+        if at == n {   // no exact block: the smallest reserved piece that holds it.
+            let i = 0u64;
+            while i < n {
+                let bptr = m228_rd(inp, base + i * 32u64);
+                let bbytes = m228_rd(inp, base + i * 32u64 + 8u64);
+                let locked = m228_rd(inp, base + i * 32u64 + 16u64) != 0u64;
+                let reserved = m228_rd(inp, base + i * 32u64 + 24u64) != 0u64;
+                i += 1;
+                if bbytes < bytes || !reserved { continue; }
+                if at == n { at = i - 1u64; continue; }
+                let o_bytes = m228_rd(inp, base + at * 32u64 + 8u64);
+                let o_locked = m228_rd(inp, base + at * 32u64 + 16u64) != 0u64;
+                // a locked piece first, then the smaller one.
+                if (locked != o_locked) {
+                    if locked { at = i - 1u64; }
+                } else if bbytes < o_bytes { at = i - 1u64; }
+            }
+        }
+        if at < n {
+            let bptr = m228_rd(inp, base + at * 32u64);
+            let bbytes = m228_rd(inp, base + at * 32u64 + 8u64);
+            let reserved = m228_rd(inp, base + at * 32u64 + 24u64) != 0u64;
+            if !reserved && bbytes == bytes {
+                // an exactly-sized (non-reserved) block: take it whole.
+                m228_wr(mut out, 0u64, M228_EXACT);
+                m228_wr(mut out, 8u64, at);
+                m228_wr(mut out, 16u64, bytes);
+                m228_wr(mut out, 24u64, 0u64);
+                m228_wr(mut out, 32u64, bptr);
+                return 0u64;
+            }
+            if reserved {
+                // a reserved piece: take the kAlign-rounded range, leaving the rest as a piece when at
+                // least kMinBytes remains.
+                let take = (bytes + kAlign - 1u64) / kAlign * kAlign;
+                let split = bbytes >= take && bbytes - take >= kMinBytes;
+                m228_wr(mut out, 0u64, M228_PIECE);
+                m228_wr(mut out, 8u64, at);
+                m228_wr(mut out, 16u64, if split { take } else { bbytes });
+                m228_wr(mut out, 24u64, if split { 1u64 } else { 0u64 });
+                m228_wr(mut out, 32u64, bptr);
+                return 0u64;
+            }
+            // an exactly-sized block (the first scan found one): take it whole.
+            m228_wr(mut out, 0u64, M228_EXACT);
+            m228_wr(mut out, 8u64, at);
+            m228_wr(mut out, 16u64, bytes);
+            m228_wr(mut out, 24u64, 0u64);
+            m228_wr(mut out, 32u64, bptr);
+            return 0u64;
+        }
+        // no block: a fresh allocation.
+        m228_wr(mut out, 0u64, M228_NEW);
+        m228_wr(mut out, 8u64, 0u64);
+        m228_wr(mut out, 16u64, bytes);
+        m228_wr(mut out, 24u64, 0u64);
+        m228_wr(mut out, 32u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // give_coalesce: join with the free pieces beside it in its reserved block; pool or drop.
+        if inp.len() < 88u64 { m193_write_str(mut err, "m228: give input too short"); return 1u64; }
+        let ptr = m228_rd(inp, 8u64);
+        let bytes = m228_rd(inp, 16u64);
+        let is_piece = m228_rd(inp, 24u64) != 0u64;
+        let kMaxBlocks = m228_rd(inp, 32u64);
+        let kMinBytes = m228_rd(inp, 40u64);
+        let kAlign = m228_rd(inp, 48u64);
+        let in_reserved = m228_rd(inp, 56u64) != 0u64;
+        let r_start = m228_rd(inp, 64u64);
+        let r_bytes = m228_rd(inp, 72u64);
+        let n = m228_rd(inp, 80u64);
+        let base = 88u64;
+        if inp.len() < base + n * 24u64 { m193_write_str(mut err, "m228: give blocks truncated"); return 1u64; }
+        if in_reserved {
+            // join with the free pieces beside it in its reserved block [r_start, r_start + r_bytes).
+            let lo = ptr;
+            let hi = ptr + bytes;
+            let i = n;
+            while i > 0u64 {
+                i -= 1u64;
+                let bptr = m228_rd(inp, base + i * 24u64);
+                let bbytes = m228_rd(inp, base + i * 24u64 + 8u64);
+                let reserved = m228_rd(inp, base + i * 24u64 + 16u64) != 0u64;
+                if !reserved || bptr < r_start || bptr >= r_start + r_bytes { continue; }
+                if bptr + bbytes == lo { lo = bptr; }
+                else if bptr == hi { hi = bptr + bbytes; }
+            }
+            m228_wr(mut out, 0u64, lo);
+            m228_wr(mut out, 8u64, hi);
+            m228_wr(mut out, 16u64, M228_POOL);
+            m228_wr(mut out, 24u64, 1u64);
+            return 0u64;
+        }
+        // a non-reserved block: kept while fewer than kMaxBlocks are kept beyond the reserved ones.
+        let kept = 0u64;
+        let ki = 0u64;
+        while ki < n {
+            let reserved = m228_rd(inp, base + ki * 24u64 + 16u64) != 0u64;
+            if !reserved { kept += 1u64; }
+            ki += 1;
+        }
+        m228_wr(mut out, 0u64, ptr);
+        m228_wr(mut out, 8u64, ptr + bytes);
+        m228_wr(mut out, 16u64, if kept < kMaxBlocks { M228_POOL } else { M228_DROP });
+        m228_wr(mut out, 24u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // release_pooled: the bytes the non-reserved blocks reclaim.
+        if inp.len() < 16u64 { m193_write_str(mut err, "m228: release input too short"); return 1u64; }
+        let n = m228_rd(inp, 8u64);
+        let base = 16u64;
+        if inp.len() < base + n * 16u64 { m193_write_str(mut err, "m228: release blocks truncated"); return 1u64; }
+        let reclaim = 0u64;
+        let n_rec = 0u64;
+        let ri = 0u64;
+        while ri < n {
+            let bbytes = m228_rd(inp, base + ri * 16u64);
+            let reserved = m228_rd(inp, base + ri * 16u64 + 8u64) != 0u64;
+            if !reserved { reclaim += bbytes; n_rec += 1u64; }
+            ri += 1;
+        }
+        m228_wr(mut out, 0u64, reclaim);
+        m228_wr(mut out, 8u64, n_rec);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // states_in_piece
+        if inp.len() < 40u64 { m193_write_str(mut err, "m228: states input too short"); return 1u64; }
+        let piece_bytes = m228_rd(inp, 8u64);
+        let bytes = m228_rd(inp, 16u64);
+        let kMinBytes = m228_rd(inp, 24u64);
+        let kAlign = m228_rd(inp, 32u64);
+        let s = m228_states_in_piece(piece_bytes, bytes, kMinBytes, kAlign);
+        m228_wr(mut out, 0u64, s);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // reserved_states: the states the reserved pieces hold.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m228: reserved_states input too short"); return 1u64; }
+        let bytes = m228_rd(inp, 8u64);
+        let kMinBytes = m228_rd(inp, 16u64);
+        let kAlign = m228_rd(inp, 24u64);
+        let n = m228_rd(inp, 32u64);
+        let base = 40u64;
+        if inp.len() < base + n * 16u64 { m193_write_str(mut err, "m228: reserved_states blocks truncated"); return 1u64; }
+        let total = 0u64;
+        let ri = 0u64;
+        while ri < n {
+            let bbytes = m228_rd(inp, base + ri * 16u64);
+            let reserved = m228_rd(inp, base + ri * 16u64 + 8u64) != 0u64;
+            if reserved && bytes != 0u64 { total += m228_states_in_piece(bbytes, bytes, kMinBytes, kAlign); }
+            ri += 1;
+        }
+        m228_wr(mut out, 0u64, total);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m228: unknown mode");
+    return 1u64;
+}

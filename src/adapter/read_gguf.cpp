@@ -1,5 +1,6 @@
 // src/adapter/read_gguf.cpp - llama.cpp's LoRA adapters and control vectors.
 #include "steps.hpp"
+#include "sol_adapter_plan.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 
@@ -158,22 +159,29 @@ std::vector<Step> gguf_steps(const Reader& f, const File& file, const Places& pl
         const auto it = names.find(name);
         const bool one_hot = it != names.end() && places.list[(size_t) it->second.first].kind == Place::Kind::Embedding;
         // a [in, rank, experts] (an embedding's: [rank, vocabulary]), b [rank, out, experts]
-        const uint64_t rank = dim(b, 0), in = one_hot ? dim(a, 1) : dim(a, 0), experts = dim(b, 2);
-        require(dim(a, 3) == 1 && dim(b, 3) == 1 && dim(a, 2) == experts && (one_hot ? dim(a, 0) : dim(a, 1)) == rank,
-                shown(name) + ": its factors do not fit each other");
-        require(rank <= (uint64_t) kMaxRank, shown(name) + ": rank " + std::to_string(rank) + ", at most " + std::to_string(kMaxRank));
+        uint64_t rank = 0, in = 0, experts = 0, out = 0;
         Step s;
+        s.a = a->mat;
+        s.b = b->mat;
+#ifdef BLOOD_SOL_ADAPTER_PLAN
+        sol::Geometry g;
+        if (sol::geometry(sol::Gguf, a->dims, b->dims, one_hot, 0, 0.0, true, g)) {
+            rank = g.rank; in = g.in; experts = g.experts; out = g.out;
+            s.a.se = g.ase; s.a.sr = g.asr; s.a.sj = g.asj;
+            s.b.se = g.bse; s.b.sr = g.bsr; s.b.sj = g.bsj;
+        } else
+#endif
+        {
+            rank = dim(b, 0); in = one_hot ? dim(a, 1) : dim(a, 0); experts = dim(b, 2); out = dim(b,1);
+            require(dim(a, 3) == 1 && dim(b, 3) == 1 && dim(a, 2) == experts && (one_hot ? dim(a, 0) : dim(a, 1)) == rank,
+                    shown(name) + ": its factors do not fit each other");
+            require(rank <= (uint64_t) kMaxRank, shown(name) + ": rank " + std::to_string(rank) + ", at most " + std::to_string(kMaxRank));
+            s.a.se = in * rank; s.a.sr = one_hot ? 1 : in; s.a.sj = one_hot ? rank : 1;
+            s.b.se = rank * out; s.b.sr = 1; s.b.sj = rank;
+        }
         s.rank = (int) rank;
         s.scale = alpha != 0.0 ? (float) (alpha / (double) rank) : 1.0f;
-        s.a = a->mat;
-        s.a.se = in * rank;
-        s.a.sr = one_hot ? 1 : in;
-        s.a.sj = one_hot ? rank : 1;
-        s.b = b->mat;
-        s.b.se = rank * dim(b, 1);
-        s.b.sr = 1;
-        s.b.sj = rank;
-        add_steps(steps, places, names, name, (int64_t) in, (int64_t) dim(b, 1), (int64_t) experts, s);
+        add_steps(steps, places, names, name, (int64_t) in, (int64_t) out, (int64_t) experts, s);
     }
     return steps;
 }

@@ -2,6 +2,7 @@
 // The checks of the configuration and of the safetensors header, and the layout of an expert's factors, are adapted from
 // basalt-qwen4-lora (ReGo2552, MIT).
 #include "steps.hpp"
+#include "sol_adapter_plan.hpp"
 
 #include "../program/grammar/json_value.hpp"
 
@@ -144,7 +145,7 @@ Tensor tensor(const std::string& name, const Json& d, uint64_t start, uint64_t d
         t.mat.count *= (uint64_t) n;
         t.shape.push_back((uint64_t) n);
     }
-    require((uint64_t) (hi - lo) == t.mat.count * size_of(t.mat.type), shown(name) + ": its shape and its bytes differ");
+    require((uint64_t) (hi - lo) == t.mat.bytes(), shown(name) + ": its shape and its bytes differ");
     t.mat.offset = start + (uint64_t) lo;
     return t;
 }
@@ -193,28 +194,36 @@ std::vector<Step> peft_steps(const Reader& f, const Reader& config_file, const P
         require(it != names.end(), shown(path) + " is not supported by this model");
         const Place& place = places.list[(size_t) it->second.first];
         require(p.one_hot == (place.kind == Place::Kind::Embedding), shown(path) + " is not supported by this model");
-        require(p.a.shape.size() == 2 && p.b.shape.size() == 2 && p.a.shape[0] == p.b.shape[1], shown(path) + ": its factors do not fit each other");
-        // A [experts rank, in], B [out, rank experts] with the expert varying fastest
-        const uint64_t experts = place.experts > 0 ? (uint64_t) place.experts : 1, in = p.a.shape[1];
-        require(p.a.shape[0] % experts == 0, shown(path) + ": not a rank for each of " + std::to_string(experts) + " experts");
-        const uint64_t rank = p.a.shape[0] / experts;
-        require(rank >= 1 && rank <= (uint64_t) kMaxRank, shown(path) + ": rank " + std::to_string(rank) + ", at most " + std::to_string(kMaxRank));
-        require(c.own_ranks || (double) rank == c.rank, shown(path) + ": rank " + std::to_string(rank) + " differs from the r of adapter_config.json");
+        const uint64_t experts = place.experts > 0 ? (uint64_t) place.experts : 1;
+        uint64_t rank = 0, in = 0, out = 0;
+        Step s;
+        s.a = p.a.mat;
+        s.b = p.b.mat;
+#ifdef BLOOD_SOL_ADAPTER_PLAN
+        sol::Geometry g;
+        if (sol::geometry(sol::Peft, p.a.shape, p.b.shape, p.one_hot, experts, c.rank, c.own_ranks, g)) {
+            rank = g.rank; in = g.in; out = g.out;
+            s.a.se = g.ase; s.a.sr = g.asr; s.a.sj = g.asj;
+            s.b.se = g.bse; s.b.sr = g.bsr; s.b.sj = g.bsj;
+        } else
+#endif
+        {
+            require(p.a.shape.size() == 2 && p.b.shape.size() == 2 && p.a.shape[0] == p.b.shape[1], shown(path) + ": its factors do not fit each other");
+            // A [experts rank, in], B [out, rank experts] with the expert varying fastest
+            in = p.a.shape[1]; out = p.b.shape[0];
+            require(p.a.shape[0] % experts == 0, shown(path) + ": not a rank for each of " + std::to_string(experts) + " experts");
+            rank = p.a.shape[0] / experts;
+            require(rank >= 1 && rank <= (uint64_t) kMaxRank, shown(path) + ": rank " + std::to_string(rank) + ", at most " + std::to_string(kMaxRank));
+            require(c.own_ranks || (double) rank == c.rank, shown(path) + ": rank " + std::to_string(rank) + " differs from the r of adapter_config.json");
+            s.a.se = rank*in; s.a.sr = in; s.a.sj = 1;
+            s.b.se = 1; s.b.sr = experts; s.b.sj = rank*experts;
+        }
         double alpha = c.alpha;
         for (const auto& [key, v] : c.alphas)
             if (ends_at_dot(path, key) || ends_at_dot(name, key)) { alpha = v; break; }
-        Step s;
         s.rank = (int) rank;
         s.scale = (float) (alpha / (c.root ? std::sqrt((double) rank) : (double) rank));
-        s.a = p.a.mat;
-        s.a.se = rank * in;
-        s.a.sr = in;
-        s.a.sj = 1;
-        s.b = p.b.mat;
-        s.b.se = 1;
-        s.b.sr = experts;
-        s.b.sj = rank * experts;
-        add_steps(steps, places, names, name, (int64_t) in, (int64_t) p.b.shape[0], (int64_t) experts, s);
+        add_steps(steps, places, names, name, (int64_t) in, (int64_t) out, (int64_t) experts, s);
     }
     return steps;
 }

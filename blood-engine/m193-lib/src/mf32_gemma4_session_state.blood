@@ -1,0 +1,157 @@
+namespace bbm5a
+
+// MF32: the Gemma4 remaining actual session host state decisions in pure Blood (gemma4 session_state.cpp running_bytes /
+// cells_plan validate + session.cpp Session::init segment caches cap / logit_tap_bytes / pool_cells validate /
+// attach_bytes are the consumers). Blood is the decision-maker for the Gemma4 remaining actual session host state
+// decisions -- the running bytes (per layer: cs != 0 -> window * cs; else 2 * window * cell_bytes), the session init
+// segment caches cap (cap = window > 0 ? window + kChunk : context), the session init logit / tap bytes (logit_bytes =
+// kRows * n_vocab * 4; tap_bytes = drafter ? kRows * n_embd * 4 : 0), the pool cells validate (full not empty && full_cs
+// == 0 -> fail; ring not empty && ring_cs == 0 -> fail), the attach bytes (shared + prompt + drafter) and the cells plan
+// validate (&from == this || &from.m_ != &m_ || caches_.size() != from.caches_.size() || !pooled_.usable() ||
+// !from.pooled_.usable() -> false; else true). C keeps the actual device launches / OS IO (the cudaMalloc / cudaMemcpy /
+// cudaEventRecord / cudaStreamWaitEvent / the pool cells / the segment caches / the shared scratch / the own buffers /
+// the prompt path / the drafter / the logits / the taps). This is the Gemma4 remaining actual session host state
+// decisions (the gemma4 session, BEYOND MF4's session_lifecycle.hpp mf4_checkpoint_validate / mf4_ring_checkpoint /
+// mf4_restore_reset / mf4_cells_copy_plan / mf4_cell_bytes + session_state.cpp running_state / running_restored /
+// cells_plan / cell_bytes / save_cells / restore_cells, MF23's session_decode / session_forward / session_prompt, MF27's
+// draft planning); the remaining actual session host state decisions (the running bytes, the session init segment caches
+// cap, the session init logit / tap bytes, the pool cells validate, the attach bytes, the cells plan validate). Focus
+// coherent source-backed pure Blood CPU stock differential and actual consumed output not decorative flags; typed
+// status/fallback, invalid/overflow/multislot. Don't duplicate MF4 / MF23 / MF27. The Gemma4 pack (Gemma-4-26B-A4B-it-
+// NVFP4-F8, local) is read-only metadata (not loaded). No GPU0/1, 8085/8185, model load/download, CUDA changes/BF16/
+// Source provenance comment omitted.
+//   running_bytes_one            - session_state.cpp:8-17: cs != 0 -> window * cs; else 2 * window * cell_bytes (the
+//                             per-layer running bytes: a ring layer's cells in one range, a full layer's K and V cells).
+//   session_init_seg_cap         - session.cpp:202: cap = window > 0 ? window + kChunk : context (the segment caches'
+//                             cap; kChunk = 4096).
+//   session_init_logit_tap_bytes - session.cpp:178: logit_bytes = kRows * n_vocab * 4; tap_bytes = drafter ? kRows *
+//                             n_embd * 4 : 0 (kRows = 8192).
+//   pool_cells_validate          - session.cpp:191-192: full not empty && full_cs == 0 -> fail (ec 1); ring not empty &&
+//                             ring_cs == 0 -> fail (ec 2); else ok (ec 0).
+//   attach_bytes_one             - session.cpp:78-110: shared + prompt + drafter (the attach bytes).
+//   cells_plan_validate          - session_state.cpp:74-75: &from == this || &from.m_ != &m_ || caches_.size() !=
+//                             from.caches_.size() || !pooled_.usable() || !from.pooled_.usable() -> false (0); else true
+//                             (1).
+// Constants: kRows (8192), kChunk (4096), kLogprobStride (130). Sizes use mf32_wide_mul (shift-add, exact mod 2^64,
+// proven in MF3) since window * cs / 2 * window * cell_bytes / kRows * n_vocab * 4 / kRows * n_embd * 4 / shared + prompt
+// + drafter cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+
+fn mf32_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf32_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf32_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). window * cs / 2 * window *
+// cell_bytes / kRows * n_vocab * 4 / kRows * n_embd * 4 / shared + prompt + drafter cross 2^31 / 2^32 (long context +
+// multi-slot multi-GiB).
+fn mf32_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+@export("mf32_gemma4_session_state")
+pub fn mf32_gemma4_session_state(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf32: input too short"); return 1u64; }
+    let mode = mf32_rd(inp, 0u64);
+
+    if mode == 0u64 {   // running_bytes_one(window, cs, cell_bytes).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf32: running_bytes_one input too short"); return 1u64; }
+        let window = mf32_rd(inp, 8u64);
+        let cs = mf32_rd(inp, 16u64);
+        let cell_bytes = mf32_rd(inp, 24u64);
+        // cs != 0 -> window * cs; else 2 * window * cell_bytes (the per-layer running bytes: a ring layer's cells in one
+        // range, a full layer's K and V cells).
+        let bytes = if cs != 0u64 { mf32_wide_mul(window, cs) } else { mf32_wide_mul(2u64 * window, cell_bytes) };
+        mf32_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // session_init_seg_cap(window, kChunk, context).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf32: session_init_seg_cap input too short"); return 1u64; }
+        let window = mf32_rd(inp, 8u64).to_i64();
+        let kChunk = mf32_rd(inp, 16u64);
+        let context = mf32_rd(inp, 24u64);
+        // cap = window > 0 ? window + kChunk : context (the segment caches' cap; kChunk = 4096).
+        let cap = if window > 0i64 { window.to_u64() + kChunk } else { context };
+        mf32_wr(mut out, 0u64, cap);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // session_init_logit_tap_bytes(kRows, n_vocab, n_embd, drafter).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf32: session_init_logit_tap_bytes input too short"); return 1u64; }
+        let kRows = mf32_rd(inp, 8u64);
+        let n_vocab = mf32_rd(inp, 16u64);
+        let n_embd = mf32_rd(inp, 24u64);
+        let drafter = mf32_rd(inp, 32u64) != 0u64;
+        // logit_bytes = kRows * n_vocab * 4; tap_bytes = drafter ? kRows * n_embd * 4 : 0 (kRows = 8192).
+        let logit_bytes = mf32_wide_mul(mf32_wide_mul(kRows, n_vocab), 4u64);
+        let tap_bytes = if drafter { mf32_wide_mul(mf32_wide_mul(kRows, n_embd), 4u64) } else { 0u64 };
+        mf32_wr(mut out, 0u64, logit_bytes);
+        mf32_wr(mut out, 8u64, tap_bytes);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // pool_cells_validate(full_not_empty, full_cs, ring_not_empty, ring_cs).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf32: pool_cells_validate input too short"); return 1u64; }
+        let full_not_empty = mf32_rd(inp, 8u64) != 0u64;
+        let full_cs = mf32_rd(inp, 16u64);
+        let ring_not_empty = mf32_rd(inp, 24u64) != 0u64;
+        let ring_cs = mf32_rd(inp, 32u64);
+        // full not empty && full_cs == 0 -> fail (ec 1); ring not empty && ring_cs == 0 -> fail (ec 2); else ok (ec 0).
+        if full_not_empty && full_cs == 0u64 {
+            mf32_wr(mut out, 0u64, 0u64); mf32_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if ring_not_empty && ring_cs == 0u64 {
+            mf32_wr(mut out, 0u64, 0u64); mf32_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        mf32_wr(mut out, 0u64, 1u64); mf32_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // attach_bytes_one(shared_bytes, prompt_bytes, drafter_bytes).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf32: attach_bytes_one input too short"); return 1u64; }
+        let shared_bytes = mf32_rd(inp, 8u64);
+        let prompt_bytes = mf32_rd(inp, 16u64);
+        let drafter_bytes = mf32_rd(inp, 24u64);
+        // shared + prompt + drafter (the attach bytes).
+        let attach = shared_bytes + prompt_bytes + drafter_bytes;
+        mf32_wr(mut out, 0u64, attach);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // cells_plan_validate(same, caches_neq, pooled_not_usable, from_pooled_not_usable).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf32: cells_plan_validate input too short"); return 1u64; }
+        let same = mf32_rd(inp, 8u64) != 0u64;
+        let caches_neq = mf32_rd(inp, 16u64) != 0u64;
+        let pooled_not_usable = mf32_rd(inp, 24u64) != 0u64;
+        let from_pooled_not_usable = mf32_rd(inp, 32u64) != 0u64;
+        // &from == this || &from.m_ != &m_ || caches_.size() != from.caches_.size() || !pooled_.usable() ||
+        // !from.pooled_.usable() -> false (0); else true (1).
+        let valid = if same || caches_neq || pooled_not_usable || from_pooled_not_usable { 0u64 } else { 1u64 };
+        mf32_wr(mut out, 0u64, valid);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf32: unknown mode");
+    return 1u64;
+}

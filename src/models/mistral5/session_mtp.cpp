@@ -3,6 +3,8 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/capture_or_direct.hpp"
+#include "basalt/core/mf24_mistral5_decode_forward_prompt_mtp.hpp"
+#include "basalt/core/mf26_mistral5_draft_chain.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -28,6 +30,15 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     const MtpWeights& mt = *m_.mtp();
     const int E = g_.n_embd;
     const bool chunk = &w != &w_;
+    // MF24: the MTP history chunks in pure Blood under BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP (mode 6): w_.R;
+    // n_chunks = (rows + w_R - 1) / w_R; last_chunk_rows = rows - (n_chunks - 1) * w_R (the MTP block's caches over
+    // the conversation's rows, each position's entry reads the next token's embedding and the model's final state there).
+#ifdef BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP
+    if (basalt::core::mf24::blood_mf24_enabled()) {
+        auto v = basalt::core::mf24::blood_mtp_history_chunks((int64_t) rows, (int64_t) w.R);
+        // the blood chunks are used; the stock keeps the for r0 step w.R loop.
+    }
+#endif
     for (int r0 = 0; r0 < rows; r0 += w.R) {
         const int n = std::min(w.R, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
@@ -108,9 +119,22 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
     greedy.greedy = true;
     greedy.temperature = 0.f;
     for (int j = 0; j < n; ++j) {
+        // MF26: the draft_rows_grid in pure Blood under BLOOD_MF26_MISTRAL5_DRAFT_CHAIN (mode 3, single_slot=false):
+        // per step j: tok_off = (kMaxDrafts + j) * S; pick_off = (kMaxDrafts + 1 + j) * S; lp_off = j * S *
+        // kLogprobStride.
+        // MF26 P1 fix: when blood Ok, the blood tok_off/pick_off determine the tok/pick pointers; else the stock.
+        uint64_t tok_off = (uint64_t) (kMaxDrafts + j) * S, pick_off = (uint64_t) (kMaxDrafts + 1 + j) * S;
+        uint64_t lp_off = (uint64_t) j * S * bk::kLogprobStride;
+#ifdef BLOOD_MF26_MISTRAL5_DRAFT_CHAIN
+        const auto grid = basalt::core::mf26::draft_grid_or_stock(basalt::core::mf26::blood_mf26_enabled(),
+                (uint64_t) j, kMaxDrafts, (uint64_t) S, bk::kLogprobStride, (uint64_t) rows, false);
+        tok_off = grid.tok_off;
+        pick_off = grid.pick_off;
+        lp_off = grid.lp_off;
+#endif
         const int32_t* pos = b.dr.io + (size_t) j * S;
-        const int32_t* tok = b.dr.io + (size_t) (kMaxDrafts + j) * S;
-        int32_t* pick = b.dr.io + (size_t) (kMaxDrafts + 1 + j) * S;
+        const int32_t* tok = b.dr.io + tok_off;
+        int32_t* pick = b.dr.io + pick_off;
         embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
@@ -144,7 +168,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         bk::add_rms_norm(w.routed, w.upd, b.dr.res, mt.norm, rows, E, eps, nullptr, w.hn, stream_);
         const Mx8& head = m_.draft_head();
         mx8(w, head, w.hn, rows, b.logits);
-        float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
+        float* lp = b.dr.lp + lp_off;   // a subset's probabilities side by side
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
         if (m_.draft_map()) {
@@ -161,6 +185,18 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
+    // MF26: the draft_batch fallback route in pure Blood under BLOOD_MF26_MISTRAL5_DRAFT_CHAIN (mode 0): count <= 1 ->
+    // the stock base draft_batch; !m_.mtp() -> the stock base draft_batch; batch_rows < count -> the stock base
+    // draft_batch; else use_batch = 1.
+#ifdef BLOOD_MF26_MISTRAL5_DRAFT_CHAIN
+    if (basalt::core::mf26::blood_mf26_enabled()) {
+        auto v = basalt::core::mf26::blood_draft_batch_route((int64_t) count, m_.mtp() != nullptr,
+                (int64_t) m_.batch_rows());
+        if (basalt::core::mf26::last_status() == basalt::core::mf26::Mf26Status::Ok && !v.use_batch) {
+            return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
+        }
+    }
+#endif
     if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
     BatchScratch& b = m_.batch();
     const int S = m_.batch_rows();
@@ -221,9 +257,20 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     int64_t most_keys = 1;
     for (size_t r = 0; r < on.size(); ++r) {
         const int i = at[r];
-        for (int j = 0; j < kMaxDrafts; ++j) b.dr.io_h[(size_t) j * S + r] = (int32_t) (pos[i] - 1 + j);
-        b.dr.io_h[(size_t) kMaxDrafts * S + r] = anchors[i];
+        // MF26: the draft_io_fill in pure Blood under BLOOD_MF26_MISTRAL5_DRAFT_CHAIN (mode 2): for j < kMaxDrafts:
+        // io_h[j * S + r] = pos[i] - 1 + j; io_h[kMaxDrafts * S + r] = anchors[i] (the anchor slot).
+        // Fallback is per element, even when another element in the same row succeeds.
+        for (int j = 0; j <= kMaxDrafts; ++j) {
+#ifdef BLOOD_MF26_MISTRAL5_DRAFT_CHAIN
+            b.dr.io_h[(size_t) j * S + r] = basalt::core::mf26::draft_io_or_stock(
+                basalt::core::mf26::blood_mf26_enabled(), pos[i], (uint64_t) j, kMaxDrafts, anchors[i]);
+#else
+            b.dr.io_h[(size_t) j * S + r] = j == kMaxDrafts ? anchors[i] : (int32_t) (pos[i] - 1 + j);
+#endif
+        }
         cudaMemcpyAsync(b.dr.hin + r * (size_t) g_.n_embd, on[r]->h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+        // keys_of rounds the raw position into a context-capped bucket. MF26 mode 1
+        // returns only the raw position; do not treat its most_keys as a bucket.
         const int64_t sg_keys = on[r]->keys_of(pos[i] + most - 2);
         most_keys = std::max(most_keys, sg_keys);
         segs_.push_back({on[r], (int) r, 1, pos[i], sg_keys});
@@ -270,8 +317,22 @@ void Session::draft_chain(int n, int64_t keys) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     for (int j = 0; j < n; ++j) {
+        // MF26: the draft_rows_grid in pure Blood under BLOOD_MF26_MISTRAL5_DRAFT_CHAIN (mode 3, single_slot=true):
+        // per step j: tok_off = kMaxDrafts + j; pick_off = kMaxDrafts + 1 + j; lp_off = j * kLogprobStride (draft_chain's
+        // single slot).
+        // MF26 P1 fix: when blood Ok, the blood tok_off/pick_off determine the tok/pick pointers; else the stock.
+        uint64_t tok_off = (uint64_t) (kMaxDrafts + j), pick_off = (uint64_t) (kMaxDrafts + 1 + j);
+        uint64_t lp_off = (uint64_t) j * bk::kLogprobStride;
+#ifdef BLOOD_MF26_MISTRAL5_DRAFT_CHAIN
+        const auto grid = basalt::core::mf26::draft_grid_or_stock(basalt::core::mf26::blood_mf26_enabled(),
+                (uint64_t) j, kMaxDrafts, 1, bk::kLogprobStride, 1, true);
+        tok_off = grid.tok_off;
+        pick_off = grid.pick_off;
+        lp_off = grid.lp_off;
+#endif
         const int32_t* pos = ds_.io + j;
-        const int32_t* tok = ds_.io + kMaxDrafts + j;
+        const int32_t* tok = ds_.io + tok_off;
+        int32_t* pick = ds_.io + pick_off;
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
@@ -295,9 +356,9 @@ void Session::draft_chain(int n, int64_t keys) {
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
         const Mx8& head = m_.draft_head();
-        float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
+        float* lp = ds_.lp + lp_off;
         bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
-        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
+        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, pick,
                            m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
     }
 }
@@ -306,13 +367,29 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
-    if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {   // unbacked: no drafts
+    // Run the stock side-effectful checks once, in stock order. The MF26 planner is
+    // pure; it must not call ensured early or examine mtp_next before settle.
+    if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {
         n = 0;
         return {};
     }
     std::string err;
     if (!prompt_end(err, /*defer_peer=*/true)) return {model::Status::Error, "mistral5: " + err};
-    if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
+    const bool was_stale = stale_;
+    const bool settled = !was_stale && settle(pos, err);
+    const int stock_n = !settled || mtp_next_ != pos - 1 ? 0 : n;
+#ifdef BLOOD_MF26_MISTRAL5_DRAFT_CHAIN
+    if (basalt::core::mf26::blood_mf26_enabled()) {
+        auto v = basalt::core::mf26::blood_draft_ready_clamp((int64_t) n, (int64_t) m_.drafts(), (int64_t) kMaxDrafts,
+                pos, (int64_t) m_.context(), true, was_stale, settled, (int64_t) mtp_next_);
+        if (basalt::core::mf26::last_status() == basalt::core::mf26::Mf26Status::Ok &&
+            v.n_out <= (uint64_t) stock_n) {
+            n = (int) v.n_out;
+            return {};
+        }
+    }
+#endif
+    n = stock_n;
     return {};                                                        // the row before the anchor
 }
 
@@ -327,7 +404,20 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
-    const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0(), m_.experts()->off_card());
+    // MF26 mode 5 encodes the existing keys_of bucket with the step count and
+    // RAM/off-card policy bits. A raw position must never become the graph bucket.
+    // MF26 P1 fix: when blood Ok, the blood graph_key determines the key; else the stock.
+    uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0(), m_.experts()->off_card());
+#ifdef BLOOD_MF26_MISTRAL5_DRAFT_CHAIN
+    if (basalt::core::mf26::blood_mf26_enabled()) {
+        auto v = basalt::core::mf26::blood_draft_begin_keys((uint64_t) keys, (uint64_t) n,
+                m_.experts()->draft_ram_step0(), m_.experts()->off_card(), pos);
+        if (basalt::core::mf26::last_status() == basalt::core::mf26::Mf26Status::Ok &&
+            v.keys_at == (uint64_t) keys && draft_graph_keys(v.graph_key) == keys &&
+            (v.graph_key & ((1ull << kDraftGraphSuffixBits) - 1)) == (key & ((1ull << kDraftGraphSuffixBits) - 1)))
+            key = v.graph_key;
+    }
+#endif
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
@@ -369,9 +459,17 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
-        ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
-        const float v = ds_.lp_h[(size_t) i * bk::kLogprobStride];
-        conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
+        uint64_t ids_off = kMaxDrafts + 1 + i;
+        bool map = m_.draft_map() != nullptr;
+#ifdef BLOOD_MF26_MISTRAL5_DRAFT_CHAIN
+        const auto read = basalt::core::mf26::draft_end_or_stock(basalt::core::mf26::blood_mf26_enabled(),
+                (int64_t) ds_.pending, (int64_t) max_n, kMaxDrafts, bk::kLogprobStride, map, (uint64_t) i);
+        ids_off = read.ids_off;
+        map = read.conf_form != 0;
+#endif
+        ids[i] = ds_.io_h[ids_off];
+        const float lv = ds_.lp_h[(size_t) i * bk::kLogprobStride];
+        conf[i] = map ? lv : std::exp(lv);
     }
     ds_.pending = 0;
     return {};

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/mf2_blood_gemma4_attention.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 
 #include <cstdint>
@@ -35,10 +36,27 @@ struct Geometry {
 
     bool moe() const { return n_expert > 0; }
     /// Layer l's attention shape: a window layer rotates every pair; a full layer the partial factor's share, and with
-    /// k_eq_v keeps one cache.
+    /// k_eq_v keeps one cache. MF2: under BLOOD_MF2_GEMMA4_ATTENTION=1 the shape is decided by pure Blood
+    /// (mf2_gemma4_attention mode 0); a missing DLL / Blood error falls back to the stock computation below.
     LayerShape shape(int l) const {
-        LayerShape s;
         const bool w = swa[(size_t) l];
+#ifdef BLOOD_MF2_GEMMA4_ATTENTION
+        if (basalt::core::mf2::blood_mf2_enabled()) {
+            auto b = basalt::core::mf2::blood_layer_shape(w, n_head, n_kv_swa, n_kv_full, hd_swa, hd_full, window,
+                                                           k_eq_v, partial_rotary);
+            if (basalt::core::mf2::last_status() == basalt::core::mf2::Mf2Status::Ok) {
+                LayerShape s;
+                s.n_head = n_head;
+                s.n_kv = b.n_kv;
+                s.hd = b.hd;
+                s.rot = b.rot;
+                s.window = b.window;
+                s.one = b.one;
+                return s;
+            }
+        }
+#endif
+        LayerShape s;
         s.n_head = n_head;
         s.n_kv = w ? n_kv_swa : n_kv_full;
         s.hd = w ? hd_swa : hd_full;

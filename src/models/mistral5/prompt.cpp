@@ -3,6 +3,7 @@
 #include "models/mistral5/kv_stage_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
+#include "basalt/core/mf31_mistral5_prompt_planning.hpp"
 
 #include "basalt/core/deferred_restore.hpp"
 
@@ -191,6 +192,16 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
 }
 
 uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
+    // MF31: the reserve bytes in pure Blood under BLOOD_MF31_MISTRAL5_PROMPT_PLANNING (mode 2): reserve_bytes =
+    // buffer_bytes(g, context, kHomeChunk) + kMargin (the free device bytes held for at least kHomeChunk rows' buffers
+    // and margin; kHomeChunk = 8192, kMargin = 256 << 20 = 268435456).
+#ifdef BLOOD_MF31_MISTRAL5_PROMPT_PLANNING
+    if (basalt::core::mf31::blood_mf31_enabled()) {
+        auto reserve = basalt::core::mf31::blood_prompt_reserve_bytes(buffer_bytes(g, context, kHomeChunk), kMargin);
+        if (basalt::core::mf31::last_status() == basalt::core::mf31::Mf31Status::Ok)
+            return reserve;
+    }
+#endif
     return buffer_bytes(g, context, kHomeChunk) + kMargin;
 }
 
@@ -313,7 +324,19 @@ void PromptPath::free_all() {
     own_scan_bufs_ = false;
 }
 
-int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? kMaxChunk : room_rows_; }
+int PromptPath::pass_rows() const {
+    // MF31: the pass rows in pure Blood under BLOOD_MF31_MISTRAL5_PROMPT_PLANNING (mode 5): pass_rows = all_on_card ?
+    // kMaxChunk : room_rows (the rows worth handing over in one call: a pass of full chunks; kMaxChunk = 16384).
+#ifdef BLOOD_MF31_MISTRAL5_PROMPT_PLANNING
+    if (basalt::core::mf31::blood_mf31_enabled()) {
+        auto pass_rows = basalt::core::mf31::blood_prompt_pass_rows(m_.experts()->all_on_card(), (int64_t) room_rows_,
+                (uint64_t) kMaxChunk);
+        if (basalt::core::mf31::last_status() == basalt::core::mf31::Mf31Status::Ok)
+            return (int) pass_rows;
+    }
+#endif
+    return m_.experts()->all_on_card() ? kMaxChunk : room_rows_;
+}
 
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
@@ -339,7 +362,17 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     rows = std::max(rows, expect_);
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
-    const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    // MF31: the chunk rows in pure Blood under BLOOD_MF31_MISTRAL5_PROMPT_PLANNING (mode 0): want = min(kMaxChunk,
+    // (max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk) (the buffers' rows in steps of kMinChunk, at most
+    // kMaxChunk; kMinChunk = 512, kMaxChunk = 16384). fit_ is the current max (kMaxChunk for a fresh read).
+    int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+#ifdef BLOOD_MF31_MISTRAL5_PROMPT_PLANNING
+    if (basalt::core::mf31::blood_mf31_enabled()) {
+        auto want_b = basalt::core::mf31::blood_prompt_chunk_rows((int64_t) rows, (uint64_t) kMinChunk, (uint64_t) fit_);
+        if (basalt::core::mf31::last_status() == basalt::core::mf31::Mf31Status::Ok)
+            want = (int) want_b;
+    }
+#endif
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
     if (began_ && !aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
         tier_epoch_ == m_.tier()->backing_epoch() && take_open(st, total_rows)) return true;
@@ -420,6 +453,17 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // tile stays inside it.
     const bool shared = boundary_ < 0 && most > 0;
     int tail_rows = shared && !routed_ && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
+    // MF31: the tail rows in pure Blood under BLOOD_MF31_MISTRAL5_PROMPT_PLANNING (mode 1): tail_rows = shared &&
+    // !routed && ride > 0 ? (ride + kMinChunk - 1) / kMinChunk * kMinChunk : 0 (the short last chunk's rows, in steps of
+    // kMinChunk; kTailRides = 4096).
+#ifdef BLOOD_MF31_MISTRAL5_PROMPT_PLANNING
+    if (basalt::core::mf31::blood_mf31_enabled()) {
+        auto tail_rows_b = basalt::core::mf31::blood_prompt_tail_rows((int64_t) ride_, (uint64_t) kMinChunk, shared,
+                routed_);
+        if (basalt::core::mf31::last_status() == basalt::core::mf31::Mf31Status::Ok)
+            tail_rows = (int) tail_rows_b;
+    }
+#endif
     rode_ = ride_ > 0;
     const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
         const int rem = total_rows % rows_;

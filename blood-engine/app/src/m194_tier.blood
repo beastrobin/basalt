@@ -1,0 +1,574 @@
+namespace bbm5a
+
+// M194: the stock's non-CUDA expert-tier / host-RAM placement policy, in pure Blood.
+// Mirrors src/core/tier_policy.cpp + include/basalt/core/tier_policy.hpp (basalt::core::policy) exactly -
+// the pure host planning decisions (where the experts live, how the host RAM is split, the peer-card blocks),
+// free of CUDA allocate/copy/VRAM. The real caller is the engine's expert-tier open_split planning boundary
+// (src/core/expert_tier_split.cpp plan_ram): whole_room -> split_ram_share -> v8_cap_places ->
+// split_ram_budgets -> slots -> plan_homes. Opt-in BLOOD_M194_TIER_PLAN=1 delegates those policy calls to
+// the thin C bridge (m194_tier.dll, the C face of this Blood plan); the stock default is untouched.
+
+// ---- the placement structs (stock tier_policy.hpp). ----
+struct M194Homes {
+    main: i64,   // on the main card and nowhere else; 0 when its slots are only copies of the RAM tier
+    peer: i64,   // on the second card and nowhere else
+    ram: i64,    // pinned in RAM
+    file: i64,   // read from the pack
+}
+struct M194SplitStage {
+    demand_bytes: u64,
+    one_each_ram: u64,
+}
+struct M194PeerBlocks {
+    lo: Vec<i64>,
+    hi: Vec<i64>,
+}
+struct M194PeerSplit {
+    per: Vec<i64>,      // [card] its slots in each layer
+    card: Vec<i64>,     // [n] the card holding peer rank n of a layer
+    at: Vec<i64>,       // [n] which of that card's slots in the layer it takes
+}
+
+// ---- plan_homes (stock tier_policy.cpp:6): where the experts live. ----
+fn m194_plan_homes(n_expert: i64, main_slots: i64, peer_slots: i64, ram_slots: i64, ram_cap: i64) -> M194Homes {
+    let h = M194Homes { main: 0i64, peer: 0i64, ram: 0i64, file: 0i64 };
+    let peer = if peer_slots < n_expert { peer_slots } else { n_expert };
+    let left = n_expert - peer;
+    let homed = if main_slots < left { main_slots } else { left };
+    let roomy = ram_slots >= left && (ram_cap < 0i64 || ram_cap >= left + homed);
+    let main = if !roomy { homed } else { 0i64 };
+    let rest = left - main;
+    let ram = if ram_slots < rest { ram_slots } else { rest };
+    let file = rest - ram;
+    M194Homes { main: main, peer: peer, ram: ram, file: file }
+}
+
+// ---- scale_share (stock tier_policy.cpp:19): overflow-safe pure integer floor(total * part / whole),
+// always <= total. The 128-bit product is split into 32-bit halves and divided by a 64-step shift-subtract
+// long division, so total * part never overflows u64. ----
+fn m194_scale_share(total: u64, part: u64, whole: u64) -> u64 {
+    if total == 0u64 || part == 0u64 || whole == 0u64 { return 0u64; }
+    if part >= whole { return total; }
+    if part <= 0xFFFFFFFFFFFFFFFFu64 / total { return (total * part) / whole; }
+    let a0 = total & 0xFFFFFFFFu64;
+    let a1 = total >> 32;
+    let b0 = part & 0xFFFFFFFFu64;
+    let b1 = part >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32) + (p01 & 0xFFFFFFFFu64) + (p10 & 0xFFFFFFFFu64);
+    let hi0 = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    let lo0 = (p00 & 0xFFFFFFFFu64) | (mid << 32);
+    let hi = hi0;
+    let lo = lo0;
+    let q = 0u64;
+    let i = 0u64;
+    while i < 64u64 {
+        let carry = (hi >> 63) != 0u64;
+        hi = (hi << 1) | (lo >> 63);
+        lo = lo << 1;
+        q = q << 1;
+        if carry || hi >= whole {
+            // wrapping subtraction (stock relies on u64 wrap when carry is set and hi < whole).
+            hi = if hi >= whole { hi - whole } else { hi + (0xFFFFFFFFFFFFFFFFu64 - whole + 1u64) };
+            q = q | 1u64;
+        }
+        i = i + 1u64;
+    }
+    if q < total { q } else { total }
+}
+
+// ---- split_ram_budgets (stock tier_policy.cpp:43): splits total_ram_bytes across split stages in
+// proportion to each stage's demand_bytes, preserving a 1-slot cache floor (2 * one_each_ram) for every
+// active stage whenever the floors fit. 0 <= out[i] <= demand_bytes, exact demand when their sum fits,
+// sum(out) == min(total_ram_bytes, sum(demand_bytes)). ----
+fn m194_split_ram_budgets(stages: Vec<M194SplitStage>, total_ram_bytes: u64) -> Vec<u64> {
+    let n = stages.len();
+    let out = Vec.filled<u64>(n, 0u64);
+    if n == 0u64 || total_ram_bytes == 0u64 { return out; }
+    let floor_b = Vec.filled<u64>(n, 0u64);
+    let floor_sum = 0u64;
+    let reset = false;
+    let i = 0u64;
+    while i < n {
+        let st = stages[i];
+        if st.demand_bytes != 0u64 && st.one_each_ram != 0u64 {
+            let two = if st.one_each_ram <= 0x7FFFFFFFFFFFFFFFu64 { 2u64 * st.one_each_ram } else { 0xFFFFFFFFFFFFFFFFu64 };
+            let fb = if st.demand_bytes < two { st.demand_bytes } else { two };
+            floor_b[i] = fb;
+            if fb > total_ram_bytes - floor_sum {
+                let k = 0u64;
+                while k < n { floor_b[k] = 0u64; k = k + 1u64; }
+                floor_sum = 0u64;
+                reset = true;
+                break;
+            }
+            floor_sum = floor_sum + fb;
+        }
+        i = i + 1u64;
+    }
+    let _ = reset;
+    let rem_budget = total_ram_bytes - floor_sum;
+    let rem_need = Vec.filled<u64>(n, 0u64);
+    let total_rem_need = 0u64;
+    let last_active = n;
+    i = 0u64;
+    while i < n {
+        let st = stages[i];
+        let rn = st.demand_bytes - floor_b[i];
+        rem_need[i] = rn;
+        if rn > 0u64 {
+            last_active = i;
+            total_rem_need = if rn > 0xFFFFFFFFFFFFFFFFu64 - total_rem_need { 0xFFFFFFFFFFFFFFFFu64 } else { total_rem_need + rn };
+        }
+        i = i + 1u64;
+    }
+    let left = rem_budget;
+    i = 0u64;
+    while i < n {
+        let rn = rem_need[i];
+        let o = floor_b[i];
+        if rn != 0u64 {
+            let share = m194_scale_share(rem_budget, rn, total_rem_need);
+            let capped = if share < rn { share } else { rn };
+            let leftc = if left < rn { left } else { rn };
+            let add = if last_active == i {
+                if left < rn { left } else { rn }
+            } else {
+                if capped < leftc { capped } else { leftc }
+            };
+            out[i] = o + add;
+            left = left - add;
+        } else {
+            out[i] = o;
+        }
+        i = i + 1u64;
+    }
+    i = 0u64;
+    while i < n && left > 0u64 {
+        let room = stages[i].demand_bytes - out[i];
+        if room != 0u64 {
+            let extra = if left < room { left } else { room };
+            out[i] = out[i] + extra;
+            left = left - extra;
+        }
+        i = i + 1u64;
+    }
+    out
+}
+
+// ---- v8_cap_places (stock tier_policy.cpp:93). ----
+fn m194_v8_cap_places(n_expert: i64, main_homes: i64, peer_slots: i64, slice_room: u64,
+                      compact_ram_total: u64, one_each_ram: u64, main_homes_bytes: u64) -> u64 {
+    if slice_room < compact_ram_total {
+        return if one_each_ram > 0u64 { slice_room / one_each_ram } else { 0u64 };
+    }
+    let excess = slice_room - compact_ram_total;
+    let left = n_expert - (if peer_slots < n_expert { peer_slots } else { n_expert });
+    let homed = if main_homes < left { main_homes } else { left };
+    let extra = 0u64;
+    if homed > 0i64 && main_homes_bytes > 0u64 {
+        let h = homed.to_u64();
+        if excess >= main_homes_bytes {
+            extra = h + (if one_each_ram > 0u64 { (excess - main_homes_bytes) / one_each_ram } else { 0u64 });
+        } else {
+            if excess <= 0xFFFFFFFFFFFFFFFFu64 / h {
+                extra = (excess * h) / main_homes_bytes;
+            } else {
+                let d = excess.to_f64() * (h.to_f64() / main_homes_bytes.to_f64());
+                let dm = d.to_i64();
+                let hmin1 = h - 1u64;
+                extra = if hmin1 < (dm.to_u64()) { hmin1 } else { dm.to_u64() };
+            }
+        }
+    } else if one_each_ram > 0u64 {
+        extra = excess / one_each_ram;
+    }
+    (n_expert.to_u64()) + 1u64 + extra
+}
+
+// ---- unified RAM helpers (stock tier_policy.hpp inlines). ----
+fn m194_unified_ram_available_bytes(host_avail: u64, homes_bytes: u64, gpu_reserve: u64) -> u64 {
+    let commit = if homes_bytes <= 0xFFFFFFFFFFFFFFFFu64 - gpu_reserve { homes_bytes + gpu_reserve } else { 0xFFFFFFFFFFFFFFFFu64 };
+    if host_avail > commit { host_avail - commit } else { 0u64 }
+}
+fn m194_unified_ram_available(host_avail: u64, main_homes: i64, one_each_gpu: u64, gpu_reserve: u64) -> u64 {
+    let homes = if main_homes > 0i64 { (main_homes.to_u64()) * one_each_gpu } else { 0u64 };
+    m194_unified_ram_available_bytes(host_avail, homes, gpu_reserve)
+}
+fn m194_unified_ram_need_avail(tier_reserve: u64, one_each_ram: u64, want_ram: i64) -> u64 {
+    if want_ram <= 0i64 || one_each_ram == 0u64 { return tier_reserve; }
+    let need_room = (want_ram.to_u64() + 1u64) * one_each_ram;
+    let need_above = need_room + (need_room + 35u64) / 36u64;
+    if tier_reserve <= 0xFFFFFFFFFFFFFFFFu64 - need_above { tier_reserve + need_above } else { 0xFFFFFFFFFFFFFFFFu64 }
+}
+fn m194_unified_file_cache_slots(n_expert: i64, main_homes: i64, peer_slots: i64, top_k: i64) -> i64 {
+    let left = n_expert - (if peer_slots < n_expert { peer_slots } else { n_expert });
+    if left <= 0i64 || main_homes >= left { return 0i64; }
+    let min_main = if top_k > 1i64 { top_k } else { 1i64 };
+    if main_homes <= min_main { return 0i64; }
+    let rest = left - main_homes;
+    let target = if 2i64 * top_k > 8i64 { 2i64 * top_k } else { 8i64 };
+    let cap_main = main_homes / 4i64;
+    let want = if rest < target { rest } else { target };
+    if want > cap_main { want = cap_main; }
+    if want > 0i64 { want } else { 0i64 }
+}
+fn m194_unified_carve_homes(host_avail: u64, main_homes: i64, one_each_gpu: u64, one_each_ram: u64,
+                            gpu_reserve: u64, tier_reserve: u64, want_ram: i64, min_main: i64) -> i64 {
+    if want_ram <= 0i64 || main_homes <= min_main || one_each_gpu == 0u64 || one_each_ram == 0u64 { return 0i64; }
+    let need_avail = m194_unified_ram_need_avail(tier_reserve, one_each_ram, want_ram);
+    let cur_avail = m194_unified_ram_available(host_avail, main_homes, one_each_gpu, gpu_reserve);
+    if cur_avail >= need_avail { return 0i64; }
+    let short_bytes = need_avail - cur_avail;
+    let raw = (short_bytes + one_each_gpu - 1u64) / one_each_gpu;
+    let max_carve = main_homes - min_main;
+    if raw >= (max_carve.to_u64()) { max_carve } else { raw.to_i64() }
+}
+fn m194_split_ram_share(whole_room: u64, n_layers: i64, total_layers: i64) -> u64 {
+    if n_layers <= 0i64 || total_layers <= n_layers { return whole_room; }
+    let n = n_layers.to_u64();
+    let t = total_layers.to_u64();
+    (whole_room / t) * n + (whole_room % t) * n / t
+}
+
+// ---- split_layers / owner_of (stock tier_policy.hpp inlines). ----
+fn m194_split_layers(n_layers: i64, n_cards: i64) -> M194PeerBlocks {
+    let b = M194PeerBlocks { lo: Vec.with_capacity<i64>(n_cards.to_u64()), hi: Vec.with_capacity<i64>(n_cards.to_u64()) };
+    let each = n_layers / n_cards;
+    let extra = n_layers % n_cards;
+    let at = 0i64;
+    let c = 0i64;
+    while c < n_cards {
+        b.lo.push(at);
+        at = at + each + (if c < extra { 1i64 } else { 0i64 });
+        b.hi.push(at);
+        c = c + 1i64;
+    }
+    b
+}
+fn m194_owner_of(b: M194PeerBlocks, layer: i64) -> i64 {
+    let c = 0i64;
+    while c < b.lo.len().to_i64() {
+        if layer >= b.lo[c.to_u64()] && layer < b.hi[c.to_u64()] { return c; }
+        c = c + 1i64;
+    }
+    -1i64
+}
+
+// ---- split_by_bytes (stock tier_policy.cpp:140): the contiguous peer-card block split sized to each
+// card's room. DP reach[c][i] (the first c cards hold the first i layers), then a binary search over the
+// number of homes. Pure host planning. from is a flat (n+1)*(L+1) table. ----
+fn m194_split_by_bytes(layer_bytes: Vec<u64>, room: Vec<u64>, reserves: Vec<u64>, n_expert: i64) -> (M194PeerBlocks, i64) {
+    let l = layer_bytes.len().to_i64();
+    let n = room.len().to_i64();
+    let best = m194_split_layers(l, if n > 0i64 { n } else { 1i64 });
+    let homes_out = 0i64;
+    if n < 1i64 || n > l { return (best, homes_out); }
+    let w = (l.to_u64() + 1u64);
+    let lo = 1i64;
+    let hi = n_expert;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2i64;
+        let from = Vec.filled<i64>((n.to_u64() + 1u64) * w, -1i64);
+        from[0u64] = 0i64;
+        let c = 0i64;
+        while c < n {
+            let reserve = if c < reserves.len().to_i64() { reserves[c.to_u64()] } else { 0u64 };
+            let roomc = room[c.to_u64()];
+            let cap = if roomc > reserve { roomc - reserve } else { 0u64 };
+            let i = 0i64;
+            while i < l {
+                if from[c.to_u64() * w + i.to_u64()] >= 0i64 {
+                    let sum = 0u64;
+                    let j = i;
+                    while j < l {
+                        sum = sum + layer_bytes[j.to_u64()];
+                        if (mid.to_u64()) * sum > cap { break; }
+                        let idx = (c.to_u64() + 1u64) * w + (j.to_u64() + 1u64);
+                        if from[idx] < 0i64 { from[idx] = i; }
+                        j = j + 1i64;
+                    }
+                }
+                i = i + 1i64;
+            }
+            c = c + 1i64;
+        }
+        if from[n.to_u64() * w + l.to_u64()] >= 0i64 {
+            homes_out = mid;
+            let blo = Vec.with_capacity<i64>(n.to_u64());
+            let bhi = Vec.with_capacity<i64>(n.to_u64());
+            let cc = n;
+            let ii = l;
+            while cc > 0i64 {
+                let hi_v = ii;
+                let f = from[cc.to_u64() * w + ii.to_u64()];
+                bhi.push(hi_v);
+                ii = f;
+                blo.push(ii);
+                cc = cc - 1i64;
+            }
+            // pushed in reverse card order; reverse.
+            let rl = Vec.with_capacity<i64>(n.to_u64());
+            let rh = Vec.with_capacity<i64>(n.to_u64());
+            let k = blo.len().to_i64() - 1i64;
+            while k >= 0i64 {
+                rl.push(blo[k.to_u64()]);
+                rh.push(bhi[k.to_u64()]);
+                k = k - 1i64;
+            }
+            best = M194PeerBlocks { lo: rl, hi: rh };
+            lo = mid + 1i64;
+        } else {
+            hi = mid - 1i64;
+        }
+    }
+    (best, homes_out)
+}
+
+// ---- split_homes (stock tier_policy.cpp:193): smooth weighted round robin of the peer ranks across
+// the cards. Deterministic: ties to the lower card. ----
+fn m194_split_homes(per: Vec<i64>, weight: Vec<f64>) -> M194PeerSplit {
+    let n = per.len();
+    let s = M194PeerSplit { per: per.clone(), card: Vec.with_capacity<i64>(n), at: Vec.with_capacity<i64>(n) };
+    let total = 0i64;
+    let c = 0u64;
+    while c < n { total = total + per[c]; c = c + 1u64; }
+    let w = Vec.filled<f64>(n, 0.0f64);
+    c = 0u64;
+    while c < n {
+        w[c] = if c < weight.len() && weight[c] > 0.0f64 { weight[c] } else { per[c].to_f64() };
+        c = c + 1u64;
+    }
+    let credit = Vec.filled<f64>(n, 0.0f64);
+    let used = Vec.filled<i64>(n, 0i64);
+    let r = 0i64;
+    while r < total {
+        let live = 0.0f64;
+        c = 0u64;
+        while c < n {
+            if used[c] < per[c] {
+                credit[c] = credit[c] + w[c];
+                live = live + w[c];
+            }
+            c = c + 1u64;
+        }
+        let bestc = n;
+        c = 0u64;
+        while c < n {
+            if used[c] < per[c] && (bestc == n || credit[c] > credit[bestc]) { bestc = c; }
+            c = c + 1u64;
+        }
+        credit[bestc] = credit[bestc] - live;
+        s.card.push(bestc.to_i64());
+        s.at.push(used[bestc]);
+        used[bestc] = used[bestc] + 1i64;
+        r = r + 1i64;
+    }
+    s
+}
+
+// ---- compact_peer_slots (stock tier_policy.cpp:219). ----
+fn m194_compact_peer_slots(blocks: M194PeerBlocks, ranked_bytes: Vec<Vec<u64>>, rank_offset: Vec<i64>,
+                           room: Vec<u64>, reserve: Vec<u64>, n_expert: i64, read_past: u64) -> i64 {
+    if blocks.lo.len() == 0u64 || blocks.lo.len() != blocks.hi.len() || blocks.lo.len() != room.len() ||
+       blocks.lo.len() != reserve.len() || n_expert <= 0i64 {
+        return 0i64;
+    }
+    let best = n_expert;
+    let c = 0u64;
+    while c < blocks.lo.len() {
+        let roomc = room[c];
+        let reservec = reserve[c];
+        let cap = if roomc > reservec + read_past { roomc - reservec - read_past } else { 0u64 };
+        let lo = blocks.lo[c];
+        let hi = blocks.hi[c];
+        let max_c = n_expert;
+        let l = lo;
+        let bad = false;
+        while l < hi {
+            if l < 0i64 || l >= ranked_bytes.len().to_i64() { bad = true; break; }
+            let off = if l < rank_offset.len().to_i64() { let o = rank_offset[l.to_u64()]; if o > 0i64 { o } else { 0i64 } } else { 0i64 };
+            let rl = ranked_bytes[l.to_u64()].len().to_i64();
+            let avail = (if n_expert < rl { n_expert } else { rl }) - off;
+            let availc = if avail > 0i64 { avail } else { 0i64 };
+            max_c = if max_c < availc { max_c } else { availc };
+            l = l + 1i64;
+        }
+        if bad { return 0i64; }
+        let used = 0u64;
+        let h = 0i64;
+        while h < max_c {
+            let step = 0u64;
+            let l2 = lo;
+            while l2 < hi {
+                let off = if l2 < rank_offset.len().to_i64() { let o = rank_offset[l2.to_u64()]; if o > 0i64 { o } else { 0i64 } } else { 0i64 };
+                let b = ranked_bytes[l2.to_u64()][(off + h).to_u64()];
+                step = step + (b + 255u64) / 256u64 * 256u64;
+                l2 = l2 + 1i64;
+            }
+            if used + step > cap { break; }
+            used = used + step;
+            h = h + 1i64;
+        }
+        if h < best { best = h; }
+        c = c + 1u64;
+    }
+    best
+}
+
+// ---- layer_slots (stock tier_policy.cpp:252): slots per layer in proportion to weights, clamped to
+// [lo, hi], the same total as every layer holding per_layer. ----
+fn m194_layer_slots(per_layer: i64, weights: Vec<f64>, lo: i64, hi: i64) -> Vec<i64> {
+    let n = weights.len();
+    let out = Vec.filled<i64>(n, 0i64);
+    if n == 0u64 { return out; }
+    let total = per_layer * (n.to_i64());
+    let sum = 0.0f64;
+    let i = 0u64;
+    while i < n {
+        let w = weights[i];
+        if w > 0.0f64 {
+            sum = sum + w;
+        }
+        i = i + 1u64;
+    }
+    let exact = Vec.filled<f64>(n, 0.0f64);
+    i = 0u64;
+    while i < n {
+        let w = weights[i];
+        exact[i] = if sum > 0.0f64 { (total.to_f64()) * (if w > 0.0f64 { w } else { 0.0f64 }) / sum } else { per_layer.to_f64() };
+        i = i + 1u64;
+    }
+    let have = 0i64;
+    i = 0u64;
+    while i < n {
+        let e = exact[i];
+        let o = e.to_i64();
+        if o < lo { o = lo; }
+        if o > hi { o = hi; }
+        out[i] = o;
+        have = have + o;
+        i = i + 1u64;
+    }
+    let guard = 0u64;
+    let lim = if total > 0i64 { total.to_u64() } else { 0u64 };
+    while have != total && guard < (lim + 2u64) {
+        guard = guard + 1u64;
+        let up = have < total;
+        let pick = n;
+        let gap = 0.0f64;
+        let l = 0u64;
+        while l < n {
+            let o = out[l];
+            let e = exact[l];
+            if (up && o >= hi) || (!up && o <= lo) { l = l + 1u64; continue; }
+            let g = if up { e - o.to_f64() } else { o.to_f64() - e };
+            if pick == n || g > gap { pick = l; gap = g; }
+            l = l + 1u64;
+        }
+        if pick == n { break; }
+        let o = out[pick];
+        out[pick] = if up { o + 1i64 } else { o - 1i64 };
+        have = if up { have + 1i64 } else { have - 1i64 };
+    }
+    out
+}
+
+// ---- the opt-in gate + the standalone planning dump (mode m194tier). ----
+fn m194_tier_plan_enabled() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M194_TIER_PLAN").unwrap_or("");
+    v == "1"
+}
+// Compute the full stock planning chain from raw parameters and print it as one JSON line. The diff
+// harness runs the real stock tier_policy.cpp on the same parameters and compares. n_cards: the peer-card
+// count (0 = derive from peer_slots). The peer-block params are derived identically to the stock harness:
+// layer_bytes[i] = one_each + i*1000, room[c] = whole_room/n_cards, reserves[c] = one_each, rank_offset 0,
+// read_past 0, per_layer = n_expert/n_cards, uniform weights, lo 0, hi n_expert.
+fn m194_tier_dump(n_expert: i64, main_homes: i64, peer_slots: i64, one_each: u64, one_each_ram: u64,
+                  compact_ram_total: u64, main_homes_bytes: u64, whole_room: u64, n_layers: i64,
+                  total_layers: i64, top_k: i64, n_cards: i64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let nc = if n_cards > 0i64 { n_cards } else { if peer_slots > 0i64 { 2i64 } else { 1i64 } };
+    // ---- the plan_homes chain (stock open_split plan_ram, single stage) ----
+    let slice_room = m194_split_ram_share(whole_room, n_layers, total_layers);
+    let ram_cap = m194_v8_cap_places(n_expert, main_homes, peer_slots, slice_room, compact_ram_total, one_each_ram, main_homes_bytes).to_i64();
+    let ram_cap_eff = if ram_cap > 0i64 { ram_cap - 1i64 } else { 0i64 };
+    let left = n_expert - (if peer_slots < n_expert { peer_slots } else { n_expert });
+    let homed = if main_homes < left { main_homes } else { left };
+    let demand = if left - homed > 0i64 { ((left - homed).to_u64() + 1u64) * one_each_ram } else { 0u64 };
+    let stages = Vec.with_capacity<M194SplitStage>(1u64);
+    stages.push(M194SplitStage { demand_bytes: demand, one_each_ram: one_each_ram });
+    let budgets = m194_split_ram_budgets(stages, whole_room);
+    let budget = budgets[0u64];
+    let places = if one_each_ram > 0u64 { budget / one_each_ram } else { 0u64 };
+    let ram_slots = if places > 0u64 { (places - 1u64).to_i64() } else { 0i64 };
+    let h = m194_plan_homes(n_expert, main_homes, peer_slots, ram_slots, ram_cap_eff);
+    let ufc = m194_unified_file_cache_slots(n_expert, main_homes, peer_slots, top_k);
+    let uch = m194_unified_carve_homes(whole_room, main_homes, one_each, one_each_ram, 0u64, 0u64, ram_slots, homed);
+    // ---- scale_share (the overflow-safe proportional share) ----
+    let ss_norm = m194_scale_share(whole_room, n_expert.to_u64(), (if n_layers > 0i64 { n_layers } else { 1i64 }).to_u64());
+    let ss_overflow = m194_scale_share(0xFFFFFFFFFFFFFFFFu64, 2u64, 3u64);
+    let ss_huge = m194_scale_share(0x1000000000000000u64, 0x8000000000000000u64, 0xFFFFFFFFFFFFFFFFu64);
+    // ---- the peer-card block split (derived params identical to the stock harness) ----
+    let layer_bytes = Vec.filled<u64>(n_expert.to_u64(), 0u64);
+    let li = 0i64;
+    while li < n_expert {
+        layer_bytes[li.to_u64()] = one_each + li.to_u64() * 1000u64;
+        li = li + 1i64;
+    }
+    let room_c = whole_room / nc.to_u64();
+    let room = Vec.filled<u64>(nc.to_u64(), room_c);
+    let reserves = Vec.filled<u64>(nc.to_u64(), one_each);
+    let (blocks, _homes) = m194_split_by_bytes(layer_bytes, room, reserves, n_expert);
+    let per = Vec.filled<i64>(nc.to_u64(), 0i64);
+    let ci = 0i64;
+    while ci < nc {
+        per[ci.to_u64()] = blocks.hi[ci.to_u64()] - blocks.lo[ci.to_u64()];
+        ci = ci + 1i64;
+    }
+    let weight = Vec.filled<f64>(nc.to_u64(), 1.0f64);
+    let split = m194_split_homes(per, weight);
+    let ranked_bytes = Vec.with_capacity<Vec<u64>>(n_expert.to_u64());
+    let ri = 0i64;
+    while ri < n_expert { ranked_bytes.push(layer_bytes.clone()); ri = ri + 1i64; }
+    let rank_offset = Vec.filled<i64>(n_expert.to_u64(), 0i64);
+    let cps = m194_compact_peer_slots(blocks, ranked_bytes, rank_offset, room, reserves, n_expert, 0u64);
+    let per_layer = if nc > 0i64 { n_expert / nc } else { n_expert };
+    let lsw = Vec.filled<f64>(nc.to_u64(), 1.0f64);
+    let ls = m194_layer_slots(per_layer, lsw, 0i64, n_expert);
+    let lss = 0i64;
+    let si = 0u64;
+    while si < ls.len() { lss = lss + ls[si]; si = si + 1u64; }
+    let split_total = 0i64;
+    si = 0u64;
+    while si < split.card.len() { split_total = split_total + 1i64; si = si + 1u64; }
+    let b_lo0 = if blocks.lo.len() > 0u64 { blocks.lo[0u64] } else { 0i64 };
+    let b_hi0 = if blocks.hi.len() > 0u64 { blocks.hi[0u64] } else { 0i64 };
+    let b_loL = if blocks.lo.len() > 0u64 { blocks.lo[blocks.lo.len() - 1u64] } else { 0i64 };
+    let b_hiL = if blocks.hi.len() > 0u64 { blocks.hi[blocks.hi.len() - 1u64] } else { 0i64 };
+    let sh_card0 = if split.card.len() > 0u64 { split.card[0u64] } else { 0i64 };
+    let ls0 = if ls.len() > 0u64 { ls[0u64] } else { 0i64 };
+    let j = "{\"n_expert\":$n_expert,\"main_homes\":$main_homes,\"peer_slots\":$peer_slots,\"slice_room\":$slice_room,\"ram_cap\":$ram_cap,\"ram_cap_eff\":$ram_cap_eff,\"demand\":$demand,\"budget\":$budget,\"ram_slots\":$ram_slots,\"homes_main\":${h.main},\"homes_peer\":${h.peer},\"homes_ram\":${h.ram},\"homes_file\":${h.file},\"unified_file_cache_slots\":$ufc,\"unified_carve_homes\":$uch,\"split_ram_share\":$slice_room,\"scale_share_norm\":$ss_norm,\"scale_share_overflow\":$ss_overflow,\"scale_share_huge\":$ss_huge,\"blocks_lo_0\":$b_lo0,\"blocks_hi_0\":$b_hi0,\"blocks_lo_last\":$b_loL,\"blocks_hi_last\":$b_hiL,\"split_homes_total\":$split_total,\"split_homes_card0\":$sh_card0,\"compact_peer_slots\":$cps,\"layer_slots_0\":$ls0,\"layer_slots_sum\":$lss}";
+    std.sys.Stdio.write_out(std.bytes.of_str(j))?;
+    0u8
+}
+// ---- the m194tier mode entry: parse a JSON parameter blob (the diff harness passes the same numbers
+// it feeds the stock C++ reference) and run the planning chain. ----
+fn m194_ju(v: std.json.Value, key: str) -> u64 {
+    let .Some(x) = v.get_view(key) else { return 0u64 };
+    x.as_u64() ?? 0u64
+}
+fn m194_ji(v: std.json.Value, key: str) -> i64 {
+    let .Some(x) = v.get_view(key) else { return 0i64 };
+    (x.as_u64() ?? 0u64).to_i64()
+}
+fn m194tier_run(jstr: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let v = std.json.Value.parse(jstr) ?? std.json.Value.Null;
+    m194_tier_dump(
+        m194_ji(v, "n_expert"), m194_ji(v, "main_homes"), m194_ji(v, "peer_slots"),
+        m194_ju(v, "one_each"), m194_ju(v, "one_each_ram"), m194_ju(v, "compact_ram_total"),
+        m194_ju(v, "main_homes_bytes"), m194_ju(v, "whole_room"), m194_ji(v, "n_layers"),
+        m194_ji(v, "total_layers"), m194_ji(v, "top_k"), m194_ji(v, "n_cards"))?
+}

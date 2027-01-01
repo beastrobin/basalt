@@ -1,0 +1,209 @@
+namespace bbm5a
+
+// M296: the DFlash2 block drafter's commit host planning in pure Blood (decode/dflash2_commit.cpp).
+// The commit is the speculative decode's staging commit: it validates the commit's lane / session /
+// rows, plans the split when lane 1's scratch is smaller than the commit, wraps the staging ring, sizes
+// the kv projection's layer chunks, and validates a multi-window commit. C keeps the CUDA copies / gemm
+// / norm / rope / attn_qk_prepare / stream sync and the ring buffers; Blood plans the host decisions
+// from the current state.
+//
+// Flat `out` layouts (all little-endian u64):
+//   mode 0 commit_plan:
+//     [0] ok  [8] error (0 none, 1 outside the drafter's rows, 2 session without its rings)
+//     [16] split (0 no, 1 yes)  [24] step  [32] n_sub  [40] ring_at_next  [48] from_next
+//   mode 1 kv_layers:
+//     [0] per (the kv_project chunk size)  [8] n_chunks  [16] has_layers
+//   mode 2 commit_window:
+//     [0] ok  [8] error (0 none, 1 outside rows, 2 not at row 0 / exceed segments, 3 not in row order)
+//     [16] T (max row0 + n)
+//
+// Flat uint64 ABI, one export, inp[0] = mode.
+
+fn m296_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m296_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8();
+        i += 1;
+    }
+}
+
+fn m296_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn m296_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+// ceil(a / b), b > 0.
+fn m296_ceil(a: u64, b: u64) -> u64 { (a + b - 1u64) / b }
+
+@export("m296_dflash2_commit")
+pub fn m296_dflash2_commit(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m296: input too short"); return 1u64; }
+    let mode = m296_rd(inp, 0u64);
+
+    if mode == 0u64 {   // commit_plan.
+        if inp.len() < 112u64 || out.len()<56u64 { m193_write_str(mut err, "m296: commit_plan input too short"); return 1u64; }
+        let lane = m296_rd(inp, 8u64);
+        let sess = m296_rd(inp, 16u64);
+        let row0 = m296_rd(inp, 24u64);
+        let n = m296_rd(inp, 32u64);
+        let pos = m296_rd(inp, 40u64);
+        let lane_rows = m296_rd(inp, 48u64);
+        let has_rings = m296_rd(inp, 56u64);
+        let scratch_rows = m296_rd(inp, 64u64);
+        let lanes_count = m296_rd(inp, 72u64);
+        let at = m296_rd(inp, 80u64);
+        let kstages = m296_rd(inp, 88u64);
+        let from_cur = m296_rd(inp, 96u64);
+        let srows = m296_rd(inp, 104u64);
+        // n <= 0 -> no-op.
+        if n.to_i64() <= 0i64 {
+            m296_wr(mut out, 0u64, 1u64);          // ok
+            m296_wr(mut out, 8u64, 0u64);          // error: none
+            m296_wr(mut out, 16u64, 0u64);         // split: no
+            m296_wr(mut out, 24u64, 0u64);         // step
+            m296_wr(mut out, 32u64, 0u64);         // n_sub
+            m296_wr(mut out, 40u64, at);           // ring_at_next: unchanged
+            m296_wr(mut out, 48u64, from_cur);     // from_next: unchanged
+            return 0u64;
+        }
+        // validate: lane in [0,1], sess in [0, lanes), row0 + n <= lane_rows.
+        if lane > 1u64 || lanes_count.to_i64() < 0i64 || sess >= lanes_count || lane_rows.to_i64()<0i64 || row0 > lane_rows || n > lane_rows-row0 {
+            m296_wr(mut out, 0u64, 1u64);
+            m296_wr(mut out, 8u64, 1u64);          // error: a commit outside the drafter's rows
+            m296_wr(mut out, 16u64, 0u64);
+            m296_wr(mut out, 24u64, 0u64);
+            m296_wr(mut out, 32u64, 0u64);
+            m296_wr(mut out, 40u64, at);
+            m296_wr(mut out, 48u64, from_cur);
+            return 0u64;
+        }
+        if has_rings == 0u64 {
+            m296_wr(mut out, 0u64, 1u64);
+            m296_wr(mut out, 8u64, 2u64);          // error: a session without its rings
+            m296_wr(mut out, 16u64, 0u64);
+            m296_wr(mut out, 24u64, 0u64);
+            m296_wr(mut out, 32u64, 0u64);
+            m296_wr(mut out, 40u64, at);
+            m296_wr(mut out, 48u64, from_cur);
+            return 0u64;
+        }
+        // the split: lane 1's scratch smaller than the commit -> step = scratch_rows, recursive sub-commits.
+        let split = lane == 1u64 && scratch_rows.to_i64() > 0i64 && n > scratch_rows;
+        let step = if split { scratch_rows } else { 0u64 };
+        let n_sub = if split { m296_ceil(n, scratch_rows) } else { 1u64 };
+        // the staging ring wrap: at + n > kStages * srows -> at = 0, else at + n.
+        if at.to_i64()<0i64 || kstages.to_i64()<=0i64 || srows.to_i64()<=0i64 || srows>9223372036854775807u64/kstages { return 2u64; }
+        let capacity=kstages*srows;
+        if !split && n>capacity {return 2u64;}
+        let ring_at_next=if n>capacity || at>capacity-n{n}else{at+n};
+        // the from_ floor: min(from_cur, pos).
+        let from_next = if from_cur.to_i64()<pos.to_i64(){from_cur}else{pos};
+        m296_wr(mut out, 0u64, 1u64);
+        m296_wr(mut out, 8u64, 0u64);
+        m296_wr(mut out, 16u64, if split { 1u64 } else { 0u64 });
+        m296_wr(mut out, 24u64, step);
+        m296_wr(mut out, 32u64, n_sub);
+        m296_wr(mut out, 40u64, ring_at_next);
+        m296_wr(mut out, 48u64, from_next);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // kv_layers.
+        if inp.len() < 40u64 || out.len()<24u64 { m193_write_str(mut err, "m296: kv_layers input too short"); return 1u64; }
+        let layers = m296_rd(inp, 8u64);
+        let ktap_rows = m296_rd(inp, 16u64);
+        let kv_rows = m296_rd(inp, 24u64);
+        let big_t = m296_rd(inp, 32u64);
+        let t = if big_t.to_i64()>1i64{big_t}else{1u64};
+        if layers.to_i64()<0i64 || ktap_rows.to_i64()<0i64 || kv_rows.to_i64()<0i64{return 2u64;}
+        // per = max(1, min(layers, kTapRows / t, kv_rows / t)).
+        let a = m296_min(layers, ktap_rows / t);
+        let b = m296_min(kv_rows / t, a);
+        let per = m296_max(1u64, b);
+        let n_chunks = if per == 0u64 { 0u64 } else { m296_ceil(layers, per) };
+        m296_wr(mut out, 0u64, per);
+        m296_wr(mut out, 8u64, n_chunks);
+        m296_wr(mut out, 16u64, if layers == 0u64 { 0u64 } else { 1u64 });
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // commit_window.
+        // in: [8]count [16]rings_count [24]kWindowSegsMax [32]lane_rows_0 [40]row0_0
+        //     [56 .. 56+64*8) row0[]  [568 .. 568+64*8) n[]   (kWindowSegsMax = 64).
+        if inp.len() < 56u64 || out.len()<24u64 { m193_write_str(mut err, "m296: commit_window input too short"); return 1u64; }
+        let count = m296_rd(inp, 8u64);
+        let ksegs_max = m296_rd(inp, 24u64);
+        let lane_rows_0 = m296_rd(inp, 32u64);
+        let row0_0 = m296_rd(inp, 40u64);
+        let row0_at = 56u64;
+        let n_at = 56u64 + 64u64 * 8u64;
+        if count.to_i64() <= 0i64 {
+            m296_wr(mut out, 0u64, 1u64);
+            m296_wr(mut out, 8u64, 0u64);
+            m296_wr(mut out, 16u64, 0u64);
+            return 0u64;
+        }
+        if count>64u64 || inp.len()<1080u64 || lane_rows_0.to_i64()<0i64{return 2u64;}
+        // per-window validation + T = max(row0 + n).
+        let big_t = 0u64;
+        let win_err = 0u64;
+        let i = 0u64;
+        while i < count {
+            let r0 = m296_rd(inp, row0_at + i * 8u64);
+            let nn = m296_rd(inp, n_at + i * 8u64);
+            if r0 > lane_rows_0 || nn > lane_rows_0-r0 {
+                win_err = 1u64;
+                i = count;   // exit; big_t stays the max over the windows before this one.
+            } else {
+                let end = r0 + nn;
+                if end > big_t { big_t = end; }
+                i += 1;
+            }
+        }
+        if win_err == 1u64 {
+            // the stock commit_window updates T per window (before the next window's row0 + n check), so on
+            // the error T is the max over the windows before the offending one.
+            m296_wr(mut out, 0u64, 1u64);
+            m296_wr(mut out, 8u64, 1u64);
+            m296_wr(mut out, 16u64, big_t);
+            return 0u64;
+        }
+        if big_t==0u64 {m296_wr(mut out,0u64,1u64);m296_wr(mut out,8u64,0u64);m296_wr(mut out,16u64,0u64);return 0u64;}
+        // count <= kWindowSegsMax, row0[0] == 0.
+        if count > ksegs_max || row0_0 != 0u64 {
+            m296_wr(mut out, 0u64, 1u64);
+            m296_wr(mut out, 8u64, 2u64);
+            m296_wr(mut out, 16u64, big_t);
+            return 0u64;
+        }
+        // the windows in row order: row0[i+1] > row0[i].
+        let order_err = 0u64;
+        let j = 0u64;
+        while j + 1u64 < count {
+            let r0 = m296_rd(inp, row0_at + j * 8u64);
+            let r1 = m296_rd(inp, row0_at + (j + 1u64) * 8u64);
+            if r1 <= r0 { order_err = 1u64; }
+            j += 1;
+        }
+        if order_err == 1u64 {
+            m296_wr(mut out, 0u64, 1u64);
+            m296_wr(mut out, 8u64, 3u64);
+            m296_wr(mut out, 16u64, big_t);
+            return 0u64;
+        }
+        m296_wr(mut out, 0u64, 1u64);
+        m296_wr(mut out, 8u64, 0u64);
+        m296_wr(mut out, 16u64, big_t);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m296: unknown mode");
+    return 1u64;
+}

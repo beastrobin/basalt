@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/m309_blood_expert_cache.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -317,6 +318,51 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
+#if defined(BLOOD_M309_EXPERT_CACHE) && BLOOD_M309_EXPERT_CACHE
+    // M309: the Blood host decision computes the keep count, the kept bytes and the post-shrink slot count
+    // (pure integer arithmetic on the segment layout). C keeps the device halves: the cudaDeviceSynchronize,
+    // the vmm::unmap of the released segments and the residency_ table mutation. A Blood error or a missing
+    // DLL falls through to the stock path below. The runtime env gate (m309::blood_enabled()) lets OFF/ON be
+    // compared in one process; the compile-time macro only gates whether this code is compiled in.
+    if (m309::blood_enabled()) {
+        m309::Result br;
+        if (m309::expert_cache_shrink_grow(0, layout_.off, layout_.size, mapped_segs_, keep_bytes,
+                                           (int64_t) segs_.size(), slots_, blob_, full_bytes(), off_, br) && br.ok) {
+            const int64_t keep = br.count;
+            if (keep >= mapped_segs_) return true;
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            auto retire = [&] {
+                // M309 fix (Sol audit): recompute from the ACTUAL mapped prefix (mapped_segs_ after the
+                // partial unmap), exactly as stock does. On a full successful shrink this equals br.slots_after
+                // (the Blood planned value); on a partial vmm::unmap failure (e.g. 5 mapped keep 1, seg4
+                // unmapped then seg3 fails) it is the slots within the segments actually still mapped
+                // (prefix 4), not the planned keep count (1). Resident tenants below the new live_slots_ and
+                // admitted_ are preserved by the same slot >= live_slots_ rule stock uses.
+                live_slots_ = slots_within(mapped_bytes());
+                for (int32_t& slot : residency_)
+                    if (slot >= live_slots_) {
+                        slot = kNotResident;
+                        if (admitted_ > 0) --admitted_;
+                    }
+            };
+            for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
+                if (!vmm::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
+                    err = "the driver refused to release an expert-cache segment";
+                    retire();
+                    return false;
+                }
+                segs_[(size_t) i] = 0;
+                mapped_segs_ = i;
+            }
+            retire();
+            cuda_checkpoint("the expert cache shrank");
+            return true;
+        }
+    }
+#endif
     int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
     while (keep < (int64_t) segs_.size() && layout_.off[(size_t) keep] < keep_bytes) ++keep;
     if (keep >= mapped_segs_) return true;
@@ -354,6 +400,35 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
+#if defined(BLOOD_M309_EXPERT_CACHE) && BLOOD_M309_EXPERT_CACHE
+    // M309: the Blood host decision computes how many segments to map (those whose end fits want_bytes),
+    // the new mapped-segment count and the post-grow live slot count. C keeps the device halves: the
+    // vmm::map of each new segment and the cudaGetLastError retry bookkeeping. A Blood error or a missing
+    // DLL falls through to the stock path below. The runtime env gate (m309::blood_enabled()) lets OFF/ON be
+    // compared in one process. Grow already mirrors stock: a vmm::map failure recomputes live_slots_ from the
+    // actual mapped prefix (slots_within(mapped_bytes())), and the full-success live_slots_ equals
+    // slots_within(mapped_bytes()) at the new mapped_segs_.
+    if (m309::blood_enabled()) {
+        m309::Result br;
+        if (m309::expert_cache_shrink_grow(1, layout_.off, layout_.size, mapped_segs_, want_bytes,
+                                           (int64_t) segs_.size(), slots_, blob_, full_bytes(), off_, br) && br.ok) {
+            const int64_t new_mapped = br.kept_or_newmapped;
+            for (int64_t i = mapped_segs_; i < new_mapped; ++i) {
+                const size_t j = (size_t) i;
+                segs_[j] = vmm::map(base_ + layout_.off[j], (uint64_t) layout_.size[j]);
+                if (segs_[j] == 0) {
+                    (void) cudaGetLastError();
+                    err = "the driver has no VRAM for another expert-cache segment";
+                    live_slots_ = slots_within(mapped_bytes());
+                    return false;
+                }
+                ++mapped_segs_;
+            }
+            live_slots_ = slots_within(mapped_bytes());
+            return true;
+        }
+    }
+#endif
     while (mapped_segs_ < (int64_t) segs_.size() &&
            layout_.off[(size_t) mapped_segs_] + layout_.size[(size_t) mapped_segs_] <= want_bytes) {
         const size_t i = (size_t) mapped_segs_;

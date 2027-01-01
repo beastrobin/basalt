@@ -2,10 +2,22 @@
 #include "models/ernie55/session_internal.hpp"
 #include "basalt/core/cell_copy.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/mf15_ernie55_session_state.hpp"
 
 namespace basalt::models::ernie55 {
 
 size_t ErnieSession::running_bytes() const {
+    // MF15: the running bytes in pure Blood under BLOOD_MF15_ERNIE55_SESSION_STATE (mode 0): running_bytes = n_hca *
+    // (win_bytes + 2 * state_bytes) (the HCA layers).
+#ifdef BLOOD_MF15_ERNIE55_SESSION_STATE
+    if (basalt::core::mf15::blood_mf15_enabled()) {
+        uint64_t n_hca = 0;
+        for (int l = 0; l < g_.n_layers; ++l) if (!g_.is_dsa(l)) ++n_hca;
+        uint64_t b = basalt::core::mf15::blood_running_bytes((uint64_t) hca_[0].win_bytes,
+                (uint64_t) hca_[0].state_bytes, n_hca);
+        if (basalt::core::mf15::last_status() == basalt::core::mf15::Mf15Status::Ok) return (size_t) b;
+    }
+#endif
     size_t tot = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (!g_.is_dsa(l)) {
@@ -41,6 +53,15 @@ model::Result ErnieSession::running_state(int64_t, bool, core::RunningState& rs)
 }
 
 model::Result ErnieSession::running_restored(int64_t pos, const uint8_t*) {
+    // MF15: the running restore in pure Blood under BLOOD_MF15_ERNIE55_SESSION_STATE (mode 1): pos < 0 || pos >
+    // cells_valid -> error "ernie55: checkpoint exceeds valid cells", cells_valid_out = 0; else cells_valid_out = pos.
+#ifdef BLOOD_MF15_ERNIE55_SESSION_STATE
+    if (basalt::core::mf15::blood_mf15_enabled()) {
+        auto v = basalt::core::mf15::blood_running_restored_validate(pos, cells_valid_);
+        if (basalt::core::mf15::last_status() == basalt::core::mf15::Mf15Status::Ok && !v.ok)
+            return {model::Status::Error, "ernie55: checkpoint exceeds valid cells"};
+    }
+#endif
     if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "ernie55: checkpoint exceeds valid cells"};
     cells_valid_ = pos;
     feat_n_ = 0;
@@ -58,6 +79,19 @@ int ErnieSession::hca_ratio() const {
 }
 
 size_t ErnieSession::cells_bytes(int64_t positions) const {
+    // MF15: the cached cells in pure Blood under BLOOD_MF15_ERNIE55_SESSION_STATE (mode 2): cells_bytes = n_dsa *
+    // positions * (dsa_r + idx_r) + n_hca * (positions / ratio + 1) * hca_r (0 if positions <= 0).
+#ifdef BLOOD_MF15_ERNIE55_SESSION_STATE
+    if (basalt::core::mf15::blood_mf15_enabled()) {
+        uint64_t n_dsa = 0, n_hca = 0;
+        for (int l = 0; l < g_.n_layers; ++l) { if (g_.is_dsa(l)) ++n_dsa; else ++n_hca; }
+        uint64_t ratio = 1;
+        for (int l = 0; l < g_.n_layers; ++l) if (!g_.is_dsa(l)) { ratio = (uint64_t) std::max(1, g_.compress_ratios[(size_t) l]); break; }
+        uint64_t b = basalt::core::mf15::blood_cells_bytes(positions, (uint64_t) hca_row_bytes(),
+                (uint64_t) dsa_row_bytes(), (uint64_t) idx_row_bytes(), n_dsa, n_hca, ratio);
+        if (basalt::core::mf15::last_status() == basalt::core::mf15::Mf15Status::Ok) return (size_t) b;
+    }
+#endif
     if (positions <= 0) return 0;
     size_t tot = 0;
     const size_t hca_r = hca_row_bytes(), dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
@@ -78,6 +112,17 @@ bool ErnieSession::can_copy_cells_from(const model::ModelSession& from, int64_t 
         positions > src->cells_valid_ || positions > src->backed_ || nc_ != src->nc_ ||
         split_ != src->split_ || cut_ != src->cut_ || hca_.size() != src->hca_.size() ||
         dsa_.size() != src->dsa_.size()) return false;
+    // MF15: the positional cache copy check in pure Blood under BLOOD_MF15_ERNIE55_SESSION_STATE (mode 3): positions
+    // < 0 || positions > context || positions > cells_valid || positions > backed || !nc_match || !split_match ||
+    // !cut_match || !hca_size_match || !dsa_size_match -> false.
+#ifdef BLOOD_MF15_ERNIE55_SESSION_STATE
+    if (basalt::core::mf15::blood_mf15_enabled()) {
+        auto v = basalt::core::mf15::blood_can_copy_cells_from(positions, (int64_t) m_.context(),
+                (int64_t) src->cells_valid_, (int64_t) src->backed_, nc_ == src->nc_, split_ == src->split_,
+                cut_ == src->cut_, hca_.size() == src->hca_.size(), dsa_.size() == src->dsa_.size());
+        if (basalt::core::mf15::last_status() == basalt::core::mf15::Mf15Status::Ok && !v.ok) return false;
+    }
+#endif
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.is_dsa(l)) {
             const auto& a = dsa_[(size_t) l];
@@ -142,6 +187,21 @@ model::Result ErnieSession::copy_cells_from(model::ModelSession& from, int64_t p
 }
 
 model::Result ErnieSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    // MF15: the save cells sizing in pure Blood under BLOOD_MF15_ERNIE55_SESSION_STATE (mode 4): positions < 0 ||
+    // positions > context -> error "ernie55: positions past context"; dsa_k_bytes = n_dsa * positions * dsa_r; dsa_v_bytes
+    // = n_dsa * positions * idx_r; hca_pooled_bytes = n_hca * (positions / ratio + 1) * hca_r.
+#ifdef BLOOD_MF15_ERNIE55_SESSION_STATE
+    if (basalt::core::mf15::blood_mf15_enabled()) {
+        uint64_t n_dsa = 0, n_hca = 0;
+        for (int l = 0; l < g_.n_layers; ++l) { if (g_.is_dsa(l)) ++n_dsa; else ++n_hca; }
+        uint64_t ratio = 1;
+        for (int l = 0; l < g_.n_layers; ++l) if (!g_.is_dsa(l)) { ratio = (uint64_t) std::max(1, g_.compress_ratios[(size_t) l]); break; }
+        auto v = basalt::core::mf15::blood_save_cells_positions(positions, (int64_t) m_.context(),
+                (uint64_t) dsa_row_bytes(), (uint64_t) idx_row_bytes(), (uint64_t) hca_row_bytes(), ratio, n_dsa, n_hca);
+        if (basalt::core::mf15::last_status() == basalt::core::mf15::Mf15Status::Ok && !v.ok)
+            return {model::Status::Error, "ernie55: positions past context"};
+    }
+#endif
     if (positions < 0 || positions > m_.context())
         return {model::Status::Error, "ernie55: positions past context"};
     EndCall end_call{*this};
@@ -439,6 +499,17 @@ bool ErnieSession::ensure_positions(int64_t positions, std::string& err) {
 }
 
 int64_t ErnieSession::trim_kv(int64_t keep) {
+    // MF15: the elastic KV trim in pure Blood under BLOOD_MF15_ERNIE55_SESSION_STATE (mode 5): !elastic -> 0; target =
+    // keep <= kv_base ? kv_base : min(context, (keep + kGrowPositions - 1) / kGrowPositions * kGrowPositions); backed <=
+    // target -> 0; freed = backed - target.
+#ifdef BLOOD_MF15_ERNIE55_SESSION_STATE
+    if (basalt::core::mf15::blood_mf15_enabled()) {
+        auto v = basalt::core::mf15::blood_trim_kv(keep, (int64_t) kv_base(), (int64_t) m_.context(),
+                (int64_t) backed_, (int64_t) kGrowPositions, elastic());
+        if (basalt::core::mf15::last_status() == basalt::core::mf15::Mf15Status::Ok && v.freed == 0)
+            return 0;
+    }
+#endif
     if (!elastic()) return 0;
     const int64_t target = keep <= kv_base() ? kv_base()
         : std::min<int64_t>(m_.context(), (keep + kGrowPositions - 1) / kGrowPositions * kGrowPositions);

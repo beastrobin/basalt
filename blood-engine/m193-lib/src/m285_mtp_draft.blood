@@ -1,0 +1,342 @@
+namespace bbm5a
+
+// M285: the Qwen4 MTP draft subsystem's host planning in pure Blood - the prefill draft KV store
+// (prefill/draft_kv.cpp) and the decode slot / window / chain / round lifecycle (decode/mtp/slots.cpp).
+// Blood plans the host decisions from the explicit current state; C keeps the CUDA memcpy / memset /
+// graph launches / stream syncs, enter_view / flush / note_cells / ctx_note, the threshold rules
+// (keep_draft / draft_rule_keep / draft_keep), capture_cond / capture_step, slot_pass / chain_on_steps /
+// draft_seq and the pass buffers.
+//   0 draft_kv_plan - the draft KV store's guards (the drafter's window, the KV mode, the hybrid, the
+//                     device), the reachable-cells window (r0 = max(0, first_needed - cell0)), the Q8_0
+//                     MMQ decision, the per-row scratch bytes, the batch size B (the region over the
+//                     per-row bytes; a ring's cells must not share a slot) + the batch boundaries + the
+//                     wrote range.
+//   1 slots_ok      - the slot pass's validity: the window low bound (lo = min(the store's held cell0 or the
+//                     slot's own p, p)), the per-slot window / position checks, the duplicate-id check, the
+//                     chain threshold rule, the slot count and the pass arena; the failure bucket.
+//   2 chains_plan   - the chain threshold rule (a chain within the chain buffers, the device's threshold
+//                     stops it) + each slot's step cap (cap_of) + the chain step's position.
+//   3 round_state   - the round state's put-back: the same-state compare, the context rows' refill decision
+//                     (the rows filled since unfilled again) + the page table's view switch.
+
+const M285_CAP: u64 = 64u64
+
+fn m285_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m285_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m285_mtp_draft")
+pub fn m285_mtp_draft(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m285: input too short"); return 1u64; }
+    let mode = m285_rd(inp, 0u64);
+    let i = 0u64;
+    let b = 0u64;
+
+    if mode == 0u64 {   // draft_kv_plan: the draft KV store's host planning.
+        if inp.len() < 176u64 { m193_write_str(mut err, "m285: draft_kv input too short"); return 1u64; }
+        let n = m285_rd(inp, 8u64);
+        let g_null = m285_rd(inp, 16u64) != 0u64;
+        let region_null = m285_rd(inp, 24u64) != 0u64;
+        let kv_mode = m285_rd(inp, 32u64);
+        let kv_hybrid = m285_rd(inp, 40u64) != 0u64;
+        let device_mismatch = m285_rd(inp, 48u64) != 0u64;
+        let first_needed = m285_rd(inp, 56u64);
+        let cell0 = m285_rd(inp, 64u64);
+        let Nn = m285_rd(inp, 72u64);
+        let HCN = m285_rd(inp, 80u64);
+        let LR = m285_rd(inp, 88u64);
+        let HC = m285_rd(inp, 96u64);
+        let KV = m285_rd(inp, 104u64);
+        let hc = m285_rd(inp, 112u64);
+        let mmq_built = m285_rd(inp, 120u64) != 0u64;
+        let fits_Nn = m285_rd(inp, 128u64) != 0u64;
+        let fits_KV = m285_rd(inp, 136u64) != 0u64;
+        let region_bytes = m285_rd(inp, 144u64);
+        let n_slots = m285_rd(inp, 152u64);
+        let page_size = m285_rd(inp, 160u64);
+        let q8_bytes_hcNn = m285_rd(inp, 168u64);
+        // the guards: the drafter's window, the KV mode (streaming or ring), the hybrid, the device.
+        if n == 0u64 || g_null || region_null || (kv_mode != 0u64 && kv_mode != 2u64) || kv_hybrid || device_mismatch {
+            m285_wr(mut out, 0u64, 18446744073709551615u64);   // state -1 (refuse).
+            return 0u64;
+        }
+        // the cells the drafter's window can still reach (position 0 clamps the window's start).
+        let r0 = if first_needed > cell0 { first_needed - cell0 } else { 0u64 };
+        if r0 >= n {
+            m285_wr(mut out, 0u64, 1u64);   // state 1: nothing to write (the window is past the cells).
+            m285_wr(mut out, 8u64, r0);
+            return 0u64;
+        }
+        // the Q8_0 MMQ decision (its own pass's integer dot products).
+        let q8 = if mmq_built && fits_Nn && fits_KV { 1u64 } else { 0u64 };
+        // the per-row scratch bytes.
+        let per_row = 4u64 * (2u64 * Nn + 4u64 * HCN + LR + HC + Nn + 2u64 * KV + 1u64) +
+                      2u64 * (Nn + 2u64 * HCN + LR + Nn) + 64u64 +
+                      if q8 != 0u64 { q8_bytes_hcNn + 4u64 * hc } else { 0u64 };
+        // the batch size: the region over the per-row bytes (64-aligned); a ring's cells must not share a
+        // slot (a batch can straddle one page more).
+        let B = n - r0;
+        if per_row > 0u64 {
+            let by_region = (region_bytes / per_row) & 18446744073709551552u64;
+            if by_region < B { B = by_region; }
+        }
+        if kv_mode == 2u64 {
+            let by_ring = ((n_slots - 1u64) * page_size) & 18446744073709551552u64;
+            if by_ring < B { B = by_ring; }
+        }
+        if B < 64u64 {
+            m285_wr(mut out, 0u64, 18446744073709551615u64);   // state -1: the batch does not fit.
+            m285_wr(mut out, 8u64, r0);
+            m285_wr(mut out, 24u64, per_row);
+            m285_wr(mut out, 32u64, B);
+            return 0u64;
+        }
+        // the batch boundaries: b0 from r0 to n in steps of B; nb = min(B, n - b0).
+        let batches = 0u64;
+        i = r0;
+        while i < n {
+            let nb = if B < n - i { B } else { n - i };
+            if batches < M285_CAP {
+                m285_wr(mut out, 64u64 + batches * 8u64, i);
+                m285_wr(mut out, 64u64 + 64u64 * 8u64 + batches * 8u64, nb);
+            }
+            batches += 1;
+            i += B;
+        }
+        m285_wr(mut out, 0u64, 0u64);   // state 0: go.
+        m285_wr(mut out, 8u64, r0);
+        m285_wr(mut out, 16u64, q8);
+        m285_wr(mut out, 24u64, per_row);
+        m285_wr(mut out, 32u64, B);
+        m285_wr(mut out, 40u64, batches);
+        m285_wr(mut out, 48u64, cell0 + r0);   // the wrote range.
+        m285_wr(mut out, 56u64, cell0 + n);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // slots_ok: the slot pass's validity.
+        if inp.len() < 168u64 { m193_write_str(mut err, "m285: slots_ok input too short"); return 1u64; }
+        let n = m285_rd(inp, 8u64);
+        let dead = m285_rd(inp, 16u64) != 0u64;
+        let layer_path = m285_rd(inp, 24u64) != 0u64;
+        let max_t = m285_rd(inp, 32u64);
+        let seg_max_t = m285_rd(inp, 40u64);
+        let max_drafts = m285_rd(inp, 48u64);
+        let chain_max = m285_rd(inp, 56u64);
+        let pass_slots = m285_rd(inp, 64u64);
+        let pass_arena_null = m285_rd(inp, 72u64) != 0u64;
+        let rule_on_half = m285_rd(inp, 80u64) != 0u64;   // rule_.on > 0.5.
+        let ids_at = 168u64;
+        let T_at = ids_at + 64u64 * 8u64;
+        let a_at = T_at + 64u64 * 8u64;
+        let p_at = a_at + 64u64 * 8u64;
+        let cap_at = p_at + 64u64 * 8u64;
+        let in_place_at = cap_at + 64u64 * 8u64;
+        let work_holds_at = in_place_at + 64u64 * 8u64;
+        let view_ok_at = work_holds_at + 64u64 * 8u64;
+        let kept_end_at = view_ok_at + 64u64 * 8u64;
+        let pend_cell0_at = kept_end_at + 64u64 * 8u64;
+        let nc = if n < M285_CAP { n } else { M285_CAP };
+        // the window low bound: the store's held cell0 (or the slot's own p when the store holds nothing),
+        // never past the slot's own p.
+        let lo = [0u64; 64];
+        i = 0u64;
+        while i < nc {
+            let ke = m285_rd(inp, kept_end_at + i * 8u64).to_i64();
+            let pc = m285_rd(inp, pend_cell0_at + i * 8u64);
+            let p = m285_rd(inp, p_at + i * 8u64);
+            let held = if ke >= 0i64 { pc } else { p };
+            lo[i] = if held < p { held } else { p };
+            i += 1;
+        }
+        // n < 2: refuse (no bucket).
+        if n < 2u64 {
+            m285_wr(mut out, 0u64, 0u64);
+            m285_wr(mut out, 8u64, 0u64);
+            i = 0u64;
+            while i < nc { m285_wr(mut out, 16u64 + i * 8u64, lo[i]); i += 1; }
+            return 0u64;
+        }
+        if dead {
+            m285_wr(mut out, 0u64, 0u64);
+            m285_wr(mut out, 8u64, 0u64);
+            i = 0u64;
+            while i < nc { m285_wr(mut out, 16u64 + i * 8u64, lo[i]); i += 1; }
+            return 0u64;
+        }
+        // the round graph's repeated paths this pass needs.
+        if !layer_path {
+            m285_wr(mut out, 0u64, 0u64);
+            m285_wr(mut out, 8u64, 2u64);
+            i = 0u64;
+            while i < nc { m285_wr(mut out, 16u64 + i * 8u64, lo[i]); i += 1; }
+            return 0u64;
+        }
+        // the per-slot window / position checks.
+        let t_max = if max_t < seg_max_t { max_t } else { seg_max_t };
+        i = 0u64;
+        while i < nc {
+            let T = m285_rd(inp, T_at + i * 8u64);
+            let a = m285_rd(inp, a_at + i * 8u64);
+            let p = m285_rd(inp, p_at + i * 8u64);
+            let in_place = m285_rd(inp, in_place_at + i * 8u64) != 0u64;
+            let work_holds = m285_rd(inp, work_holds_at + i * 8u64) != 0u64;
+            let view_ok = m285_rd(inp, view_ok_at + i * 8u64) != 0u64;
+            let bad = T < 1u64 || T > t_max || a >= T || !in_place || !work_holds || !view_ok;
+            if bad {
+                m285_wr(mut out, 0u64, 0u64);
+                m285_wr(mut out, 8u64, 3u64);
+                b = 0u64;
+                while b < nc { m285_wr(mut out, 16u64 + b * 8u64, lo[b]); b += 1; }
+                return 0u64;
+            }
+            i += 1;
+        }
+        // the duplicate-id check.
+        i = 0u64;
+        while i < nc {
+            b = i + 1u64;
+            while b < nc {
+                if m285_rd(inp, ids_at + i * 8u64) == m285_rd(inp, ids_at + b * 8u64) {
+                    m285_wr(mut out, 0u64, 0u64);
+                    m285_wr(mut out, 8u64, 3u64);
+                    b = 0u64;
+                    while b < nc { m285_wr(mut out, 16u64 + b * 8u64, lo[b]); b += 1; }
+                    return 0u64;
+                }
+                b += 1;
+            }
+            i += 1;
+        }
+        // the chain threshold rule.
+        let max_steps = if max_t - 1u64 < max_drafts { max_t - 1u64 } else { max_drafts };
+        i = 0u64;
+        while i < nc {
+            let cap = m285_rd(inp, cap_at + i * 8u64);
+            let c = if cap > 0u64 { if cap < max_steps { cap } else { max_steps } } else { max_steps };
+            if c > 1u64 && (rule_on_half || c > chain_max) {
+                m285_wr(mut out, 0u64, 0u64);
+                m285_wr(mut out, 8u64, 4u64);
+                b = 0u64;
+                while b < nc { m285_wr(mut out, 16u64 + b * 8u64, lo[b]); b += 1; }
+                return 0u64;
+            }
+            i += 1;
+        }
+        if n > pass_slots {
+            m285_wr(mut out, 0u64, 0u64);
+            m285_wr(mut out, 8u64, 5u64);
+            b = 0u64;
+            while b < nc { m285_wr(mut out, 16u64 + b * 8u64, lo[b]); b += 1; }
+            return 0u64;
+        }
+        if pass_arena_null {
+            m285_wr(mut out, 0u64, 0u64);
+            m285_wr(mut out, 8u64, 2u64);
+            b = 0u64;
+            while b < nc { m285_wr(mut out, 16u64 + b * 8u64, lo[b]); b += 1; }
+            return 0u64;
+        }
+        m285_wr(mut out, 0u64, 1u64);   // ok.
+        m285_wr(mut out, 8u64, 0u64);
+        b = 0u64;
+        while b < nc { m285_wr(mut out, 16u64 + b * 8u64, lo[b]); b += 1; }
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // chains_plan: the chain threshold rule + each slot's step cap + the step position.
+        if inp.len() < 80u64 { m193_write_str(mut err, "m285: chains input too short"); return 1u64; }
+        let n = m285_rd(inp, 8u64);
+        let max_t = m285_rd(inp, 16u64);
+        let max_drafts = m285_rd(inp, 24u64);
+        let chain_max = m285_rd(inp, 32u64);
+        let rule_on_half = m285_rd(inp, 40u64) != 0u64;
+        let cap_at = 48u64;
+        let p_at = 56u64;
+        let a_at = 64u64;
+        let nc = if n < M285_CAP { n } else { M285_CAP };
+        let max_steps = if max_t - 1u64 < max_drafts { max_t - 1u64 } else { max_drafts };
+        // the chain threshold rule (not the cost rule), a chain within the chain buffers.
+        let ok = 1u64;
+        i = 0u64;
+        while i < nc {
+            let cap = m285_rd(inp, cap_at + i * 8u64);
+            let c = if cap > 0u64 { if cap < max_steps { cap } else { max_steps } } else { max_steps };
+            if c > 1u64 && (rule_on_half || c > chain_max) { ok = 0u64; }
+            i += 1;
+        }
+        m285_wr(mut out, 0u64, ok);
+        m285_wr(mut out, 8u64, max_steps);
+        // cap_of per slot + the chain step j's position (the carried row's cell = p + a + j, T=1, a=0).
+        i = 0u64;
+        while i < nc {
+            let cap = m285_rd(inp, cap_at + i * 8u64);
+            let c = if cap > 0u64 { if cap < max_steps { cap } else { max_steps } } else { max_steps };
+            m285_wr(mut out, 16u64 + i * 8u64, c);
+            i += 1;
+        }
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // round_state: the round state's put-back.
+        if inp.len() < 224u64 { m193_write_str(mut err, "m285: round input too short"); return 1u64; }
+        let view = m285_rd(inp, 8u64);
+        let cur = m285_rd(inp, 16u64);
+        let dirty_lo = m285_rd(inp, 24u64);
+        let dirty_hi = m285_rd(inp, 32u64);
+        let store_hi = m285_rd(inp, 40u64);
+        let store_lo = m285_rd(inp, 48u64);
+        let pend_tok = m285_rd(inp, 56u64);
+        let pend_cell0 = m285_rd(inp, 64u64);
+        let n_xused = m285_rd(inp, 88u64);
+        let tier = m285_rd(inp, 96u64);
+        let tier2_recent = m285_rd(inp, 104u64);
+        let rounds = m285_rd(inp, 112u64);
+        let r_view = m285_rd(inp, 120u64);
+        let r_cur = m285_rd(inp, 128u64);
+        let r_dirty_lo = m285_rd(inp, 136u64);
+        let r_dirty_hi = m285_rd(inp, 144u64);
+        let r_store_hi = m285_rd(inp, 152u64);
+        let r_store_lo = m285_rd(inp, 160u64);
+        let r_pend_tok = m285_rd(inp, 168u64);
+        let r_pend_cell0 = m285_rd(inp, 176u64);
+        let r_n_xused = m285_rd(inp, 184u64);
+        let r_tier = m285_rd(inp, 192u64);
+        let r_tier2_recent = m285_rd(inp, 200u64);
+        let r_rounds = m285_rd(inp, 208u64);
+        // the same-state compare (the scalars; C compares the xlist / xpend / view_count arrays).
+        let same = if view == r_view && cur == r_cur && dirty_lo == r_dirty_lo && dirty_hi == r_dirty_hi &&
+                        store_hi == r_store_hi && store_lo == r_store_lo && pend_tok == r_pend_tok &&
+                        pend_cell0 == r_pend_cell0 && n_xused == r_n_xused && tier == r_tier &&
+                        tier2_recent == r_tier2_recent && rounds == r_rounds { 1u64 } else { 0u64 };
+        // the context rows' refill: the rows filled since unfilled again (their ids -1).
+        let memset_needed = if n_xused > r_n_xused { 1u64 } else { 0u64 };
+        // the page table's view switch: the store's view table (the current view's, or the base when not viewed).
+        let page_table_view = if r_view != 0u64 { r_cur + 1u64 } else { 0u64 };
+        m285_wr(mut out, 0u64, same);
+        m285_wr(mut out, 8u64, memset_needed);
+        m285_wr(mut out, 16u64, page_table_view);
+        m285_wr(mut out, 24u64, r_view);
+        m285_wr(mut out, 32u64, r_cur);
+        m285_wr(mut out, 40u64, r_n_xused);
+        m285_wr(mut out, 48u64, r_tier);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m285: unknown mode");
+    return 1u64;
+}

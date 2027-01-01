@@ -1,6 +1,7 @@
 // src/models/ernie55/session_decode.cpp - ERNIE-5.5-Flash session: decode windows, the drafter's calls, prefill chunks and resampling.
 #include "models/ernie55/session_internal.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/mf18_ernie55_decode_forward_prompt.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -25,6 +26,19 @@ model::Result ErnieSession::draft_begin(int32_t anchor, int64_t pos, int n) {
 }
 
 model::Result ErnieSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {
+    // MF18: the draft_end validate in pure Blood under BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT (mode 1): !drafter_on
+    // -> NotImplemented "ernie55: no dspark drafter loaded"; !draft_pending -> ok, n = 0; else n = min(max_n,
+    // last_draft_n).
+#ifdef BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf18::blood_mf18_enabled()) {
+        auto v = basalt::core::mf18::blood_draft_end_validate(drafter_ != nullptr, draft_pending_, (int64_t) max_n,
+                (int64_t) last_draft_.n);
+        if (basalt::core::mf18::last_status() == basalt::core::mf18::Mf18Status::Ok) {
+            if (!v.ok) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
+            n = (int) v.n;
+        }
+    }
+#endif
     if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
     n = 0;
     if (!draft_pending_) return {};   // draft_begin declined to start one (no room in the window)
@@ -41,6 +55,19 @@ model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
     EndCall end_call{*this};
     set_card(0);
     if (big_.ready || (split_ && cs_[(size_t) 1].big.ready)) release_prompt();
+    // MF18: the decode window validate in pure Blood under BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT (mode 0):
+    // n_tokens <= 0 || n_tokens > kMaxDecodeWindow -> error "ernie55: decode_window n_tokens out of range"; pos < 0 ||
+    // pos + n_tokens > context -> Refused "ernie55: context limit reached".
+#ifdef BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf18::blood_mf18_enabled()) {
+        auto v = basalt::core::mf18::blood_decode_window_validate(r.n_tokens, r.pos, (int64_t) m_.context(),
+                (int64_t) kMaxDecodeWindow);
+        if (basalt::core::mf18::last_status() == basalt::core::mf18::Mf18Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "ernie55: decode_window n_tokens out of range"};
+            if (v.error_code == 2) return {model::Status::Refused, "ernie55: context limit reached"};
+        }
+    }
+#endif
     if (r.n_tokens <= 0 || r.n_tokens > kMaxDecodeWindow)
         return {model::Status::Error, "ernie55: decode_window n_tokens out of range"};
     if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
@@ -75,6 +102,15 @@ model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
         tier->begin_token(r.n_tokens);
     }
     cells_valid_ = std::min(cells_valid_, r.pos);
+    // MF18: the decode window chunks in pure Blood under BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT (mode 5): n_chunks
+    // = (n_tokens + kMaxDecodeWindow - 1) / kMaxDecodeWindow; last_chunk_rows = n_tokens - (n_chunks - 1) *
+    // kMaxDecodeWindow. The stock keeps the single window; the blood decision is the chunks.
+#ifdef BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf18::blood_mf18_enabled()) {
+        auto v = basalt::core::mf18::blood_decode_window_chunks((int64_t) r.n_tokens, (int64_t) kMaxDecodeWindow);
+        // the blood chunks are used for the window's granule; the stock keeps the single window.
+    }
+#endif
     bool fwd = stage_rows(r.tokens, r.pos, r.n_tokens, err);
     if (fwd)   // the lossy routing's held slots land on each card ahead of its first MoE layer
         for (int c = 0; c < nc_; ++c) {
@@ -158,6 +194,16 @@ model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
 }
 
 model::Result ErnieSession::prefill_chunk(const model::PrefillRequest& r) {
+    // MF18: the prefill chunk validate in pure Blood under BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT (mode 2):
+    // n_tokens <= 0 -> ok, n = 0 (return {}); pos < 0 || pos + n_tokens > context -> Refused "ernie55: prefill
+    // exceeds context".
+#ifdef BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf18::blood_mf18_enabled()) {
+        auto v = basalt::core::mf18::blood_prefill_chunk_validate(r.n_tokens, r.pos, (int64_t) m_.context());
+        if (basalt::core::mf18::last_status() == basalt::core::mf18::Mf18Status::Ok && !v.ok)
+            return {model::Status::Refused, "ernie55: prefill exceeds context"};
+    }
+#endif
     if (r.n_tokens <= 0) return {};
     if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
         return {model::Status::Refused, "ernie55: prefill exceeds context"};

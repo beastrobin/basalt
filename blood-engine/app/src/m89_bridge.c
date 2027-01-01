@@ -47,9 +47,36 @@ typedef int (*fn_cancel)(bb88_bridge*);
 typedef int (*fn_stats_of)(bb88_bridge*, uint64_t*);
 typedef int (*fn_spec_stats_of)(bb88_bridge*, int64_t*, int);   /* M99: the length-checked draft-counter getter */
 typedef int (*fn_prefill_stats_of)(bb88_bridge*, int64_t*, int); /* M101: the length-checked prompt-read-plan getter */
+typedef int (*fn_enqueue_embeds)(bb88_bridge*, const int32_t*, int, int32_t, const uint8_t*, int64_t, int);   /* M173/M161: optional */
+typedef int (*fn_embeds_of)(bb88_bridge*, uint8_t*, int64_t, int64_t*);             /* M173/M161: optional */
+typedef int (*fn_geni_layout)(bb88_bridge*, int64_t*, int, int*);                    /* M173/M161: optional */
 typedef int (*fn_generic_probe)(const char*, char*, int, int64_t*, int64_t*, int64_t*, int, char*, int); /* M104 */
 typedef int (*fn_adapter_names)(char*, int);                                                     /* M104 */
 typedef int (*fn_release)(bb88_bridge*);
+typedef int (*fn_shared_attach_ex)(const char*, int64_t, uint64_t, int64_t*);   /* M139 */
+typedef int (*fn_shared_detach)(int64_t*);                                       /* M139 */
+typedef int (*fn_shared_teardown)(void);                                         /* M139 */
+typedef int (*fn_shared_info)(char*, int);                                       /* M139 */
+typedef int (*fn_shared_snapshot)(int64_t*);                                     /* M139 */
+typedef int (*fn_m164_batch_n)(bb88_bridge*);                                      /* M164 */
+typedef int (*fn_m164_enqueue)(bb88_bridge*, int, const int32_t*, int, int);       /* M164 */
+typedef int (*fn_m164_poll)(bb88_bridge*, int, int32_t*, int, int*, int*);         /* M164 */
+typedef int (*fn_m164_cancel)(bb88_bridge*, int);                                  /* M164 */
+typedef int (*fn_m164_state)(bb88_bridge*, int);                                   /* M164 */
+typedef int (*fn_m170tb_batch_n)(bb88_bridge*);                                    /* M170 */
+typedef int (*fn_m170tb_enqueue)(bb88_bridge*, int, const int32_t*, int, int);     /* M170 */
+typedef int (*fn_m170tb_enqueue_embeds)(bb88_bridge*, int, const int32_t*, int, int32_t, const uint8_t*, int64_t, int);  /* M201/M195: per-slot GENI tb enqueue */
+typedef int (*fn_m170tb_geni_layout)(bb88_bridge*, int, int64_t*, int, int*);      /* M205/M176: the slot's injection layout */
+typedef int (*fn_blood_load_stats)(uint64_t*, uint64_t);   /* M219: the load-path Blood call counters (read-only) */
+typedef int (*fn_m248_diag)(uint64_t*);                          /* M323: the per-call-site m248 admission diagnostics */
+typedef int (*fn_m170tb_embeds_of)(bb88_bridge*, int, uint8_t*, int64_t, int64_t*); /* M205/M176: the slot's owned-blob readback */
+typedef int (*fn_m170tb_poll)(bb88_bridge*, int, int32_t*, int, int*, int*);       /* M170 */
+typedef int (*fn_m170tb_cancel)(bb88_bridge*, int);                                /* M170 */
+typedef int (*fn_m170tb_state)(bb88_bridge*, int);                                 /* M170 */
+typedef int (*fn_m170tb_stats)(bb88_bridge*, uint64_t*);                            /* M172 */
+typedef int (*fn_m174tb_exec)(bb88_bridge*, const int*, const int32_t*, const int*, const int*, const int64_t*, const int64_t*, const int*, int32_t*, int);   /* M174/M177 phases */
+typedef int (*fn_m174tb_begin)(bb88_bridge*, int);                                   /* M174 */
+typedef int (*fn_m174tb_end_prompt)(bb88_bridge*, int);                              /* M174 */
 
 static HMODULE g_m89_mod = NULL;
 static fn_abi_info g_abi_info = NULL;
@@ -58,13 +85,44 @@ static fn_open_real g_open_real = NULL;
 static fn_enqueue g_enqueue = NULL;
 static fn_poll g_poll = NULL;
 static fn_cancel g_cancel = NULL;
+static fn_m164_batch_n g_m164_batch_n = NULL;
+static fn_m164_enqueue g_m164_enqueue = NULL;
+static fn_m164_poll g_m164_poll = NULL;
+static fn_m164_cancel g_m164_cancel = NULL;
+static fn_m164_state g_m164_state = NULL;
+static fn_m170tb_batch_n g_m170tb_batch_n = NULL;
+static fn_m170tb_enqueue g_m170tb_enqueue = NULL;
+static fn_m170tb_enqueue_embeds g_m170tb_enqueue_embeds = NULL;   /* M201/M195 */
+static fn_m170tb_geni_layout g_m170tb_geni_layout = NULL;         /* M205/M176 */
+static fn_blood_load_stats g_blood_load_stats = NULL;             /* M219 */
+static fn_m248_diag g_m248_diag = NULL;                          /* M323 */
+static fn_m170tb_embeds_of g_m170tb_embeds_of = NULL;             /* M205/M176 */
+static fn_m170tb_poll g_m170tb_poll = NULL;
+static fn_m170tb_cancel g_m170tb_cancel = NULL;
+static fn_m170tb_state g_m170tb_state = NULL;
+static fn_enqueue_embeds g_enqueue_embeds = NULL;   /* M173/M161: optional */
+static fn_embeds_of g_embeds_of = NULL;             /* M173/M161: optional */
+static fn_geni_layout g_geni_layout = NULL;          /* M173/M161: optional */
+static fn_m170tb_stats g_m170tb_stats = NULL;
+static fn_m174tb_exec g_m174tb_exec = NULL;
+static fn_m174tb_begin g_m174tb_begin = NULL;
+static fn_m174tb_end_prompt g_m174tb_end_prompt = NULL;
 static fn_stats_of g_stats_of = NULL;
 static fn_spec_stats_of g_spec_stats_of = NULL;   /* M99: the length-checked draft-counter getter */
 static fn_prefill_stats_of g_prefill_stats_of = NULL;   /* M101: the length-checked prompt-read-plan getter */
 static fn_generic_probe g_generic_probe = NULL;   /* M104: the generic architecture probe (optional) */
 static fn_adapter_names g_adapter_names = NULL;   /* M104: the registered adapter names (optional) */
 static fn_release g_release = NULL;
-static bb88_bridge* g_last = NULL;   /* the serial single-bridge handle (the DLL itself enforces one) */
+static fn_shared_attach_ex g_shared_attach_ex = NULL;   /* M139: optional (the m139 DLL has them) */
+static fn_shared_detach g_shared_detach = NULL;
+static fn_shared_teardown g_shared_teardown = NULL;
+static fn_shared_info g_shared_info = NULL;
+static fn_shared_snapshot g_shared_snapshot = NULL;
+static bb88_bridge* g_last = NULL;   /* M138: the LAST opened bridge (compat); ops route by the h
+                                      * parameter - the handle IS the bb88_bridge* pointer, so N mock
+                                      * handles coexist. bb_m89_open_* still track g_last for the old
+                                      * single-handle callers. */
+static bb88_bridge* m138_b(uint64_t h) { return (bb88_bridge*)(uintptr_t)h; }
 
 /* M91R: the proof bundle mirror (field order/types must match bb88_guard_proof in
  * m88/src/bb88_abi.hpp exactly - the DLL reads it through bb88_limits.proof). The empty-list
@@ -256,12 +314,39 @@ int bb_m89_load(uint64_t real) {
     g_enqueue = (fn_enqueue)GetProcAddress(mod, "bb88_enqueue");
     g_poll = (fn_poll)GetProcAddress(mod, "bb88_poll");
     g_cancel = (fn_cancel)GetProcAddress(mod, "bb88_cancel");
+    g_m164_batch_n = (fn_m164_batch_n)GetProcAddress(mod, "bb88_m164_batch_n");
+    g_m164_enqueue = (fn_m164_enqueue)GetProcAddress(mod, "bb88_m164_enqueue");
+    g_m164_poll = (fn_m164_poll)GetProcAddress(mod, "bb88_m164_poll");
+    g_m164_cancel = (fn_m164_cancel)GetProcAddress(mod, "bb88_m164_cancel");
+    g_m164_state = (fn_m164_state)GetProcAddress(mod, "bb88_m164_state");
+    g_m170tb_batch_n = (fn_m170tb_batch_n)GetProcAddress(mod, "bb88_tb_batch_n");
+    g_m170tb_enqueue = (fn_m170tb_enqueue)GetProcAddress(mod, "bb88_tb_enqueue");
+    g_m170tb_enqueue_embeds = (fn_m170tb_enqueue_embeds)GetProcAddress(mod, "bb88_tb_enqueue_embeds");
+    g_m170tb_geni_layout = (fn_m170tb_geni_layout)GetProcAddress(mod, "bb88_tb_geni_layout");
+    g_blood_load_stats = (fn_blood_load_stats)GetProcAddress(mod, "bb88_blood_load_stats");   /* M219 */
+    g_m248_diag = (fn_m248_diag)GetProcAddress(mod, "bb88_m248_diag");   /* M323 */
+    g_m170tb_embeds_of = (fn_m170tb_embeds_of)GetProcAddress(mod, "bb88_tb_embeds_of");
+    g_m170tb_poll = (fn_m170tb_poll)GetProcAddress(mod, "bb88_tb_poll");
+    g_m170tb_cancel = (fn_m170tb_cancel)GetProcAddress(mod, "bb88_tb_cancel");
+    g_m170tb_state = (fn_m170tb_state)GetProcAddress(mod, "bb88_tb_state");
+    g_enqueue_embeds = (fn_enqueue_embeds)GetProcAddress(mod, "bb88_enqueue_embeds");   /* M173/M161: optional */
+    g_embeds_of = (fn_embeds_of)GetProcAddress(mod, "bb88_embeds_of");                   /* M173/M161: optional */
+    g_geni_layout = (fn_geni_layout)GetProcAddress(mod, "bb88_geni_layout");          /* M173/M161: optional */
+    g_m170tb_stats = (fn_m170tb_stats)GetProcAddress(mod, "bb88_tb_stats");
+    g_m174tb_exec = (fn_m174tb_exec)GetProcAddress(mod, "bb88_tb_exec");
+    g_m174tb_begin = (fn_m174tb_begin)GetProcAddress(mod, "bb88_tb_begin");
+    g_m174tb_end_prompt = (fn_m174tb_end_prompt)GetProcAddress(mod, "bb88_tb_end_prompt");
     g_stats_of = (fn_stats_of)GetProcAddress(mod, "bb88_stats_of");
     g_spec_stats_of = (fn_spec_stats_of)GetProcAddress(mod, "bb88_spec_stats_of");
     g_prefill_stats_of = (fn_prefill_stats_of)GetProcAddress(mod, "bb88_prefill_stats_of");
     g_generic_probe = (fn_generic_probe)GetProcAddress(mod, "bb88_generic_probe");       /* M104: optional */
     g_adapter_names = (fn_adapter_names)GetProcAddress(mod, "bb88_adapter_names");       /* M104: optional */
     g_release = (fn_release)GetProcAddress(mod, "bb88_release");
+    g_shared_attach_ex = (fn_shared_attach_ex)GetProcAddress(mod, "bb88_shared_attach_ex");   /* M139: optional */
+    g_shared_detach = (fn_shared_detach)GetProcAddress(mod, "bb88_shared_detach");
+    g_shared_teardown = (fn_shared_teardown)GetProcAddress(mod, "bb88_shared_teardown");
+    g_shared_info = (fn_shared_info)GetProcAddress(mod, "bb88_shared_info");
+    g_shared_snapshot = (fn_shared_snapshot)GetProcAddress(mod, "bb88_shared_snapshot");
     if (!g_abi_info || !g_open_mock || !g_open_real || !g_enqueue || !g_poll || !g_cancel ||
         !g_stats_of || !g_spec_stats_of || !g_prefill_stats_of || !g_release) {
         FreeLibrary(mod);
@@ -367,18 +452,20 @@ int bb_m89_enqueue(uint64_t h, const uint32_t* tokens, uint64_t n, uint64_t max_
     // M96: the raw fixture arm enqueues the whole official prompt in one call - the 64k prefill is
     // 66617 tokens (before + 4 nonces + body*4 + after), under the bridge's 66661 fixture context
     // cap. The stack buffer and the n ceiling follow that cap (was 65536, which refused the 64k).
-    if (!g_enqueue || !g_last || !tokens || n < 1 || n > 66661) return -1;
+    bb88_bridge* b = m138_b(h);
+    if (!g_enqueue || !b || !tokens || n < 1 || n > 66661) return -1;
     int32_t buf[66661];
     for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
-    return g_enqueue(g_last, buf, (int)n, (int)max_new);
+    return g_enqueue(b, buf, (int)n, (int)max_new);
 }
 
 /* Drain up to cap token events (non-blocking). Returns n + state * 1000000 (n < 1000000). */
 int bb_m89_poll(uint64_t h, uint32_t* out, uint64_t cap) {
-    if (!g_poll || !g_last || !out || cap < 1 || cap > 65536) return -1;
+    bb88_bridge* b = m138_b(h);
+    if (!g_poll || !b || !out || cap < 1 || cap > 65536) return -1;
     int32_t buf[65536];
     int n = 0, state = -1;
-    const int rc = g_poll(g_last, buf, (int)cap, &n, &state, NULL, 0);
+    const int rc = g_poll(b, buf, (int)cap, &n, &state, NULL, 0);
     if (rc != 0) return rc;
     for (int i = 0; i < n; ++i) out[i] = (uint32_t)buf[i];
     return n + state * 1000000;
@@ -386,12 +473,13 @@ int bb_m89_poll(uint64_t h, uint32_t* out, uint64_t cap) {
 
 /* The bridge's failure reason (empty when none), truncated to the buffer. */
 int bb_m89_err(uint64_t h, char* out, uint64_t cap) {
-    if (!g_poll || !g_last || !out || cap < 1) return -1;
+    bb88_bridge* b = m138_b(h);
+    if (!g_poll || !b || !out || cap < 1) return -1;
     char buf[512] = {0};
     int32_t scratch[1] = {0};
     int n = 0, state = -1;
     /* cap 0: the drain takes nothing (the ring stays intact); only the reason is read. */
-    const int rc = g_poll(g_last, scratch, 0, &n, &state, buf, (int)sizeof buf);
+    const int rc = g_poll(b, scratch, 0, &n, &state, buf, (int)sizeof buf);
     if (rc != 0) return rc;
     const int copy = (int)strlen(buf);
     const uint64_t lim = copy < cap - 1 ? (uint64_t)copy : cap - 1;
@@ -401,15 +489,175 @@ int bb_m89_err(uint64_t h, char* out, uint64_t cap) {
 }
 
 int bb_m89_cancel(uint64_t h) {
-    if (!g_cancel || !g_last) return -1;
-    return g_cancel(g_last);
+    bb88_bridge* b = m138_b(h);
+    if (!g_cancel || !b) return -1;
+    return g_cancel(b);
+}
+
+/* M164: the continuous-batching (cb) slot-aware shims over the ONE bridge's N sessions. */
+int bb_m164_batch_n(uint64_t h) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m164_batch_n || !b) return -1;
+    return g_m164_batch_n(b);
+}
+int bb_m164_enqueue(uint64_t h, uint64_t slot, const uint32_t* tokens, uint64_t n, uint64_t max_new) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m164_enqueue || !b || !tokens || n < 1 || n > 66661) return -1;
+    int32_t buf[66661];
+    for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
+    return g_m164_enqueue(b, (int)slot, buf, (int)n, (int)max_new);
+}
+int bb_m164_poll(uint64_t h, uint64_t slot, uint32_t* out, uint64_t cap) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m164_poll || !b || !out || cap < 1 || cap > 65536) return -1;
+    int32_t buf[65536];
+    int n = 0, state = -1;
+    const int rc = g_m164_poll(b, (int)slot, buf, (int)cap, &n, &state);
+    if (rc != 0) return rc;
+    for (int i = 0; i < n; ++i) out[i] = (uint32_t)buf[i];
+    return n + state * 1000000;
+}
+int bb_m164_cancel(uint64_t h, uint64_t slot) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m164_cancel || !b) return -1;
+    return g_m164_cancel(b, (int)slot);
+}
+int bb_m164_state(uint64_t h, uint64_t slot) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m164_state || !b) return -1;
+    return g_m164_state(b, (int)slot);
+}
+
+/* M170: the tensor-level batched (tb) slot-aware shims - the same N-slot ABI as M164's cb shims,
+ * over the DLL's bb88_tb_* exports (the REAL arm's decode pass is ONE stock decode_batch + ONE
+ * decode_kept across every decode-ready slot per round). */
+int bb_m170tb_batch_n(uint64_t h) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_batch_n || !b) return -1;
+    return g_m170tb_batch_n(b);
+}
+int bb_m170tb_enqueue(uint64_t h, uint64_t slot, const uint32_t* tokens, uint64_t n, uint64_t max_new) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_enqueue || !b || !tokens || n < 1 || n > 66661) return -1;
+    int32_t buf[66661];
+    for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
+    return g_m170tb_enqueue(b, (int)slot, buf, (int)n, (int)max_new);
+}
+/* M201/M195: the per-slot GENI tb enqueue - binds the slot to its prompt AND sets the bridge-level
+ * GENI inbox (the tb mode readback). pad_id + the owned GENI blob ride along. */
+int bb_m170tb_enqueue_embeds(uint64_t h, uint64_t slot, const uint32_t* tokens, uint64_t n, uint64_t pad_id,
+                             const uint8_t* geni_blob, uint64_t blob_len, uint64_t max_new) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_enqueue_embeds || !b || !tokens || !geni_blob || n < 1 || n > 66661) return -1;
+    int32_t buf[66661];
+    for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
+    return g_m170tb_enqueue_embeds(b, (int)slot, buf, (int)n, (int32_t)pad_id, geni_blob, (int64_t)blob_len, (int)max_new);
+}
+/* M205/M176: the slot's GENI injection layout readback. Blood: m170tb_geni_layout(h, slot,
+ * mut out: [u64], cap, mut n: [u64]) -> C (h, slot, out_ptr, out_cap, cap, n_ptr, n_len). Per
+ * record 7 int64 {run_start, run_len, rows, nx, ny, embd, offset}; an empty inbox = zero records. */
+int bb_m170tb_geni_layout(uint64_t h, uint64_t slot, int64_t* out, uint64_t out_cap, uint64_t cap,
+                          uint64_t* n, uint64_t n_len) {
+    (void)cap; (void)n_len;
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_geni_layout || !b || !out || !n) return -1;
+    int nn = 0;
+    int rc = g_m170tb_geni_layout(b, (int)slot, out, (int)out_cap, &nn);
+    *n = (uint64_t)nn;
+    return rc;
+}
+/* M205/M176: the slot's owned GENI blob readback (byte-exact, partial with an exact *got; an empty
+ * inbox = rc ERR, got 0). Blood: m170tb_embeds_of(h, slot, mut out: [u8], cap, mut got: [u64]). */
+int bb_m170tb_embeds_of(uint64_t h, uint64_t slot, uint8_t* out, uint64_t out_cap, uint64_t cap,
+                        uint64_t* got, uint64_t got_len) {
+    (void)cap; (void)got_len;
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_embeds_of || !b || !got) return -1;
+    int64_t g = 0;
+    int rc = g_m170tb_embeds_of(b, (int)slot, out, (int64_t)out_cap, &g);
+    *got = (uint64_t)g;
+    return rc;
+}
+/* M219: the load-path Blood call counters (read-only runtime debug - the ACTUAL invocations, not a
+ * deterministic expectation). Blood: blood_load_stats(h, mut out: [u64], cap) -> C (h, out_ptr,
+ * cap). The counters are DLL-wide statics, so h is accepted for the BB88Bridge method shape and
+ * ignored. Layout (9 u64): [m204, m203, m193, m197, m200, m210, m213_blood, m213_stock, m216]. */
+int bb_m89_blood_load_stats(uint64_t h, uint64_t* out, uint64_t cap) {
+    (void)h;
+    if (!g_blood_load_stats || !out) return -1;
+    return g_blood_load_stats(out, cap);
+}
+/* M323: the per-call-site m248 admission diagnostics - out[0..7] = {floor_calls, preempt_calls,
+ * shortfall_calls, skip_not_segmented, skip_kv_floor0, skip_no_room_pressure, call_count,
+ * last_status}. DLL-wide statics, so h is accepted for the BB88Bridge method shape and ignored. */
+int bb_m89_m248_diag(uint64_t h, uint64_t* out) {
+    (void)h;
+    if (!g_m248_diag || !out) return -1;
+    return g_m248_diag(out);
+}
+int bb_m170tb_poll(uint64_t h, uint64_t slot, uint32_t* out, uint64_t cap) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_poll || !b || !out || cap < 1 || cap > 65536) return -1;
+    int32_t buf[65536];
+    int n = 0, state = -1;
+    const int rc = g_m170tb_poll(b, (int)slot, buf, (int)cap, &n, &state);
+    if (rc != 0) return rc;
+    for (int i = 0; i < n; ++i) out[i] = (uint32_t)buf[i];
+    return n + state * 1000000;
+}
+int bb_m170tb_cancel(uint64_t h, uint64_t slot) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_cancel || !b) return -1;
+    return g_m170tb_cancel(b, (int)slot);
+}
+int bb_m170tb_state(uint64_t h, uint64_t slot) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_state || !b) return -1;
+    return g_m170tb_state(b, (int)slot);
+}
+
+/* M172: the tensor-batch instrumentation - out[0]=passes, out[1]=width_sum, out[2]=width_max. */
+int bb_m170tb_stats(uint64_t h, uint64_t* out) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_stats || !b || !out) return -1;
+    return g_m170tb_stats(b, out);
+}
+
+/* M174: the blood-scheduler primitives. bb_m174tb_exec runs ONE tensor-level batch pass across the
+ * n windows Blood formed (each [u32] arg is a fat slice: ptr + len). */
+int bb_m174tb_exec(uint64_t h, uint32_t* slots, uint64_t slots_n, uint32_t* flat, uint64_t flat_n,
+                   uint32_t* offs, uint64_t offs_n, uint32_t* lens, uint64_t lens_n,
+                   uint32_t* pos, uint64_t pos_n, uint32_t* seeds, uint64_t seeds_n,
+                   uint32_t* phases, uint64_t phases_n, uint32_t* out, uint64_t out_n, uint64_t n) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m174tb_exec || !b || n < 1 || n > 64) return -1;
+    if (slots_n < n || offs_n < n || lens_n < n || pos_n < n || seeds_n < n || phases_n < n || out_n < n) return -1;
+    int sl[64], of[64], le[64], ph[64]; int64_t po[64], se[64]; int32_t o[64];
+    int32_t fl[65536];
+    for (uint64_t i = 0; i < n; ++i) { sl[i] = (int)slots[i]; of[i] = (int)offs[i]; le[i] = (int)lens[i]; po[i] = (int64_t)pos[i]; se[i] = (int64_t)seeds[i]; ph[i] = (int)phases[i]; }
+    uint64_t fmax = flat_n < 65536u ? flat_n : 65536u;
+    for (uint64_t i = 0; i < fmax; ++i) fl[i] = (int32_t)flat[i];
+    const int rc = g_m174tb_exec(b, sl, fl, of, le, po, se, ph, o, (int)n);
+    for (uint64_t i = 0; i < n; ++i) out[i] = (uint32_t)o[i];
+    return rc;
+}
+int bb_m174tb_begin(uint64_t h, uint64_t slot) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m174tb_begin || !b) return -1;
+    return g_m174tb_begin(b, (int)slot);
+}
+int bb_m174tb_end_prompt(uint64_t h, uint64_t slot) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m174tb_end_prompt || !b) return -1;
+    return g_m174tb_end_prompt(b, (int)slot);
 }
 
 /* The six counters (requests, resets, prompt_tokens, emitted, cancelled, ring_drops). The DLL writes
  * EXACTLY 48 bytes (the old 6-int64 ABI); Blood's 6-u64 buffer is never overrun. */
 int bb_m89_stats(uint64_t h, uint64_t* out) {
-    if (!g_stats_of || !g_last || !out) return -1;
-    return g_stats_of(g_last, out);
+    bb88_bridge* b = m138_b(h);
+    if (!g_stats_of || !b || !out) return -1;
+    return g_stats_of(b, out);
 }
 
 /* M99: the speculative draft counters (draft_offered, draft_accepted, spec_windows, draft_width_sum), length-checked.
@@ -417,9 +665,10 @@ int bb_m89_stats(uint64_t h, uint64_t* out) {
  * writing nothing) when cap < 4, so a short/old buffer is never overrun. Cumulative over the bridge's
  * lifetime; 0 when the speculative mode is off. */
 int bb_m89_spec_stats(uint64_t h, int64_t* out, uint64_t cap) {
-    if (!g_spec_stats_of || !g_last || !out) return -1;
+    bb88_bridge* b = m138_b(h);
+    if (!g_spec_stats_of || !b || !out) return -1;
     if (cap > 1000000u) cap = 1000000u;   /* bound the cast; the DLL only needs >= 4 */
-    return g_spec_stats_of(g_last, out, (int)cap);
+    return g_spec_stats_of(b, out, (int)cap);
 }
 
 /* M101: the prompt-read plan's counters (prefill_calls cumulative, prefill_chunk the last request's
@@ -427,9 +676,10 @@ int bb_m89_spec_stats(uint64_t h, int64_t* out, uint64_t cap) {
  * The DLL refuses (BB88_RC_LIMIT=5, writing nothing) when cap < 2, so a short/old buffer is never
  * overrun. prefill_calls = 1 per request for the large read, ceil((n-1)/prefill_chunk) for the fixed. */
 int bb_m89_prefill_stats(uint64_t h, int64_t* out, uint64_t cap) {
-    if (!g_prefill_stats_of || !g_last || !out) return -1;
+    bb88_bridge* b = m138_b(h);
+    if (!g_prefill_stats_of || !b || !out) return -1;
     if (cap > 1000000u) cap = 1000000u;   /* bound the cast; the DLL only needs >= 2 */
-    return g_prefill_stats_of(g_last, out, (int)cap);
+    return g_prefill_stats_of(b, out, (int)cap);
 }
 
 /* M104: the generic architecture probe - the pack's own general.architecture -> the registered adapter's
@@ -481,10 +731,59 @@ int bb_m89_adapter_names(char* out, uint64_t cap) {
 }
 
 int bb_m89_release(uint64_t h) {
-    if (!g_release || !g_last) return -1;
-    const int rc = g_release(g_last);
-    g_last = NULL;
+    bb88_bridge* b = m138_b(h);
+    if (!g_release || !b) return -1;
+    const int rc = g_release(b);
+    if (g_last == b) g_last = NULL;   /* only drop the compat slot when it IS this bridge */
     return rc;
+}
+
+/* M139: the shared-engine lifecycle - Blood owns the pack identity/refcount/slot state; the DLL
+ * keeps the CUDA engine objects. attach: forced_size < 0 = stat the real file; server_handle = the
+ * bridge being attached (miss: it becomes the keep-alive server; hit: it becomes a proxy to the
+ * existing server). rc: 0 = ok, 5 = pack identity mismatch (BB88_RC_LIMIT), 1 = err. */
+int bb_m89_shared_attach(const uint8_t* path, uint64_t path_len, int64_t forced_size, uint64_t server_handle, int64_t* out_refcount) {
+    if (!g_shared_attach_ex || !path || path_len == 0 || path_len >= 1024 ||
+        memchr(path, 0, (size_t)path_len) || !out_refcount) return -1;
+    char pbuf[1024];
+    memcpy(pbuf, path, (size_t)path_len);
+    pbuf[path_len] = 0;
+    return g_shared_attach_ex(pbuf, forced_size, server_handle, out_refcount);
+}
+
+int bb_m89_shared_detach(int64_t* out_refcount) {
+    if (!g_shared_detach || !out_refcount) return -1;
+    return g_shared_detach(out_refcount);
+}
+
+int bb_m89_shared_teardown(void) {
+    if (!g_shared_teardown) return -1;
+    return g_shared_teardown();
+}
+
+/* the human-readable state; returns the json length, or the DLL's rc when negative */
+int bb_m89_shared_info(uint8_t* out, uint64_t cap) {
+    if (!g_shared_info || !out || cap < 160) return -1;
+    char buf[512];
+    const int rc = g_shared_info(buf, (int)sizeof buf);
+    if (rc != 0) return rc;
+    const uint64_t l = strlen(buf);
+    const uint64_t c = l < cap - 1 ? l : cap - 1;
+    memcpy(out, buf, (size_t)c);
+    out[c] = 0;
+    return (int)c;
+}
+
+/* the numeric snapshot: [present, refcount, built, hits, teardowns, key_size, server_alive, 0] */
+int bb_m89_shared_snapshot(int64_t* out) {
+    if (!g_shared_snapshot || !out) return -1;
+    return g_shared_snapshot(out);
+}
+
+/* the opt-in gate: BLOOD_M139_SHARED_ENGINE=*** EXACTLY; anything else (including unset) = 0. */
+int bb_m89_shared_optin(void) {
+    const char* v = getenv("BLOOD_M139_SHARED_ENGINE");
+    return (v && strcmp(v, "1") == 0) ? 1 : 0;
 }
 
 /* M105: today's date as YYYY-MM-DD - the stock serve's session_date, which the Muse template writes
@@ -496,4 +795,42 @@ int bb_m89_today(char* out, uint64_t cap) {
     localtime_s(&tm_buf, &t);
     strftime(out, (size_t) cap, "%Y-%m-%d", &tm_buf);
     return 0;
+}
+
+/* M173/M161: the GENI embeddings enqueue - the token prompt plus the owned blob (the GENI records in
+ * prompt order) into the bridge's mailbox. The DLL's own strict validation (magic, nx*ny == rows,
+ * run/rows pairing, finite floats, exact consumption) runs first; a refusal leaves the mailbox
+ * untouched and names the reason in the bridge's err. */
+/* Blood's [T] arguments expand to (pointer, length) in declaration order: the Blood side is
+ * enqueue_embeds(h, tokens: [u32], max_new, pad_id, blob: [u8], blob_len) -> C receives
+ * (h, tokens_ptr, tokens_len, max_new, pad_id, blob_ptr, blob_len, blob_len2). */
+int bb_m89_enqueue_embeds(uint64_t h, const uint32_t* tokens, uint64_t n, uint64_t max_new, uint64_t pad_id,
+                          const uint8_t* blob, uint64_t blob_len, uint64_t blob_len2) {
+    (void)h; (void)blob_len2;
+    if (!g_enqueue_embeds || !g_last || !tokens || !blob || n < 1 || n > 66661 || blob_len < 20) return -1;
+    int32_t buf[66661];
+    for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
+    return g_enqueue_embeds(g_last, buf, (int)n, (int32_t)pad_id, blob, (int64_t)blob_len, (int)max_new);
+}
+
+/* The current request's owned blob, byte-exact, partial with an exact *got. */
+/* Blood: embeds_of(h, mut out: [u8], cap, mut got: [u64]) -> C (h, out_ptr, out_cap, cap, got_ptr, got_len). */
+int bb_m89_embeds_of(uint64_t h, uint8_t* out, uint64_t out_cap, uint64_t cap, uint64_t* got, uint64_t got_len) {
+    (void)h; (void)cap; (void)got_len;
+    if (!g_embeds_of || !g_last || !got) return -1;
+    int64_t g = 0;
+    int rc = g_embeds_of(g_last, out, (int64_t)out_cap, &g);
+    *got = (uint64_t)g;
+    return rc;
+}
+
+/* The inbox's injection layout: per record 7 int64 {run_start, run_len, rows, nx, ny, embd, offset}. */
+/* Blood: geni_layout(h, mut out: [u64], cap, mut n: [u64]) -> C (h, out_ptr, out_cap, cap, n_ptr, n_len). */
+int bb_m89_geni_layout(uint64_t h, int64_t* out, uint64_t out_cap, uint64_t cap, uint64_t* n, uint64_t n_len) {
+    (void)h; (void)cap; (void)n_len;
+    if (!g_geni_layout || !g_last || !out || !n) return -1;
+    int nn = 0;
+    int rc = g_geni_layout(g_last, out, (int)out_cap, &nn);
+    *n = (uint64_t)nn;
+    return rc;
 }

@@ -1,0 +1,179 @@
+namespace bbm5a
+
+// MF33: the GLM5Next session.cpp / session.hpp host lifecycle decisions in pure Blood (the gemma4-equivalent GLM5Next
+// session lifecycle -- session.cpp max_window / draft_begin guard / draft_end n / running_state pos validate /
+// running_restored pos validate / cells_bytes / can_copy_cells_from validate). Blood is the decision-maker for the
+// GLM5Next session host lifecycle (the conversation's state: the three caches, a CUDA stream and the logits buffer;
+// BEYOND MF8's session memory / cache planning (running_bytes mode 3 = blood_state_restoration_bytes for the cache
+// blocks), MF20's cache planning / decision (prefill_plan.hpp window_units / kda_units / max_chunk + cache_buf.cpp
+// GlmCaches::alloc), MF25's forward.cpp (GlmForward::GlmForward / draft_selection_stride / kda_first_floats / run /
+// forward_layer_visit / checkpoint_bytes)). The host lifecycle decisions (the max_window, the draft_begin guard, the
+// draft_end n, the running_state pos validate, the running_restored pos validate, the cells_bytes, the
+// can_copy_cells_from validate). The stock consumer is src/models/glm5next/session.cpp (max_window, draft_begin,
+// draft_end, running_state, running_restored, cells_bytes, can_copy_cells_from). Blood decides the session host
+// lifecycle; C keeps the actual device launches / OS IO (the cudaStreamCreate / cudaMalloc / cudaFree / cudaStreamDestroy
+// / caches_.alloc / caches_.free / the forward pass / the settle_at / the running_state / the restored / the cells copy /
+// the logits). This is the GLM5Next session host lifecycle (the glm5next session, BEYOND MF8 / MF20 / MF25). Astra P1
+// lesson applied: the returned Blood value is USED not discarded (the consumer wiring uses the blood result when Ok;
+// else stock). Precise CPU differential (stock parity + consumer dispatch + runtime OFF + typed status / success-only
+// count + failure / overflow + valid / fallback cases incl invalid / overflow / multislot / long context). No .xltd use
+// until Root SHA (the GLM pack is incomplete, geometry / source-only). No GPU0/1 / production / CUDA / BF16 / download /
+// Source provenance comment omitted.
+//   max_window               - session.cpp:260-266: wide_windows_asked ? (nextn > 0 && index_share_mtp ? 2 : 1) : 1
+//                             (--spec governs the window; the tier of the block's own experts is not asked for here).
+//   draft_begin_guard        - session.cpp:296-298: max_window < 2 || n < 1 -> return (no draft); else proceed.
+//   draft_end_n              - session.cpp:315-318: draft_ready ? min(max_n, 1) : 0 (one next-n block, one draft).
+//   running_state_validate   - session.cpp:463-464: pos < 0 || pos > context || (save && pos > cells_valid) -> error
+//                             "glm5next: checkpoint exceeds valid cells" (ec 1); else ok (ec 0).
+//   running_restored_validate- session.cpp:482: pos < 0 || pos > cells_valid -> error "glm5next: checkpoint exceeds
+//                             valid cells" (ec 1); else ok (ec 0).
+//   cells_bytes              - session.cpp:505-510: lat = positions * kv_lora * 4; pool = (positions / max(1, kpool) + 1)
+//                             * idx_dim * 4; return n_mla * (lat + pool) + n_mla_draft * lat (the positional cells: the
+//                             MLA latents + the indexer's pooled keys + the drafter's latents; kCellFormat = 2 = fp32).
+//   can_copy_cells_validate  - session.cpp:514-531: src null / src == this / &src->model_ != &model_ / device_ !=
+//                             src->device_ / positions < 0 / positions > context / positions > src->cells_valid_ /
+//                             context_ != src->context_ / n_seq_ != src->n_seq_ / shape mismatch -> false (0); else true
+//                             (1).
+// Constants: kCellFormat (2, fp32 rows; sizeof(float) = 4). Sizes use mf33_wide_mul (shift-add, exact mod 2^64, proven
+// in MF3) since positions * kv_lora * 4 / (positions / kpool + 1) * idx_dim * 4 / n_mla * (lat + pool) + n_mla_draft *
+// lat cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+
+fn mf33_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf33_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf33_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). positions * kv_lora * 4 /
+// (positions / kpool + 1) * idx_dim * 4 / n_mla * (lat + pool) + n_mla_draft * lat cross 2^31 / 2^32 (long context +
+// multi-slot multi-GiB).
+fn mf33_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf33_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn mf33_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+@export("mf33_glm5next_session_lifecycle")
+pub fn mf33_glm5next_session_lifecycle(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf33: input too short"); return 1u64; }
+    let mode = mf33_rd(inp, 0u64);
+
+    if mode == 0u64 {   // max_window(wide_windows_asked, nextn, index_share_mtp).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf33: max_window input too short"); return 1u64; }
+        let wide = mf33_rd(inp, 8u64) != 0u64;
+        let nextn = mf33_rd(inp, 16u64).to_i64();
+        let index_share_mtp = mf33_rd(inp, 24u64) != 0u64;
+        // wide_windows_asked ? (nextn > 0 && index_share_mtp ? 2 : 1) : 1.
+        let mw = if wide { if nextn > 0i64 && index_share_mtp { 2u64 } else { 1u64 } } else { 1u64 };
+        mf33_wr(mut out, 0u64, mw);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // draft_begin_guard(max_window, n): max_window < 2 || n < 1 -> return (no draft); else proceed.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf33: draft_begin_guard input too short"); return 1u64; }
+        let max_window = mf33_rd(inp, 8u64);
+        let n = mf33_rd(inp, 16u64).to_i64();
+        // max_window < 2 || n < 1 -> 1 (return, no draft); else 0 (proceed).
+        let guard = if max_window < 2u64 || n < 1i64 { 1u64 } else { 0u64 };
+        mf33_wr(mut out, 0u64, guard);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // draft_end_n(draft_ready, max_n): draft_ready ? min(max_n, 1) : 0.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf33: draft_end_n input too short"); return 1u64; }
+        let draft_ready = mf33_rd(inp, 8u64) != 0u64;
+        let max_n = mf33_rd(inp, 16u64).to_i64();
+        // draft_ready ? min(max_n, 1) : 0 (one next-n block, one draft).
+        let n_out = if draft_ready { mf33_min_i(max_n, 1i64).to_u64() } else { 0u64 };
+        mf33_wr(mut out, 0u64, n_out);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // running_state_validate(pos, context, save, cells_valid).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf33: running_state_validate input too short"); return 1u64; }
+        let pos = mf33_rd(inp, 8u64).to_i64();
+        let context = mf33_rd(inp, 16u64);
+        let save = mf33_rd(inp, 24u64) != 0u64;
+        let cells_valid = mf33_rd(inp, 32u64);
+        // pos < 0 || pos > context || (save && pos > cells_valid) -> error ec 1; else ok (ec 0).
+        if pos < 0i64 || pos.to_u64() > context || (save && pos.to_u64() > cells_valid) {
+            mf33_wr(mut out, 0u64, 0u64); mf33_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        mf33_wr(mut out, 0u64, 1u64); mf33_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // running_restored_validate(pos, cells_valid).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf33: running_restored_validate input too short"); return 1u64; }
+        let pos = mf33_rd(inp, 8u64).to_i64();
+        let cells_valid = mf33_rd(inp, 16u64);
+        // pos < 0 || pos > cells_valid -> error ec 1; else ok (ec 0).
+        if pos < 0i64 || pos.to_u64() > cells_valid {
+            mf33_wr(mut out, 0u64, 0u64); mf33_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        mf33_wr(mut out, 0u64, 1u64); mf33_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // cells_bytes(positions, kv_lora, kpool, idx_dim, n_mla, n_mla_draft).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf33: cells_bytes input too short"); return 1u64; }
+        let positions = mf33_rd(inp, 8u64);
+        let kv_lora = mf33_rd(inp, 16u64);
+        let kpool = mf33_rd(inp, 24u64);
+        let idx_dim = mf33_rd(inp, 32u64);
+        let n_mla = mf33_rd(inp, 40u64);
+        let n_mla_draft = mf33_rd(inp, 48u64);
+        // lat = positions * kv_lora * 4; pool = (positions / max(1, kpool) + 1) * idx_dim * 4;
+        // return n_mla * (lat + pool) + n_mla_draft * lat (kCellFormat = 2 = fp32; sizeof(float) = 4).
+        let kp = if kpool > 0u64 { kpool } else { 1u64 };
+        let lat = mf33_wide_mul(mf33_wide_mul(positions, kv_lora), 4u64);
+        let pool = mf33_wide_mul(mf33_wide_mul(positions / kp + 1u64, idx_dim), 4u64);
+        let bytes = mf33_wide_mul(n_mla, lat + pool) + mf33_wide_mul(n_mla_draft, lat);
+        mf33_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // can_copy_cells_validate(same_model, device_neq, positions_neg, positions_gt_context,
+                         // positions_gt_src_valid, context_neq, n_seq_neq, shape_neq).
+        if inp.len() < 72u64 { m193_write_str(mut err, "mf33: can_copy_cells_validate input too short"); return 1u64; }
+        let same_model = mf33_rd(inp, 8u64) != 0u64;
+        let device_neq = mf33_rd(inp, 16u64) != 0u64;
+        let positions_neg = mf33_rd(inp, 24u64) != 0u64;
+        let positions_gt_context = mf33_rd(inp, 32u64) != 0u64;
+        let positions_gt_src_valid = mf33_rd(inp, 40u64) != 0u64;
+        let context_neq = mf33_rd(inp, 48u64) != 0u64;
+        let n_seq_neq = mf33_rd(inp, 56u64) != 0u64;
+        let shape_neq = mf33_rd(inp, 64u64) != 0u64;
+        // src null / src == this / &src->model_ != &model_ / device_ != src->device_ / positions < 0 / positions >
+        // context / positions > src->cells_valid_ / context_ != src->context_ / n_seq_ != src->n_seq_ / shape mismatch
+        // -> false (0); else true (1).
+        let valid = if !same_model || device_neq || positions_neg || positions_gt_context || positions_gt_src_valid ||
+            context_neq || n_seq_neq || shape_neq { 0u64 } else { 1u64 };
+        mf33_wr(mut out, 0u64, valid);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf33: unknown mode");
+    return 1u64;
+}

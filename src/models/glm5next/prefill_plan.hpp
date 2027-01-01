@@ -133,4 +133,38 @@ inline int max_chunk(const Geometry& g, uint64_t context, uint64_t free_bytes, u
     return (int) fit;
 }
 
+// MF20: the GLM-5.2 cache planning / decision in pure Blood under BLOOD_MF20_GLM5NEXT_CACHE_DECISION (mode 0-2): the
+// window_units / kda_units / max_chunk runtime wrappers call the blood decisions when enabled, else the constexpr
+// stock formula.
+#ifdef BLOOD_MF20_GLM5NEXT_CACHE_DECISION
+#include "basalt/core/mf20_glm5next_cache_decision.hpp"
+inline uint64_t window_units_blood(const glm5next::Geometry& g, uint64_t context, uint64_t tokens) {
+    if (basalt::core::mf20::blood_mf20_enabled()) {
+        auto v = basalt::core::mf20::blood_window_units(g.n_embd, g.n_head, g.kda_head_dim, g.idx_dim, g.kpool,
+                g.idx_top_k, g.kv_lora, g.v_dim, g.qk_dim, g.q_lora, g.idx_heads, g.n_ff, g.n_ff_exp, g.n_shared,
+                g.n_expert, g.n_used, g.nextn, g.conv, context, tokens);
+        if (basalt::core::mf20::last_status() == basalt::core::mf20::Mf20Status::Ok) return v.units;
+    }
+    return window_units(g, context, tokens);
+}
+inline uint64_t kda_units_blood(const glm5next::Geometry& g, uint64_t tokens) {
+    if (basalt::core::mf20::blood_mf20_enabled()) {
+        auto v = basalt::core::mf20::blood_kda_units(g.n_head, g.kda_head_dim, g.conv, kKdaRows, tokens);
+        if (basalt::core::mf20::last_status() == basalt::core::mf20::Mf20Status::Ok) return v;
+    }
+    return kda_units(g, tokens);
+}
+inline uint64_t max_chunk_blood(const glm5next::Geometry& g, uint64_t context, uint64_t free_bytes,
+                                uint64_t extra_units_per_token = 0) {
+    if (basalt::core::mf20::blood_mf20_enabled()) {
+        uint64_t one = window_units(g, context, 1) + extra_units_per_token;
+        uint64_t zero = window_units(g, context, 0);
+        auto v = basalt::core::mf20::blood_max_chunk(g.n_embd, g.n_head, context, free_bytes, kMargin, kMaxChunk,
+                one, zero, extra_units_per_token);
+        if (basalt::core::mf20::last_status() == basalt::core::mf20::Mf20Status::Ok && v.ok) return v.chunk;
+    }
+    return (uint64_t) max_chunk(g, context, free_bytes, extra_units_per_token);
+}
+#endif
+
 }  // namespace basalt::models::glm5next::prefillp

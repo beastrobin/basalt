@@ -9,6 +9,12 @@
 #include <cstdint>
 #include <vector>
 
+#include "basalt/core/m237_blood_bus_peer.hpp"
+#include "basalt/core/m241_blood_peer_block.hpp"
+#include "basalt/core/m243_blood_peer_promo.hpp"
+#include "basalt/core/m245_blood_slot_capacity.hpp"
+#include "basalt/core/m247_blood_tier_rest.hpp"
+
 namespace basalt::core::policy {
 
 constexpr int kPromoteWindow = 64;              // tokens within which a repeat miss earns a VRAM slot
@@ -107,6 +113,11 @@ Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, in
 /// `ram_cap` (the whole machine's expert RAM room shared proportionally by layer count). When this tier owns every
 /// layer (`total_layers <= n_layers`, including `total_layers == 0`), returns `whole_room` unchanged.
 inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_layers) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_split_ram_share(whole_room, n_layers, total_layers);
+#endif
     if (n_layers <= 0 || total_layers <= n_layers) return whole_room;
     const uint64_t n = (uint64_t) n_layers, t = (uint64_t) total_layers;
     return (whole_room / t) * n + (whole_room % t) * n / t;
@@ -184,6 +195,15 @@ inline int unified_carve_homes_by_bytes(uint64_t host_avail, int main_homes, Hom
                                         uint64_t one_each_ram, uint64_t gpu_reserve, uint64_t tier_reserve,
                                         int want_ram, int min_main) {
     if (want_ram <= 0 || main_homes <= min_main || one_each_ram == 0) return 0;
+#ifdef _WIN32
+    // M247: the scan is the pure Blood decision under opt-in; C builds the homes_bytes array from the callback.
+    if (m247::blood_tier_rest_enabled()) {
+        std::vector<uint64_t> hb((size_t)(main_homes - min_main + 1));
+        for (int h = min_main; h <= main_homes; ++h) hb[(size_t)(h - min_main)] = (uint64_t) homes_bytes_fn(h);
+        return (int) m247::blood_unified_carve_homes_by_bytes(host_avail, main_homes, one_each_ram, gpu_reserve,
+                                                              tier_reserve, want_ram, min_main, hb);
+    }
+#endif
     const uint64_t need_avail = unified_ram_need_avail(tier_reserve, one_each_ram, want_ram);
     int h = main_homes;
     while (h > min_main && unified_ram_available_bytes(host_avail, homes_bytes_fn(h), gpu_reserve) < need_avail) --h;
@@ -195,6 +215,11 @@ inline int unified_carve_homes_by_bytes(uint64_t host_avail, int main_homes, Hom
 /// compact peer packing), bandwidth is unknown, or the peer is under 40% of the main card's bandwidth (preserving
 /// main-first banded placement for much slower peers).
 inline double peer_stripe_share(double main_gbps, double peer_gbps, bool uniform_blobs = true) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_peer_stripe_share(main_gbps, peer_gbps, uniform_blobs);
+#endif
     if (!uniform_blobs || main_gbps <= 0.0 || peer_gbps <= 0.0) return 0.0;
     if (peer_gbps < 0.4 * main_gbps) return 0.0;
     return peer_gbps / (main_gbps + peer_gbps);
@@ -210,6 +235,12 @@ constexpr double kPeerMainLoadFrac = 0.20;      // main-card non-routed work sha
 inline bool prefer_peer_promotion(uint64_t peer_stamp, uint64_t main_stamp, bool has_main,
                                   double main_gbps, double peer_gbps, float ema_main, float ema_peer,
                                   bool uniform_blobs = true) {
+#ifdef _WIN32
+    // M243: the peer promotion preference is the pure Blood decision under opt-in.
+    if (m243::blood_peer_promo_enabled())
+        return m243::blood_prefer_peer_promotion(peer_stamp, main_stamp, has_main, main_gbps, peer_gbps, ema_main,
+                                                 ema_peer, uniform_blobs);
+#endif
     if (!has_main) return true;
     if (!uniform_blobs || main_gbps <= 0.0 || peer_gbps <= 0.0) return peer_stamp + kPeerMoveAge < main_stamp;
     const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
@@ -233,6 +264,10 @@ constexpr double kPeerRebalanceFrac = 0.20;     // proportional skew hysteresis 
 /// (zero CPU misses) when the main card is overloaded, 0 holds. Peer-to-main relief stays on natural promotions via
 /// prefer_peer_promotion() so hot peer experts are never evicted to RAM to force a CPU miss.
 inline int peer_rebalance_dir(double main_gbps, double peer_gbps, float ema_main, float ema_peer) {
+#ifdef _WIN32
+    // M243: the per-layer background rebalance direction is the pure Blood decision under opt-in.
+    if (m243::blood_peer_promo_enabled()) return m243::blood_peer_rebalance_dir(main_gbps, peer_gbps, ema_main, ema_peer);
+#endif
     if (main_gbps <= 0.0 || peer_gbps <= 0.0) return 0;
     const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
     const double tot = (double) ema_main + (double) ema_peer;
@@ -248,6 +283,11 @@ inline int peer_rebalance_dir(double main_gbps, double peer_gbps, float ema_main
 /// With `peer_share > 0`, the top `main_n + h.peer` ranks interleave across main and peer in proportion to `peer_share`.
 enum class Place { Main, Peer, Ram, File };
 inline Place place_of_rank(const Homes& h, int copies, int r, double peer_share = 0.0) {
+#ifdef _WIN32
+    // M247: the placement is the pure Blood decision under opt-in.
+    if (m247::blood_tier_rest_enabled())
+        return (Place) m247::blood_place_of_rank(h.main, h.peer, h.ram, copies, r, peer_share);
+#endif
     if (peer_share > 0.0 && h.peer > 0) {
         const int main_n = h.main > 0 ? h.main : (copies < h.ram ? copies : h.ram);
         const int gpu_n = main_n + h.peer;
@@ -279,6 +319,14 @@ inline std::vector<uint64_t> swap_sizes_of_ranks(const Homes& h, int n_expert, S
                                                  int copies = 0, bool include_peer = false) {
     std::vector<uint64_t> homes, both;
     if ((h.main <= 0 && (!include_peer || h.peer <= 0)) || h.ram <= 0) return both;
+#ifdef _WIN32
+    // M247: the distinct-sizes decision is the pure Blood one under opt-in; C builds the size array.
+    if (m247::blood_tier_rest_enabled()) {
+        std::vector<uint64_t> sz((size_t) n_expert);
+        for (int r = 0; r < n_expert; ++r) sz[(size_t) r] = (uint64_t) size_at_rank(r);
+        return m247::blood_swap_sizes_of_ranks(h.main, h.peer, h.ram, copies, n_expert, include_peer, sz);
+    }
+#endif
     for (int r = 0; r < n_expert; ++r) {
         const Place at = place_of_rank(h, copies, r);
         if (at == Place::Main || (include_peer && at == Place::Peer)) homes.push_back(size_at_rank(r));
@@ -299,6 +347,13 @@ struct PeerBlocks {
     std::vector<int> lo, hi;
 };
 inline PeerBlocks split_layers(int n_layers, int n_cards) {
+#ifdef _WIN32
+    // M237: the contiguous peer layer blocks are the pure Blood decision under opt-in.
+    if (m237::blood_bus_peer_enabled()) {
+        const auto b = m237::blood_split_layers(n_layers, n_cards);
+        return PeerBlocks{b.lo, b.hi};
+    }
+#endif
     PeerBlocks b;
     const int each = n_layers / n_cards, extra = n_layers % n_cards;
     for (int c = 0, at = 0; c < n_cards; ++c) {
@@ -309,6 +364,12 @@ inline PeerBlocks split_layers(int n_layers, int n_cards) {
     return b;
 }
 inline int owner_of(const PeerBlocks& b, int layer) {
+#ifdef _WIN32
+    // M249: the trivial helper is the pure Blood decision under opt-in (merged into the m247 export).
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_owner_of((int) b.lo.size(), std::vector<int>(b.lo.begin(), b.lo.end()),
+                                    std::vector<int>(b.hi.begin(), b.hi.end()), layer);
+#endif
     for (size_t c = 0; c < b.lo.size(); ++c)
         if (layer >= b.lo[c] && layer < b.hi[c]) return (int) c;
     return -1;
@@ -318,6 +379,10 @@ inline int owner_of(const PeerBlocks& b, int layer) {
 /// card leaves free. One card with every layer is the single second card's count.
 inline int uniform_peer_slots(const std::vector<uint64_t>& room, const std::vector<uint64_t>& block_bytes, uint64_t reserve,
                               int n_expert) {
+#ifdef _WIN32
+    // M241: the fewest any card holds for its own block is the pure Blood decision under opt-in.
+    if (m241::blood_peer_block_enabled()) return m241::blood_uniform_peer_slots(room, block_bytes, reserve, n_expert);
+#endif
     uint64_t slots = (uint64_t) n_expert;
     for (size_t c = 0; c < room.size(); ++c)
         slots = std::min<uint64_t>(slots, room[c] > reserve && block_bytes[c] > 0 ? (room[c] - reserve) / block_bytes[c] : 0);
@@ -339,6 +404,12 @@ PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::v
 /// A second-card slot in its own card's numbering: the card's first layer starts at 0. The tier's global slot of
 /// (layer, n) is layer * homes_peer + n.
 inline int32_t local_slot(const PeerBlocks& b, int homes_peer, int layer, int n) {
+#ifdef _WIN32
+    // M249: the trivial helper is the pure Blood decision under opt-in (merged into the m247 export).
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_local_slot((int) b.lo.size(), std::vector<int>(b.lo.begin(), b.lo.end()),
+                                      std::vector<int>(b.hi.begin(), b.hi.end()), homes_peer, layer, n);
+#endif
     return (int32_t) ((layer - b.lo[(size_t) owner_of(b, layer)]) * homes_peer + n);
 }
 
@@ -358,6 +429,11 @@ struct PeerSplit {
 /// (`block_unit[c]`: the bytes of one slot in each of those layers) and `all_unit` is the bytes of one slot in every layer:
 /// the most slots a layer that fit in those bytes, so no card holds more than the block deal gave it.
 inline std::vector<int> split_counts(int homes, const std::vector<uint64_t>& block_unit, uint64_t all_unit) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_split_counts(homes, block_unit, all_unit);
+#endif
     std::vector<int> per(block_unit.size(), 0);
     if (homes <= 0 || all_unit == 0) return per;
     for (size_t c = 0; c < per.size(); ++c) per[c] = (int) std::min<uint64_t>((uint64_t) homes, (uint64_t) homes * block_unit[c] / all_unit);
@@ -373,6 +449,16 @@ PeerSplit split_homes(const std::vector<int>& per, const std::vector<double>& we
 /// The split of only the first `homes` peer ranks of a layer, when the plan keeps fewer second-card homes than were dealt;
 /// each card keeps the slots of those ranks (the empty split when none).
 inline PeerSplit split_trim(const PeerSplit& s, int homes) {
+#ifdef _WIN32
+    // M247: the trim is the pure Blood decision under opt-in.
+    if (m247::blood_tier_rest_enabled()) {
+        std::vector<int> per, at;
+        std::vector<uint8_t> card;
+        m247::blood_split_trim((int) s.per.size(), homes, s.card, s.at, per, card, at);
+        // blood_split_trim already sizes card / at to min(homes, s.total()).
+        return PeerSplit{per, card, at};
+    }
+#endif
     PeerSplit t;
     t.per.assign(s.per.size(), 0);
     for (int n = 0; n < homes && n < s.total(); ++n) {
@@ -399,10 +485,14 @@ std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& we
 /// Misses of a layer go half to the CPU (rounded up) and the rest to the bus; the file-backed ones can only go to the
 /// CPU. Returns how many of the `pinned` misses the bus fetches, given `file` file-backed misses.
 inline int bus_count(int pinned, int file) {
+#ifdef _WIN32
+    // M237: the bus split is the pure Blood decision under opt-in; the stock C++ split is the default.
+    if (m237::blood_bus_peer_enabled()) return m237::blood_bus_count(pinned, file);
+#endif
     const int m = pinned + file;
-    const int cpu = (m + 1) / 2 > file ? (m + 1) / 2 : file;
+    const int cpu = std::max((m + 1) / 2, file);   // the file-backed misses can only go to the CPU
     const int n = m - cpu;
-    return n < 0 ? 0 : n > pinned ? pinned : n;
+    return std::min(std::max(n, 0), pinned);
 }
 
 /// Scratch slots on a second card for the misses its own link fetches: the most a layer sends it.
@@ -413,6 +503,10 @@ constexpr int kPeerFetchSlots = 8;
 /// on asymmetric links (e.g., PCIe 5.0 x16 + PCIe 4.0 x4), keeps proportionally more misses on the faster link so the
 /// slower link never becomes the straggler for the adaptive bus controller.
 inline int adaptive_peer_bus_count(int bus, double link0 = 1.0, double link1 = 1.0) {
+#ifdef _WIN32
+    // M237: the peer bus split is the pure Blood decision under opt-in.
+    if (m237::blood_bus_peer_enabled()) return m237::blood_adaptive_peer_bus_count(bus, link0, link1);
+#endif
     if (bus < 2) return 0;
     if (link0 <= 0.0 || link1 <= 0.0) return bus / 2;
     const double share = link1 / (link0 + link1);
@@ -439,13 +533,23 @@ constexpr int kBusRegimes = 2;
 
 /// The regime a window of `n_tokens` decodes in: 0 the short windows, 1 the longer ones; their bus fetches and CPU
 /// experts overlap differently, so each keeps its own share.
-inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }
+inline int bus_regime(int n_tokens) {
+#ifdef _WIN32
+    // M237: the bus regime is the pure Blood decision under opt-in.
+    if (m237::blood_bus_peer_enabled()) return m237::blood_bus_regime(n_tokens);
+#endif
+    return n_tokens <= kBusSmallMaxTokens ? 0 : 1;
+}
 
 /// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
 /// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
 /// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
 /// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
 inline int adaptive_bus_count(int pinned, int file, float share) {
+#ifdef _WIN32
+    // M237: the adaptive bus split is the pure Blood decision under opt-in.
+    if (m237::blood_bus_peer_enabled()) return m237::blood_adaptive_bus_count(pinned, file, share);
+#endif
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;
     // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
@@ -466,6 +570,13 @@ struct BusSplit {
 /// The pool keeps the experts it warmed. Split the remaining cold reads, rounding to the nearest copy on a probe.
 /// If the admission rule prevents that split, an early bus finish does not say to increase the share.
 inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
+#ifdef _WIN32
+    // M237: the cold bus split is the pure Blood decision under opt-in.
+    if (m237::blood_bus_peer_enabled()) {
+        const auto bs = m237::blood_cold_bus_split(copyable, cpu_only, share, probe);
+        return BusSplit{bs.copies, bs.observe};
+    }
+#endif
     const int n = copyable + cpu_only;
     const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
     const bool observe = probe && want > 0 && want <= copyable && n >= 2;
@@ -477,6 +588,10 @@ inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool pro
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
 /// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.
 inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusShareFastObs) {
+#ifdef _WIN32
+    // M237: the bus share update is the pure Blood decision under opt-in.
+    if (m237::blood_bus_peer_enabled()) return m237::blood_update_bus_share(share, bus_busy, obs);
+#endif
     const float step = obs < kBusShareFastObs ? kBusShareFastStep : kBusShareStep;
     const float next = share + (bus_busy ? -step : step);
     return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
@@ -486,6 +601,10 @@ inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusSha
 /// over the rest: `2 * n_tok + 1` for slower or banded peers (`peer_share <= 0`), scaling up to `min(24, 8 * n_tok)`
 /// when bandwidth-proportional striping routes a substantial share of each window to the peer.
 inline int64_t peer_groups(int n_tok, double peer_share = 0.0) {
+#ifdef _WIN32
+    // M247: the group count is the pure Blood decision under opt-in.
+    if (m247::blood_tier_rest_enabled()) return m247::blood_peer_groups(n_tok, peer_share);
+#endif
     const int64_t t = n_tok > 1 ? (int64_t) n_tok : 1;
     const int64_t legacy = 2 * (int64_t) n_tok + 1;
     if (peer_share <= 0.0) return legacy;
@@ -494,10 +613,22 @@ inline int64_t peer_groups(int n_tok, double peer_share = 0.0) {
 }
 
 /// Copies of at most kPieceBytes needed for `bytes`.
-inline int pieces(uint64_t bytes) { return (int) ((bytes + kPieceBytes - 1) / kPieceBytes); }
+inline int pieces(uint64_t bytes) {
+#ifdef _WIN32
+    // M249: the trivial helper is the pure Blood decision under opt-in (merged into the m247 export).
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_pieces(bytes);
+#endif
+    return (int) ((bytes + kPieceBytes - 1) / kPieceBytes);
+}
 
 /// Slots per layer that fit in `free_bytes` with `keep` left free; at most `most`.
 inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_each, int64_t most) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_slots_beside(free_bytes, keep, one_each, most);
+#endif
     if (free_bytes <= keep || one_each == 0 || most <= 0) return 0;
     const uint64_t n = (free_bytes - keep) / one_each;
     return n < (uint64_t) most ? (int64_t) n : most;
@@ -506,6 +637,11 @@ inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_eac
 /// Even with all copies lent, each expert needs either a home across the layers or its staging space.
 /// This lower bound ignores the work buffers and KV, so a false result rules out even the narrowest prompt.
 inline bool staging_possible(uint64_t free_bytes, uint64_t one_each, uint64_t per_off, int64_t experts) {
+#ifdef _WIN32
+    // M249: the trivial helper is the pure Blood decision under opt-in (merged into the m247 export).
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_staging_possible(free_bytes, one_each, per_off, experts);
+#endif
     return experts <= 0 || std::min(one_each, per_off) <= free_bytes / (uint64_t) experts;
 }
 
@@ -513,6 +649,11 @@ inline bool staging_possible(uint64_t free_bytes, uint64_t one_each, uint64_t pe
 /// leaves off the card (a prompt's staging of it): h one_each + (most - h) per_off + keep <= free_bytes. A home that
 /// takes no more than the staging it spares fits none, as with no room.
 inline int64_t homes_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_each, uint64_t per_off, int64_t most) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_homes_beside(free_bytes, keep, one_each, per_off, most);
+#endif
     if (most <= 0 || (per_off > 0 && per_off >= one_each)) return 0;
     return slots_beside(free_bytes, keep + (uint64_t) most * per_off, one_each - per_off, most);
 }
@@ -520,6 +661,11 @@ inline int64_t homes_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_eac
 /// Extra slots per layer beside `per_layer` open ones: what `free_bytes` holds above the tier's own room (`room`) and the
 /// reserve (`floor`), within the expert count and the slot cap (`cap` < 0: none).
 inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t per_layer, int n_expert, int64_t cap) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_grow_slots(free_bytes, room, floor, one_each, per_layer, n_expert, cap);
+#endif
     const int64_t limit = cap >= 0 && cap < n_expert ? cap : n_expert;
     return slots_beside(free_bytes, room + floor, one_each, limit - per_layer);
 }
@@ -529,18 +675,35 @@ inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, ui
 /// the kernel modules' part of that room (`beside` less `modules`). Prompt workspaces cannot live in a floor's pages, so
 /// room that holds workspaces alone counts none of it.
 inline uint64_t kv_floor_credit(uint64_t floor_bytes, uint64_t one_conv, uint64_t caches, uint64_t beside, uint64_t modules) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_kv_floor_credit(floor_bytes, one_conv, caches, beside, modules);
+#endif
     const uint64_t room = beside > modules ? beside - modules : 0;
     return std::min(std::min(floor_bytes, one_conv), std::min(caches, room));
 }
 
 /// Whether a tier of `base` + `ext` slots per layer honours an exact count of `asked` per layer (`asked` <= 0: auto,
 /// anything goes). The plan caps its slots at the count, so fewer than it means the card could not hold it.
-inline bool holds_exact(int64_t asked, int64_t base, int64_t ext) { return asked <= 0 || base + ext >= asked; }
+inline bool holds_exact(int64_t asked, int64_t base, int64_t ext) {
+#ifdef _WIN32
+    // M249: the trivial helper is the pure Blood decision under opt-in (merged into the m247 export).
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_holds_exact(asked, base, ext);
+#endif
+    return asked <= 0 || base + ext >= asked;
+}
 
 /// The bytes of slot state a start keeps free beside the tier, `slot` bytes for each of `slots` slots. A tier that learns
 /// lends its slots to the state of a slot that starts later, so it keeps one slot's; a frozen tier cannot give anything up
 /// afterwards, so it keeps every slot's, or the slots past the first few that fit would all wait.
 inline uint64_t slot_state_room(uint64_t slot, int slots, bool frozen) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_slot_state_room(slot, slots, frozen);
+#endif
     return slot * (uint64_t) (frozen && slots > 1 ? slots : 1);
 }
 
@@ -549,6 +712,11 @@ inline uint64_t slot_state_room(uint64_t slot, int slots, bool frozen) {
 /// places a layer, and never past what the second card homes (`homes_peer`). The start's estimate and the load both
 /// count with this, so they agree.
 inline int lead_dup_in_layer(int base_n, int homes_ram, int homes_peer, int places) {
+#ifdef _WIN32
+    // M247: the lead dup count is the pure Blood decision under opt-in.
+    if (m247::blood_tier_rest_enabled())
+        return (int) m247::blood_lead_dup_in_layer(base_n, homes_ram, homes_peer, places);
+#endif
     const int upto = base_n < places ? base_n : places;
     const int n = upto - homes_ram;
     return n <= 0 ? 0 : n < homes_peer ? n : homes_peer;
@@ -558,6 +726,15 @@ inline int lead_dup_in_layer(int base_n, int homes_ram, int homes_peer, int plac
 /// `bytes_for(places)` is the bytes of every layer's duplicates at that many places (never less as places grow).
 template <class BytesFn>
 inline int lead_places_fit(int homes_ram, int cap, uint64_t room_bytes, BytesFn&& bytes_for) {
+#ifdef _WIN32
+    // M247: the binary search is the pure Blood decision under opt-in; C builds the bytes_for array.
+    if (m247::blood_tier_rest_enabled()) {
+        const int hi0 = cap > homes_ram ? cap : homes_ram;
+        std::vector<uint64_t> bf((size_t)(hi0 - homes_ram + 1));
+        for (int p = homes_ram; p <= hi0; ++p) bf[(size_t)(p - homes_ram)] = (uint64_t) bytes_for(p);
+        return m247::blood_lead_places_fit(homes_ram, cap, room_bytes, bf);
+    }
+#endif
     int lo = homes_ram, hi = cap > homes_ram ? cap : homes_ram;
     while (lo < hi) {
         const int mid = lo + (hi - lo + 1) / 2;
@@ -570,19 +747,36 @@ inline int lead_places_fit(int homes_ram, int cap, uint64_t room_bytes, BytesFn&
 /// The recency stamp of the `put`-th expert (from 0) a seed or a restore places in a layer, in routing order, out of a
 /// block of stamps ending at `top`: the first is the newest, so a lend that keeps the newest keeps the hottest, and a
 /// take-back that brings the newest first brings the hottest first, before any decode has stamped them.
-inline uint64_t seed_stamp(uint64_t top, int64_t put) { return top > (uint64_t) put ? top - (uint64_t) put : 1; }
+inline uint64_t seed_stamp(uint64_t top, int64_t put) {
+#ifdef _WIN32
+    // M249: the trivial helper is the pure Blood decision under opt-in (merged into the m247 export).
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_seed_stamp(top, put);
+#endif
+    return top > (uint64_t) put ? top - (uint64_t) put : 1;
+}
 
 /// Whether a copy of one expert is kept (by a lend) or brought back (by a take-back) before a copy of another. In a lead
 /// tier an expert only RAM homes comes first: without its copy the CPU serves it, while the second card serves a copy the
 /// lend lost. Among the same kind the more recently used comes first. A tier with no lead copies has no such expert, and
 /// this is only the recency.
 inline bool copy_first(bool a_ram_homed, uint64_t a_stamp, bool b_ram_homed, uint64_t b_stamp) {
+#ifdef _WIN32
+    // M249: the trivial helper is the pure Blood decision under opt-in (merged into the m247 export).
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_copy_first(a_ram_homed, a_stamp, b_ram_homed, b_stamp);
+#endif
     return a_ram_homed != b_ram_homed ? a_ram_homed : a_stamp > b_stamp;
 }
 
 /// Slots per layer a lent arena opens again with: all `lent` when they fit above the reserve, else what fits above the
 /// tier's own room and the reserve.
 inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t lent) {
+#ifdef _WIN32
+    // M245: the slot / home capacity sizing is the pure Blood decision under opt-in.
+    if (m245::blood_slot_capacity_enabled())
+        return m245::blood_reclaim_slots(free_bytes, room, floor, one_each, lent);
+#endif
     const int64_t whole = slots_beside(free_bytes, floor, one_each, lent);
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
@@ -647,6 +841,11 @@ inline int pick_victim_by_use(const int32_t* idx, const uint64_t* stamp, const u
 /// growing above `base_peer`. Candidates that stay at or below `base_peer` strictly free VRAM and never spend reserve.
 inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, uint64_t peer_reserve,
                                        uint64_t acc_keep, uint64_t prefill_keep) {
+#ifdef _WIN32
+    // M247: the peer VRAM budget is the pure Blood decision under opt-in.
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_peer_share_tune_budget(free_bytes, base_peer, peer_reserve, acc_keep, prefill_keep);
+#endif
     const uint64_t avail = free_bytes + base_peer;
     const uint64_t base_keep = acc_keep + prefill_keep;
     const uint64_t grow_keep = peer_reserve + base_keep;
@@ -659,6 +858,11 @@ inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, 
 /// and left off-card experts outside RAM (file-backed).
 inline bool resident_budget_limited_by_ram(uint64_t resident_budget, uint64_t avail_room,
                                            int file_experts, bool diag_ram_given = false) {
+#ifdef _WIN32
+    // M247: the RAM-limited check is the pure Blood decision under opt-in.
+    if (m247::blood_tier_rest_enabled())
+        return m247::blood_resident_budget_limited_by_ram(resident_budget, avail_room, file_experts, diag_ram_given);
+#endif
     return resident_budget > 0 && !diag_ram_given && file_experts > 0 && avail_room < resident_budget;
 }
 
@@ -680,6 +884,17 @@ struct PeerMoveGate {
     }
 
     bool allow(int layer, int n_layers, size_t in_flight, size_t cap, bool layer_busy) {
+#ifdef _WIN32
+        // M247: the starvation-free gate is the pure Blood decision under opt-in.
+        if (m247::blood_tier_rest_enabled()) {
+            int ng = 0, nc = 0;
+            const bool a = m247::blood_peer_move_gate_allow(gate, cap_layer, layer, n_layers, in_flight, cap,
+                                                            layer_busy, ng, nc);
+            gate = ng;
+            cap_layer = nc;
+            return a;
+        }
+#endif
         if (n_layers <= (int) cap) return true;
         if (gate >= 0) {
             if (layer < gate) return false;

@@ -1,0 +1,398 @@
+namespace bbm5a
+
+// M230: the expert cache's RAM tier class planning + place admission + victim eviction policy in pure
+// Blood - the size classes of a RAM tier that spills to the pack file (least_waste_classes: the at most
+// max_classes capacities, ascending, that hold every blob of sizes with the least total padding, each
+// blob in the smallest capacity that fits it, the fewest capacities among equals), how many places of
+// each capacity a layer gets (compute_ram_class_counts), the bytes of those places
+// (tiered_class_span_bytes), the places themselves (plan_ram_class_slots: the largest held experts take
+// the widest ones), which place a blob takes (pick_tightest_place: the smallest capacity that holds it,
+// the first among equals) and which pinned expert a new one evicts (pick_fitting_victim: the least
+// recently used one whose place holds it, not busy, the tightest place among equals, then the lowest
+// id). Blood is the decision-maker; C keeps the irreplaceable ExpertTier state (ram_idx_ / stamp_ /
+// visited_ / place_off_ / free_places_), the device memory, the file reads and the CUDA handles.
+//
+// Input `in` (little-endian), `in[0]` = mode.
+//   mode 0 (least_waste_classes): [8] n_sizes, [16] max_classes, [24] sizes[n] (bytes u64, count u64).
+//        out [0] n_caps, [8] caps[n_caps] (ascending).
+//   mode 1 (compute_ram_class_counts): [8] n_caps, [16] n_all, [24] n_off, [32] n_held, [40] want_spare,
+//        [48] class_caps[n_caps], all_layer[n_all], off_gpu[n_off], held[n_held] (each u64).
+//        out [0] n_counts, [8] counts[n_caps].
+//   mode 2 (tiered_class_span_bytes): the mode 1 input. out [0] span_bytes.
+//   mode 3 (plan_ram_class_slots): the mode 1 input.
+//        out [0] n_slot_caps, [8] total_bytes, [16] slot_caps[n_slot_caps].
+//   mode 4 (pick_tightest_place): [8] n_places, [16] need_bytes, [24] n_caps_table, [32] places[n_places]
+//        (place id i64), caps_table[n_caps_table] (the capacity of each place id).
+//        out [0] index (n_places when none holds it).
+//   mode 5 (pick_fitting_victim): [8] n_expert, [16] n_busy, [24] need_bytes, [32] n_caps_table, [40]
+//        idx[n_expert] (place id i64, -1 none), used[n_expert] (u64), busy[n_busy] (i64),
+//        caps_table[n_caps_table]. out [0] victim (i64, -1 none).
+
+fn m230_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m230_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// an insertion sort ascending over a u64 slice view [lo, hi) of `v` (in place).
+fn m230_sort_asc(mut v: [u8], lo: u64, n: u64) {
+    let i = 1u64;
+    while i < n {
+        let key = m230_rd(v, lo + i * 8u64);
+        let j = i;
+        while j > 0u64 {
+            let prev = m230_rd(v, lo + (j - 1u64) * 8u64);
+            if prev <= key { break; }
+            m230_wr(mut v, lo + j * 8u64, prev);
+            j -= 1u64;
+        }
+        m230_wr(mut v, lo + j * 8u64, key);
+        i += 1;
+    }
+}
+
+@export("m230_ram_policy")
+pub fn m230_ram_policy(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m230: input too short"); return 1u64; }
+    let mode = m230_rd(inp, 0u64);
+
+    if mode == 0u64 {   // least_waste_classes: the DP over the distinct sizes into <= max_classes capacities.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m230: classes input too short"); return 1u64; }
+        let n_sizes = m230_rd(inp, 8u64);
+        let max_classes = m230_rd(inp, 16u64);
+        let base = 24u64;
+        if inp.len() < base + n_sizes * 16u64 { m193_write_str(mut err, "m230: sizes truncated"); return 1u64; }
+        // sort the (bytes, count) pairs by bytes (insertion sort, carrying the count), then merge equal bytes.
+        let sn = n_sizes;
+        let di = 1u64;
+        while di < sn {
+            let key_b = m230_rd(inp, base + di * 16u64);
+            let key_c = m230_rd(inp, base + di * 16u64 + 8u64);
+            let j = di;
+            while j > 0u64 {
+                let prev_b = m230_rd(inp, base + (j - 1u64) * 16u64);
+                if prev_b <= key_b { break; }
+                m230_wr(mut inp, base + j * 16u64, prev_b);
+                m230_wr(mut inp, base + j * 16u64 + 8u64, m230_rd(inp, base + (j - 1u64) * 16u64 + 8u64));
+                j -= 1u64;
+            }
+            m230_wr(mut inp, base + j * 16u64, key_b);
+            m230_wr(mut inp, base + j * 16u64 + 8u64, key_c);
+            di += 1u64;
+        }
+        // merge equal bytes (the distinct sizes land at [base + k*16]).
+        let m = 0u64;
+        let si = 0u64;
+        while si < sn {
+            let bytes = m230_rd(inp, base + si * 16u64);
+            let count = m230_rd(inp, base + si * 16u64 + 8u64);
+            si += 1;
+            if m > 0u64 && m230_rd(inp, base + (m - 1u64) * 16u64) == bytes {
+                let prev_c = m230_rd(inp, base + (m - 1u64) * 16u64 + 8u64);
+                m230_wr(mut inp, base + (m - 1u64) * 16u64 + 8u64, prev_c + count);
+            } else {
+                m230_wr(mut inp, base + m * 16u64, bytes);
+                m230_wr(mut inp, base + m * 16u64 + 8u64, count);
+                m += 1u64;
+            }
+        }
+        if m == 0u64 || max_classes == 0u64 { m230_wr(mut out, 0u64, 0u64); return 0u64; }
+        let K = max_classes;
+        if K > m { K = m; }
+        // prefix counts n[] and bytes b[]; waste(i,j) = sizes[j].bytes * (n[j+1]-n[i]) - (b[j+1]-b[i]).
+        // n[i], b[i] in local arrays at out[64..] (n) and out[64+(m+1)*8..] (b).
+        let n_base = 2048u64;
+        let b_base = n_base + (m + 1u64) * 8u64;
+        m230_wr(mut out, n_base, 0u64);
+        m230_wr(mut out, b_base, 0u64);
+        let pi = 0u64;
+        while pi < m {
+            let cnt = m230_rd(inp, base + pi * 16u64 + 8u64);
+            let bytes = m230_rd(inp, base + pi * 16u64);
+            let pn = m230_rd(out, n_base + pi * 8u64);
+            let pb = m230_rd(out, b_base + pi * 8u64);
+            m230_wr(mut out, n_base + (pi + 1u64) * 8u64, pn + cnt);
+            m230_wr(mut out, b_base + (pi + 1u64) * 8u64, pb + bytes * cnt);
+            pi += 1u64;
+        }
+        // best[c][j] / from[c][j]: DP. best at out[1024 + (c*m + j)*8], from at out[1024 + K*m*8 + (c*m+j)*8].
+        let best_base = 16384u64;
+        let from_base = best_base + K * m * 8u64;
+        // best[0][j] = waste(0, j).
+        let j0 = 0u64;
+        while j0 < m {
+            let n_j1 = m230_rd(out, n_base + (j0 + 1u64) * 8u64);
+            let b_j1 = m230_rd(out, b_base + (j0 + 1u64) * 8u64);
+            let sj_b = m230_rd(inp, base + j0 * 16u64);
+            let w = sj_b * n_j1 - b_j1;
+            m230_wr(mut out, best_base + j0 * 8u64, w);
+            j0 += 1u64;
+        }
+        let c = 1u64;
+        while c < K {
+            let j = c;
+            while j < m {
+                let n_j1 = m230_rd(out, n_base + (j + 1u64) * 8u64);
+                let b_j1 = m230_rd(out, b_base + (j + 1u64) * 8u64);
+                let sj_b = m230_rd(inp, base + j * 16u64);
+                let bestw = 18446744073709551615u64;
+                let besti = c;
+                let i = c;
+                while i <= j {
+                    let n_i = m230_rd(out, n_base + i * 8u64);
+                    let b_i = m230_rd(out, b_base + i * 8u64);
+                    let prev_best = m230_rd(out, best_base + ((c - 1u64) * m + (i - 1u64)) * 8u64);
+                    let w_i_j = sj_b * (n_j1 - n_i) - (b_j1 - b_i);
+                    let w = prev_best + w_i_j;
+                    if w < bestw { bestw = w; besti = i; }
+                    i += 1u64;
+                }
+                m230_wr(mut out, best_base + (c * m + j) * 8u64, bestw);
+                m230_wr(mut out, from_base + (c * m + j) * 8u64, besti);
+                j += 1u64;
+            }
+            c += 1u64;
+        }
+        // the fewest capacities among equals: the smallest c with best[c][m-1] == best[K-1][m-1].
+        let target = m230_rd(out, best_base + ((K - 1u64) * m + (m - 1u64)) * 8u64);
+        let cc = 0u64;
+        while m230_rd(out, best_base + (cc * m + (m - 1u64)) * 8u64) != target { cc += 1u64; }
+        // reconstruct the caps via from[]: caps[cc]=sizes[m-1], caps[c-1]=sizes[from[c][j]-1], collected
+        // descending then reversed to ascending (the stock reconstruction).
+        let collected: Vec<u64> = Vec.new();
+        let j = m - 1u64;
+        let rc = cc;
+        loop {
+            collected.push(m230_rd(inp, base + j * 16u64));
+            if rc == 0u64 { break; }
+            j = m230_rd(out, from_base + (rc * m + j) * 8u64) - 1u64;
+            rc -= 1u64;
+        }
+        let caps: Vec<u64> = Vec.new();
+        let ri = collected.len();
+        while ri > 0u64 { ri -= 1u64; caps.push(collected[ri]); }
+        m230_wr(mut out, 0u64, caps.len());
+        let ci = 0u64;
+        while ci < caps.len() { m230_wr(mut out, 8u64 + ci * 8u64, caps[ci]); ci += 1u64; }
+        return 0u64;
+    }
+
+    if mode == 1u64 || mode == 2u64 || mode == 3u64 {
+        if inp.len() < 56u64 { m193_write_str(mut err, "m230: ram class input too short"); return 1u64; }
+        let n_caps = m230_rd(inp, 8u64);
+        let n_all = m230_rd(inp, 16u64);
+        let n_off = m230_rd(inp, 24u64);
+        let n_held = m230_rd(inp, 32u64);
+        let want_spare = m230_rd(inp, 40u64) != 0u64;
+        let caps_base = 48u64;
+        let all_base = caps_base + n_caps * 8u64;
+        let off_base = all_base + n_all * 8u64;
+        let held_base = off_base + n_off * 8u64;
+        if inp.len() < held_base + n_held * 8u64 { m193_write_str(mut err, "m230: ram class arrays truncated"); return 1u64; }
+        // compute_ram_class_counts: need_cum[c] = min(k, max(above(held, caps[c-1]), dom)), dom = the share of
+        // off_gpu above caps[c-1]; the widest class keeps a place when an all_layer expert needs it; cnt[c] = need_cum[c]-need_cum[c+1].
+        let counts: Vec<u64> = Vec.new();
+        if n_caps == 0u64 || n_held == 0u64 {
+            m230_wr(mut out, 0u64, n_caps);
+            return 0u64;
+        }
+        let k = n_held;
+        // need_cum[c] for c in [1, n_caps), stored in a local vec at out[512..].
+        let need_base = 512u64;
+        let c = n_caps;
+        while c > 1u64 {
+            c -= 1u64;
+            let prev = m230_rd(inp, caps_base + (c - 1u64) * 8u64);   // class_caps[c-1]
+            // above(held, prev) = count of held > prev.
+            let raw = 0u64;
+            let hi = 0u64;
+            while hi < n_held {
+                if m230_rd(inp, held_base + hi * 8u64) > prev { raw += 1u64; }
+                hi += 1u64;
+            }
+            let dom = 0u64;
+            if n_off > 0u64 {
+                let off_above = 0u64;
+                let oi = 0u64;
+                while oi < n_off {
+                    if m230_rd(inp, off_base + oi * 8u64) > prev { off_above += 1u64; }
+                    oi += 1u64;
+                }
+                dom = (off_above * k + n_off - 1u64) / n_off;
+            }
+            let need = if raw > dom { raw } else { dom };
+            if need > k { need = k; }
+            // the widest class (c == n_caps-1) keeps a place when an all_layer expert needs it.
+            if c == n_caps - 1u64 {
+                let all_above = 0u64;
+                let ai = 0u64;
+                while ai < n_all {
+                    if m230_rd(inp, all_base + ai * 8u64) > prev { all_above += 1u64; }
+                    ai += 1u64;
+                }
+                if all_above > 0u64 && need < 1u64 { need = 1u64; }
+            }
+            let next = if c + 1u64 < n_caps { m230_rd(out, need_base + (c + 1u64) * 8u64) } else { 0u64 };
+            if need < next { need = next; }
+            m230_wr(mut out, need_base + c * 8u64, need);
+        }
+        // need_cum[n_caps] = 0. cnt[c] = need_cum[c] - need_cum[c+1]; cnt[0] = k - need_cum[1].
+        counts.push(k - m230_rd(out, need_base + 1u64 * 8u64));   // cnt[0]
+        let ci = 1u64;
+        while ci < n_caps {
+            let cur = m230_rd(out, need_base + ci * 8u64);
+            let nxt = if ci + 1u64 < n_caps { m230_rd(out, need_base + (ci + 1u64) * 8u64) } else { 0u64 };
+            counts.push(cur - nxt);
+            ci += 1u64;
+        }
+        if mode == 1u64 {
+            m230_wr(mut out, 0u64, n_caps);
+            let wi = 0u64;
+            while wi < counts.len() { m230_wr(mut out, 8u64 + wi * 8u64, counts[wi]); wi += 1u64; }
+            return 0u64;
+        }
+        if mode == 2u64 {   // tiered_class_span_bytes
+            let sum = if want_spare { m230_rd(inp, caps_base + (n_caps - 1u64) * 8u64) } else { 0u64 };
+            let si = 0u64;
+            while si < counts.len() {
+                sum += counts[si] * m230_rd(inp, caps_base + si * 8u64);
+                si += 1u64;
+            }
+            m230_wr(mut out, 0u64, sum);
+            return 0u64;
+        }
+        // mode 3: plan_ram_class_slots. avail_caps = class_caps repeated by counts (widest first); the held
+        // experts descending (stable) take them in order; a spare of the widest class when wanted.
+        let avail: Vec<u64> = Vec.new();
+        let ac = n_caps;
+        while ac > 0u64 {
+            ac -= 1u64;
+            let cap = m230_rd(inp, caps_base + ac * 8u64);
+            // counts[ac] copies of class_caps[ac] (widest first).
+            let r = 0u64;
+            while r < counts[ac] { avail.push(cap); r += 1u64; }
+        }
+        // ord = held indices sorted descending (stable).
+        let ord: Vec<u64> = Vec.new();
+        let oi = 0u64;
+        while oi < n_held { ord.push(oi); oi += 1u64; }
+        // stable insertion sort descending by held bytes.
+        let di = 1u64;
+        while di < ord.len() {
+            let key = ord[di];
+            let key_b = m230_rd(inp, held_base + key * 8u64);
+            let j = di;
+            while j > 0u64 {
+                let prev = ord[j - 1u64];
+                let prev_b = m230_rd(inp, held_base + prev * 8u64);
+                if prev_b >= key_b { break; }   // stable: keep order among equals
+                ord[j] = prev;
+                j -= 1u64;
+            }
+            ord[j] = key;
+            di += 1u64;
+        }
+        let slot_caps: Vec<u64> = Vec.new();
+        let sj = 0u64;
+        while sj < n_held {
+            slot_caps.push(if sj < avail.len() { avail[sj] } else { 0u64 });
+            sj += 1u64;
+        }
+        // assign: slot_caps[ord[j]] = avail[j].
+        let total = 0u64;
+        let aj = 0u64;
+        while aj < ord.len() {
+            slot_caps[ord[aj]] = avail[aj];
+            aj += 1u64;
+        }
+        if want_spare { slot_caps.push(m230_rd(inp, caps_base + (n_caps - 1u64) * 8u64)); }
+        let ti = 0u64;
+        while ti < slot_caps.len() { total += slot_caps[ti]; ti += 1u64; }
+        m230_wr(mut out, 0u64, slot_caps.len());
+        m230_wr(mut out, 8u64, total);
+        let wi = 0u64;
+        while wi < slot_caps.len() { m230_wr(mut out, 16u64 + wi * 8u64, slot_caps[wi]); wi += 1u64; }
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // pick_tightest_place: the smallest capacity that holds need_bytes, the first among equals.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m230: pick input too short"); return 1u64; }
+        let n_places = m230_rd(inp, 8u64);
+        let need_bytes = m230_rd(inp, 16u64);
+        let n_caps_table = m230_rd(inp, 24u64);
+        let places_base = 32u64;
+        let caps_base = places_base + n_places * 8u64;
+        if inp.len() < caps_base + n_caps_table * 8u64 { m193_write_str(mut err, "m230: pick arrays truncated"); return 1u64; }
+        let best = n_places;
+        let best_cap = 0u64;
+        let pi = 0u64;
+        while pi < n_places {
+            let place = m230_rd(inp, places_base + pi * 8u64).to_i64();
+            let cap = if place >= 0i64 && place.to_u64() < n_caps_table { m230_rd(inp, caps_base + place.to_u64() * 8u64) } else { 0u64 };
+            if cap < need_bytes { pi += 1u64; continue; }
+            if best < n_places && cap >= best_cap { pi += 1u64; continue; }
+            best = pi;
+            best_cap = cap;
+            pi += 1u64;
+        }
+        m230_wr(mut out, 0u64, best);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // pick_fitting_victim: the LRU pinned expert whose place holds need_bytes, not busy.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m230: victim input too short"); return 1u64; }
+        let n_expert = m230_rd(inp, 8u64);
+        let n_busy = m230_rd(inp, 16u64);
+        let need_bytes = m230_rd(inp, 24u64);
+        let n_caps_table = m230_rd(inp, 32u64);
+        let idx_base = 40u64;
+        let used_base = idx_base + n_expert * 8u64;
+        let busy_base = used_base + n_expert * 8u64;
+        let caps_base = busy_base + n_busy * 8u64;
+        if inp.len() < caps_base + n_caps_table * 8u64 { m193_write_str(mut err, "m230: victim arrays truncated"); return 1u64; }
+        let best = -1i64;
+        let best_cap = 0u64;
+        let ei = 0u64;
+        while ei < n_expert {
+            let idx = m230_rd(inp, idx_base + ei * 8u64).to_i64();
+            if idx < 0i64 { ei += 1u64; continue; }
+            let cap = if idx.to_u64() < n_caps_table { m230_rd(inp, caps_base + idx.to_u64() * 8u64) } else { 0u64 };
+            if cap < need_bytes { ei += 1u64; continue; }
+            // busy? (e in busy[0..n_busy))
+            let is_busy = false;
+            let bi = 0u64;
+            while bi < n_busy {
+                if m230_rd(inp, busy_base + bi * 8u64).to_i64() == ei.to_i64() { is_busy = true; }
+                bi += 1u64;
+            }
+            if is_busy { ei += 1u64; continue; }
+            let used_e = m230_rd(inp, used_base + ei * 8u64);
+            if best >= 0i64 {
+                let used_best = m230_rd(inp, used_base + best.to_u64() * 8u64);
+                if used_e != used_best {
+                    if used_e > used_best { ei += 1u64; continue; }   // e more recent: keep best (LRU)
+                } else if cap >= best_cap { ei += 1u64; continue; }    // equal use: keep best (tighter)
+            }
+            best = ei.to_i64();
+            best_cap = cap;
+            ei += 1u64;
+        }
+        m230_wr(mut out, 0u64, best.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m230: unknown mode");
+    return 1u64;
+}

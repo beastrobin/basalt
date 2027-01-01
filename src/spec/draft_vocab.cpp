@@ -2,6 +2,7 @@
 #include "basalt/spec/draft_vocab.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "sol_common_spec.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -28,6 +29,7 @@ std::string read_draft_vocab(const std::string& path, bool given, int n_vocab, i
                              std::vector<int32_t>& ids, std::string& note) {
     ids.clear();
     note.clear();
+    if (n_vocab < 0 || chunk <= 0 || min_ids < 0) return "invalid vocabulary bounds";
     std::FILE* f = basalt::platform::open_file_utf8(path, "rb");
     if (!f) return given ? "cannot open" : "";
     std::string text;
@@ -86,7 +88,19 @@ std::string read_draft_vocab(const std::string& path, bool given, int n_vocab, i
     }
     if (rank.size() < (size_t) min_ids) return "fewer than " + std::to_string(min_ids) + " tokens";
 
-    const int K = (int) rank.size(), chunks = (K + chunk - 1) / chunk;
+    if (rank.empty()) return "";
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (sol::enabled() && rank.size() <= sol::kVocabLimit) {
+        // File/format errors above retain their stock messages; only validated rank is laid out here.
+        ids.resize(rank.size());
+        const std::array<uint64_t, 2> a{sol::Vocab, (uint64_t) chunk};
+        if (sol::dispatch(a, std::as_bytes(std::span{rank}), {}, std::as_writable_bytes(std::span{ids})) == sol::Status::Ok) {
+            sol::consumed(sol::Vocab);
+            return "";
+        }
+    }
+#endif
+    const int K = (int) rank.size(), chunks = (K - 1) / chunk + 1;
     const auto cap = [&](int k) { return k + 1 < chunks ? chunk : K - chunk * (chunks - 1); };
     std::vector<int> fill((size_t) chunks, 0);
     ids.assign((size_t) K, 0);

@@ -2,6 +2,8 @@
 // This file: the memory the host can give (the cgroup and /proc readers), the RAM budget, the memory watchdog and the
 // RAM guard.
 #include "memory_internal.hpp"
+#include "sol_platform_memory.hpp"
+#include <locale>
 
 #include <filesystem>
 #include <fstream>
@@ -11,15 +13,76 @@
 namespace basalt::platform {
 
 namespace {
-// `avail` less the CMA pageblocks (see HostMemory::pinnable)
-uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
-    return avail - std::min(avail, std::max(cma_free, cma_total));
+uint64_t sat_add(uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+// The stock streams use the process C++ locale. Preserve an installed custom
+// locale by using the original stream parser rather than ASCII wire rules.
+bool use_text_plan() {
+    return sol_mem::enabled() && std::locale()==std::locale::classic();
+}
+bool text_plan(sol_mem::Op op, const std::string& text, std::span<uint64_t> out) {
+    if (!use_text_plan()) return false;
+    const std::array<uint64_t,1> in{op};
+    return sol_mem::run(in,out,{reinterpret_cast<const uint8_t*>(text.data()),text.size()})==sol_mem::Status::Ok;
+}
+// Meminfo and v1 were streaming readers. Only snapshot for the opt-in path,
+// with the same 1 MiB limit as the wire parser; a larger or failed read
+// reopens the source and keeps the original streaming fallback.
+bool text_snapshot(std::ifstream& input,const std::filesystem::path& path,std::string& text) {
+    if(!use_text_plan()) return false;
+    constexpr size_t cap=1u<<20;
+    char chunk[4096];
+    for(;;) {
+        input.read(chunk,sizeof chunk);
+        const auto n=input.gcount();
+        if((size_t)n>cap-text.size() || input.bad() || (!input && !input.eof())) {
+            input.close();input.clear();input.open(path);
+            text.clear();
+            return false;
+        }
+        text.append(chunk,(size_t)n);
+        if(input.eof()) return true;
+    }
+}
+#endif
+
+// Combine host/cache readings and exclude CMA pageblocks only from pinnable
+// memory. Saturating addition is important for inconsistent extreme samples.
+std::pair<uint64_t,uint64_t> host_amounts(uint64_t available,uint64_t arc,uint64_t cma_free,uint64_t cma_total) {
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+    if (sol_mem::enabled()) {
+        const std::array<uint64_t,5> in{sol_mem::Host,available,arc,cma_free,cma_total};
+        std::array<uint64_t,2> out{};
+        if (sol_mem::run(in,out)==sol_mem::Status::Ok && out[0]<=sat_add(available,arc) &&
+            out[1]<=out[0]-std::min(out[0],std::max(cma_free,cma_total))) {
+            sol_mem::consumed(sol_mem::Host);
+            return {out[0],out[1]};
+        }
+    }
+#endif
+    const uint64_t avail=sat_add(available,arc);
+    return {avail,avail-std::min(avail,std::max(cma_free,cma_total))};
+}
+
+#if !defined(_WIN32)
+uint64_t less_cma(uint64_t avail,uint64_t cma_free,uint64_t cma_total) {
+    return host_amounts(avail,0,cma_free,cma_total).second;
+}
+#endif
 }  // namespace
 
 uint64_t arc_evictable_bytes(const std::string& arcstats) {
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+    std::array<uint64_t,1> out{};
+    if (text_plan(sol_mem::Arc,arcstats,out)) {
+        sol_mem::consumed(sol_mem::Arc);
+        return out[0];
+    }
+#endif
     uint64_t size = 0, minimum = 0, clean = 0;
-    int found = 0;
+    uint64_t found = 0;
     std::istringstream in(arcstats);
     for (std::string line; std::getline(in, line);) {
         std::istringstream fields(line);   // "<name> <type> <value>"
@@ -69,14 +132,17 @@ uint64_t meminfo_bytes(const char* key) {
     std::string line;
     const std::string k = std::string(key) + ":";
     while (std::getline(in, line))
-        if (line.compare(0, k.size(), k) == 0) return std::strtoull(line.c_str() + k.size(), nullptr, 10) * 1024;
+        if (line.compare(0, k.size(), k) == 0) {
+            const uint64_t n=std::strtoull(line.c_str()+k.size(),nullptr,10);
+            return n<=UINT64_MAX/1024?n*1024:0;
+        }
     return 0;
 }
 
 // The OS's own reading, before a container limit lowers it (available_memory).
 uint64_t os_available_memory() {
     const uint64_t avail = meminfo_bytes("MemAvailable");
-    return avail > 0 ? avail + arc_evictable_memory() : 0;
+    return avail > 0 ? host_amounts(avail,arc_evictable_memory(),0,0).first : 0;
 }
 uint64_t os_pinnable_memory() {
     return less_cma(os_available_memory(), meminfo_bytes("CmaFree"), meminfo_bytes("CmaTotal"));
@@ -96,7 +162,8 @@ uint64_t total_physical_memory() {
     return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullTotalPhys : 0;
 #else
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-    return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
+    if (pages <= 0 || page <= 0) return 0;
+    return (uint64_t) pages <= UINT64_MAX/(uint64_t) page ? (uint64_t) pages*(uint64_t) page : UINT64_MAX;
 #endif
 }
 
@@ -114,8 +181,27 @@ bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current
 // cgroup v1's memory.stat: the group's hierarchical counters (total_*), the same allowance as v2's.  False when the
 // file or total_inactive_file is missing (the usage is then taken as it is).
 bool read_cgroup_v1_memory_stat(const std::filesystem::path& path, uint64_t usage, CgroupMemoryStat& stat) {
-    std::ifstream input(path / "memory.stat");
-    if (!input) return false;
+    const auto stat_path=path/"memory.stat";
+    std::ifstream file(stat_path);
+    if (!file) return false;
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+    std::string text;
+    std::istringstream fallback;
+    const bool snapshot=text_snapshot(file,stat_path,text);
+    if (snapshot) {
+        std::array<uint64_t,5> out{};
+        if (text_plan(sol_mem::V1,text,out)) {
+            stat.inactive_file=out[0];stat.file_dirty=out[1];stat.file_writeback=out[2];stat.file=out[3];
+            stat.current=usage;stat.valid=true;
+            sol_mem::consumed(sol_mem::V1);
+            return true;
+        }
+        fallback.str(std::move(text));
+    }
+    std::istream& input=snapshot?static_cast<std::istream&>(fallback):static_cast<std::istream&>(file);
+#else
+    std::istream& input=file;
+#endif
     bool inactive_file = false;
     std::string key;
     uint64_t value = 0, active_file = 0;
@@ -126,7 +212,7 @@ bool read_cgroup_v1_memory_stat(const std::filesystem::path& path, uint64_t usag
         else if (key == "total_writeback") stat.file_writeback = value;
     }
     if (!inactive_file) return false;
-    stat.file = stat.inactive_file + active_file;
+    stat.file = sat_add(stat.inactive_file,active_file);
     stat.current = usage;
     stat.valid = true;
     return true;
@@ -136,6 +222,15 @@ bool read_cgroup_v1_memory_stat(const std::filesystem::path& path, uint64_t usag
 
 bool parse_cgroup_memory_stat(const std::string& text, uint64_t current, CgroupMemoryStat& stat) {
     stat = CgroupMemoryStat{};
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+    std::array<uint64_t,5> out{};
+    if (text_plan(sol_mem::V2,text,out)) {
+        stat.inactive_file=out[0];stat.file_dirty=out[1];stat.file_writeback=out[2];stat.file=out[3];stat.shmem=out[4];
+        stat.current=current;stat.valid=true;
+        sol_mem::consumed(sol_mem::V2);
+        return true;
+    }
+#endif
     bool inactive_file = false, file_dirty = false, file_writeback = false, file = false, shmem = false;
     std::istringstream input(text);
     std::string line;
@@ -168,6 +263,18 @@ bool parse_cgroup_memory_stat(const std::string& text, uint64_t current, CgroupM
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes) {
     bytes = 0;
     if (!stat.valid) return false;
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+    if (sol_mem::enabled()) {
+        const std::array<uint64_t,8> in{sol_mem::Available,limit,stat.current,stat.inactive_file,stat.file_dirty,
+                                         stat.file_writeback,stat.file,stat.shmem};
+        std::array<uint64_t,1> out{};
+        if (sol_mem::run(in,out)==sol_mem::Status::Ok && out[0]<=limit) {
+            bytes=out[0];
+            sol_mem::consumed(sol_mem::Available);
+            return true;
+        }
+    }
+#endif
 
     // Clean file pages are reclaimable.  The page cache is the active and inactive lists together (`file`; the
     // inactive list alone when the file total is not reported), because the container's own reads move pages to
@@ -197,15 +304,19 @@ struct LoadMemorySample {
     uint64_t cgroup_current = 0;
     uint64_t cgroup_file = 0;
 
-    void limited_by(uint64_t room, uint64_t available, const char* metric, const std::filesystem::path& path,
-                    bool is_leaf, uint64_t cap, uint64_t current, uint64_t file) {
-        if (room >= available || room >= floor) return;
+    void record_limit(const char* metric,const std::filesystem::path& path,bool is_leaf,
+                      uint64_t cap,uint64_t current,uint64_t file) {
         source = metric;
         group = path;
         leaf = is_leaf;
         cgroup_limit = cap;
         cgroup_current = current;
         cgroup_file = file;
+    }
+    void limited_by(uint64_t room,uint64_t available,const char* metric,const std::filesystem::path& path,
+                    bool is_leaf,uint64_t cap,uint64_t current,uint64_t file) {
+        if (room>=available || room>=floor) return;
+        record_limit(metric,path,is_leaf,cap,current,file);
     }
 };
 
@@ -228,20 +339,40 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     std::ifstream info(meminfo);
     std::string line;
     uint64_t bytes = 0, cma_free = 0, cma_total = 0, mem_free = 0;
-    while (std::getline(info, line)) {
-        std::istringstream fields(line);
-        std::string key, unit;
-        uint64_t value = 0;
-        if (fields >> key >> value >> unit && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) {
-            if (key == "MemAvailable:") bytes = value * 1024;
-            else if (key == "CmaFree:") cma_free = value * 1024;
-            else if (key == "CmaTotal:") cma_total = value * 1024;
-            else if (key == "MemFree:") mem_free = value * 1024;
+    bool parsed=false;
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+    std::string text;
+    std::istringstream fallback;
+    const bool snapshot=text_snapshot(info,meminfo,text);
+    if (snapshot) {
+        std::array<uint64_t,4> out{};
+        if (text_plan(sol_mem::Meminfo,text,out) && out[0]>0 &&
+            out[0]%1024==0 && out[1]%1024==0 && out[2]%1024==0 && out[3]%1024==0) {
+            bytes=out[0];mem_free=out[1];cma_free=out[2];cma_total=out[3];
+            parsed=true;sol_mem::consumed(sol_mem::Meminfo);
+        } else fallback.str(std::move(text));
+    }
+    std::istream& fields_in=snapshot?static_cast<std::istream&>(fallback):static_cast<std::istream&>(info);
+#else
+    std::istream& fields_in=info;
+#endif
+    if (!parsed) {
+        while (std::getline(fields_in, line)) {
+            std::istringstream fields(line);
+            std::string key, unit;
+            uint64_t value = 0;
+            if (fields >> key >> value >> unit && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) {
+                if (key == "MemAvailable:") bytes = value * 1024;
+                else if (key == "CmaFree:") cma_free = value * 1024;
+                else if (key == "CmaTotal:") cma_total = value * 1024;
+                else if (key == "MemFree:") mem_free = value * 1024;
+            }
         }
     }
     if (bytes == 0) return false;
     const uint64_t arc = meminfo_arg.empty() || !arcstats_arg.empty() ? arc_evictable_memory(arcstats_arg) : 0;
-    bytes += std::min(arc, std::numeric_limits<uint64_t>::max() - bytes);
+    const auto reconciled=host_amounts(bytes,arc,cma_free,cma_total);
+    bytes=reconciled.first;
     if (sample) {
         sample->source = arc > 0 ? "MemAvailable and ZFS cache" : "MemAvailable";
         sample->host_available = bytes;
@@ -250,7 +381,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger (a CmaTotal of 0
     // beside free CMA pages is reported too).
     m.host_available = bytes;
-    m.host_pinnable = less_cma(bytes, cma_free, cma_total);
+    m.host_pinnable = reconciled.second;
     m.pinnable = m.host_pinnable;
     m.free = mem_free;
     m.cma_free = cma_free;
@@ -287,6 +418,26 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     };
     auto account = [&](uint64_t cap, uint64_t room, uint64_t raw_room, uint64_t current, uint64_t file,
                        const auto& path, bool leaf, const char* metric) {
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+        if (sol_mem::enabled()) {
+            const std::array<uint64_t,13> in{sol_mem::Account,bytes,m.cgroup_limit,m.cgroup_available,m.cgroup_free,
+                m.ancestor_available,m.ancestor_limit,cap,room,raw_room,(uint64_t) leaf,
+                sample?sample->floor:0,(uint64_t)(sample!=nullptr)};
+            std::array<uint64_t,7> out{};
+            if (sol_mem::run(in,out)==sol_mem::Status::Ok && out[0]<=std::min(bytes,room) &&
+                out[1]<=std::min(m.cgroup_limit,cap) && out[2]<=std::min(m.cgroup_available,room) &&
+                out[3]<=std::min(m.cgroup_free,raw_room) &&
+                (leaf ? out[4]==m.ancestor_available && out[5]==m.ancestor_limit :
+                        out[4]<=std::min(m.ancestor_available,room) && out[5]<=std::min(m.ancestor_limit,cap)) &&
+                out[6]<=1 && (sample || out[6]==0)) {
+                if (sample && out[6]) sample->record_limit(metric,path,leaf,cap,current,file);
+                bytes=out[0];m.cgroup_limit=out[1];m.cgroup_available=out[2];m.cgroup_free=out[3];
+                m.ancestor_available=out[4];m.ancestor_limit=out[5];
+                sol_mem::consumed(sol_mem::Account);
+                return;
+            }
+        }
+#endif
         if (sample) sample->limited_by(room, bytes, metric, path, leaf, cap, current, file);
         bytes = std::min(bytes, room);
         m.cgroup_limit = std::min(m.cgroup_limit, cap);
@@ -382,6 +533,48 @@ std::optional<uint64_t> known_pinnable_memory() {
 namespace {
 std::atomic<uint64_t> g_ram_reserve{kDefaultRamReserveBytes};
 }  // namespace
+
+uint64_t ram_usable(const HostMemory& m,uint64_t reserve,bool pinned) {
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+    if (sol_mem::enabled()) {
+        const std::array<uint64_t,10> in{sol_mem::Usable,m.host_available,m.host_pinnable,m.available,m.pinnable,
+            m.ancestor_available,m.cgroup_available,reserve,(uint64_t) pinned,kDefaultRamReserveBytes};
+        std::array<uint64_t,1> out{};
+        if (sol_mem::run(in,out)==sol_mem::Status::Ok && out[0]<=m.shared_room(pinned) && out[0]<=m.cgroup_available) {
+            sol_mem::consumed(sol_mem::Usable);
+            return out[0];
+        }
+    }
+#endif
+    const uint64_t host = m.shared_room(pinned);
+    const uint64_t host_room = host > reserve ? host - reserve : 0;
+    if (m.cgroup_available == ~uint64_t{0}) return host_room;
+    const uint64_t cg_res = cgroup_ram_reserve(reserve);
+    const uint64_t cg_room = m.cgroup_available > cg_res ? m.cgroup_available - cg_res : 0;
+    return host_room < cg_room ? host_room : cg_room;
+}
+
+HostMemory commit_limited_memory(uint64_t avail_phys,uint64_t avail_commit) {
+    HostMemory m;
+#ifdef BLOOD_SOL_PLATFORM_MEMORY
+    if (sol_mem::enabled()) {
+        const std::array<uint64_t,3> in{sol_mem::Commit,avail_phys,avail_commit};
+        std::array<uint64_t,2> out{};
+        if (sol_mem::run(in,out)==sol_mem::Status::Ok && out[0]>=1 &&
+            out[0]<=std::max<uint64_t>(1,std::min(avail_phys,avail_commit)) &&
+            out[1]==std::max<uint64_t>(1,avail_phys)) {
+            m.available=m.pinnable=m.host_available=m.host_pinnable=out[0];
+            m.physical_available=out[1];m.commit_available=avail_commit;
+            sol_mem::consumed(sol_mem::Commit);
+            return m;
+        }
+    }
+#endif
+    m.available = m.pinnable = m.host_available = m.host_pinnable = capped_commit_available(avail_phys, avail_commit);
+    m.physical_available = avail_phys == 0 ? 1 : avail_phys;
+    m.commit_available = avail_commit;
+    return m;
+}
 
 uint64_t ram_reserve() { return g_ram_reserve.load(); }
 

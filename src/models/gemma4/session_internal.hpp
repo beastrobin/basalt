@@ -35,6 +35,7 @@
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/model.hpp"
 #include "models/gemma4/prompt.hpp"
+#include "models/gemma4/session_lifecycle.hpp"
 
 #include <cuda_runtime.h>
 
@@ -172,7 +173,12 @@ public:
     int64_t checkpoint_lag_rows() const override { return kChunk; }
     model::Result running_restored(int64_t pos, const uint8_t*) override;
 
-    int cell_format() const { return m_.kv_type() == KvType::F4 ? 5 : m_.kv_type() == KvType::F8 ? 1 : 3; }   // 3: fp16, 1: E4M3, 5: NVFP4
+    int cell_format() const {
+        // MF4: the cell format in pure Blood under BLOOD_MF4_SESSION_LIFECYCLE (mf4_session_lifecycle mode 5);
+        // a missing DLL / Blood error falls back to the stock formula. Consumed by save_cells (k.format) +
+        // restore_cells (kv[i].format != cell_format()).
+        return mf4_cell_format((int) m_.kv_type());
+    }   // 3: fp16, 1: E4M3, 5: NVFP4
     size_t cell_bytes(int l) const;
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;

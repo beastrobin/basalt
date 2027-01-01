@@ -1,0 +1,124 @@
+namespace bbm5a
+
+// MF11: the Qwen3.5 / Qwen3.8 dense runtime loader memory plan / sizing in pure Blood (qwen35 loaded.cpp
+// weight_bytes / split_keep + memory_plan.cpp plan_split_memory / plan_memory + the dense:: session sizing are the
+// consumers). Blood is the decision-maker for the Qwen3.5 start's loader memory plan / sizing -- the device bytes a
+// weight takes (its payload in its card's weight block, 256-byte aligned), what a split keeps free on a card (a margin
+// on every card, and the reserve beside it on the main card), the per-layer session bytes (slots * the dense
+// session_layer_bytes), the MoE layer bytes (blob_bytes(n_embd, moe_ff) * moe_experts), the plan_load's need
+// (shared_bytes + (kv_pool ? full_s : sessions * full_s)) and the copies a layer's projections / drafter add -- C keeps
+// the device memory, the CUDA streams and the model state. This is the Qwen3.5 / Qwen3.8 dense runtime loader memory
+// plan / sizing module, not covered by M265 (DeepSeek v4) and not the tier rules. Qwen3.5 / Qwen3.8 has local packs
+// Source provenance comment omitted.
+// formulas are geometry-driven, not pack-driven. The four-family tokenizer is NOT re-migrated (shared across the four
+// families). The decisions:
+//   weight_bytes   - loaded.cpp:21: (tensor_payload_bytes(t) + 255) & ~255 (the device bytes a weight takes: its payload
+//                    in its card's weight block, 256-byte aligned).
+//   split_keep     - loaded.cpp:70: ((card == 0 ? max(reserve_mib, 0) : 0) + 512) << 20 (a 512 MiB margin on every card,
+//                    and the reserve beside it on the main card).
+//   session_layer_bytes - memory_plan.cpp:30 plan_split_memory kv.layer = slots * dense::session_layer_bytes(g, il,
+//                    max_context, kv_format, kv_resident): slots * per_slot.
+//   moe_layer_bytes - memory_plan.cpp:111 plan_memory: kernels::moe::blob_bytes(n_embd, moe_ff) * moe_experts (the MoE
+//                    layer's bytes, every routed expert on the card in one allocation).
+//   need_b         - memory_plan.cpp:155-156 plan_memory: dense::shared_bytes(g, o) + (kv_pool ? full_s : sessions *
+//                    full_s) (plan_load's need against what the weights leave).
+//   copies_layer   - memory_plan.cpp:114 plan_memory: copies += layers * cuda_malloc_bytes(moe_experts * 8) (the
+//                    per-layer copies a layer's projections / drafter add).
+// Sizes use mf11_wide_mul (shift-add, exact mod 2^64, proven in MF3) since slots * per_slot / blob_bytes *
+// moe_experts / sessions * full_s / copies_per_layer * layers cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf11_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf11_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf11_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). slots * per_slot / blob_bytes *
+// moe_experts / sessions * full_s / copies_per_layer * layers cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+fn mf11_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf11_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf11_qwen35_session")
+pub fn mf11_qwen35_session(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf11: input too short"); return 1u64; }
+    let mode = mf11_rd(inp, 0u64);
+
+    if mode == 0u64 {   // weight_bytes(payload_bytes) = (payload_bytes + 255) & ~255 (256-byte aligned).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf11: weight_bytes input too short"); return 1u64; }
+        let payload = mf11_rd(inp, 8u64);
+        mf11_wr(mut out, 0u64, (payload + 255u64) & ~255u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // split_keep(card, reserve_mib) = ((card == 0 ? max(reserve_mib, 0) : 0) + 512) << 20.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf11: split_keep input too short"); return 1u64; }
+        let card = mf11_rd(inp, 8u64);
+        let reserve_mib = mf11_rd(inp, 16u64).to_i64();
+        let r = if card == 0u64 { mf11_max(reserve_mib, 0i64) } else { 0i64 };
+        mf11_wr(mut out, 0u64, ((r.to_u64()) + 512u64) << 20u64);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // session_layer_bytes(slots, per_slot) = slots * per_slot (the kv.layer = slots * dense::session_layer_bytes).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf11: session_layer_bytes input too short"); return 1u64; }
+        let slots = mf11_rd(inp, 8u64);
+        let per_slot = mf11_rd(inp, 16u64);
+        mf11_wr(mut out, 0u64, mf11_wide_mul(slots, per_slot));
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // moe_layer_bytes(blob_bytes, moe_experts) = blob_bytes * moe_experts.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf11: moe_layer_bytes input too short"); return 1u64; }
+        let blob_bytes = mf11_rd(inp, 8u64);
+        let moe_experts = mf11_rd(inp, 16u64);
+        mf11_wr(mut out, 0u64, mf11_wide_mul(blob_bytes, moe_experts));
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // need_b(shared_bytes, full_s, kv_pool, sessions) = shared_bytes + (kv_pool ? full_s : sessions * full_s).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf11: need_b input too short"); return 1u64; }
+        let shared_bytes = mf11_rd(inp, 8u64);
+        let full_s = mf11_rd(inp, 16u64);
+        let kv_pool = mf11_rd(inp, 24u64) != 0u64;
+        let sessions = mf11_rd(inp, 32u64);
+        let r = if kv_pool { shared_bytes + full_s } else { shared_bytes + mf11_wide_mul(sessions, full_s) };
+        mf11_wr(mut out, 0u64, r);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // copies_layer(copies_per_layer, layers) = copies_per_layer * layers.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf11: copies_layer input too short"); return 1u64; }
+        let copies_per_layer = mf11_rd(inp, 8u64);
+        let layers = mf11_rd(inp, 16u64);
+        mf11_wr(mut out, 0u64, mf11_wide_mul(copies_per_layer, layers));
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf11: unknown mode");
+    return 1u64;
+}

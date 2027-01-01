@@ -1,0 +1,197 @@
+namespace bbm5a
+
+// M204: the stock model-meta JSON parse (src/core/model_file.cpp::parse_json) in pure Blood, on
+// std.json (the M200 typed parser). It mirrors the C++ JsonParser's value model field for field:
+//   - Int keeps its exact u64 magnitude (neg flag + u), with the C++ overflow rule (a negative
+//     literal's magnitude must fit 2^63, a non-negative one u64::max; overflow -> Float);
+//   - the Int-vs-Float split is the C++ LEXICAL one: an integer literal (no '.' / 'e' / 'E') is an
+//     Int, anything with a '.' / 'e' / 'E' is a Float (strtod). The raw number lexeme (DocNode
+//     .raw_bytes) gives the exact source token, so "30" is an Int and "30.0" / "1e5" a Float;
+//   - String keeps the decoded UTF-8 (escapes \" \\ \/ \b \f \n \r \t \uXXXX + surrogate pairs);
+//   - Array keeps its first 64 items plus the full length (count), as the C++ kJsonArrayKeep does;
+//   - Object keeps every member in source order (duplicates included); the C++ side rebuilds the
+//     std::map (sorted, last wins), exactly as the stock parser's members[key] = child does;
+//   - nesting is capped at 64 (the C++ depth > 64 rule) via ParseOptions.max_depth.
+//
+// Flat `out` is a sequential recursive type tree; each node is a u64 tag then its payload:
+//   0 Null            (no payload)
+//   1 Bool            b (u64 0/1)
+//   2 Int             neg (u64 0/1), u (u64 exact magnitude)
+//   3 Float           f64 bits (u64)
+//   4 String          len (u64), len bytes of UTF-8
+//   5 Array           count (u64 full length), then min(64, count) item nodes
+//   6 Object          member_count (u64), then member_count x (key_len u64, key bytes, value node)
+//
+// The C++ side marshals this tree back into a stock `Json` (and applies the parse_json `keep`
+// filter to the top-level object members there, as the stock parser does); it does not re-parse.
+
+const M204_ARRAY_KEEP: u64 = 64u64
+const M204_MAX_DEPTH: u64 = 65u64
+const M204_KMAX_NEG: u64 = 9223372036854775808u64          // 1 << 63
+const M204_KMAX_U64: u64 = 18446744073709551615u64         // u64::max
+
+fn m204_emit_u64(mut out: [u8], at: u64, v: u64) -> u64 {
+    let i = 0u64;
+    while i < 8u64 {
+        out[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+    at + 8u64
+}
+
+fn m204_emit_bytes(mut out: [u8], at: u64, b: [u8]) -> u64 {
+    let i = 0u64;
+    while i < b.len() {
+        out[at + i] = b[i];
+        i += 1;
+    }
+    at + b.len()
+}
+
+// Parse an integer literal's digit run exactly as the C++ JsonParser::number does: magnitude with
+// the given overflow limit (negative literals cap at 2^63, non-negative at u64::max). Returns
+// (fits, magnitude).
+fn m204_parse_int_digits(digits: [u8], limit: u64) -> (bool, u64) {
+    let val = 0u64;
+    let i = 0u64;
+    while i < digits.len() {
+        let d = (digits[i] - 48u8).to_u64();
+        if val > (limit - d) / 10u64 {
+            return (false, 0u64);
+        }
+        val = val * 10u64 + d;
+        i += 1;
+    }
+    (true, val)
+}
+
+fn m204_emit_node(mut out: [u8], cur: u64, n: std.json.DocNode) -> u64 {
+    if std.json.DocNode.is_null(n) {
+        return m204_emit_u64(mut out, cur, 0u64);
+    }
+    if std.json.DocNode.is_bool(n) {
+        let b = 0u64;
+        if std.json.DocNode.as_bool(n) is .Some(true) {
+            b = 1u64;
+        }
+        let c = m204_emit_u64(mut out, cur, 1u64);
+        return m204_emit_u64(mut out, c, b);
+    }
+    if std.json.DocNode.is_number(n) {
+        // the exact source lexeme decides Int vs Float, exactly as the C++ parser's '.'/'e' scan.
+        let raw = std.json.DocNode.raw_bytes(n);
+        let neg_lex = raw.len() > 0u64 && raw[0] == 45u8;   // '-'
+        let is_float = false;
+        let ri = 0u64;
+        while ri < raw.len() {
+            let c = raw[ri];
+            if c == 46u8 || c == 101u8 || c == 69u8 {   // '.' 'e' 'E'
+                is_float = true;
+            }
+            ri += 1;
+        }
+        if !is_float {
+            let neg = neg_lex;
+            let dstart = if neg { 1u64 } else { 0u64 };
+            let digits: Vec<u8> = Vec.with_capacity(raw.len() - dstart);
+            let di = dstart;
+            while di < raw.len() {
+                digits.push(raw[di]);
+                di += 1;
+            }
+            let limit = if neg { M204_KMAX_NEG } else { M204_KMAX_U64 };
+            let pr = m204_parse_int_digits(digits.view_of(), limit);
+            if pr.0 {
+                let val = pr.1;
+                let negf = if neg && val != 0u64 { 1u64 } else { 0u64 };
+                let c = m204_emit_u64(mut out, cur, 2u64);
+                let c2 = m204_emit_u64(mut out, c, negf);
+                return m204_emit_u64(mut out, c2, val);
+            }
+            // integer literal that overflows -> Float (the C++ strtod fallback).
+        }
+        // Float: as_f64 for any finite value (underflow like 1e-400 rounds to 0/-0, matching
+        // strtod); an overflow like 1e400 (as_f64 .None) is the signed infinity strtod's HUGE_VAL
+        // yields, so it is emitted as +/-inf by the lexeme's sign rather than a silent 0.
+        let fb: u64 = if std.json.DocNode.as_f64(n) is .Some(x) {
+            std.f64.to_bits(x)
+        } else if neg_lex {
+            0xFFF0000000000000u64   // -inf
+        } else {
+            0x7FF0000000000000u64   // +inf
+        };
+        let c = m204_emit_u64(mut out, cur, 3u64);
+        return m204_emit_u64(mut out, c, fb);
+    }
+    if std.json.DocNode.is_str(n) {
+        let s = "";
+        if std.json.DocNode.as_str(n) is .Some(x) {
+            s = x;
+        }
+        let sb = std.bytes.of_str(s);
+        let c = m204_emit_u64(mut out, cur, 4u64);
+        let c2 = m204_emit_u64(mut out, c, sb.len());
+        return m204_emit_bytes(mut out, c2, sb.view_of());
+    }
+    if std.json.DocNode.is_array(n) {
+        let count = std.json.DocNode.len(n);
+        let c = m204_emit_u64(mut out, cur, 5u64);
+        let c2 = m204_emit_u64(mut out, c, count);
+        let keep = if count < M204_ARRAY_KEEP { count } else { M204_ARRAY_KEEP };
+        let it = std.json.DocNode.elems(n);
+        let e = std.json.DocElems.next(mut it, n);
+        let ki = 0u64;
+        let cc = c2;
+        while ki < keep {
+            if e is .Some(en) {
+                cc = m204_emit_node(mut out, cc, en);
+                ki += 1;
+            }
+            e = std.json.DocElems.next(mut it, n);
+        }
+        return cc;
+    }
+    if std.json.DocNode.is_object(n) {
+        let count = std.json.DocNode.len(n);
+        let c = m204_emit_u64(mut out, cur, 6u64);
+        let cc = m204_emit_u64(mut out, c, count);
+        let it = std.json.DocNode.fields(n);
+        let f = std.json.DocFields.next(mut it, n);
+        while f is .Some(field) {
+            let key = std.json.DocField.key_str(field);
+            let kb = std.bytes.of_str(key);
+            let k1 = m204_emit_u64(mut out, cc, kb.len());
+            let k2 = m204_emit_bytes(mut out, k1, kb.view_of());
+            cc = m204_emit_node(mut out, k2, field.value);
+            f = std.json.DocFields.next(mut it, n);
+        }
+        return cc;
+    }
+    // unreachable (a Doc node is one of the six kinds); emit Null.
+    m204_emit_u64(mut out, cur, 0u64)
+}
+
+@export("m204_parse_json")
+pub fn m204_parse_json(text: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    // invalid utf8: the stock JsonParser copies the raw bytes through unchanged inside a string,
+    // blood refuses it as a named fail-closed (not a silent substitute).
+    let s = try { std.text.from_utf8_slice(text)? } catch {
+        std.Malformed { .. } => {
+            m193_write_str(mut err, "json: invalid utf8 (stock passes the raw bytes through unchanged inside strings, blood refuses - named fail-closed, not a silent substitute)");
+            return 1u64;
+        }
+    };
+    // surrogates=.Reject: an unpaired surrogate escape is refused by name (stock WTF-8-encodes a
+    // lone surrogate as 3-byte utf8), not silently replaced with U+FFFD; a proper surrogate pair
+    // still combines, matching stock.
+    let opts = std.json.ParseOptions { max_depth: M204_MAX_DEPTH, surrogates: std.json.Surrogates.Reject };
+    let doc = try { std.json.Doc.parse_with(s, opts)? } catch {
+        std.json.Bad { .. } => {
+            m193_write_str(mut err, "json: blood refused (unpaired surrogate escape - stock WTF-8-encodes lone surrogates, blood refuses via surrogates=.Reject - or json syntax error)");
+            return 1u64;
+        }
+    };
+    let root = doc.root();
+    m204_emit_node(mut out, 0u64, root);
+    0u64
+}

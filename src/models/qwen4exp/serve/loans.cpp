@@ -1,6 +1,7 @@
 // basalt/program/serve/loans.cpp - see loans.hpp.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "loans.hpp"
+#include "basalt/core/m319_loan_chunk_host.hpp"   // M319: the prompt path loan chunk sizing Blood bridge
 
 #include <algorithm>
 #include <limits>
@@ -36,6 +37,22 @@ int64_t lend_slots(const basalt::core::ExpertCache& xc, const basalt::core::Mode
 }
 
 int64_t request_chunk(int64_t tokens, int64_t max_chunk) {
+    // M319: the prompt path's loan chunk sizing in pure Blood under BLOOD_M319_LOAN_CHUNK_HOST=1 (m319_loan_chunk_host
+    // mode 0): one card's chunk request rounded up to the 256-token grid the prompt path works on, capped at
+    // max_chunk, with the int64 overflow guard. The Blood chunk FLOWS THROUGH (the consumer returns it when
+    // last_status() == Ok) - this is a genuine Bloodization, not a superficial wrapper. A missing DLL / a Blood error /
+    // a typed unsupported falls back to the stock request_chunk below (typed fallback, safe). The loans cluster's
+    // cache_slots_for / lend_slots / plan_lend stay stock (they read the expert cache slot layout - TK's territory);
+    // M292 (record control state) is untouched (OFF both arms). The real caller is load/prefill.cpp:42/:50.
+#ifdef BLOOD_M319_LOAN_CHUNK_HOST
+    if (basalt::core::m319::blood_m319_enabled()) {
+        const int64_t chunk = basalt::core::m319::blood_request_chunk(tokens, max_chunk);
+        if (basalt::core::m319::last_status() == basalt::core::m319::M319Status::Ok) {
+            return chunk;   // the Blood decision flows through
+        }
+        // DllFail / BloodErr / Truncated / Exc / Unsupported -> fall through to stock (typed fallback)
+    }
+#endif
     if (tokens <= 0 || max_chunk <= 0) return 0;
     const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
                                 ? tokens

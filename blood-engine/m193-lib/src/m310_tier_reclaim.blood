@@ -1,0 +1,62 @@
+namespace bbm5a
+// Three independent stages. No stale cross-mutation snapshot. Each call uses
+// 64-byte input and 24-byte output; the new symbol and output marker distinguish
+// this ABI from the unintegrated original monolithic M310 export.
+fn m310_sb(free: u64, keep: u64, one_each: u64, want: i64) -> i64 {
+    if free <= keep || one_each == 0u64 || want <= 0i64 { return 0; }
+    let n = (free - keep) / one_each;
+    if n < want.to_u64() { return n.to_i64(); }
+    want
+}
+
+@export("m310_tier_reclaim_stage_plan")
+pub fn m310_tier_reclaim_stage_plan(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 64u64 || out.len() < 24u64 { return 1u64; }
+    let mode = m306_rd(inp, 0u64);
+    let a = m306_rd(inp, 8u64);
+    let b = m306_rd(inp, 16u64);
+    let c = m306_rd(inp, 24u64);
+    let d = m306_rd(inp, 32u64);
+    let e = m306_rd(inp, 40u64);
+    let f = m306_rd(inp, 48u64);
+    let ans0 = 0u64;
+    let ans1 = 0u64;
+    let max_u = 18446744073709551615u64;
+    if mode == 0u64 {
+        // modules, reserve, main_homes, floor, tiered, has_token
+        let warm = e != 0u64 && f != 0u64;
+        let mod_room = if warm && a > (128u64 << 20) { 128u64 << 20 } else { a };
+        let room = if m306_i(c) > 0i64 || mod_room == 0u64 || b < mod_room { b } else { mod_room };
+        if !warm && room > max_u - d { return 2u64; }
+        ans0 = room;
+        ans1 = if warm { if d > room { d } else { room } } else { room + d };
+    } else if mode == 1u64 {
+        // free_b, floor, keep, mapped, full
+        if d > 9223372036854775807u64 || e > 9223372036854775807u64 || d > e { return 2u64; }
+        let lent = e - d;
+        if b > max_u - lent { return 2u64; }
+        let all = a >= b + lent;
+        let room = if all { lent } else if a > c { a - c } else { 0u64 };
+        if room > 9223372036854775807u64 { return 2u64; }
+        ans0 = if all { 1u64 } else { 0u64 };
+        ans1 = room;
+    } else if mode == 2u64 {
+        // free_b, room, floor, one_each, want; non-tiered only
+        let want = m306_i(e);
+        if want <= 0i64 {
+            ans0 = 0u64;
+        } else {
+            let whole = m310_sb(a, c, d, want);
+            if whole == want {
+                ans0 = whole.to_u64();
+            } else {
+                if b > max_u - c { return 2u64; }
+                ans0 = m310_sb(a, b + c, d, want).to_u64();
+            }
+        }
+    } else { return 2u64; }
+    m306_wr(mut out, 0u64, 31002u64);
+    m306_wr(mut out, 8u64, ans0);
+    m306_wr(mut out, 16u64, ans1);
+    0u64
+}

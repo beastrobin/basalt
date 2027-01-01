@@ -1,6 +1,8 @@
 // src/models/gemma4/session_state.cpp - a Gemma 4 session's state out of the forward: the rings' checkpoints, the full
 // layers' cells, the KV pool's growth and trim, and the expert counts.
 #include "models/gemma4/session_internal.hpp"
+#include "models/gemma4/session_lifecycle.hpp"
+#include "basalt/core/mf32_gemma4_session_state.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -9,6 +11,20 @@ size_t Session::running_bytes() const {
     for (int l = 0; l < g_.n_layers; ++l)
         if (g_.swa[(size_t) l]) {
             const SegKv c = (size_t) l < caches_.size() ? caches_[(size_t) l] : SegKv{};
+            // MF32: the running bytes in pure Blood under BLOOD_MF32_GEMMA4_SESSION_STATE (mode 0): cs != 0 -> window *
+            // cs; else 2 * window * cell_bytes (the per-layer running bytes: a ring layer's cells in one range, a full
+            // layer's K and V cells).
+#ifdef BLOOD_MF32_GEMMA4_SESSION_STATE
+            if (basalt::core::mf32::blood_mf32_enabled()) {
+                auto rb = basalt::core::mf32::blood_running_bytes_one((uint64_t) g_.shape(l).window, (uint64_t) c.cs,
+                        (uint64_t) cell_bytes(l));
+                if (basalt::core::mf32::last_status() == basalt::core::mf32::Mf32Status::Ok) {
+                    if (c.cs != 0) return (size_t) rb;   // every ring in one range (running_state)
+                    n += (size_t) rb;
+                    continue;
+                }
+            }
+#endif
             if (c.cs != 0) return (size_t) g_.shape(l).window * (size_t) c.cs;   // every ring in one range (running_state)
             n += 2 * (size_t) g_.shape(l).window * cell_bytes(l);
         }
@@ -16,12 +32,14 @@ size_t Session::running_bytes() const {
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
-    if (pos < 0 || pos > m_.context() || (save && pos > cells_valid_))
-        return {model::Status::Error, "gemma4: checkpoint past valid cells"};
-    if (save && stale_) return stale();
-    if (save && (int64_t) hist_.size() - pos > kChunk)
+    // MF4: the checkpoint validation + the ring region in pure Blood under BLOOD_MF4_SESSION_LIFECYCLE
+    // (mf4_session_lifecycle mode 0 / mode 1); a missing DLL / Blood error falls back to the stock formula.
+    int e = mf4_checkpoint_validate(pos, m_.context(), cells_valid_, (int64_t) hist_.size(), kChunk, stale_, save);
+    if (e == 1) return {model::Status::Error, "gemma4: checkpoint past valid cells"};
+    if (e == 2) return stale();
+    if (e == 3)
         return {model::Status::Error, "gemma4: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
-    if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "gemma4: a checkpoint past the session's position"};
+    if (e == 4) return {model::Status::Error, "gemma4: a checkpoint past the session's position"};
     bool rings_done = false;
     for (int l = 0; l < g_.n_layers; ++l)
         if (g_.swa[(size_t) l]) {
@@ -30,26 +48,25 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
             // negative positions are ones a later row writes before it reads them. Rings side by side in one range (the
             // KV pool): the same two runs hold every window layer's cells.
             const SegKv& c = caches_[(size_t) l];
+            const int64_t w = g_.shape(l).window;
             if (c.cs != 0) {
                 if (rings_done) continue;
                 rings_done = true;
                 uint8_t* base = static_cast<uint8_t*>(c.k);   // the range's first cache
-                if (pos < g_.shape(l).window) {   // (the ring maps only the positions held: cells 0 .. pos - 1)
-                    st.regions.push_back({base, (size_t) pos * c.cs});
-                    continue;
+                auto r = mf4_ring_checkpoint(pos, w, c.cap, c.cs, true);   // held_only (cs != 0): pos < window -> one region.
+                if (r.n_regions == 1) {
+                    st.regions.push_back({base, (size_t) r.size1});
+                } else {
+                    st.regions.push_back({base + (size_t) r.off1, (size_t) r.size1});
+                    st.regions.push_back({base, (size_t) r.size2});
                 }
-                const int64_t w = g_.shape(l).window, first = ((pos - w) % c.cap + c.cap) % c.cap;
-                const int64_t run = std::min(w, c.cap - first);
-                st.regions.push_back({base + (size_t) first * c.cs, (size_t) run * c.cs});
-                st.regions.push_back({base, (size_t) (w - run) * c.cs});
                 continue;
             }
-            const int64_t w = g_.shape(l).window, first = ((pos - w) % c.cap + c.cap) % c.cap;
-            const int64_t run = std::min(w, c.cap - first);
             const size_t cb = cell_bytes(l);
+            auto r = mf4_ring_checkpoint(pos, w, c.cap, (int64_t) cb, false);   // cs == 0: always the wrap (two pieces).
             for (void* base : {c.k, c.v}) {
-                st.regions.push_back({(uint8_t*) base + (size_t) first * cb, (size_t) run * cb});
-                st.regions.push_back({base, (size_t) (w - run) * cb});
+                st.regions.push_back({(uint8_t*) base + (size_t) r.off1, (size_t) r.size1});
+                st.regions.push_back({base, (size_t) r.size2});
             }
         }
     st.stream = stream_;
@@ -57,19 +74,36 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
-    if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "gemma4: restored checkpoint past valid cells"};
-    cells_valid_ = pos;
-    if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
-    win_rows_ = 0;
-    ds_.pending = 0;
-    stale_ = false;
+    // MF4: the restore state reset in pure Blood under BLOOD_MF4_SESSION_LIFECYCLE (mf4_session_lifecycle mode 2).
+    auto r = mf4_restore_reset(pos, cells_valid_);
+    if (r.error == 1) return {model::Status::Error, "gemma4: restored checkpoint past valid cells"};
+    cells_valid_ = r.cells_valid;
+    if ((int64_t) hist_.size() > r.hist_resize) hist_.resize((size_t) r.hist_resize);
+    win_rows_ = r.win_rows;
+    ds_.pending = r.ds_pending;
+    stale_ = r.stale;
     return {};
 }
 
 bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
-    if (&from == this || &from.m_ != &m_ || positions < 0 || positions > m_.context() ||
-        positions > from.cells_valid_ || caches_.size() != from.caches_.size() || !pooled_.usable() || !from.pooled_.usable() ||
-        (!from.pooled_.empty() && positions > from.pooled_.backed())) return false;
+    // MF32: the cells plan validate in pure Blood under BLOOD_MF32_GEMMA4_SESSION_STATE (mode 5): &from == this ||
+    // &from.m_ != &m_ || caches_.size() != from.caches_.size() || !pooled_.usable() || !from.pooled_.usable() -> false
+    // (0); else true (1).
+#ifdef BLOOD_MF32_GEMMA4_SESSION_STATE
+    if (basalt::core::mf32::blood_mf32_enabled()) {
+        auto valid = basalt::core::mf32::blood_cells_plan_validate(&from == this,
+                caches_.size() != from.caches_.size() || &from.m_ != &m_, !pooled_.usable(), !from.pooled_.usable());
+        if (basalt::core::mf32::last_status() == basalt::core::mf32::Mf32Status::Ok && valid == 0)
+            return false;
+    }
+#endif
+    if (&from == this || &from.m_ != &m_ || caches_.size() != from.caches_.size() || !pooled_.usable() || !from.pooled_.usable())
+        return false;
+    // MF4: the positions / pooled compatibility in pure Blood under BLOOD_MF4_SESSION_LIFECYCLE
+    // (mf4_session_lifecycle mode 3, the slot reuse / positional cache compatibility); a missing DLL / Blood
+    // error falls back to the stock formula. cap = context (the per-layer cap check stays in the loop below).
+    if (!mf4_cells_copy_plan(positions, m_.context(), from.cells_valid_, m_.context(), pooled_.empty(), from.pooled_.backed()))
+        return false;
     plan.add_stream(m_.device(), stream_);
     plan.add_stream(m_.device(), from.stream_);
     for (int l = 0; l < g_.n_layers; ++l) {
@@ -115,7 +149,8 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
 
 size_t Session::cell_bytes(int l) const {
     const LayerShape s = g_.shape(l);
-    return (size_t) s.n_kv * (size_t) kv_row_bytes(s.hd, m_.kv_type());
+    // MF4: the cell bytes in pure Blood under BLOOD_MF4_SESSION_LIFECYCLE (mf4_session_lifecycle mode 4).
+    return (size_t) mf4_cell_bytes(s.n_kv, s.hd, (int) m_.kv_type());
 }
 
 size_t Session::cells_bytes(int64_t positions) const {

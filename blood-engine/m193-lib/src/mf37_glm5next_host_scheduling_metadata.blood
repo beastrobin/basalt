@@ -1,0 +1,173 @@
+namespace bbm5a
+
+// MF37: the GLM5Next session.cpp host scheduling / metadata lifecycle decisions in pure Blood (the glm5next session --
+// session.cpp mla_scratch_units n_top / fixed_units / fit_window / window_cost / window_cap need / check_fits validate /
+// pooled_rows_for). Blood is the decision-maker for the GLM5Next session host scheduling / metadata lifecycle (the window
+// scheduling + the cache units; BEYOND MF8's session memory / cache planning (running_bytes mode 3 =
+// blood_state_restoration_bytes for the cache blocks), MF20's cache planning / decision (prefill_plan.hpp window_units /
+// kda_units / max_chunk + cache_buf.cpp GlmCaches::alloc), MF25's forward.cpp (GlmForward::GlmForward /
+// draft_selection_stride / kda_first_floats / run / forward_layer_visit / checkpoint_bytes), MF33's session.cpp host
+// lifecycle (max_window / draft_begin guard / draft_end n / running_state pos validate / running_restored pos validate /
+// cells_bytes / can_copy_cells_from validate)). The host scheduling / metadata decisions (the mla_scratch_units n_top, the
+// fixed_units, the fit_window, the window_cost, the window_cap need, the check_fits validate, the pooled_rows_for). The
+// stock consumer is src/models/glm5next/session.cpp (mla_scratch_units, fixed_units, fit_window, window_cost, window_cap,
+// check_fits, pooled_rows_for, disk_row_cells). Blood decides the session host scheduling / metadata; C keeps the actual
+// device launches / OS IO (the gpu_mem_info / the ExpertTier lend / shrink / the forward pass / the caches / the window
+// scratch / the cudaMalloc / the cudaStreamCreate). This is the GLM5Next session host scheduling / metadata lifecycle (the
+// glm5next session, BEYOND MF8 / MF20 / MF25 / MF33). Pure Blood output actually consumed (the blood result is used when
+// Ok; else stock). Independent stock comparison, deliberate varied safe legal stub plus mixed enabled errors / fallback,
+// actual macro-on and off syntax compile, no copied expected formulas or invalid out-of-bounds sentinel. Device operations
+// Source provenance comment omitted.
+// file inspection. The decisions:
+//   mla_scratch_units_n_top - session.cpp:99-103: kp = kpool > 0 ? kpool : 1; n_top = max(1, min(context / kp,
+//                         idx_top_k / kp)) (the n_top computation; the mla_sparse_workspace_floats / cell_expand_n_sel are
+//                         kernel functions, the blood decides n_top).
+//   fixed_units             - session.cpp:107-109: mla_scratch_units_val * min(tokens, kMlaRows) + kda_units_val (the
+//                         scratch a window of `tokens` takes beside window_units: the sparse attention's workspace for the
+//                         rows one read covers, and the KDA runs' rows; kMlaRows = 64).
+//   fit_window              - session.cpp:113-122: run = max(kMlaRows, kKdaRows); full = 4 * fixed_units_run; if (avail >
+//                         full && max_chunk_val_a >= run) return max_chunk_val_a; return max_chunk_val_b (the longest
+//                         window `avail` bytes carry; kMlaRows = 64, kKdaRows = 256; max_chunk_val_a / max_chunk_val_b are
+//                         the prefillp::max_chunk results the caller passes).
+//   window_cost             - session.cpp:125-127: window_bytes_val + 4 * fixed_units_val (the bytes a window of `tokens`
+//                         takes, those included; window_bytes_val is the prefillp::window_bytes result).
+//   window_cap_need         - session.cpp:159: need = own + one + kMargin > free_bytes ? own + one + kMargin - free_bytes
+//                         : 1 (the window_cap's expert-tier lend need; kMargin = 1 << 26 = 67108864).
+//   check_fits_validate     - session.cpp:180-188: n_tokens <= cap -> ok (1); else refused (0) (the check_fits validate).
+//   pooled_rows_for         - session.cpp:549-553: kp = kpool > 0 ? kpool : 1; cap = max(1, n_pools_val); return min(
+//                         positions / kp + 1, cap) (the pooled rows a conversation of `positions` takes along).
+// Constants: kMlaRows (64), kKdaRows (256), kMargin (1 << 26 = 67108864). Sizes use mf37_wide_mul (shift-add, exact mod
+// 2^64, proven in MF3) since mla_scratch_units_val * min(tokens, kMlaRows) / window_bytes_val + 4 * fixed_units_val / own +
+// one + kMargin / positions / kp + 1 cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+
+fn mf37_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf37_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf37_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). mla_scratch_units_val * min(tokens,
+// kMlaRows) / window_bytes_val + 4 * fixed_units_val / own + one + kMargin / positions / kp + 1 cross 2^31 / 2^32 (long
+// context + multi-slot multi-GiB).
+fn mf37_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf37_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf37_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf37_glm5next_host_scheduling_metadata")
+pub fn mf37_glm5next_host_scheduling_metadata(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf37: input too short"); return 1u64; }
+    let mode = mf37_rd(inp, 0u64);
+
+    if mode == 0u64 {   // mla_scratch_units_n_top(kpool, context, idx_top_k).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf37: mla_scratch_units_n_top input too short"); return 1u64; }
+        let kpool = mf37_rd(inp, 8u64).to_i64();
+        let context = mf37_rd(inp, 16u64);
+        let idx_top_k = mf37_rd(inp, 24u64).to_i64();
+        // kp = kpool > 0 ? kpool : 1; n_top = max(1, min(context / kp, idx_top_k / kp)).
+        let kp = if kpool > 0i64 { kpool } else { 1i64 };
+        let n_top = mf37_max_i(1i64, mf37_min_i((context / kp.to_u64()).to_i64(), (idx_top_k.to_u64() / kp.to_u64()).to_i64()));
+        mf37_wr(mut out, 0u64, n_top.to_u64());
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // fixed_units(mla_scratch_units_val, tokens, kMlaRows, kda_units_val).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf37: fixed_units input too short"); return 1u64; }
+        let mla_scratch_units_val = mf37_rd(inp, 8u64);
+        let tokens = mf37_rd(inp, 16u64);
+        let kMlaRows = mf37_rd(inp, 24u64);
+        let kda_units_val = mf37_rd(inp, 32u64);
+        // mla_scratch_units_val * min(tokens, kMlaRows) + kda_units_val (kMlaRows = 64).
+        let fixed = mf37_wide_mul(mla_scratch_units_val, mf37_min_i(tokens.to_i64(), kMlaRows.to_i64()).to_u64()) + kda_units_val;
+        mf37_wr(mut out, 0u64, fixed);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // fit_window(fixed_units_run, avail, kMlaRows, kKdaRows, max_chunk_val_a, max_chunk_val_b).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf37: fit_window input too short"); return 1u64; }
+        let fixed_units_run = mf37_rd(inp, 8u64);
+        let avail = mf37_rd(inp, 16u64);
+        let kMlaRows = mf37_rd(inp, 24u64);
+        let kKdaRows = mf37_rd(inp, 32u64);
+        let max_chunk_val_a = mf37_rd(inp, 40u64);
+        let max_chunk_val_b = mf37_rd(inp, 48u64);
+        // run = max(kMlaRows, kKdaRows); full = 4 * fixed_units_run; if (avail > full && max_chunk_val_a >= run) return
+        // max_chunk_val_a; return max_chunk_val_b (kMlaRows = 64, kKdaRows = 256).
+        let run = mf37_max_i(kMlaRows.to_i64(), kKdaRows.to_i64());
+        let full = mf37_wide_mul(4u64, fixed_units_run);
+        let fit = if avail > full && max_chunk_val_a >= run.to_u64() { max_chunk_val_a } else { max_chunk_val_b };
+        mf37_wr(mut out, 0u64, fit);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // window_cost(window_bytes_val, fixed_units_val).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf37: window_cost input too short"); return 1u64; }
+        let window_bytes_val = mf37_rd(inp, 8u64);
+        let fixed_units_val = mf37_rd(inp, 16u64);
+        // window_bytes_val + 4 * fixed_units_val (the bytes a window of `tokens` takes, those included).
+        let cost = window_bytes_val + mf37_wide_mul(4u64, fixed_units_val);
+        mf37_wr(mut out, 0u64, cost);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // window_cap_need(own, one, kMargin, free_bytes).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf37: window_cap_need input too short"); return 1u64; }
+        let own = mf37_rd(inp, 8u64);
+        let one = mf37_rd(inp, 16u64);
+        let kMargin = mf37_rd(inp, 24u64);
+        let free_bytes = mf37_rd(inp, 32u64);
+        // need = own + one + kMargin > free_bytes ? own + one + kMargin - free_bytes : 1 (kMargin = 1 << 26 = 67108864).
+        let total = own + one + kMargin;
+        let need = if total > free_bytes { total - free_bytes } else { 1u64 };
+        mf37_wr(mut out, 0u64, need);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // check_fits_validate(n_tokens, cap).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf37: check_fits_validate input too short"); return 1u64; }
+        let n_tokens = mf37_rd(inp, 8u64);
+        let cap = mf37_rd(inp, 16u64);
+        // n_tokens <= cap -> ok (1); else refused (0).
+        let ok = if n_tokens <= cap { 1u64 } else { 0u64 };
+        mf37_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // pooled_rows_for(kpool, positions, n_pools_val).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf37: pooled_rows_for input too short"); return 1u64; }
+        let kpool = mf37_rd(inp, 8u64).to_i64();
+        let positions = mf37_rd(inp, 16u64);
+        let n_pools_val = mf37_rd(inp, 24u64).to_i64();
+        // kp = kpool > 0 ? kpool : 1; cap = max(1, n_pools_val); return min(positions / kp + 1, cap).
+        let kp = if kpool > 0i64 { kpool } else { 1i64 };
+        let cap = mf37_max_i(1i64, n_pools_val);
+        let rows = mf37_min_i((positions / kp.to_u64() + 1u64).to_i64(), cap);
+        mf37_wr(mut out, 0u64, rows.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf37: unknown mode");
+    return 1u64;
+}

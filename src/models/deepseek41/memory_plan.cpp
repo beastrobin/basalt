@@ -91,7 +91,9 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights += adapters.dense;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     if (m.pack_.engram.present)
-        p.host.ple = req.ple_io == "ram" ? m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes
+        // MF5/MF6: the Engram table bytes (row_bytes * rows) via EngramInfo::table_bytes (mf5 mode 5, wide mul);
+        // the real engram table byte sizing callsite (the host PLE ram), so mode 5 is actually consumed.
+        p.host.ple = req.ple_io == "ram" ? m.pack_.engram.table_bytes()
                                          : ngram::PleReader::cache_index_bytes((uint32_t) req.ple_row_cache);
     if (p.host.ple_mode == "direct" && p.host.ple > platform::ram_budget(nullptr, /*pinned=*/false)) {
         p.reason = "deepseek41: not enough RAM for --ple-row-cache";

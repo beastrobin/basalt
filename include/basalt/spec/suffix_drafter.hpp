@@ -108,6 +108,8 @@ private:
     void push(Slot* s, size_t end);
     uint64_t key_at(size_t end) const;
     uint64_t long_key_at(size_t end) const;
+    int blood_propose(const int32_t* extra, size_t extra_n, int max_k, int32_t* out,
+                      int& match, size_t& next) const;
     void grow();   // both tables twice as wide, the keys in again
     bool is_prefix_of(const int32_t* tokens, size_t n) const;
     void sync_prefix(const int32_t* tokens, size_t n, bool extend);

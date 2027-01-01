@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#ifdef BLOOD_M248_KV_ADMISSION
+#include "basalt/core/m248_blood_kv_admission.hpp"
+#endif
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -40,5 +43,52 @@ inline bool prompt_preempt_needed(int64_t prompt_tokens, int64_t short_read, int
     }
     return false;
 }
+
+#ifdef BLOOD_M248_KV_ADMISSION
+// M293/M297: the Blood admission dispatch - under BLOOD_M248_KV_ADMISSION=1 the bridge decides;
+// on an infra failure (missing DLL / Blood error / truncated output / exception) the consumer
+// falls back to the EXACT stock inline decision below, gated on the typed M248Status - never a bare
+// default that silently differs from stock (e.g. the stock floor upgrades to max(floor, split_floor)
+// when peers>0 && new_cells>=read_cells; the bare floor would drop that upgrade). The bridge's
+// formulas mirror these exactly (the m248 parity battery proves it).
+inline int64_t admission_floor_slots_blood(int64_t floor, int64_t split_floor, int64_t new_cells,
+                                           int64_t read_cells, int peers) {
+    if (basalt::core::m248::blood_kv_admission_enabled()) {
+        int64_t v = basalt::core::m248::blood_admission_floor(floor, split_floor, new_cells, read_cells, peers);
+        if (basalt::core::m248::last_status() == basalt::core::m248::M248Status::Ok) return v;
+        return admission_floor_slots(floor, split_floor, new_cells, read_cells, peers);   // exact stock
+    }
+    return admission_floor_slots(floor, split_floor, new_cells, read_cells, peers);
+}
+
+inline bool prompt_preempt_needed_blood(int64_t prompt_tokens, int64_t short_read, int64_t read_cells,
+                                        int64_t add_bytes, int64_t room_bytes, int64_t live_slots,
+                                        int64_t slots_after, int64_t slots_best, int64_t floor_slots,
+                                        int64_t want_chunk, int64_t chunk_after) {
+    if (basalt::core::m248::blood_kv_admission_enabled()) {
+        bool v = basalt::core::m248::blood_prompt_preempt(prompt_tokens, short_read, read_cells, add_bytes,
+                                                          room_bytes, live_slots, slots_after, slots_best,
+                                                          floor_slots, want_chunk, chunk_after);
+        if (basalt::core::m248::last_status() == basalt::core::m248::M248Status::Ok) return v;
+        return prompt_preempt_needed(prompt_tokens, short_read, read_cells, add_bytes, room_bytes, live_slots,
+                                     slots_after, slots_best, floor_slots, want_chunk, chunk_after);   // exact stock
+    }
+    return prompt_preempt_needed(prompt_tokens, short_read, read_cells, add_bytes, room_bytes, live_slots,
+                                 slots_after, slots_best, floor_slots, want_chunk, chunk_after);
+}
+
+inline uint64_t preempt_shortfall_blood(int64_t add_bytes, int64_t room_bytes, uint64_t full_b, uint64_t mapped) {
+    if (basalt::core::m248::blood_kv_admission_enabled()) {
+        uint64_t v = basalt::core::m248::blood_preempt_shortfall(add_bytes, room_bytes, full_b, mapped);
+        if (basalt::core::m248::last_status() == basalt::core::m248::M248Status::Ok) return v;
+        const int64_t free_room = std::max<int64_t>(0, room_bytes);
+        return add_bytes > free_room ? (uint64_t) (add_bytes - free_room)
+                                     : (uint64_t) std::max<int64_t>(1, (int64_t) (full_b - mapped));   // exact stock
+    }
+    const int64_t free_room = std::max<int64_t>(0, room_bytes);
+    return add_bytes > free_room ? (uint64_t) (add_bytes - free_room)
+                                 : (uint64_t) std::max<int64_t>(1, (int64_t) (full_b - mapped));
+}
+#endif
 
 }  // namespace basalt::models::qwen4exp::serve

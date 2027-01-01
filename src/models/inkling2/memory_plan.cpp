@@ -5,6 +5,7 @@
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/mf10_inkling2_session.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/platform/system.hpp"
@@ -29,6 +30,16 @@ bool trunk_bf16(const Pack& pack) {
 
 uint64_t layer_dense_bytes(const Pack& pack, bool bf16_trunk) {
     const int64_t n_embd = pack.geo.n_embd;
+    // MF10: the layer dense bytes in pure Blood under BLOOD_MF10_INKLING2_SESSION (mode 0); kProj * kQ8Row /
+    // n_embd * (3072 / 32 * 34) / kProj * n_embd * 2 cross 2^31 at long context, so the Blood uses wide mul.
+#ifdef BLOOD_MF10_INKLING2_SESSION
+    if (basalt::core::mf10::blood_mf10_enabled()) {
+        uint64_t b = basalt::core::mf10::blood_layer_dense_bytes(n_embd, kProj, kQ8Row,
+            prefill::q8::scale_plane_bytes(kProjQ, n_embd), prefill::q8::scale_plane_bytes(kProjKV, n_embd),
+            prefill::q8::scale_plane_bytes(n_embd, 3072), bf16_trunk);
+        if (basalt::core::mf10::last_status() == basalt::core::mf10::Mf10Status::Ok) return b;
+    }
+#endif
     return (uint64_t) kProj * kQ8Row + (uint64_t) n_embd * (3072 / 32 * 34) + prefill::q8::scale_plane_bytes(kProjQ, n_embd) +
            2 * prefill::q8::scale_plane_bytes(kProjKV, n_embd) + prefill::q8::scale_plane_bytes(n_embd, 3072) +
            (bf16_trunk ? (uint64_t) kProj * (uint64_t) n_embd * 2 : 0);
@@ -41,6 +52,16 @@ namespace {
 uint64_t split_visit_kv(const Geometry& g, int l, int64_t want, uint64_t n_sess, bool fp8, bool int8, bool nvfp4, uint64_t gran) {
     const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
     const uint64_t full = (cells + gran - 1) / gran * gran;
+    // MF10: the split visit kv in pure Blood under BLOOD_MF10_INKLING2_SESSION (mode 1); kKvHeads *
+    // kv_cache_row_bytes * want / visit_cache_bytes * n_sess / n_sess * gran cross 2^31 at long context, so the
+    // Blood uses wide mul.
+#ifdef BLOOD_MF10_INKLING2_SESSION
+    if (basalt::core::mf10::blood_mf10_enabled()) {
+        uint64_t b = basalt::core::mf10::blood_split_visit_kv(kKvHeads, kv_cache_row_bytes(fp8, int8, nvfp4), want,
+            n_sess, g.swa[(size_t) l], gran, visit_cache_bytes(g, l, want, fp8, int8, nvfp4));
+        if (basalt::core::mf10::last_status() == basalt::core::mf10::Mf10Status::Ok) return b;
+    }
+#endif
     return g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8, nvfp4) * n_sess : 2 * std::max(full, n_sess * gran);
 }
 
@@ -70,6 +91,15 @@ model::SplitSpec split_bytes(const Pack& pack, const model::LoadRequest& req, ui
     model::SplitSpec s;
     for (int l = 0; l < g.n_layers; ++l) {
         const ExpertLayer& el = pack.experts[(size_t) l];
+        // MF10: the layer split's share in pure Blood under BLOOD_MF10_INKLING2_SESSION (mode 3); n_expert *
+        // expert_stride / visits * split_visit_kv cross 2^31 at long context, so the Blood uses wide mul.
+#ifdef BLOOD_MF10_INKLING2_SESSION
+        if (basalt::core::mf10::blood_mf10_enabled()) {
+            uint64_t b = basalt::core::mf10::blood_expert_layer_bytes(g.n_expert, expert_stride(el.gu_type, el.d_type, el.blob_bytes),
+                dense, visits[(size_t) l], split_visit_kv(g, l, want, n_sess, fp8, int8, nvfp4, gran));
+            if (basalt::core::mf10::last_status() == basalt::core::mf10::Mf10Status::Ok) { s.layer.push_back(b); continue; }
+        }
+#endif
         s.layer.push_back((uint64_t) g.n_expert * expert_stride(el.gu_type, el.d_type, el.blob_bytes) + dense +
                           (uint64_t) visits[(size_t) l] * split_visit_kv(g, l, want, n_sess, fp8, int8, nvfp4, gran));
     }
@@ -123,11 +153,28 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     std::vector<uint64_t> stride;
     for (const ExpertLayer& el : pack.experts) {
         stride.push_back(expert_stride(el.gu_type, el.d_type, el.blob_bytes));
+        // MF10: the experts' total bytes per layer in pure Blood under BLOOD_MF10_INKLING2_SESSION (mode 4);
+        // n_expert * blob_bytes crosses 2^31 at long context, so the Blood uses wide mul.
+#ifdef BLOOD_MF10_INKLING2_SESSION
+        if (basalt::core::mf10::blood_mf10_enabled()) {
+            uint64_t b = basalt::core::mf10::blood_experts_total_bytes(1, g.n_expert, el.blob_bytes);
+            if (basalt::core::mf10::last_status() == basalt::core::mf10::Mf10Status::Ok) { p.experts_total_bytes += b; continue; }
+        }
+#endif
         p.experts_total_bytes += (uint64_t) g.n_expert * el.blob_bytes;
     }
     p.host.available = ask.host_available;
     // the token embedding in mapped host memory; the image encoder staged in page-locked RAM
-    p.host.pinned = (uint64_t) g.n_vocab * (uint64_t) g.n_embd * 2 + (req.vision ? pack.vision.size() : 0);
+    // MF10: the host-pinned bytes in pure Blood under BLOOD_MF10_INKLING2_SESSION (mode 5); n_vocab * n_embd * 2
+    // crosses 2^31 at long context, so the Blood uses wide mul.
+    uint64_t pinned_stock = (uint64_t) g.n_vocab * (uint64_t) g.n_embd * 2 + (req.vision ? pack.vision.size() : 0);
+#ifdef BLOOD_MF10_INKLING2_SESSION
+    if (basalt::core::mf10::blood_mf10_enabled()) {
+        uint64_t b = basalt::core::mf10::blood_host_pinned_bytes(g.n_vocab, g.n_embd, req.vision ? pack.vision.size() : 0);
+        if (basalt::core::mf10::last_status() == basalt::core::mf10::Mf10Status::Ok) pinned_stock = b;
+    }
+#endif
+    p.host.pinned = pinned_stock;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
         return;

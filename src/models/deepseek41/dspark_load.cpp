@@ -1,6 +1,8 @@
 // src/models/deepseek41/dspark_load.cpp - the DSpark drafter's GGUF check, weight loading, scratch sizing and teardown.
 #include "models/deepseek41/dspark_internal.hpp"
 
+#include "basalt/core/mf29_deepseek41_dspark_drafter.hpp"
+
 namespace basalt::models::deepseek41 {
 namespace {
 
@@ -122,7 +124,18 @@ std::vector<std::vector<int>> DsparkDrafter::Impl::kept_experts(const std::strin
         if (ranking.empty() || !platform::file_size(ranking, bytes) || bytes == 0) why = "no ranking at " + ranking;
         else core::read_expert_profile(core::FileRange{ranking, 0, bytes}, kStages, kExperts, ranked, slots, why);
     }
-    const int keep = why.empty() && asked > 0 && asked < kExperts ? asked : kExperts;
+    int keep = why.empty() && asked > 0 && asked < kExperts ? asked : kExperts;   // MF29 P0 fix: was const, the Blood
+    // assignment below needs an assignable variable.
+    // MF29: the kept experts keep in pure Blood under BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER (mode 5): keep = why_empty &&
+    // asked > 0 && asked < kExperts ? asked : kExperts (the experts each stage keeps: the ranking's most routed, every
+    // one without a ranking that reads; kExperts = 128).
+#ifdef BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER
+    if (basalt::core::mf29::blood_mf29_enabled()) {
+        auto keep_b = basalt::core::mf29::blood_dspark_kept_experts_keep(why.empty(), (int64_t) asked, (int64_t) kExperts);
+        if (basalt::core::mf29::last_status() == basalt::core::mf29::Mf29Status::Ok)
+            keep = (int) keep_b;
+    }
+#endif
     kept_note = std::to_string(keep) + " of " + std::to_string(kExperts) + " experts per stage" + (why.empty() ? "" : " (" + why + ")");
     return dspark_kept_experts(ranked, kStages, kExperts, keep);
 }

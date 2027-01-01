@@ -1,0 +1,206 @@
+namespace bbm5a
+
+// M272: the Qwen4exp prefill chunk-level host scheduling / state transition in pure Blood:
+// ahead.cpp's copy_ahead (which experts to copy ahead into the ring's slots, sorted most-rows-first,
+// the parity + slot assignment, the skip guards) and handoff.cpp's finish (the kept / hand-off / callback
+// state machine, the bf16 decision, the hand-off buffer check, the df_tap_slot rotation, the hand_buf
+// toggle). Blood plans the decision from the explicit current state; C executes the actual side effects
+// (the CUDA event / stream / memcpy / async run_impl / stage DMA) and commits only the legal result.
+//   0 copy_ahead_plan - the want list (which experts, sorted), the parity, the slot assignment, the skip.
+//   1 finish_state    - the finish() state machine (kept / hand-off / callback), bf16, the hand-off buffer
+//                       check, the df_tap_slot rotation, the hand_buf toggle, the async launch.
+
+const M272_MAXT_DEFAULT: u64 = 0u64   // MAXT passed in; placeholder.
+
+fn m272_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m272_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m272_prefill_ahead_handoff")
+pub fn m272_prefill_ahead_handoff(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m272: input too short"); return 1u64; }
+    let mode = m272_rd(inp, 0u64);
+
+    if mode == 0u64 {   // copy_ahead plan.
+        if inp.len() < 120u64 { m193_write_str(mut err, "m272: copy_ahead input too short"); return 1u64; }
+        let ahead_n = m272_rd(inp, 8u64).to_i64();
+        let L = m272_rd(inp, 16u64).to_i64();
+        let c_le = m272_rd(inp, 24u64).to_i64();
+        let guess_layer = m272_rd(inp, 32u64).to_i64();
+        let skip_tail = m272_rd(inp, 40u64) != 0u64;
+        let qsa_kv_stream = m272_rd(inp, 48u64) != 0u64;
+        let n_expert = m272_rd(inp, 56u64);
+        let maxt = m272_rd(inp, 64u64);
+        let stage = m272_rd(inp, 72u64);
+        let guess_rows_base = m272_rd(inp, 80u64);
+        let host_res_base = m272_rd(inp, 88u64);
+        let peer_has_base = m272_rd(inp, 96u64);
+        let ring_peer_base = m272_rd(inp, 104u64);
+        let pinned_base = m272_rd(inp, 112u64);
+        // the skip guards (ahead.cpp's early returns: no copy ahead).
+        let skip = ahead_n <= 0i64 || L >= c_le || guess_layer != L || skip_tail || qsa_kv_stream;
+        let b = (L & 1i64).to_u64();   // the parity (L & 1).
+        m272_wr(mut out, 0u64, if skip { 1u64 } else { 0u64 });
+        m272_wr(mut out, 8u64, b);
+        if skip {
+            m272_wr(mut out, 16u64, 0u64);   // want_count.
+            m272_wr(mut out, 24u64, 0u64);   // n_copied.
+            return 0u64;
+        }
+        // the want list: experts the router guessed more rows than the CPU share takes, not resident, not
+        // the peer's, not the ring peer's exclusive, and pinned; sorted most-rows-first (-rows ascending).
+        // collect (rows, expert) for the included experts, then sort descending by rows.
+        let cap = if n_expert < 512u64 { n_expert } else { 512u64 };
+        let wrows = [0u64; 512];
+        let wexp = [0u64; 512];
+        let nw = 0u64;
+        let e = 0u64;
+        while e < cap {
+            let c = m272_rd(inp, guess_rows_base + e * 8u64).to_i64();
+            let hr = m272_rd(inp, host_res_base + e * 8u64).to_i64();
+            let peer = m272_rd(inp, peer_has_base + e * 8u64) != 0u64;
+            let rpeer = m272_rd(inp, ring_peer_base + e * 8u64) != 0u64;
+            let pin = m272_rd(inp, pinned_base + e * 8u64) != 0u64;
+            if c <= maxt.to_i64() || hr >= 0i64 || peer || rpeer || !pin {
+                e += 1;
+                continue;
+            }
+            wrows[nw] = c.to_u64();
+            wexp[nw] = e;
+            nw += 1;
+            e += 1;
+        }
+        // sort descending by rows (most rows first); stable insertion sort (nw small).
+        let i = 1u64;
+        while i < nw {
+            let kr = wrows[i];
+            let ke = wexp[i];
+            let j = i;
+            while j > 0u64 && wrows[j - 1u64] < kr {
+                wrows[j] = wrows[j - 1u64];
+                wexp[j] = wexp[j - 1u64];
+                j -= 1;
+            }
+            wrows[j] = kr;
+            wexp[j] = ke;
+            i += 1;
+        }
+        let n_cand = if nw < ahead_n.to_u64() { nw } else { ahead_n.to_u64() };
+        let slot_base = stage + b * ahead_n.to_u64();
+        m272_wr(mut out, 16u64, nw);          // want_count.
+        m272_wr(mut out, 24u64, n_cand);      // n_cand (the candidates C considers, min(want_count, ahead_n)).
+        m272_wr(mut out, 32u64, slot_base);   // slot_base = STAGE + b*ahead_n; C assigns sl = slot_base + k
+                                              // per non-null blob (the stock's k++ skips null blobs).
+        let k = 0u64;
+        while k < n_cand {
+            m272_wr(mut out, 40u64 + k * 8u64, wexp[k]);
+            m272_wr(mut out, 40u64 + 512u64 * 8u64 + k * 8u64, wrows[k]);   // want_rows.
+            k += 1;
+        }
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // finish() state transition.
+        if inp.len() < 192u64 { m193_write_str(mut err, "m272: finish input too short"); return 1u64; }
+        let ple_land_ok = m272_rd(inp, 8u64) != 0u64;
+        let issuer_joinable = m272_rd(inp, 16u64) != 0u64;
+        let wait_issued_ok = m272_rd(inp, 24u64) != 0u64;
+        let T = m272_rd(inp, 32u64);
+        let D = m272_rd(inp, 40u64);
+        let n = m272_rd(inp, 48u64);
+        let c0 = m272_rd(inp, 56u64);
+        let p0 = m272_rd(inp, 64u64);
+        let next_ = m272_rd(inp, 72u64) != 0u64;
+        let keep_last_ = m272_rd(inp, 80u64) != 0u64;
+        let on_chunk = m272_rd(inp, 88u64) != 0u64;
+        let on_chunk_needs_rows = m272_rd(inp, 96u64) != 0u64;
+        let keep_here = m272_rd(inp, 104u64) != 0u64;
+        let keep_here_p0T = m272_rd(inp, 112u64) != 0u64;
+        let hand_rows = m272_rd(inp, 120u64);
+        let hand_buf_null = m272_rd(inp, 128u64) != 0u64;
+        let hand_row_bytes = m272_rd(inp, 136u64);
+        let hand_buf_ = m272_rd(inp, 144u64);
+        let df_taps_empty = m272_rd(inp, 152u64) != 0u64;
+        let df_taps_ring_size = m272_rd(inp, 160u64);
+        let df_tap_slot_ = m272_rd(inp, 168u64);
+        let need_rows_in = m272_rd(inp, 184u64) != 0u64;
+        // a stage that ends before layer 1: the rows land anyway.
+        if !ple_land_ok {
+            m272_wr(mut out, 0u64, 18446744073709551615u64);   // state = -1.
+            m272_wr(mut out, 8u64, 0u64);                        // bf16.
+            m272_wr(mut out, 16u64, 0u64);                       // need_rows.
+            m272_wr(mut out, 24u64, 0u64);                       // r_widen.
+            m272_wr(mut out, 32u64, 1u64);                       // handoff_buf_ok (stock default).
+            m272_wr(mut out, 40u64, df_tap_slot_);
+            m272_wr(mut out, 48u64, hand_buf_);
+            m272_wr(mut out, 56u64, 0u64);                       // async_launch.
+            return 0u64;
+        }
+        // the issuer join: a failed wait_issued is an error.
+        if issuer_joinable && !wait_issued_ok {
+            m272_wr(mut out, 0u64, 18446744073709551615u64);   // state = -1.
+            m272_wr(mut out, 8u64, 0u64);
+            m272_wr(mut out, 16u64, 0u64);
+            m272_wr(mut out, 24u64, 0u64);
+            m272_wr(mut out, 32u64, 1u64);
+            m272_wr(mut out, 40u64, df_tap_slot_);
+            m272_wr(mut out, 48u64, hand_buf_);
+            m272_wr(mut out, 56u64, 0u64);
+            return 0u64;
+        }
+        // the rows leave the chunk in FP32, or as BF16 when the next card would narrow them again.
+        let bf16 = next_ && !keep_last_ && !(on_chunk && on_chunk_needs_rows);
+        let need_rows = need_rows_in;
+        let r_widen = need_rows && !bf16;
+        m272_wr(mut out, 8u64, if bf16 { 1u64 } else { 0u64 });
+        m272_wr(mut out, 16u64, if need_rows { 1u64 } else { 0u64 });
+        m272_wr(mut out, 24u64, if r_widen { 1u64 } else { 0u64 });
+        // two-phase: Blood plans the hand-off preparation (the buffer check, the df_tap_slot rotation, the
+        // hand_buf toggle, the async launch) for a next_ chunk; C decides kept (c0+T>=n) / kept_run_ends
+        // (keep_here) / callback in the stock order (keep_here(p0+T) is called by C after the widening /
+        // progress and the early kept return, not pre-computed here).
+        let state = 0u64;
+        let handoff_buf_ok = 1u64;
+        let df_tap_slot_new = df_tap_slot_;
+        let hand_buf_new = hand_buf_;
+        let async_launch = 0u64;
+        if next_ {
+            let row_bytes = if bf16 { D * 2u64 } else { D * 4u64 };
+            handoff_buf_ok = if T > hand_rows || hand_buf_null || hand_row_bytes < row_bytes { 0u64 } else { 1u64 };
+            if handoff_buf_ok == 0u64 {
+                state = 18446744073709551615u64;   // -1: the hand-off buffer is too small.
+            } else {
+                df_tap_slot_new = if df_taps_empty || df_taps_ring_size == 0u64 {
+                    df_tap_slot_
+                } else {
+                    (df_tap_slot_ + 1u64) % df_taps_ring_size
+                };
+                hand_buf_new = hand_buf_ ^ 1u64;
+                async_launch = 1u64;
+            }
+        }
+        m272_wr(mut out, 0u64, state);
+        m272_wr(mut out, 32u64, handoff_buf_ok);
+        m272_wr(mut out, 40u64, df_tap_slot_new);
+        m272_wr(mut out, 48u64, hand_buf_new);
+        m272_wr(mut out, 56u64, async_launch);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m272: unknown mode");
+    return 1u64;
+}

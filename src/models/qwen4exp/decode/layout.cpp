@@ -1,6 +1,8 @@
 // src/models/qwen4exp/decode/layout.cpp - the shape checks.  See the header for why this exists.
 #include <cstring>
+#include <vector>
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/core/m267_blood_qwen4_decode_kv.hpp"
 
 #include <cstdio>
 
@@ -115,6 +117,71 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"indexer.q_norm.weight", g.idx_key_dim, WeightKind::F32, true, false},
         {"indexer.k_norm.weight", g.idx_key_dim, WeightKind::F32, true, false},
     };
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled() && basalt::core::m267::dll_ok()) {   // M278: dll health gate
+        // the pure Blood shape validator (m267 mode 15): geometry + the tensors this layer actually holds,
+        // checked against the per-suffix expected shapes. C keeps the WeightTable lookup + the err strings.
+        const uint64_t geom[18] = {(uint64_t) g.n_embd, (uint64_t) g.n_ff, (uint64_t) g.n_expert,
+                                   (uint64_t) g.shared_ff, (uint64_t) g.hc, (uint64_t) g.hc_lr,
+                                   (uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_d_conv,
+                                   (uint64_t) g.ssm_conv_channels, (uint64_t) g.ssm_value_dim, (uint64_t) g.n_head,
+                                   (uint64_t) g.n_head_kv, (uint64_t) g.head_dim, (uint64_t) g.idx_q_heads,
+                                   (uint64_t) g.idx_key_dim, g.dense() ? 1u : 0u, qsa ? 1u : 0u};
+        std::vector<uint64_t> tensors;
+        tensors.reserve(35 * 5);
+        for (int wi = 0; wi < 25; ++wi) {
+            const WeightRef* r = v.get(want2[wi].suffix);
+            if (r) {
+                tensors.push_back((uint64_t) wi); tensors.push_back((uint64_t) r->ne0);
+                tensors.push_back((uint64_t) r->ne1); tensors.push_back((uint64_t) r->elements);
+                tensors.push_back((uint64_t) r->kind);
+            }
+        }
+        for (int wi = 0; wi < 10; ++wi) {
+            const WeightRef* r = v.get(want1[wi].suffix);
+            if (r) {
+                tensors.push_back((uint64_t) (25 + wi)); tensors.push_back((uint64_t) r->ne0);
+                tensors.push_back((uint64_t) r->ne1); tensors.push_back((uint64_t) r->elements);
+                tensors.push_back((uint64_t) r->kind);
+            }
+        }
+        const auto sc = basalt::core::m267::blood_shape_check(geom, (uint64_t) (tensors.size() / 5), tensors.data());
+        // M281: sc.ok==0 is a REAL blood shape rejection only when the blood plan ran (status Ok). A blood
+        // infra failure (BloodErr/Truncated/Exc/DllFail) returns sc={} (ok=0) but is NOT a real rejection
+        // -> fall through (stock: no blood shape check, the layer proceeds), don't fail on the zero default.
+        if (basalt::core::m267::m267_last_status() == basalt::core::m267::M267Status::Ok && sc.ok == 0) {
+            const int64_t fs = (int64_t) sc.fail_suffix;
+            if (sc.fail_code == 1) {
+                const char* nm = fs < 25 ? want2[fs].suffix : want1[fs - 25].suffix;
+                err = "layer " + std::to_string(layer) + ": missing " + v.name(nm);
+            } else if (fs < 25) {
+                const WeightRef* r = v.get(want2[fs].suffix);
+                const char* what = sc.fail_code == 2 ? "ne0" : "ne1";
+                const int64_t got = sc.fail_code == 2 ? (r ? r->ne0 : 0) : (r ? r->ne1 : 0);
+                const int64_t want = sc.fail_code == 2 ? want2[fs].ne0 : want2[fs].ne1;
+                return fail(err, v, want2[fs].suffix, what, got, want);
+            } else {
+                const WeightRef* r = v.get(want1[fs - 25].suffix);
+                if (sc.fail_code == 4) {
+                    return fail(err, v, want1[fs - 25].suffix, "elements", r ? r->elements : 0,
+                                want1[fs - 25].elements);
+                }
+                const uint64_t want_bytes =
+                    (uint64_t) want1[fs - 25].elements *
+                    (want1[fs - 25].kind == WeightKind::Bf16InF32 ? 2u : 4u);
+                char buf[512];
+                std::snprintf(buf, sizeof buf,
+                              "layer %lld: %s is engine form %d (%llu B), the kernels read it as form %d (%llu B)",
+                              (long long) layer, v.name(want1[fs - 25].suffix).c_str(), r ? (int) r->kind : -1,
+                              r ? (unsigned long long) r->bytes : 0ull, (int) want1[fs - 25].kind,
+                              (unsigned long long) want_bytes);
+                err = buf;
+            }
+            return false;
+        }
+        return true;
+    }
+#endif
     for (const Want1& w : want1) {
         if (g.dense() && routed_only(w.suffix)) continue;
         if (w.qsa_only && !qsa) continue;

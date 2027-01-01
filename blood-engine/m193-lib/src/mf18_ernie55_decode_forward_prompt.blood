@@ -1,0 +1,178 @@
+namespace bbm5a
+
+// MF18: the ERNIE-5.5-Flash true continuation / prefill / decode host control in pure Blood (ernie55
+// session_decode.cpp decode_window / draft_end / prefill_chunk, session_forward.cpp forward_part, session_prompt.cpp
+// make_prompt_bufs are the consumers). Blood is the decision-maker for the ERNIE-5.5 session's continuation / prefill /
+// decode host control -- the decode window's validate (the n_tokens out of range / the context limit reached), the
+// draft_end's validate (the no dspark drafter loaded / the draft pending / the min(max_n, last_draft_n)), the prefill
+// chunk's validate (the n_tokens <= 0 / the prefill exceeds context), the forward_part's rows (the T rows, the layers
+// [l0, l1)), the prompt bufs alloc (the R * H * 4 + R * 4 bytes, the count_only granule rounding) and the decode
+// window's chunks (the kMaxDecodeWindow granule, the last chunk's rows). C keeps the GPU kernel / launch and the OS
+// IO (the cudaMalloc / cudaMemcpyAsync / cudaHostGetDevicePointer / the forward_part / the stage_rows / the join_moe /
+// the sample_tokens / the tier->begin_token / the tier->publish_held / the tier->pump). This is the ERNIE-5.5 true
+// continuation / prefill / decode host control (the ernie55 session, BEYOND MF15's session_state.cpp running_bytes /
+// running_state / running_restored / cells_bytes / can_copy_cells_from / save_cells / trim_kv); MF15 did the ERNIE-5.5
+// session's state / continuation / checkpoint / KV restore, this is the ERNIE-5.5 session's own continuation /
+// prefill / decode host control. The ERNIE-5.5 weights are SHA-verified
+// Source provenance comment omitted.
+// geometry-driven. The decisions:
+//   decode_window_validate   - session_decode.cpp:40-158: n_tokens <= 0 || n_tokens > kMaxDecodeWindow -> error_code
+//                            1 "ernie55: decode_window n_tokens out of range"; pos < 0 || pos + n_tokens > context ->
+//                            error_code 2 Refused "ernie55: context limit reached".
+//   draft_end_validate       - session_decode.cpp:27-38: !drafter_on -> error_code 1 NotImplemented "ernie55: no
+//                            dspark drafter loaded"; !draft_pending -> ok, n = 0; else n = min(max_n, last_draft_n).
+//   prefill_chunk_validate   - session_decode.cpp:160-248: n_tokens <= 0 -> ok, n = 0 (return {}); pos < 0 || pos +
+//                            n_tokens > context -> error_code 1 Refused "ernie55: prefill exceeds context".
+//   forward_part_rows        - session_forward.cpp:20-68: rows = T, layers = l1 - l0 (the forward_part's T rows, the
+//                            layers [l0, l1)).
+//   prompt_bufs_alloc        - session_prompt.cpp:92-123: bytes = R * H * 4 + R * 4 (the prompt bufs: the x_in float
+//                            R*H*4 + the pos int32 R*4); count_only_bytes = (bytes + (alloc_granule - 1)) /
+//                            alloc_granule * alloc_granule (the make_prompt_bufs alloc granule rounding).
+//   decode_window_chunks     - session_decode.cpp:40-158: n_chunks = (n_tokens + kMaxDecodeWindow - 1) /
+//                            kMaxDecodeWindow; last_chunk_rows = n_tokens - (n_chunks - 1) * kMaxDecodeWindow (the
+//                            decode window's chunks, the kMaxDecodeWindow granule).
+// Constants: kMaxDecodeWindow (the max decode window), kAttRows (the attention rows), H (n_embd), alloc_granule
+// (2<<20, the make_prompt_bufs alloc granule). Sizes use mf18_wide_mul (shift-add, exact mod 2^64, proven in MF3)
+// since R * H * 4 / n_tokens * kMaxDecodeWindow cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf18_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf18_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf18_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). R * H * 4 / n_tokens *
+// kMaxDecodeWindow cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+fn mf18_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf18_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+@export("mf18_ernie55_decode_forward_prompt")
+pub fn mf18_ernie55_decode_forward_prompt(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf18: input too short"); return 1u64; }
+    let mode = mf18_rd(inp, 0u64);
+
+    if mode == 0u64 {   // decode_window_validate(n_tokens, pos, context, kMaxDecodeWindow).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf18: decode_window_validate input too short"); return 1u64; }
+        let n_tokens = mf18_rd(inp, 8u64).to_i64();
+        let pos = mf18_rd(inp, 16u64).to_i64();
+        let context = mf18_rd(inp, 24u64).to_i64();
+        let kMaxDecodeWindow = mf18_rd(inp, 32u64).to_i64();
+        // n_tokens <= 0 || n_tokens > kMaxDecodeWindow -> error_code 1 "ernie55: decode_window n_tokens out of range";
+        // pos < 0 || pos + n_tokens > context -> error_code 2 Refused "ernie55: context limit reached".
+        if n_tokens <= 0i64 || n_tokens > kMaxDecodeWindow {
+            mf18_wr(mut out, 0u64, 0u64); mf18_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if pos < 0i64 || pos + n_tokens > context {
+            mf18_wr(mut out, 0u64, 0u64); mf18_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        mf18_wr(mut out, 0u64, 1u64); mf18_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // draft_end_validate(drafter_on, draft_pending, max_n, last_draft_n).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf18: draft_end_validate input too short"); return 1u64; }
+        let drafter_on = mf18_rd(inp, 8u64) != 0u64;
+        let draft_pending = mf18_rd(inp, 16u64) != 0u64;
+        let max_n = mf18_rd(inp, 24u64).to_i64();
+        let last_draft_n = mf18_rd(inp, 32u64).to_i64();
+        // !drafter_on -> error_code 1 NotImplemented "ernie55: no dspark drafter loaded"; !draft_pending -> ok, n = 0;
+        // else n = min(max_n, last_draft_n).
+        if !drafter_on {
+            mf18_wr(mut out, 0u64, 0u64); mf18_wr(mut out, 8u64, 1u64); mf18_wr(mut out, 16u64, 0u64); return 0u64;
+        }
+        if !draft_pending {
+            mf18_wr(mut out, 0u64, 1u64); mf18_wr(mut out, 8u64, 0u64); mf18_wr(mut out, 16u64, 0u64); return 0u64;
+        }
+        let n = mf18_min_i(max_n, last_draft_n);
+        mf18_wr(mut out, 0u64, 1u64); mf18_wr(mut out, 8u64, 0u64); mf18_wr(mut out, 16u64, n.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // prefill_chunk_validate(n_tokens, pos, context).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf18: prefill_chunk_validate input too short"); return 1u64; }
+        let n_tokens = mf18_rd(inp, 8u64).to_i64();
+        let pos = mf18_rd(inp, 16u64).to_i64();
+        let context = mf18_rd(inp, 24u64).to_i64();
+        // n_tokens <= 0 -> ok, n = 0 (return {}); pos < 0 || pos + n_tokens > context -> error_code 1 Refused
+        // "ernie55: prefill exceeds context".
+        if n_tokens <= 0i64 {
+            mf18_wr(mut out, 0u64, 1u64); mf18_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        if pos < 0i64 || pos + n_tokens > context {
+            mf18_wr(mut out, 0u64, 0u64); mf18_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        mf18_wr(mut out, 0u64, 1u64); mf18_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // forward_part_rows(T, l0, l1, n_layers).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf18: forward_part_rows input too short"); return 1u64; }
+        let T = mf18_rd(inp, 8u64);
+        let l0 = mf18_rd(inp, 16u64);
+        let l1 = mf18_rd(inp, 24u64);
+        let n_layers = mf18_rd(inp, 32u64);
+        // rows = T, layers = l1 - l0 (the forward_part's T rows, the layers [l0, l1)).
+        mf18_wr(mut out, 0u64, T);   // rows = T
+        mf18_wr(mut out, 8u64, l1 - l0);   // layers = l1 - l0
+        mf18_wr(mut out, 16u64, n_layers);   // n_layers (the whole cut)
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // prompt_bufs_alloc(R, H, alloc_granule).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf18: prompt_bufs_alloc input too short"); return 1u64; }
+        let R = mf18_rd(inp, 8u64);
+        let H = mf18_rd(inp, 16u64);
+        let alloc_granule = mf18_rd(inp, 24u64);
+        // bytes = R * H * 4 + R * 4 (the prompt bufs: the x_in float R*H*4 + the pos int32 R*4); count_only_bytes =
+        // (bytes + (alloc_granule - 1)) / alloc_granule * alloc_granule (the make_prompt_bufs alloc granule rounding).
+        let bytes = mf18_wide_mul(mf18_wide_mul(R, H), 4u64) + mf18_wide_mul(R, 4u64);
+        let count_only_bytes = (bytes + (alloc_granule - 1u64)) / alloc_granule * alloc_granule;
+        mf18_wr(mut out, 0u64, bytes);
+        mf18_wr(mut out, 8u64, count_only_bytes);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // decode_window_chunks(n_tokens, kMaxDecodeWindow).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf18: decode_window_chunks input too short"); return 1u64; }
+        let n_tokens = mf18_rd(inp, 8u64).to_i64();
+        let kMaxDecodeWindow = mf18_rd(inp, 16u64).to_i64();
+        // n_chunks = (n_tokens + kMaxDecodeWindow - 1) / kMaxDecodeWindow; last_chunk_rows = n_tokens - (n_chunks - 1)
+        // * kMaxDecodeWindow (the decode window's chunks, the kMaxDecodeWindow granule).
+        if n_tokens <= 0i64 || kMaxDecodeWindow <= 0i64 {
+            mf18_wr(mut out, 0u64, 0u64); mf18_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        let n_chunks = (n_tokens + kMaxDecodeWindow - 1i64) / kMaxDecodeWindow;
+        let last_chunk_rows = n_tokens - (n_chunks - 1i64) * kMaxDecodeWindow;
+        mf18_wr(mut out, 0u64, n_chunks.to_u64());
+        mf18_wr(mut out, 8u64, last_chunk_rows.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf18: unknown mode");
+    return 1u64;
+}

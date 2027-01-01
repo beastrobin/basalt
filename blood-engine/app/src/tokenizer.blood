@@ -1,11 +1,39 @@
 namespace bbm5a
 
+// M135: backend select. Default = the C++ adapter (the M126-proven chain, bb_qwen_tok_*);
+// BLOOD_M135_NATIVE=1 opts into the pure Blood path (app/src/native_tokenizer.blood, the M131 core
+// behind the M135 facade + the C slot registry). Both backends share the u64 handle shape and the
+// post-M126 caps; the fixtures and the chat lanes dispatch on the same flag.
 extern service TextTok {
     fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_qwen_tok_new";
     fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode";
     fn encode_chat(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode_chat";
-    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_qwen_tok_decode";
+    fn decode(handle: u64, ids: [u32], mut text: [u8], preserve: i32) -> i32 = "bb_qwen_tok_decode";
     fn close(handle: u64) = "bb_qwen_tok_free";
+}
+
+fn m135_native_backend() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M135_NATIVE").unwrap_or("");
+    v == "1"
+}
+
+// M155: the non-Qwen opt-in is a SEPARATE flag - the Muse/Gemma/Mistral C++ paths stay the default
+// until BLOOD_M155_NATIVE_MUSE=1. One family at a time (Muse Glimmer first).
+fn m135_native_muse_backend() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M155_NATIVE_MUSE").unwrap_or("");
+    v == "1"
+}
+
+// M160: the Mistral opt-in is a SEPARATE flag too (the Mistral C++ path stays the default).
+fn m135_native_mistral_backend() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M160_NATIVE_MISTRAL").unwrap_or("");
+    v == "1"
+}
+
+// M167: the Gemma opt-in is a SEPARATE flag too (the Gemma C++ path stays the default).
+fn m135_native_gemma_backend() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M167_NATIVE_GEMMA").unwrap_or("");
+    v == "1"
 }
 
 // M105: the Muse Glimmer o200k tokenizer over the pack's OWN tables (vocab.json/merges.txt/
@@ -21,13 +49,31 @@ extern service MuseTok {
 }
 
 fn tokenizer_table(id: u64, pack: Pack, name: str, cap: u64) -> Vec<u8>
-    needs { PackIO } fails { Invalid } {
+    needs { PackIO, M175Pack, std.sys.Env } fails { Invalid } {
     let entry = section(pack.sections.view_of(), name)?;
     if entry.bytes > cap { fail Invalid { reason: "tokenizer_table_limit" }; }
+    if m175_native_packread() {
+        let d = m175_read(id, entry.offset, entry.bytes)?;
+        return d;
+    }
     range(id, entry.offset, entry.bytes)?
 }
 
-fn tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, TextTok } fails { Invalid } {
+// M175: fixture-local table read - under BLOOD_M175_NATIVE_PACKREAD the m135tok fixture pulls the
+// tokenizer tables through the Blood pack reader (m175_read); the default keeps the PackIO range
+// read. The serve lane's tokenizer_table stays PackIO (frozen needs chain untouched).
+fn m135_fixture_table(id: u64, pack: Pack, name: str, cap: u64, use_m175: bool) -> Vec<u8>
+    needs { PackIO, M175Pack } fails { Invalid } {
+    let entry = section(pack.sections.view_of(), name)?;
+    if entry.bytes > cap { fail Invalid { reason: "tokenizer_table_limit" }; }
+    if use_m175 {
+        let d = m175_read(id, entry.offset, entry.bytes)?;
+        return d;
+    }
+    range(id, entry.offset, entry.bytes)?
+}
+
+fn tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env } fails { Invalid } {
     let raw = tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536u64)?;
     let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
     let .Some(pre) = meta.get_view("pre") else { fail Invalid { reason: "tokenizer_profile" }; };
@@ -41,60 +87,218 @@ fn tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, TextTok } fails { I
     let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
     let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
     let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    if m180_blood_reg() {
+        let (tok, terr) = m180_tok_open(mut reg, M180_FAM_QWEN4, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
+    if m135_native_backend() {
+        let (tok, terr) = m135_tok_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
     let tok = TextTok.open(vocab.view_of(), merges.view_of(), types.view_of());
     if tok == 0u64 { fail Invalid { reason: "tokenizer_load" }; }
     tok
 }
 
-fn encode_prompt(tok: u64, text: str) -> Vec<u64> needs { TextTok } fails { Invalid } {
-    if text.len() == 0u64 || text.len() > 8192u64 || text.contains("\0") {
+fn encode_prompt(reg: [M180Slot], tok: u64, text: str) -> Vec<u64> needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+    if text.len() == 0u64 || text.len() > 262144u64 || text.contains("\0") {
         fail Invalid { reason: "text_prompt_size_or_character" };
     }
-    let buffer = Vec.filled<u32>(MAX_SESSION_TOKENS, 0u32);
+    if m180_native() {
+        // M135: the Blood encode returns the ids directly (no fixed scratch); the M126 per-segment
+        // bound still applies - BPE never emits more tokens than characters.
+        let (ids, err) = m180_encode(reg, tok, std.bytes.of_str(text), false);
+        if !err.is_empty() { fail Invalid { reason: "tokenizer_encode" }; }
+        return ids;
+    }
+    // M126: size the encode buffer to the segment (BPE tokens <= chars); see encode_chat_special.
+    let cap = text.len();
+    let buffer = Vec.filled<u32>(cap, 0u32);
     let len = TextTok.encode(tok, std.bytes.of_str(text),
-                            mut buffer.items.slice_mut(0u64, MAX_SESSION_TOKENS));
-    if len <= 0 || len.to_u64() > MAX_SESSION_TOKENS { fail Invalid { reason: "tokenizer_encode" }; }
+                            mut buffer.items.slice_mut(0u64, cap));
+    if len <= 0 || len.to_u64() > cap { fail Invalid { reason: "tokenizer_encode" }; }
     let ids: Vec<u64> = Vec.with_capacity(len.to_u64());
     for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
     ids
 }
 
-fn decoded_text(tok: u64, ids: [u64]) -> str needs { TextTok } fails { Invalid } {
+// M110: the Qwen3.8-27B (qwen35) tokenizer. The SAME bb_qwen_tok the qwen4exp arm uses (pretok_qwen35,
+// ignore_merges, vocab 248320): the stock qwen35 adapter declares tokenizer_spec {"tokenizer.ggml.tokens",
+// "qwen"} + pretokenizer pretok_qwen35 + token_names qwen_token_names(), identical to qwen4exp's, and the
+// pack's tokenizer.json names pre=qwen35 (model gpt2, vocab_size 248320, add_bos false). tokenizer_for
+// above accepts pre=="qwen4" only, so qwen35 gets its own profile check on the same native loader.
+fn qwen35_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let raw = tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536u64)?;
+    let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    let .Some(pre) = meta.get_view("pre") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(model) = meta.get_view("model") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(size) = meta.get_view("vocab_size") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(bos) = meta.get_view("add_bos_token") else { fail Invalid { reason: "tokenizer_profile" }; };
+    if (pre.as_str() ?? "") != "qwen35" || (model.as_str() ?? "") != "gpt2" ||
+       (size.as_u64() ?? 0u64) != EMBED_VOCAB || (bos.as_bool() ?? true) {
+        fail Invalid { reason: "tokenizer_profile" };
+    }
+    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
+    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
+    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    if m180_blood_reg() {
+        let (tok, terr) = m180_tok_open(mut reg, M180_FAM_QWEN35, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
+    if m135_native_backend() {
+        let (tok, terr) = m135_tok_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
+    let tok = TextTok.open(vocab.view_of(), merges.view_of(), types.view_of());
+    if tok == 0u64 { fail Invalid { reason: "tokenizer_load" }; }
+    tok
+}
+
+fn decoded_text(reg: [M180Slot], tok: u64, ids: [u64], preserve: i32) -> str needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
     let codes: Vec<u32> = Vec.with_capacity(ids.len());
     for id in ids { codes.push(id.to_u32()); }
-    let capacity = 1048576u64;
+    if m180_native() {
+        // M135: the Blood decode grows its own output; the M126 count cap (65536) still applies inside,
+        // so a full 8192-token generation decodes in ONE call.
+        let (bytes, err) = m180_decode(reg, tok, codes.view_of(), preserve);
+        if !err.is_empty() { fail Invalid { reason: "tokenizer_decode" }; }
+        return std.text.from_utf8_lossy(bytes.view_of());
+    }
+    // M126: 8 MB - a full 8192-token generation decodes in ONE call (the FFI decode count cap is
+    // 65536), and the worst case is 8192 tokens at the 128-byte longest-token bound.
+    let capacity = 8388608u64;
     let buffer = Vec.filled<u8>(capacity, 0u8);
-    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
+    let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity), preserve);
     if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "tokenizer_decode" }; }
     let bytes = buffer.view_of();
     std.text.from_utf8_lossy(bytes[0u64..size.to_u64()])
 }
 
-fn tokenize_request(id: u64, pack: Pack, text: str) -> str
-    needs { PackIO, TextTok } fails { Invalid } {
-    let tok = tokenizer_for(id, pack)?;
+fn tokenize_request(reg: [M180Slot], id: u64, pack: Pack, text: str) -> str
+    needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let r = m180_make_reg();
+    let tok = tokenizer_for(mut r, id, pack)?;
     let result = try {
-        let ids = encode_prompt(tok, text)?;
-        let decoded = decoded_text(tok, ids.view_of())?;
+        let ids = encode_prompt(r.view_of(), tok, text)?;
+        let decoded = decoded_text(r.view_of(), tok, ids.view_of(), 0i32)?;
         let numbers = std.json.encode(ids);
         let plain = std.json.encode(decoded);
         "{\"mode\":\"tokenize\",\"ids\":$numbers,\"text\":$plain}\n"
     } catch {
         Invalid { reason } => {
-            TextTok.close(tok);
+            if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); }
             fail Invalid { reason };
         }
     };
-    TextTok.close(tok);
+    if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); }
     result
+}
+
+// M135: the app-side tokenizer fixture - same JSON shape as adapter_harness.exe and the M131 driver
+// ({"ids":[...],"chat":[...],"decode_hex":"...","decode_chat_hex":"...","n":N,"chat_n":M}), fed via
+// stdin {"text": "..."} like m89tok. Profile-flexible: a qwen4 pack goes through tokenizer_for, a
+// qwen35 pack through qwen35_tokenizer_for - both load via the pure Blood M131 core.
+fn m135_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    let raw = m135_fixture_table(id, pack, "tokenizer/tokenizer.json", 65536u64, use_m175)?;
+    let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    let pre = (meta.get_view("pre") ?? std.json.Value.Null).as_str() ?? "";
+    // m135tok is the native experiment entry: ALWAYS the Blood backend (bypass the dual dispatch),
+    // profile gate kept - qwen4/qwen35 on the M131 core, museglimmer on the M155 Muse core.
+    let is_muse = pre == "museglimmer";
+    let is_mistral = pre == "mistral5";
+    let is_gemma = pre == "gemma4";
+    if !is_muse && !is_mistral && !is_gemma && pre != "qwen4" && pre != "qwen35" { fail Invalid { reason: "tokenizer_profile" }; }
+    let vocab = m135_fixture_table(id, pack, "tokenizer/vocab.json", 67108864u64, use_m175)?;
+    let merges = m135_fixture_table(id, pack, "tokenizer/merges.txt", 16777216u64, use_m175)?;
+    let types = m135_fixture_table(id, pack, "tokenizer/token_type.json", 2097152u64, use_m175)?;
+    let tok = if is_muse && use_blood_reg {
+        let (t, terr) = m180_muse_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        t
+    } else if is_muse {
+        let (t, terr) = m155_muse_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        t
+    } else if is_mistral && use_blood_reg {
+        let (t, terr) = m180_mistral_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        t
+    } else if is_mistral {
+        let (t, terr) = m160_mistral_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        t
+    } else if is_gemma && use_blood_reg {
+        let (t, terr) = m180_gemma_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        t
+    } else if is_gemma {
+        let (t, terr) = m167_gemma_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        t
+    } else if use_blood_reg {
+        let (t, terr) = m180_tok_open(mut reg, M180_FAM_QWEN4, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        t
+    } else {
+        let (t, terr) = m135_tok_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        t
+    };
+    defer { if is_muse && use_blood_reg { m180_muse_close(mut reg, tok); } else if is_muse { m155_muse_close(tok); } else if is_mistral && use_blood_reg { m180_mistral_close(mut reg, tok); } else if is_mistral { m160_mistral_close(tok); } else if is_gemma && use_blood_reg { m180_gemma_close(mut reg, tok); } else if is_gemma { m167_gemma_close(tok); } else if use_blood_reg { m180_tok_close(mut reg, tok); } else { m135_tok_close(tok); } }
+    let b = std.bytes.Bytes.new();
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {};
+    let rawj = try { b.to_str()? } catch { std.Malformed { .. } => "" };
+    let body = std.json.Value.parse(rawj) ?? std.json.Value.Null;
+    let text = m85_json_value_str(body.get_view("text") ?? std.json.Value.Null);
+    let (ids, e1) = if is_muse && use_blood_reg { m180_muse_encode(reg, tok, std.bytes.of_str(text)) } else if is_muse { m155_muse_encode(tok, std.bytes.of_str(text)) } else if is_mistral && use_blood_reg { m180_mistral_encode(reg, tok, std.bytes.of_str(text), false) } else if is_mistral { m160_mistral_encode_plain(tok, std.bytes.of_str(text)) } else if is_gemma && use_blood_reg { m180_gemma_encode(reg, tok, std.bytes.of_str(text)) } else if is_gemma { m167_gemma_encode(tok, std.bytes.of_str(text)) } else if use_blood_reg { m180_tok_encode(reg, tok, std.bytes.of_str(text), false) } else { m135_tok_encode(tok, std.bytes.of_str(text), false) };
+    if !e1.is_empty() { fail Invalid { reason: e1 }; }
+    let (chat, e2) = if is_muse && use_blood_reg { m180_muse_encode(reg, tok, std.bytes.of_str(text)) } else if is_muse { m155_muse_encode(tok, std.bytes.of_str(text)) } else if is_mistral && use_blood_reg { m180_mistral_encode(reg, tok, std.bytes.of_str(text), true) } else if is_mistral { m160_mistral_encode_chat(tok, std.bytes.of_str(text)) } else if is_gemma && use_blood_reg { m180_gemma_encode(reg, tok, std.bytes.of_str(text)) } else if is_gemma { m167_gemma_encode(tok, std.bytes.of_str(text)) } else if use_blood_reg { m180_tok_encode(reg, tok, std.bytes.of_str(text), true) } else { m135_tok_encode(tok, std.bytes.of_str(text), true) };
+    if !e2.is_empty() { fail Invalid { reason: e2 }; }
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for x in ids.view_of() { codes.push(x.to_u32()); }
+    let (dec, e3) = if is_muse && use_blood_reg { m180_muse_decode(reg, tok, codes.view_of()) } else if is_muse { m155_muse_decode(tok, codes.view_of()) } else if is_mistral && use_blood_reg { m180_mistral_decode(reg, tok, codes.view_of()) } else if is_mistral { m160_mistral_decode(tok, codes.view_of()) } else if is_gemma && use_blood_reg { m180_gemma_decode(reg, tok, codes.view_of()) } else if is_gemma { m167_gemma_decode(tok, codes.view_of()) } else if use_blood_reg { m180_tok_decode(reg, tok, codes.view_of(), 0i32) } else { m135_tok_decode(tok, codes.view_of(), 0i32) };
+    if !e3.is_empty() { fail Invalid { reason: e3 }; }
+    let ccodes: Vec<u32> = Vec.with_capacity(chat.len());
+    for x in chat.view_of() { ccodes.push(x.to_u32()); }
+    let (dec_chat, e4) = if is_muse && use_blood_reg { m180_muse_decode(reg, tok, ccodes.view_of()) } else if is_muse { m155_muse_decode(tok, ccodes.view_of()) } else if is_mistral && use_blood_reg { m180_mistral_decode(reg, tok, ccodes.view_of()) } else if is_mistral { m160_mistral_decode(tok, ccodes.view_of()) } else if is_gemma && use_blood_reg { m180_gemma_decode(reg, tok, ccodes.view_of()) } else if is_gemma { m167_gemma_decode(tok, ccodes.view_of()) } else if use_blood_reg { m180_tok_decode(reg, tok, ccodes.view_of(), 0i32) } else { m135_tok_decode(tok, ccodes.view_of(), 0i32) };
+    if !e4.is_empty() { fail Invalid { reason: e4 }; }
+    let n = ids.len();
+    let chat_n = chat.len();
+    let ids_j = std.json.encode(ids);
+    let chat_j = std.json.encode(chat);
+    let dec_hex = m135_hex(dec.view_of());
+    let dec_chat_hex = m135_hex(dec_chat.view_of());
+    output("{\"ids\":$ids_j,\"chat\":$chat_j,\"decode_hex\":\"$dec_hex\",\"decode_chat_hex\":\"$dec_chat_hex\",\"n\":$n,\"chat_n\":$chat_n}\n")?;
+    0u8
 }
 
 // M105: the Muse o200k tokenizer from the pack's own tables. No Qwen tokenizer.json profile check -
 // the pack's pre is "museglimmer" (vocab 202048); bb_muse_tok_new loads whatever vocab.json names.
-fn muse_tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, MuseTok } fails { Invalid } {
+fn muse_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { PackIO, M175Pack, MuseTok, M135Reg, std.sys.Env } fails { Invalid } {
     let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
     let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
     let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    if m180_blood_reg() {
+        let (tok, terr) = m180_muse_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
+    if m135_native_muse_backend() {
+        let (tok, terr) = m155_muse_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
     let tok = MuseTok.open(vocab.view_of(), merges.view_of(), types.view_of());
     if tok == 0u64 { fail Invalid { reason: "muse_tokenizer_load" }; }
     tok
@@ -102,7 +306,17 @@ fn muse_tokenizer_for(id: u64, pack: Pack) -> u64 needs { PackIO, MuseTok } fail
 
 // One encode of the whole rendered prompt (parse_special=True inside): the framing specials become
 // their single ids. The prompt is built as bytes (muse_render_prompt) and passed straight through.
-fn muse_encode(tok: u64, text: [u8]) -> Vec<u64> needs { MuseTok } fails { Invalid } {
+fn muse_encode(reg: [M180Slot], tok: u64, text: [u8]) -> Vec<u64> needs { MuseTok, M135Reg, std.sys.Env } fails { Invalid } {
+    if m180_blood_reg() {
+        let (ids, err) = m180_muse_encode(reg, tok, text);
+        if !err.is_empty() || ids.len() == 0u64 || ids.len() > 65536u64 { fail Invalid { reason: "muse_tokenizer_encode" }; }
+        return ids;
+    }
+    if m135_native_muse_backend() {
+        let (ids, err) = m155_muse_encode(tok, text);
+        if !err.is_empty() || ids.len() == 0u64 || ids.len() > 65536u64 { fail Invalid { reason: "muse_tokenizer_encode" }; }
+        return ids;
+    }
     let buffer = Vec.filled<u32>(65536u64, 0u32);
     let len = MuseTok.encode(tok, text, mut buffer.items.slice_mut(0u64, 65536u64));
     if len <= 0 || len.to_u64() > 65536u64 { fail Invalid { reason: "muse_tokenizer_encode" }; }
@@ -112,9 +326,14 @@ fn muse_encode(tok: u64, text: [u8]) -> Vec<u64> needs { MuseTok } fails { Inval
 }
 
 // One generated token -> its raw bytes (the framing specials come back as their literal text).
-fn muse_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { MuseTok } fails { Invalid } {
+fn muse_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { MuseTok, M135Reg, std.sys.Env } fails { Invalid } {
     let codes: Vec<u32> = Vec.with_capacity(1u64);
     codes.push(tid.to_u32());
+    if m135_native_muse_backend() {
+        let (out, err) = m155_muse_decode(tok, codes.view_of());
+        if !err.is_empty() || out.len() > 4096u64 { fail Invalid { reason: "muse_tokenizer_decode" }; }
+        return out;
+    }
     let buffer = Vec.filled<u8>(4096u64, 0u8);
     let size = MuseTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 4096u64));
     if size < 0 || size.to_u64() > 4096u64 { fail Invalid { reason: "muse_tokenizer_decode" }; }
@@ -125,13 +344,232 @@ fn muse_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { MuseTok } fails { Inv
 
 // The whole reply's generated ids -> their text (the framing specials included as literals; the
 // caller's Glimmer parser reads them).
-fn muse_decode_all(tok: u64, ids: [u64]) -> Vec<u8> needs { MuseTok } fails { Invalid } {
+fn muse_decode_all(tok: u64, ids: [u64]) -> Vec<u8> needs { MuseTok, M135Reg, std.sys.Env } fails { Invalid } {
     let codes: Vec<u32> = Vec.with_capacity(ids.len());
     for id in ids { codes.push(id.to_u32()); }
+    if m135_native_muse_backend() {
+        let (out, err) = m155_muse_decode(tok, codes.view_of());
+        if !err.is_empty() { fail Invalid { reason: "muse_tokenizer_decode" }; }
+        return out;
+    }
     let capacity = 1048576u64;
     let buffer = Vec.filled<u8>(capacity, 0u8);
     let size = MuseTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
     if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "muse_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// M107: the Gemma4 SentencePiece tokenizer from the pack's own tables (both installed packs - the dense
+// 31B and the MoE 26B-A4B - carry a byte-identical tokenizer). No Qwen tokenizer.json profile check -
+// the pack's pre is "gemma4" (vocab 262144); bb_gemma_tok_new loads whatever vocab.json names.
+extern service GemmaTok {
+    fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_gemma_tok_new";
+    fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_gemma_tok_encode";
+    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_gemma_tok_decode";
+    fn close(handle: u64) = "bb_gemma_tok_free";
+}
+
+fn gemma_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { PackIO, M175Pack, GemmaTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
+    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
+    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    if m180_blood_reg() {
+        let (tok, terr) = m180_gemma_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
+    if m135_native_gemma_backend() {
+        let (tok, terr) = m167_gemma_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
+    let tok = GemmaTok.open(vocab.view_of(), merges.view_of(), types.view_of());
+    if tok == 0u64 { fail Invalid { reason: "gemma_tokenizer_load" }; }
+    tok
+}
+
+// One encode of the whole rendered prompt (parse_special=True inside): the framing specials become
+// their single ids. The prompt is built as bytes (gemma_render_prompt) and passed straight through.
+fn gemma_encode(reg: [M180Slot], tok: u64, text: [u8]) -> Vec<u64> needs { GemmaTok, M135Reg, std.sys.Env } fails { Invalid } {
+    if m180_blood_reg() {
+        let (ids, err) = m180_gemma_encode(reg, tok, text);
+        if !err.is_empty() || ids.len() == 0u64 || ids.len() > 65536u64 { fail Invalid { reason: "gemma_tokenizer_encode" }; }
+        return ids;
+    }
+    if m135_native_gemma_backend() {
+        let (ids, err) = m167_gemma_encode(tok, text);
+        if !err.is_empty() || ids.len() == 0u64 || ids.len() > 65536u64 { fail Invalid { reason: "gemma_tokenizer_encode" }; }
+        return ids;
+    }
+    let buffer = Vec.filled<u32>(65536u64, 0u32);
+    let len = GemmaTok.encode(tok, text, mut buffer.items.slice_mut(0u64, 65536u64));
+    if len <= 0 || len.to_u64() > 65536u64 { fail Invalid { reason: "gemma_tokenizer_encode" }; }
+    let ids: Vec<u64> = Vec.with_capacity(len.to_u64());
+    for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
+    ids
+}
+
+// One generated token -> its raw bytes (the framing specials come back as their literal text).
+fn gemma_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { GemmaTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(1u64);
+    codes.push(tid.to_u32());
+    if m135_native_gemma_backend() {
+        let (out, err) = m167_gemma_decode(tok, codes.view_of());
+        if !err.is_empty() || out.len() > 4096u64 { fail Invalid { reason: "gemma_tokenizer_decode" }; }
+        return out;
+    }
+    let buffer = Vec.filled<u8>(4096u64, 0u8);
+    let size = GemmaTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 4096u64));
+    if size < 0 || size.to_u64() > 4096u64 { fail Invalid { reason: "gemma_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// The whole reply's generated ids -> their text (the framing specials included as literals; the
+// caller's Gemma4 parser reads them).
+fn gemma_decode_all(tok: u64, ids: [u64]) -> Vec<u8> needs { GemmaTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for id in ids { codes.push(id.to_u32()); }
+    if m135_native_gemma_backend() {
+        let (out, err) = m167_gemma_decode(tok, codes.view_of());
+        if !err.is_empty() { fail Invalid { reason: "gemma_tokenizer_decode" }; }
+        return out;
+    }
+    let capacity = 1048576u64;
+    let buffer = Vec.filled<u8>(capacity, 0u8);
+    let size = GemmaTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
+    if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "gemma_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// M111: the Mistral5 (Tekken v15) tokenizer over the pack's own tables (vocab 262144). The stock serve
+// tokenizes each rendered segment on its own - the template's control literals through parse_special
+// (encode_chat), the message text plain (encode) - so MistralTok carries both. bb_mistral_tok_decode
+// spells every token, the framing specials (</s>, [THINK], [/THINK], [TOOL_CALLS], ...) coming back as
+// their literal text for the reply parser.
+extern service MistralTok {
+    fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_mistral_tok_new";
+    fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_mistral_tok_encode";
+    fn encode_chat(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_mistral_tok_encode_chat";
+    fn decode(handle: u64, ids: [u32], mut text: [u8]) -> i32 = "bb_mistral_tok_decode";
+    fn close(handle: u64) = "bb_mistral_tok_free";
+}
+
+const MISTRAL_VOCAB: u64 = 262144u64
+
+// The Mistral5 tokenizer from the pack's own tables. The pack's tokenizer.json names pre="mistral5"
+// (model gpt2, vocab_size 262144, add_bos false); a pack naming anything else is refused.
+fn mistral_tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { PackIO, M175Pack, MistralTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let raw = tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536u64)?;
+    let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    let .Some(pre) = meta.get_view("pre") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(model) = meta.get_view("model") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(size) = meta.get_view("vocab_size") else { fail Invalid { reason: "tokenizer_profile" }; };
+    let .Some(bos) = meta.get_view("add_bos_token") else { fail Invalid { reason: "tokenizer_profile" }; };
+    if (pre.as_str() ?? "") != "mistral5" || (model.as_str() ?? "") != "gpt2" ||
+       (size.as_u64() ?? 0u64) != MISTRAL_VOCAB || (bos.as_bool() ?? true) {
+        fail Invalid { reason: "tokenizer_profile" };
+    }
+    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
+    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
+    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    if m180_blood_reg() {
+        let (tok, terr) = m180_mistral_open(mut reg, vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
+    if m135_native_mistral_backend() {
+        let (tok, terr) = m160_mistral_open(vocab.view_of(), merges.view_of(), types.view_of());
+        if !terr.is_empty() { fail Invalid { reason: terr }; }
+        return tok;
+    }
+    let tok = MistralTok.open(vocab.view_of(), merges.view_of(), types.view_of());
+    if tok == 0u64 { fail Invalid { reason: "mistral_tokenizer_load" }; }
+    tok
+}
+
+// One rendered segment -> its ids. A control segment (the template's framing literals) goes through
+// parse_special (encode_chat) so each literal is its single special id; a data segment (message text,
+// the model-settings json) goes through the plain encode, so a control literal inside the text stays
+// text exactly as the stock serve encodes each piece on its own.
+fn mistral_try_encode_segments(reg: [M180Slot], tok: u64, segments: Vec<(str, bool)>) -> (Vec<u64>, str) needs { MistralTok, M135Reg, std.sys.Env } {
+    let ids: Vec<u64> = Vec.with_capacity(256u64);
+    // M160: native backend - ONE blob rebuild per request; each segment encodes from a resident
+    // clone, the control/data split kept (special -> parse_special, data -> plain).
+    if m180_blood_reg() || m135_native_mistral_backend() {
+        let (nt, ne) = if m180_blood_reg() { m180_mistral_get(reg, tok) } else { m135_tok_get(tok) };
+        if !ne.is_empty() {
+            return (Vec.with_capacity<u64>(0u64), ne);
+        }
+        let ntab = m131_flag_table();
+        let nascii = m131_ascii_flags();
+        for seg in segments {
+            let text = seg.0;
+            let special = seg.1;
+            if text.len() == 0u64 { continue; }
+            if text.len() > 65536u64 || text.contains("\0") { return (ids, "mistral_segment_size_or_character"); }
+            let segtok = nt.clone();
+            let (part, pe) = m131_encode(segtok, std.bytes.of_str(text), special, ntab.view_of(), nascii.view_of());
+            if !pe.reason.is_empty() {
+                return (ids, pe.reason);
+            }
+            for t in part { ids.push(t); }
+        }
+        return (ids, "");
+    }
+    let buffer = Vec.filled<u32>(65536u64, 0u32);
+    for seg in segments {
+        let text = seg.0;
+        let special = seg.1;
+        if text.len() == 0u64 { continue; }
+        if text.len() > 65536u64 || text.contains("\0") { return (ids, "mistral_segment_size_or_character"); }
+        let len = if special {
+            MistralTok.encode_chat(tok, std.bytes.of_str(text), mut buffer.items.slice_mut(0u64, 65536u64))
+        } else {
+            MistralTok.encode(tok, std.bytes.of_str(text), mut buffer.items.slice_mut(0u64, 65536u64))
+        };
+        if len <= 0 || len.to_u64() > 65536u64 { return (ids, "mistral_tokenizer_encode"); }
+        for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
+    }
+    (ids, "")
+}
+
+// One generated token -> its raw bytes (the framing specials come back as their literal text).
+fn mistral_token_bytes(tok: u64, tid: u64) -> Vec<u8> needs { MistralTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(1u64);
+    codes.push(tid.to_u32());
+    if m135_native_mistral_backend() {
+        let (out, err) = m160_mistral_decode(tok, codes.view_of());
+        if !err.is_empty() || out.len() > 4096u64 { fail Invalid { reason: "mistral_tokenizer_decode" }; }
+        return out;
+    }
+    let buffer = Vec.filled<u8>(4096u64, 0u8);
+    let size = MistralTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, 4096u64));
+    if size < 0 || size.to_u64() > 4096u64 { fail Invalid { reason: "mistral_tokenizer_decode" }; }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64());
+    for i in 0u64..size.to_u64() { out.push(buffer[i]); }
+    out
+}
+
+// The whole reply's generated ids -> their text (the framing specials included as literals; the
+// caller's Mistral5 parser reads them).
+fn mistral_decode_all(tok: u64, ids: [u64]) -> Vec<u8> needs { MistralTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for id in ids { codes.push(id.to_u32()); }
+    if m135_native_mistral_backend() {
+        let (out, err) = m160_mistral_decode(tok, codes.view_of());
+        if !err.is_empty() { fail Invalid { reason: "mistral_tokenizer_decode" }; }
+        return out;
+    }
+    let capacity = 1048576u64;
+    let buffer = Vec.filled<u8>(capacity, 0u8);
+    let size = MistralTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity));
+    if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "mistral_tokenizer_decode" }; }
     let out: Vec<u8> = Vec.with_capacity(size.to_u64());
     for i in 0u64..size.to_u64() { out.push(buffer[i]); }
     out

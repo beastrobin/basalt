@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/prefill/peer_share.hpp"
+#include "basalt/core/m258_blood_qwen4_peer_balance.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,10 +10,18 @@
 
 namespace basalt::prefill::detail {
 
+// M258: the pure Blood Qwen4 peer-balance bridge (basalt::core::m258), aliased for the opt-in dispatches.
+namespace m258 = basalt::core::m258;
+
 /// NVFP4 grouped GEMM pads every expert's row segment to a whole 64-row tile (`fp4::kTileTokens`).
 inline constexpr int64_t kPeerFp4TileRows = 64;
 
-inline constexpr int64_t peer_pad_fp4_rows(int64_t rows) noexcept {
+inline int64_t peer_pad_fp4_rows(int64_t rows) noexcept {
+#ifdef _WIN32
+    // M258: the Qwen4 prefill peer-balance planning is the pure Blood decision under opt-in.
+    if (m258::blood_qwen4_peer_balance_enabled())
+        return m258::blood_peer_pad_fp4_rows(rows);
+#endif
     return rows > 0 ? ((rows + kPeerFp4TileRows - 1) / kPeerFp4TileRows) * kPeerFp4TileRows : 0;
 }
 
@@ -46,6 +55,15 @@ inline PeerRates analytical_peer_rates(double link0, double sm_hz0, double mem_b
                                        double link1, double sm_hz1, double mem_bw1,
                                        bool fp4_pack, bool peer_no_fp4,
                                        int64_t n_embd, int64_t n_ff, uint64_t blob_bytes) noexcept {
+#ifdef _WIN32
+    // M258: the Qwen4 prefill peer-balance planning is the pure Blood decision under opt-in.
+    if (m258::blood_qwen4_peer_balance_enabled()) {
+        auto br = m258::blood_analytical_peer_rates(link0, sm_hz0, mem_bw0, link1, sm_hz1, mem_bw1, fp4_pack,
+                                                    peer_no_fp4, n_embd, n_ff, blob_bytes);
+        return PeerRates{br.link0, br.link1, br.main_mmq_a, br.main_mmq_b, br.main_fp4_a, br.main_fp4_b,
+                         br.peer_mmq_a, br.peer_mmq_b, br.peer_fixed};
+    }
+#endif
     PeerRates r;
     const double l0 = (std::isfinite(link0) && link0 > 0.0) ? link0 : 25.0e9;
     const double l1 = (std::isfinite(link1) && link1 > 0.0) ? link1 : 25.0e9;
@@ -104,6 +122,23 @@ inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, boo
                                        int64_t out_row_bytes, uint64_t act_bytes,
                                        std::vector<PeerCand>& cands,
                                        double cpu_share = 0.0, int64_t out_cap_rows = 0) noexcept {
+#ifdef _WIN32
+    // M258: the peer-balance prefix decision is the pure Blood one under opt-in.
+    if (m258::blood_qwen4_peer_balance_enabled()) {
+        m258::PeerRatesM rm;
+        rm.link0 = r.link0; rm.link1 = r.link1; rm.main_mmq_a = r.main_mmq_a; rm.main_mmq_b = r.main_mmq_b;
+        rm.main_fp4_a = r.main_fp4_a; rm.main_fp4_b = r.main_fp4_b; rm.peer_mmq_a = r.peer_mmq_a;
+        rm.peer_mmq_b = r.peer_mmq_b; rm.peer_fixed = r.peer_fixed;
+        std::vector<m258::PeerCandM> c(cands.size());
+        for (size_t i = 0; i < cands.size(); ++i) {
+            c[i].expert = cands[i].expert; c[i].rows = cands[i].rows; c[i].blob_bytes = cands[i].blob_bytes;
+        }
+        auto d = m258::blood_balance_peer_layer(rm, main_is_fp4, peer_exclusive, cap_rows, n_main_exp,
+                                                main_comp_rows, ram_bytes, (uint64_t) out_row_bytes, act_bytes,
+                                                c, cpu_share, out_cap_rows);
+        return PeerDecision{(int) d.take, d.best_s, d.none_s, d.all_s, d.reduce};
+    }
+#endif
     PeerDecision out;
     if (!r.valid() || cands.empty() || cap_rows <= 0) return out;
     std::sort(cands.begin(), cands.end(), [](const PeerCand& a, const PeerCand& b) {

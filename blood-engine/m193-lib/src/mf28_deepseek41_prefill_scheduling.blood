@@ -1,0 +1,178 @@
+namespace bbm5a
+
+// MF28: the DeepSeek v4 prefill host scheduling in pure Blood (deepseek41 prefill_plan.hpp engram_stripe + prefill.cpp
+// run's cut scheduling / init's stage_raw_bytes + prefill_ffn.cpp iq_layer / max_rows / all_vram_iq gate are the
+// consumers). Blood is the decision-maker for the DeepSeek v4 prefill host scheduling -- the engram stripe (the Engram
+// scratch rows' stripe width), the prefill cut (far_below's cut_ = (pos0 + n + rows_after) - (n_layers - yl) * (window -
+// 1) - window; left_rows_ = cut_ > pos0), the prefill_ffn iq layer gate (has_iq_ && iq_prefill_allowed(...) &&
+// iq::supported(...)), the prefill stage rows (stage_rows: experts == 384 && n_used == 6 && chunk == kHomeChunk -> 3 *
+// kHomeChunk / 2; else rows = chunk * n_used, least = kShortChunk * n_used, rows < least ? least : rows > kStageRows ?
+// kStageRows : rows), the prefill stage raw bytes (cap * n_cols * row_bytes) and the prefill_ffn all-VRAM IQ gate
+// (!has_iq || !has_tier || has_share || il < tier_lo -> false; else proceed to the per-expert check). C keeps the
+// actual device launches / OS IO (the cudaMalloc / cudaMemcpy / cudaMemset / the MMQ products / the STQ reads / the
+// expert tier / the engram dequant / the attention / the MoE / the gemm / the matmul). This is the DeepSeek v4 prefill
+// host scheduling (the deepseek41 prefill, BEYOND MF21's session_state / session_decode / session_prompt and beyond
+// M253 / M256's prefill_plan.hpp blood bridge); MF21 did the DeepSeek v4 session lifecycle, M253 / M256 did the
+// prefill_plan.hpp blood bridge (engram_scratch_rows / short_prefill_reusable / attn_batch_cacheable / far_below /
+// whole_from / may_save / may_decode / may_resume / file_span / file_stride / file_stage / file_pieces /
+// stq_file_reader_allowed / iq_prefill_allowed / prime_iq_experts / per_token_bytes / stage_rows / fixed_bytes /
+// workspace_bytes / ahead_bytes / chunk_bytes / plan_chunk), this is the DeepSeek v4 prefill host scheduling (the
+// engram stripe, the prefill cut, the prefill_ffn iq layer gate, the prefill stage rows, the prefill stage raw bytes,
+// the prefill_ffn all-VRAM IQ gate). Focus coherent host path, don't duplicate MF5b (loader pack geometry) / MF6
+// (GPU-mode split) / MF21 (session lifecycle) / M253 / M256 (prefill_plan.hpp blood bridge). Geometry only -- the
+// formulas are geometry-driven, not pack-driven; the DeepSeek v4 pack (DeepSeek-V4.1-Flash-1214-UD-IQ1_M, huge) is read-
+// Source provenance comment omitted.
+// The decisions:
+//   engram_stripe             - prefill_plan.hpp:22-24: min(cap, max(1, cap / (5 * kSharedRows)) * kSharedRows) (the
+//                             Engram scratch rows' stripe width; kSharedRows = 1024).
+//   prefill_cut               - prefill.cpp:209-210: cut = far_below(pos0 + n + rows_after, n_layers, yl, window) =
+//                             (pos0 + n + rows_after) - (n_layers - yl) * (window - 1) - window; left_rows = cut > pos0
+//                             (the prefill cut scheduling: the first position that stops a read's rows short of the
+//                             last layers).
+//   prefill_ffn_iq_layer      - prefill_ffn.cpp:53-56: has_iq && iq_allowed && iq_supported -> 1 (the layer runs the IQ
+//                             path); else 0.
+//   prefill_stage_rows        - prefill_plan.hpp:330-342: experts == 384 && n_used == 6 && chunk == kHomeChunk (8192)
+//                             -> 3 * kHomeChunk / 2 = 12288; else rows = chunk * n_used, least = kShortChunk (1024) *
+//                             n_used, rows < least ? least : rows > kStageRows (16384) ? kStageRows : rows ((token, slot)
+//                             rows one expert launch of a chunk handles).
+//   prefill_stage_raw_bytes   - prefill.cpp:157: cap * n_cols * row_bytes (the Engram rows staged for the card to expand).
+//   prefill_ffn_all_vram_iq_gate - prefill_ffn.cpp:68-71: !has_iq || !has_tier || has_share || il < tier_lo -> 0 (false,
+//                             the layer is not all-VRAM IQ); else 1 (proceed to the per-expert check).
+// Constants: kSharedRows (1024), kHomeChunk (8192), kShortChunk (1024), kStageRows (16384), kMaxChunk (16384),
+// kMinChunk (256). Sizes use mf28_wide_mul (shift-add, exact mod 2^64, proven in MF3) since cap / (5 * kSharedRows) *
+// kSharedRows / (pos0 + n + rows_after) / (n_layers - yl) * (window - 1) / chunk * n_used / cap * n_cols * row_bytes
+// cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+
+fn mf28_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf28_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf28_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). cap / (5 * kSharedRows) *
+// kSharedRows / (pos0 + n + rows_after) / (n_layers - yl) * (window - 1) / chunk * n_used / cap * n_cols * row_bytes
+// cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+fn mf28_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf28_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn mf28_max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@export("mf28_deepseek41_prefill_scheduling")
+pub fn mf28_deepseek41_prefill_scheduling(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf28: input too short"); return 1u64; }
+    let mode = mf28_rd(inp, 0u64);
+
+    if mode == 0u64 {   // engram_stripe(cap).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf28: engram_stripe input too short"); return 1u64; }
+        let cap = mf28_rd(inp, 8u64);
+        // min(cap, max(1, cap / (5 * kSharedRows)) * kSharedRows) (the Engram scratch rows' stripe width; kSharedRows = 1024).
+        let kSharedRows = 1024u64;
+        let stripes = cap / (5u64 * kSharedRows);
+        let stripe = if stripes < 1u64 { 1u64 } else { stripes };
+        let result = mf28_min_u(cap, mf28_wide_mul(stripe, kSharedRows));
+        mf28_wr(mut out, 0u64, result);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // prefill_cut(pos0, n, rows_after, n_layers, yl, window).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf28: prefill_cut input too short"); return 1u64; }
+        let pos0 = mf28_rd(inp, 8u64).to_i64();
+        let n = mf28_rd(inp, 16u64).to_i64();
+        let rows_after = mf28_rd(inp, 24u64).to_i64();
+        let n_layers = mf28_rd(inp, 32u64).to_i64();
+        let yl = mf28_rd(inp, 40u64).to_i64();
+        let window = mf28_rd(inp, 48u64).to_i64();
+        // cut = far_below(pos0 + n + rows_after, n_layers, yl, window) = (pos0 + n + rows_after) - (n_layers - yl) *
+        // (window - 1) - window; left_rows = cut > pos0 (the prefill cut scheduling: the first position that stops a
+        // read's rows short of the last layers).
+        let stop = pos0 + n + rows_after;
+        let cut = stop - (n_layers - yl) * (window - 1) - window;
+        let left_rows = if cut > pos0 { 1u64 } else { 0u64 };
+        mf28_wr(mut out, 0u64, cut.to_u64());
+        mf28_wr(mut out, 8u64, left_rows);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // prefill_ffn_iq_layer(has_iq, iq_allowed, iq_supported).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf28: prefill_ffn_iq_layer input too short"); return 1u64; }
+        let has_iq = mf28_rd(inp, 8u64) != 0u64;
+        let iq_allowed = mf28_rd(inp, 16u64) != 0u64;
+        let iq_supported = mf28_rd(inp, 24u64) != 0u64;
+        // has_iq && iq_allowed && iq_supported -> 1 (the layer runs the IQ path); else 0.
+        let iq_layer = if has_iq && iq_allowed && iq_supported { 1u64 } else { 0u64 };
+        mf28_wr(mut out, 0u64, iq_layer);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // prefill_stage_rows(n_used, chunk, experts).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf28: prefill_stage_rows input too short"); return 1u64; }
+        let n_used = mf28_rd(inp, 8u64);
+        let chunk = mf28_rd(inp, 16u64);
+        let experts = mf28_rd(inp, 24u64);
+        // experts == 384 && n_used == 6 && chunk == kHomeChunk (8192) -> 3 * kHomeChunk / 2 = 12288; else rows = chunk *
+        // n_used, least = kShortChunk (1024) * n_used, rows < least ? least : rows > kStageRows (16384) ? kStageRows : rows.
+        let kHomeChunk = 8192u64;
+        let kShortChunk = 1024u64;
+        let kStageRows = 16384u64;
+        if experts == 384u64 && n_used == 6u64 && chunk == kHomeChunk {
+            mf28_wr(mut out, 0u64, 3u64 * kHomeChunk / 2u64);
+            return 0u64;
+        }
+        let rows = mf28_wide_mul(chunk, n_used);
+        let least = mf28_wide_mul(kShortChunk, n_used);
+        let result = if rows < least { least } else if rows > kStageRows { kStageRows } else { rows };
+        mf28_wr(mut out, 0u64, result);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // prefill_stage_raw_bytes(cap, n_cols, row_bytes).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf28: prefill_stage_raw_bytes input too short"); return 1u64; }
+        let cap = mf28_rd(inp, 8u64);
+        let n_cols = mf28_rd(inp, 16u64);
+        let row_bytes = mf28_rd(inp, 24u64);
+        // cap * n_cols * row_bytes (the Engram rows staged for the card to expand).
+        let bytes = mf28_wide_mul(mf28_wide_mul(cap, n_cols), row_bytes);
+        mf28_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // prefill_ffn_all_vram_iq_gate(has_iq, has_tier, has_share, il, tier_lo).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf28: prefill_ffn_all_vram_iq_gate input too short"); return 1u64; }
+        let has_iq = mf28_rd(inp, 8u64) != 0u64;
+        let has_tier = mf28_rd(inp, 16u64) != 0u64;
+        let has_share = mf28_rd(inp, 24u64) != 0u64;
+        let il = mf28_rd(inp, 32u64);
+        let tier_lo = mf28_rd(inp, 40u64);
+        // !has_iq || !has_tier || has_share || il < tier_lo -> 0 (false, the layer is not all-VRAM IQ); else 1 (proceed
+        // to the per-expert check).
+        let gate = if !has_iq || !has_tier || has_share || il < tier_lo { 0u64 } else { 1u64 };
+        mf28_wr(mut out, 0u64, gate);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf28: unknown mode");
+    return 1u64;
+}

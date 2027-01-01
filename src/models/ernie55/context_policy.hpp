@@ -3,6 +3,7 @@
 
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/mf9_ernie55_session.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
 
 #include <algorithm>
@@ -21,6 +22,15 @@ inline bool cache_format(const std::string& s, CacheFormat& out) {
 
 /// Elastic MLA-DSA KV + indexer-K bytes per position across `n_dsa` DSA layers.
 inline uint64_t dsa_bytes_per_position(int n_dsa, int mla_kv_lora, int mla_rope, int idx_dim, CacheFormat fmt) {
+    // MF9: the DSA bytes per position in pure Blood under BLOOD_MF9_ERNIE55_SESSION (mode 0); n_dsa * (dsa_row +
+    // idx_row) crosses 2^31 at long context, so the Blood uses wide mul.
+#ifdef BLOOD_MF9_ERNIE55_SESSION
+    if (basalt::core::mf9::blood_mf9_enabled()) {
+        uint64_t b = basalt::core::mf9::blood_dsa_bytes_per_position(n_dsa, mla_kv_lora, mla_rope, idx_dim,
+            fmt == CacheFormat::Fp8);
+        if (basalt::core::mf9::last_status() == basalt::core::mf9::Mf9Status::Ok) return b;
+    }
+#endif
     const bool fp8 = fmt == CacheFormat::Fp8;
     return (uint64_t) n_dsa * (layout::dsa_row_bytes(fp8, mla_kv_lora, mla_rope) + layout::idx_row_bytes(fp8, idx_dim));
 }
@@ -28,6 +38,14 @@ inline uint64_t dsa_bytes_per_position(int n_dsa, int mla_kv_lora, int mla_rope,
 /// Bytes per context position across all HCA + MLA-DSA layers (excluding the fixed HCA sliding-window rings).
 inline uint64_t bytes_per_position(int n_hca, int n_dsa, int hca_ratio, int hca_head_dim, int mla_kv_lora,
                                    int mla_rope, int idx_dim, CacheFormat fmt) {
+    // MF9: the bytes per position in pure Blood under BLOOD_MF9_ERNIE55_SESSION (mode 1).
+#ifdef BLOOD_MF9_ERNIE55_SESSION
+    if (basalt::core::mf9::blood_mf9_enabled()) {
+        uint64_t b = basalt::core::mf9::blood_bytes_per_position(n_hca, n_dsa, hca_ratio, hca_head_dim, mla_kv_lora,
+            mla_rope, idx_dim, fmt == CacheFormat::Fp8);
+        if (basalt::core::mf9::last_status() == basalt::core::mf9::Mf9Status::Ok) return b;
+    }
+#endif
     const bool fp8 = fmt == CacheFormat::Fp8;
     const uint64_t hca_row = layout::hca_row_bytes(fp8, hca_head_dim);
     const uint64_t hca_per_pos = (uint64_t) n_hca * ((hca_row + (uint64_t) hca_ratio - 1) / (uint64_t) hca_ratio);
@@ -37,12 +55,26 @@ inline uint64_t bytes_per_position(int n_hca, int n_dsa, int hca_ratio, int hca_
 /// The positions each session backs at start: the elastic base (kElasticKvBase solo, kElasticKvBaseBatch batch), never more
 /// than the context. A --kv-pool floor is held beside them, the model's (core/kv_floor.hpp; floor_positions).
 inline int64_t dsa_base_positions(int64_t asked, int sessions) {
+    // MF9: the elastic base positions in pure Blood under BLOOD_MF9_ERNIE55_SESSION (mode 2).
+#ifdef BLOOD_MF9_ERNIE55_SESSION
+    if (basalt::core::mf9::blood_mf9_enabled()) {
+        int64_t b = basalt::core::mf9::blood_dsa_base_positions(asked, sessions);
+        if (basalt::core::mf9::last_status() == basalt::core::mf9::Mf9Status::Ok) return b;
+    }
+#endif
     return std::min<int64_t>(asked, sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase);
 }
 
 /// The positions of the MLA-DSA caches the start backs or holds, every session's together: their bases, or the floor
 /// --kv-pool full|N holds when that is more (full: every session at the whole context; N tokens, at most that).
 inline int64_t startup_positions(int64_t asked, int sessions, int64_t kv_floor) {
+    // MF9: the startup positions in pure Blood under BLOOD_MF9_ERNIE55_SESSION (mode 3).
+#ifdef BLOOD_MF9_ERNIE55_SESSION
+    if (basalt::core::mf9::blood_mf9_enabled()) {
+        int64_t p = basalt::core::mf9::blood_startup_positions(asked, sessions, kv_floor);
+        if (basalt::core::mf9::last_status() == basalt::core::mf9::Mf9Status::Ok) return p;
+    }
+#endif
     const int64_t whole = (int64_t) std::max(sessions, 1) * asked;
     const int64_t held = kv_floor == core::kKvFloorFull ? whole : std::min(kv_floor, whole);
     return std::max((int64_t) std::max(sessions, 1) * dsa_base_positions(asked, sessions), held);
@@ -52,6 +84,15 @@ inline int64_t startup_positions(int64_t asked, int sessions, int64_t kv_floor) 
 /// the elastic MLA-DSA caches backed up to `base` positions (kElasticKvBase solo, kElasticKvBaseBatch batch).
 inline uint64_t startup_kv_bytes(int64_t asked, int n_hca, int n_dsa, int hca_ratio, int hca_head_dim,
                                  int mla_kv_lora, int mla_rope, int idx_dim, CacheFormat fmt, int sessions = 1) {
+    // MF9: the startup KV bytes in pure Blood under BLOOD_MF9_ERNIE55_SESSION (mode 4); n_hca * (asked / hca_ratio + 2)
+    // * hca_row / base * dsa_bytes_per_position cross 2^31 at long context (262K), so the Blood uses wide mul.
+#ifdef BLOOD_MF9_ERNIE55_SESSION
+    if (basalt::core::mf9::blood_mf9_enabled()) {
+        uint64_t b = basalt::core::mf9::blood_startup_kv_bytes(asked, n_hca, n_dsa, hca_ratio, hca_head_dim,
+            mla_kv_lora, mla_rope, idx_dim, fmt == CacheFormat::Fp8, sessions);
+        if (basalt::core::mf9::last_status() == basalt::core::mf9::Mf9Status::Ok) return b;
+    }
+#endif
     const bool fp8 = fmt == CacheFormat::Fp8;
     const uint64_t hca_row = layout::hca_row_bytes(fp8, hca_head_dim);
     const uint64_t hca_comp = (uint64_t) n_hca * ((uint64_t) asked / (uint64_t) std::max(1, hca_ratio) + 2) * hca_row;
@@ -82,6 +123,22 @@ struct Plan {
 inline Plan plan_context(int64_t asked, int64_t max_pos, uint64_t free_vram, int n_hca, int n_dsa, int hca_ratio,
                          int hca_head_dim, int mla_kv_lora, int mla_rope, int idx_dim, CacheFormat fmt,
                          int sessions = 1) {
+    // MF9: the context plan in pure Blood under BLOOD_MF9_ERNIE55_SESSION (mode 5): asked < 1024 || asked > max_pos ->
+    // error 1; kv_bytes = startup_kv_bytes; free_vram > 0 && kv_bytes > free_vram / 2 -> error 2; else ok.
+#ifdef BLOOD_MF9_ERNIE55_SESSION
+    if (basalt::core::mf9::blood_mf9_enabled()) {
+        auto pc = basalt::core::mf9::blood_plan_context(asked, max_pos, free_vram, n_hca, n_dsa, hca_ratio,
+            hca_head_dim, mla_kv_lora, mla_rope, idx_dim, fmt == CacheFormat::Fp8, sessions);
+        if (basalt::core::mf9::last_status() == basalt::core::mf9::Mf9Status::Ok) {
+            Plan p;
+            p.context = pc.context;
+            p.kv_bytes = pc.kv_bytes;
+            if (pc.error == 1) p.error = "--max-context " + std::to_string(asked) + " out of range [1024, " + std::to_string(max_pos) + "]";
+            else if (pc.error == 2) p.error = "--max-context " + std::to_string(asked) + " needs " + std::to_string(pc.kv_bytes >> 20) + " MiB startup KV cache, more than half of " + std::to_string(free_vram >> 20) + " MiB free VRAM";
+            return p;
+        }
+    }
+#endif
     Plan p;
     if (asked < 1024 || asked > max_pos) {
         p.error = "--max-context " + std::to_string(asked) + " out of range [1024, " + std::to_string(max_pos) + "]";

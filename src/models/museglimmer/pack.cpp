@@ -3,6 +3,7 @@
 
 #include "models/museglimmer/model.hpp"
 
+#include "basalt/core/m200_blood_muse.hpp"
 #include "basalt/model/pack_json.hpp"
 
 namespace basalt::models::museglimmer {
@@ -123,6 +124,105 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": meta has no gguf_kv / tensors";
         return false;
     }
+#ifdef _WIN32
+    if (core::m200::blood_meta_enabled()) {
+        // M200: the geometry / drafter / tensor index / stq validation and the absolute-offset
+        // planning come from the pure Blood plan across the thinnest ABI; a missing DLL or a Blood
+        // error fails closed here, before any weight is read. The stock C++ parse below stays the
+        // default (BLOOD_M200_BLOOD_MUSE_META unset).
+        std::vector<uint8_t> meta_text;
+        if (!p.file.read("meta", meta_text, err)) return false;
+        const std::string meta_str((const char*) meta_text.data(), meta_text.size());
+        std::vector<core::m200::Section> secs;
+        secs.reserve(p.file.sections().size());
+        for (const auto& s : p.file.sections()) secs.push_back({s.name, s.offset, s.bytes});
+        core::m200::Meta bm;
+        if (!core::m200::blood_meta_plan(meta_str, secs, bm, err)) return false;
+        Geometry& g = p.geo;
+        g.n_layers = (int) bm.geo.n_layers;
+        g.n_embd = (int) bm.geo.n_embd;
+        g.n_ff = (int) bm.geo.n_ff;
+        g.n_head = (int) bm.geo.n_head;
+        g.n_kv = (int) bm.geo.n_kv;
+        g.hd = (int) bm.geo.hd;
+        g.window = (int) bm.geo.window;
+        g.n_vocab = (int) bm.geo.n_vocab;
+        g.context_length = bm.geo.context_length;
+        g.image_token = (int) bm.geo.image_token;
+        g.rms_eps = (float) bm.geo.rms_eps;
+        g.post_eps = (float) bm.geo.post_eps;
+        g.q_scale = (float) bm.geo.q_scale;
+        g.rope_base = (float) bm.geo.rope_base;
+        g.out_mult = (float) bm.geo.out_mult;
+        g.softcap = (float) bm.geo.softcap;
+        g.swa = bm.geo.swa;
+        if (bm.geo.has_dflash) {
+            DraftGeometry& d = g.draft;
+            d.layers = (int) bm.geo.d_layers;
+            d.block = (int) bm.geo.d_block;
+            d.mask_id = (int) bm.geo.d_mask_id;
+            d.conv_kernel = (int) bm.geo.d_conv_kernel;
+            d.conv_group = (int) bm.geo.d_conv_group;
+            d.rank = (int) bm.geo.d_rank;
+            d.top_k = (int) bm.geo.d_top_k;
+            d.window = (int) bm.geo.d_window;
+            d.n_head = (int) bm.geo.d_n_head;
+            d.n_kv = (int) bm.geo.d_n_kv;
+            d.hd = (int) bm.geo.d_hd;
+            d.n_ff = (int) bm.geo.d_n_ff;
+            d.rope_base = (float) bm.geo.d_rope;
+            d.eps = (float) bm.geo.d_eps;
+            d.targets.assign(bm.geo.d_targets.begin(), bm.geo.d_targets.end());
+        }
+        p.tensors.clear();
+        for (const auto& t : bm.tensors) {
+            TensorRef r;
+            r.name = t.name;
+            r.type = (int) t.type;
+            r.shape = t.shape;
+            r.bytes = t.bytes;
+            r.section = t.section;
+            r.offset = t.offset;
+            r.rate_n = (int) t.rate_n;
+            p.tensors.emplace(t.name, std::move(r));
+        }
+        p.has_stq = bm.has_stq;
+        if (!text_table(p, err)) {
+            err = path + ": " + err;
+            return false;
+        }
+        // The meta.stq validation is in the Blood plan; the stq.layout section cross-checks stay
+        // here (they read a separate section the Blood plan does not take).
+        if (p.has_stq) {
+            const std::string want_cb = bm.stq_w16 && bm.stq_w18   ? "pair1-w16+w18-v1"
+                                        : bm.stq_w16               ? "pair1-w16-v1"
+                                                                   : "pair1-w18-v1";
+            if (!p.file.find("stq.layout")) {
+                err = path + ": STQ pack has no stq.layout section";
+                return false;
+            }
+            std::vector<uint8_t> layout;
+            if (!p.file.read("stq.layout", layout, err)) return false;
+            const std::string ltext((const char*) layout.data(), layout.size());
+            std::string l_codebook, l_tile_order, l_digest, l_hadamard;
+            bool l_codebook_seen = false;
+            if (!stq_layout_header(ltext, l_codebook, l_codebook_seen, l_tile_order, l_digest,
+                                   l_hadamard, err)) {
+                err = path + ": " + err;
+                return false;
+            }
+            if (!l_codebook_seen) { err = path + ": stq.layout header has no codebook="; return false; }
+            if (l_codebook != want_cb) {
+                err = path + ": stq.layout codebook does not match meta.stq codebook";
+                return false;
+            }
+            if (l_tile_order != "pair_major") { err = path + ": stq.layout header tile_order is not pair_major"; return false; }
+            if (l_digest != "c089b4eb") { err = path + ": stq.layout header digest is not c089b4eb"; return false; }
+            if (!l_hadamard.empty() && l_hadamard != "128") { err = path + ": stq.layout header hadamard is not 128"; return false; }
+        }
+        return true;
+    }
+#endif
     std::string missing;
     auto k = [&](const std::string& s) {
         const Json* j = kv->get("museglimmer." + s);

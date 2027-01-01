@@ -1,0 +1,198 @@
+namespace bbm5a
+
+// MF16: the Inkling-2-Mini actual session state / checkpoint / KV restore in pure Blood (inkling2 session_state.cpp
+// caches_usable / count_backed / drop_stale_read_ahead / ensure_positions / running_state / cells_bytes are the
+// consumers). Blood is the decision-maker for the Inkling-2 session's state / checkpoint / KV restore -- the caches
+// usable (the drafter's usable + every pooled KV usable), the positions every full-attention cache backs (the
+// context, the mapped granules' cells, the drafter's backed cells), the decode read-ahead's dropped records (the
+// visits * 4 bytes), the KV pool's target positions (the grow granule), the running state's checkpoint (the rings'
+// moved-on / the session's position / the valid cells) and the cached cells (the full visits' k + v * 2 * positions
+// * cell_bytes + the drafter's) -- C keeps the GPU kernel / launch and the OS IO. This is the Inkling-2 actual
+// session state / checkpoint / KV restore (the inkling2 session, BEYOND MF10's session / layer-split / cache planning
+// -- memory_plan.cpp layer_dense_bytes / split_visit_kv / visit_cells / expert_layer_bytes / experts_total_bytes /
+// host.pinned bytes); MF10 did the Inkling-2 session / layer-split / cache planning, this is the Inkling-2
+// session's own state / checkpoint / KV restore. The Inkling-2 weights are SHA-verified
+// Source provenance comment omitted.
+// are geometry-driven. The decisions:
+//   caches_usable            - session_state.cpp:7-15: ok = dspark_usable && every pooled KV usable.
+//   count_backed             - session_state.cpp:18-23: backed = context; for each PooledKv p, if !p.empty() backed =
+//                            min(backed, cell_backing / position_bytes); if dspark_on backed = min(backed, max(0,
+//                            dspark_backed_cells - kDsBlock)).
+//   drop_stale_read_ahead    - session_state.cpp:28-37: memset_bytes = visits * 4 (the read-ahead records dropped).
+//   ensure_positions_target  - session_state.cpp:44-149: positions <= backed -> ok, target = positions; else target =
+//                            min(context, (positions + kv_step - 1) / kv_step * kv_step).
+//   running_state_validate   - session_state.cpp:297-329: pos < 0 || pos > context || (save && pos > cells_valid) ->
+//                            error "inkling2: checkpoint past valid cells"; save && stale -> stale; save && hist_size
+//                            - pos > kWindowRows -> error "inkling2: the rings have moved on more than N positions
+//                            past the checkpoint"; save && pos > hist_size -> error "inkling2: a checkpoint past the
+//                            session's position".
+//   cells_bytes              - session_state.cpp:399-404: cells_bytes = n_full_visits * 2 * positions * cell_bytes +
+//                            dspark_cells_bytes (the full visits' k + v).
+// Constants: kDsBlock (the drafter's block), kWindowRows (the window rows), kv_step (the KV grow granule). Sizes use
+// mf16_wide_mul (shift-add, exact mod 2^64, proven in MF3) since n_full_visits * 2 * positions * cell_bytes crosses
+// 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf16_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf16_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf16_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n_full_visits * 2 * positions *
+// cell_bytes crosses 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+fn mf16_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf16_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf16_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf16_inkling2_session_state")
+pub fn mf16_inkling2_session_state(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf16: input too short"); return 1u64; }
+    let mode = mf16_rd(inp, 0u64);
+
+    if mode == 0u64 {   // caches_usable(dspark_usable, n_pooled, pooled_usable bitmask).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf16: caches_usable input too short"); return 1u64; }
+        let dspark_usable = mf16_rd(inp, 8u64) != 0u64;
+        let n_pooled = mf16_rd(inp, 16u64);
+        let pooled_usable = mf16_rd(inp, 24u64);
+        // ok = dspark_usable && every pooled KV usable (bit i of pooled_usable = pooled[i].usable()).
+        let all_usable = true;
+        let i = 0u64;
+        while i < n_pooled {
+            if (pooled_usable >> i) & 1u64 == 0u64 { all_usable = false; }
+            i += 1u64;
+        }
+        let ok = dspark_usable && all_usable;
+        mf16_wr(mut out, 0u64, if ok { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // count_backed(context, n_pooled, cell_backing, position_bytes, dspark_on, dspark_backed_cells, kDsBlock).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf16: count_backed input too short"); return 1u64; }
+        let context = mf16_rd(inp, 8u64).to_i64();
+        let n_pooled = mf16_rd(inp, 16u64);
+        let cell_backing = mf16_rd(inp, 24u64);
+        let position_bytes = mf16_rd(inp, 32u64);
+        let dspark_on = mf16_rd(inp, 40u64) != 0u64;
+        let dspark_backed_cells = mf16_rd(inp, 48u64).to_i64();
+        let kDsBlock = mf16_rd(inp, 56u64).to_i64();
+        // backed = context; for each PooledKv p, if !p.empty() backed = min(backed, cell_backing / position_bytes);
+        // if dspark_on backed = min(backed, max(0, dspark_backed_cells - kDsBlock)).
+        let backed = context;
+        // the stock loops each pooled cache; the harness passes a single cell_backing/position_bytes (the minimum over
+        // the pooled caches). The blood takes the min directly.
+        let backed2 = backed;
+        if position_bytes > 0u64 { backed2 = mf16_min_i(backed2, (cell_backing / position_bytes).to_i64()); }
+        if dspark_on { backed2 = mf16_min_i(backed2, mf16_max_i(0i64, dspark_backed_cells - kDsBlock)); }
+        mf16_wr(mut out, 0u64, backed2.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // drop_stale_read_ahead(visits).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf16: drop_stale_read_ahead input too short"); return 1u64; }
+        let visits = mf16_rd(inp, 8u64);
+        // memset_bytes = visits * 4 (the read-ahead records dropped).
+        mf16_wr(mut out, 0u64, mf16_wide_mul(visits, 4u64));
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // ensure_positions_target(positions, backed, context, kv_step).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf16: ensure_positions_target input too short"); return 1u64; }
+        let positions = mf16_rd(inp, 8u64).to_i64();
+        let backed = mf16_rd(inp, 16u64).to_i64();
+        let context = mf16_rd(inp, 24u64).to_i64();
+        let kv_step = mf16_rd(inp, 32u64).to_i64();
+        // positions <= backed -> ok, target = positions; else target = min(context, (positions + kv_step - 1) / kv_step * kv_step).
+        if positions <= backed {
+            mf16_wr(mut out, 0u64, 1u64);   // ok = 1
+            mf16_wr(mut out, 8u64, positions.to_u64());   // target = positions
+            return 0u64;
+        }
+        let target = mf16_min_i(context, (positions + kv_step - 1i64) / kv_step * kv_step);
+        mf16_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf16_wr(mut out, 8u64, target.to_u64());   // target
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // running_state_validate(pos, context, cells_valid, save, stale, hist_size, kWindowRows).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf16: running_state_validate input too short"); return 1u64; }
+        let pos = mf16_rd(inp, 8u64).to_i64();
+        let context = mf16_rd(inp, 16u64).to_i64();
+        let cells_valid = mf16_rd(inp, 24u64).to_i64();
+        let save = mf16_rd(inp, 32u64) != 0u64;
+        let stale = mf16_rd(inp, 40u64) != 0u64;
+        let hist_size = mf16_rd(inp, 48u64).to_i64();
+        let kWindowRows = mf16_rd(inp, 56u64).to_i64();
+        // pos < 0 || pos > context || (save && pos > cells_valid) -> error_code 1 "inkling2: checkpoint past valid
+        // cells"; save && stale -> error_code 2 stale; save && hist_size - pos > kWindowRows -> error_code 3 "inkling2:
+        // the rings have moved on more than N positions past the checkpoint"; save && pos > hist_size -> error_code 4
+        // "inkling2: a checkpoint past the session's position".
+        if pos < 0i64 || pos > context || (save && pos > cells_valid) {
+            mf16_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf16_wr(mut out, 8u64, 1u64);   // error_code = 1 (checkpoint past valid cells)
+            mf16_wr(mut out, 16u64, 1u64);  // error_kind = 1
+            return 0u64;
+        }
+        if save && stale {
+            mf16_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf16_wr(mut out, 8u64, 2u64);   // error_code = 2 (stale)
+            mf16_wr(mut out, 16u64, 2u64);  // error_kind = 2
+            return 0u64;
+        }
+        if save && hist_size - pos > kWindowRows {
+            mf16_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf16_wr(mut out, 8u64, 3u64);   // error_code = 3 (rings moved on)
+            mf16_wr(mut out, 16u64, 3u64);  // error_kind = 3
+            return 0u64;
+        }
+        if save && pos > hist_size {
+            mf16_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf16_wr(mut out, 8u64, 4u64);   // error_code = 4 (checkpoint past session's position)
+            mf16_wr(mut out, 16u64, 4u64);  // error_kind = 4
+            return 0u64;
+        }
+        mf16_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf16_wr(mut out, 8u64, 0u64);   // error_code = 0
+        mf16_wr(mut out, 16u64, 0u64);  // error_kind = 0
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // cells_bytes(positions, n_full_visits, cell_bytes, dspark_cells_bytes).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf16: cells_bytes input too short"); return 1u64; }
+        let positions = mf16_rd(inp, 8u64).to_i64();
+        let n_full_visits = mf16_rd(inp, 16u64);
+        let cell_bytes = mf16_rd(inp, 24u64);
+        let dspark_cells_bytes = mf16_rd(inp, 32u64);
+        // cells_bytes = n_full_visits * 2 * positions * cell_bytes + dspark_cells_bytes (the full visits' k + v).
+        let v = mf16_wide_mul(n_full_visits, mf16_wide_mul(2u64, mf16_wide_mul(positions.to_u64(), cell_bytes))) + dspark_cells_bytes;
+        mf16_wr(mut out, 0u64, v);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf16: unknown mode");
+    return 1u64;
+}

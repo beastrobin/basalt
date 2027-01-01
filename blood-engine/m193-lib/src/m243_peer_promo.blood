@@ -1,0 +1,117 @@
+namespace bbm5a
+
+// M243: the expert tiers' peer promotion in pure Blood - whether a promotion into the second card is
+// preferred over the main card (prefer_peer_promotion: combining the LRU victim age with the memory-
+// bandwidth ratio and the per-layer EMA load balance for uniform-blob layers, falling back to the
+// legacy age margin when the blob sizes vary or the bandwidth is unknown) and the per-layer active
+// background rebalance direction (peer_rebalance_dir). Blood is the decision-maker; C keeps the
+// irreplaceable device memory, the PCIe copies, the CUDA streams and the ExpertTier peer state.
+// Constants: kPeerBwPenaltyScale 400.0, kPeerLoadBiasScale 320.0, kPeerMainLoadFrac 0.20,
+// kPeerMainLoadOffset 1.5, kPeerRebalanceThreshold 2.0, kPeerRebalanceFrac 0.20, kPeerMoveAge 1280.
+//
+// Input `in` (little-endian), `in[0]` = mode. Floats are IEEE bits (f64 in a u64, f32 in the low 32).
+//   mode 0 (prefer_peer_promotion): [8] peer_stamp, [16] main_stamp, [24] has_main, [32] main_gbps
+//        (f64), [40] peer_gbps (f64), [48] ema_main (f32), [56] ema_peer (f32), [64] uniform_blobs.
+//        out [0] prefer (1/0).
+//   mode 1 (peer_rebalance_dir): [8] main_gbps (f64), [16] peer_gbps (f64), [24] ema_main (f32),
+//        [32] ema_peer (f32). out [0] dir (+1 / 0).
+
+const M243_BW_PENALTY_SCALE: f64 = 400.0f64
+const M243_LOAD_BIAS_SCALE: f64 = 320.0f64
+const M243_MAIN_LOAD_FRAC: f64 = 0.20f64
+const M243_MAIN_LOAD_OFFSET: f64 = 1.5f64
+const M243_REBALANCE_THRESHOLD: f64 = 2.0f64
+const M243_REBALANCE_FRAC: f64 = 0.20f64
+const M243_PEER_MOVE_AGE: u64 = 1280u64
+
+fn m243_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m243_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn m243_f64(bits: u64) -> f64 { return f64.from_bits(bits); }
+fn m243_f32(bits: u64) -> f32 { return f32.from_bits(bits.to_u32()); }
+
+// llround: round half away from zero, to i64.
+fn m243_llround(x: f64) -> i64 {
+    if x >= 0.0f64 { (x + 0.5f64).to_i64() } else { -((-x + 0.5f64).to_i64()) }
+}
+
+fn m243_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    let v = if x < lo { lo } else { x };
+    if v > hi { hi } else { v }
+}
+
+fn m243_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn m243_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@export("m243_peer_promo")
+pub fn m243_peer_promo(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m243: input too short"); return 1u64; }
+    let mode = m243_rd(inp, 0u64);
+
+    if mode == 0u64 {   // prefer_peer_promotion.
+        if inp.len() < 72u64 { m193_write_str(mut err, "m243: prefer_peer_promotion input too short"); return 1u64; }
+        let peer_stamp = m243_rd(inp, 8u64);
+        let main_stamp = m243_rd(inp, 16u64);
+        let has_main = m243_rd(inp, 24u64) != 0u64;
+        let main_gbps = m243_f64(m243_rd(inp, 32u64));
+        let peer_gbps = m243_f64(m243_rd(inp, 40u64));
+        let ema_main = m243_f32(m243_rd(inp, 48u64));
+        let ema_peer = m243_f32(m243_rd(inp, 56u64));
+        let uniform_blobs = m243_rd(inp, 64u64) != 0u64;
+        if !has_main { m243_wr(mut out, 0u64, 1u64); return 0u64; }
+        if !uniform_blobs || main_gbps <= 0.0f64 || peer_gbps <= 0.0f64 {
+            m243_wr(mut out, 0u64, if peer_stamp + M243_PEER_MOVE_AGE < main_stamp { 1u64 } else { 0u64 });
+            return 0u64;
+        }
+        let ratio = m243_clamp(peer_gbps / main_gbps, 0.1f64, 4.0f64);
+        let base_pen = if ratio < 1.0f64 {
+            ((1.0f64 / ratio - 1.0f64) * M243_BW_PENALTY_SCALE).to_i64()   // stock (int64_t) truncation
+        } else { 0i64 };
+        let tot = ema_main.to_f64() + ema_peer.to_f64();
+        let lm = ema_main.to_f64() + m243_max(1.0f64, tot * M243_MAIN_LOAD_FRAC);
+        let lp = ema_peer.to_f64() / ratio;
+        let imb = (lm - lp) / m243_max(1.0f64, lm + lp);
+        let load_bias = m243_llround(imb * M243_LOAD_BIAS_SCALE);
+        let age_diff = if peer_stamp <= main_stamp {
+            m243_min_u(main_stamp - peer_stamp, 1u64 << 60u64).to_i64()
+        } else {
+            -m243_min_u(peer_stamp - main_stamp, 1u64 << 60u64).to_i64()
+        };
+        m243_wr(mut out, 0u64, if age_diff + load_bias > base_pen { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // peer_rebalance_dir.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m243: peer_rebalance_dir input too short"); return 1u64; }
+        let main_gbps = m243_f64(m243_rd(inp, 8u64));
+        let peer_gbps = m243_f64(m243_rd(inp, 16u64));
+        let ema_main = m243_f32(m243_rd(inp, 24u64));
+        let ema_peer = m243_f32(m243_rd(inp, 32u64));
+        if main_gbps <= 0.0f64 || peer_gbps <= 0.0f64 { m243_wr(mut out, 0u64, 0u64); return 0u64; }
+        let ratio = m243_clamp(peer_gbps / main_gbps, 0.1f64, 4.0f64);
+        let tot = ema_main.to_f64() + ema_peer.to_f64();
+        let lm = ema_main.to_f64() + m243_max(M243_MAIN_LOAD_OFFSET, tot * M243_MAIN_LOAD_FRAC);
+        let lp = ema_peer.to_f64() / ratio;
+        let thr = m243_max(M243_REBALANCE_THRESHOLD, tot * M243_REBALANCE_FRAC);
+        m243_wr(mut out, 0u64, if lm - lp > thr { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m243: unknown mode");
+    return 1u64;
+}

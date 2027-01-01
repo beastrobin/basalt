@@ -11,6 +11,7 @@
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/core/mf13_dense_session_state.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
@@ -53,6 +54,14 @@ public:
     bool init(std::string& err);
 
     int max_window() const override {
+        // MF13: the max window in pure Blood under BLOOD_MF13_DENSE_SESSION_STATE (mode 5): block_or_drafter ?
+        // clamp(spec, 1, kWindow) : 1.
+#ifdef BLOOD_MF13_DENSE_SESSION_STATE
+        if (basalt::core::mf13::blood_mf13_enabled()) {
+            int mw = basalt::core::mf13::blood_max_window(block_ || drafter_, (int64_t) m_.o.spec, kWindow);
+            if (basalt::core::mf13::last_status() == basalt::core::mf13::Mf13Status::Ok) return mw;
+        }
+#endif
         return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
     int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take

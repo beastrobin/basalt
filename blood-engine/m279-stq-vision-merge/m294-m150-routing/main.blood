@@ -1,0 +1,142 @@
+// M294: the BLOOD-IFIED M150 VISION-BRIDGE ROUTING (bbm294m). The vision INPUT ROUTING host that
+// was C++ (blood-engine/m150-vision-bridge/src/m150_bridge.cpp): the slot management (the handles,
+// the image slots), the alignment record (the seq: token runs >= 0, image slots -(slot+1)), the
+// format sniff (PNG/JPEG/other), the geometry (the fit_size canvas + merged_tokens + patch count)
+// and the preprocess chain orchestration (fit_size -> to_canvas bicubic -> normalize_planar ->
+// patchify). The C++ keeps the underlying image library (the stb decode: image_dimensions header
+// guard + decode_image) + the stock preprocessing (fit_size / to_canvas / normalize_planar /
+// patchify) + the slot/alignment storage (the vectors) + the scratch buffers. The m161_vision_encode
+// stock route calls this Blood routing (via m294_m150_run_c, a command dispatch) instead of the C++
+// m150 bridge. CPU-only: no CUDA, no GPU.
+//
+// The Blood entry is a command dispatch (m294_m150_run_c passes cmd/h/slot/a/b/c via the C ABI
+// args channel; the entry reads them with m294_arg(i) and writes the result with m294_set_run_rc):
+//   cmd 0 = submit_image(h, data_ptr=a, n=b, slot_ptr=c)   -> the header guard + the stb decode +
+//          the format sniff + the slot push + the seq push; writes the slot index to slot_ptr.
+//   cmd 1 = image_meta(h, slot, meta_ptr=a)               -> fmt/w/h/comp_size/rgb_size to meta_ptr.
+//   cmd 2 = geometry(h, slot, geo_ptr=a)                  -> canvas w/h + merged_tokens + patch count.
+//   cmd 3 = preprocess(h, slot, out_ptr=a, cap_f=b)       -> the preprocess chain + the patches copied.
+//   cmd 4 = submit_tokens(h, n=a)                         -> the seq token-run push.
+//   cmd 5 = align(h, seq_ptr=a, cap=b)                    -> the seq readback (the count returned).
+namespace bbm294m
+
+extern service M294Abi {
+    fn m294_arg(i: u64) -> i64 = "m294_arg";
+    fn m294_set_run_rc(rc: i64) = "m294_set_run_rc";
+    fn m294_run_rc() -> i64 = "m294_run_rc";
+    fn m294_image_dimensions(data: u64, n: u64) -> i64 = "m294_image_dimensions";
+    fn m294_last_w() -> u64 = "m294_last_w";
+    fn m294_last_h() -> u64 = "m294_last_h";
+    fn m294_decode_image(data: u64, n: u64) -> i64 = "m294_decode_image";
+    fn m294_sniff_fmt(d: u64, n: u64) -> i64 = "m294_sniff_fmt";
+    fn m294_slot_push(h: u64, fmt: u64, w: u64, hh: u64, comp: u64, comp_n: u64) -> i64 = "m294_slot_push";
+    fn m294_slot_field(h: u64, slot: u64, field: u64) -> u64 = "m294_slot_field";
+    fn m294_image_count(h: u64) -> i64 = "m294_image_count";
+    fn m294_seq_push_image(h: u64, slot: u64) = "m294_seq_push_image";
+    fn m294_seq_push_tokens(h: u64, n: u64) = "m294_seq_push_tokens";
+    fn m294_seq_count(h: u64) -> i64 = "m294_seq_count";
+    fn m294_seq_get(h: u64, out: u64, cap: u64) -> i64 = "m294_seq_get";
+    fn m294_fit_size(w: u64, h: u64) = "m294_fit_size";
+    fn m294_canvas_w() -> u64 = "m294_canvas_w";
+    fn m294_canvas_h() -> u64 = "m294_canvas_h";
+    fn m294_to_canvas(h: u64, slot: u64, cw: u64, ch: u64) -> i64 = "m294_to_canvas";
+    fn m294_normalize_planar(cw: u64, ch: u64) -> i64 = "m294_normalize_planar";
+    fn m294_patchify(cw: u64, ch: u64, patch: u64, merge: u64) -> i64 = "m294_patchify";
+    fn m294_copy_patches(out: u64, cap: u64) -> i64 = "m294_copy_patches";
+    fn m294_write_u64(ptr: u64, index: u64, val: u64) = "m294_write_u64";
+}
+
+pub fn main() -> u8 {
+    provide { bbm294m.M294Abi } {
+    let cmd = M294Abi.m294_arg(0u64).to_u64();
+    let h = M294Abi.m294_arg(1u64).to_u64();
+    let slot = M294Abi.m294_arg(2u64).to_u64();
+    let a = M294Abi.m294_arg(3u64).to_u64();
+    let b = M294Abi.m294_arg(4u64).to_u64();
+    let c = M294Abi.m294_arg(5u64).to_u64();
+
+    // ---- cmd 0: submit_image (the header guard + the stb decode + the format sniff + the slot + the seq) ----
+    if cmd == 0u64 {
+        let rc = M294Abi.m294_image_dimensions(a, b);
+        if rc != 0i64 { M294Abi.m294_set_run_rc(rc); return 0u8; }
+        let w = M294Abi.m294_last_w();
+        let hh = M294Abi.m294_last_h();
+        let got = M294Abi.m294_decode_image(a, b);
+        if got < 0i64 { M294Abi.m294_set_run_rc(got); return 0u8; }
+        let fmt = M294Abi.m294_sniff_fmt(a, b).to_u64();
+        let rc2 = M294Abi.m294_slot_push(h, fmt, w, hh, a, b);
+        if rc2 != 0i64 { M294Abi.m294_set_run_rc(rc2); return 0u8; }
+        let slot_index = M294Abi.m294_image_count(h) - 1i64;
+        M294Abi.m294_seq_push_image(h, slot_index.to_u64());
+        M294Abi.m294_write_u64(c, 0u64, slot_index.to_u64());
+        M294Abi.m294_set_run_rc(0i64);
+        return 0u8;
+    }
+
+    // ---- cmd 1: image_meta (fmt / w / h / comp_size / rgb_size) ----
+    if cmd == 1u64 {
+        M294Abi.m294_write_u64(a, 0u64, M294Abi.m294_slot_field(h, slot, 0u64));
+        M294Abi.m294_write_u64(a, 1u64, M294Abi.m294_slot_field(h, slot, 1u64));
+        M294Abi.m294_write_u64(a, 2u64, M294Abi.m294_slot_field(h, slot, 2u64));
+        M294Abi.m294_write_u64(a, 3u64, M294Abi.m294_slot_field(h, slot, 3u64));
+        M294Abi.m294_write_u64(a, 4u64, M294Abi.m294_slot_field(h, slot, 4u64));
+        M294Abi.m294_set_run_rc(0i64);
+        return 0u8;
+    }
+
+    // ---- cmd 2: geometry (the fit_size canvas + merged_tokens + patch count) ----
+    // the stock Geometry defaults: patch 16, merge 2 -> the merged cell is 16*2 = 32 px.
+    if cmd == 2u64 {
+        let w = M294Abi.m294_slot_field(h, slot, 1u64);
+        let hh = M294Abi.m294_slot_field(h, slot, 2u64);
+        M294Abi.m294_fit_size(w, hh);
+        let cw = M294Abi.m294_canvas_w();
+        let ch = M294Abi.m294_canvas_h();
+        let merged_tokens = (cw / 32u64) * (ch / 32u64);
+        let patch_count = (cw / 16u64) * (ch / 16u64);
+        M294Abi.m294_write_u64(a, 0u64, cw);
+        M294Abi.m294_write_u64(a, 1u64, ch);
+        M294Abi.m294_write_u64(a, 2u64, merged_tokens);
+        M294Abi.m294_write_u64(a, 3u64, patch_count);
+        M294Abi.m294_set_run_rc(0i64);
+        return 0u8;
+    }
+
+    // ---- cmd 3: preprocess (fit_size -> to_canvas -> normalize_planar -> patchify + the copy out) ----
+    if cmd == 3u64 {
+        let w = M294Abi.m294_slot_field(h, slot, 1u64);
+        let hh = M294Abi.m294_slot_field(h, slot, 2u64);
+        M294Abi.m294_fit_size(w, hh);
+        let cw = M294Abi.m294_canvas_w();
+        let ch = M294Abi.m294_canvas_h();
+        let cv_got = M294Abi.m294_to_canvas(h, slot, cw, ch);
+        if cv_got < 0i64 { M294Abi.m294_set_run_rc(cv_got); return 0u8; }
+        let pl_got = M294Abi.m294_normalize_planar(cw, ch);
+        if pl_got < 0i64 { M294Abi.m294_set_run_rc(pl_got); return 0u8; }
+        let pa_got = M294Abi.m294_patchify(cw, ch, 16u64, 2u64);
+        if pa_got < 0i64 { M294Abi.m294_set_run_rc(pa_got); return 0u8; }
+        let copied = M294Abi.m294_copy_patches(a, b);
+        // return the copied float count (the "got") on success; the m161_vision_encode verifies
+        // got == patches.size() (a negative value is an error code from the chain above).
+        M294Abi.m294_set_run_rc(copied);
+        return 0u8;
+    }
+
+    // ---- cmd 4: submit_tokens (the seq token-run push) ----
+    if cmd == 4u64 {
+        M294Abi.m294_seq_push_tokens(h, a);
+        M294Abi.m294_set_run_rc(0i64);
+        return 0u8;
+    }
+
+    // ---- cmd 5: align (the seq readback; the count returned) ----
+    if cmd == 5u64 {
+        let got = M294Abi.m294_seq_get(h, a, b);
+        M294Abi.m294_set_run_rc(got);
+        return 0u8;
+    }
+
+    M294Abi.m294_set_run_rc(99i64);
+    return 0u8;
+    }
+}

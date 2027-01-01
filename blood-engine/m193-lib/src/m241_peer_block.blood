@@ -1,0 +1,249 @@
+namespace bbm5a
+
+// M241: the expert tiers' peer block sizing in pure Blood - how the layers are split into contiguous
+// blocks across the peer cards and how many peer slots each card holds (split_by_bytes: the DP + binary
+// search for the most second-card homes per layer whose contiguous block fits each card's room;
+// compact_peer_slots: the most peer slots a layer gets when each peer slot is sized to its assigned
+// expert's 256-byte-aligned blob; uniform_peer_slots: the fewest any card holds for its own block).
+// Blood is the decision-maker; C keeps the irreplaceable device memory, the file reads, the CUDA
+// handles and the ExpertTier peer state.
+//
+// Input `in` (little-endian), `in[0]` = mode.
+//   mode 0 (split_by_bytes): [8] L (layers), [16] n (cards), [24] n_expert, [32] layer_bytes[L],
+//        [32 + L*8] room[n], [32 + L*8 + n*8] reserves[n]. out [0] homes, [8] n, [16] lo[n],
+//        [16 + n*8] hi[n].
+//   mode 1 (compact_peer_slots): [8] n_cards, [16] n_expert, [24] read_past, [32] lo[n], [32 + n*8]
+//        hi[n], [32 + n*16] ranked_bytes[L * n_expert] (one slot of layer l at rank r is
+//        ranked_bytes[l * n_expert + r]), [32 + n*16 + L*n_expert*8] rank_offset[L], then room[n],
+//        reserve[n]. out [0] slots.
+//   mode 2 (uniform_peer_slots): [8] n, [16] n_expert, [24] reserve, [32] room[n], [32 + n*8]
+//        block_bytes[n]. out [0] slots.
+
+fn m241_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m241_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// split_by_bytes fill(h): the DP from[c][i] (where card c-1's block starts when the first c cards hold
+// exactly the first i layers, -1 = cannot) + the reconstruction of lo / hi. from lives at
+// out[from_base + (c * (L + 1) + i) * 8]. Writes lo / hi to out[lo_base + c*8] / out[hi_base + c*8].
+// Returns whether every layer is held by exactly one card.
+fn m241_fill(mut inp: [u8], mut out: [u8], h: u64, L: u64, n: u64, layer_base: u64, room_base: u64,
+             res_base: u64, lo_base: u64, hi_base: u64, from_base: u64) -> bool {
+    // from[c][i] init -1.
+    let c = 0u64;
+    while c <= n {
+        let i = 0u64;
+        while i <= L {
+            m241_wr(mut out, from_base + (c * (L + 1u64) + i) * 8u64, (~0u64));   // -1
+            i += 1u64;
+        }
+        c += 1u64;
+    }
+    m241_wr(mut out, from_base + 0, 0);   // from[0][0] = 0.
+    c = 0u64;
+    while c < n {
+        let reserve = if c < m241_rd(inp, res_base) { m241_rd(inp, res_base + c * 8u64) } else { 0u64 };
+        let room_c = m241_rd(inp, room_base + c * 8u64);
+        let cap = if room_c > reserve { room_c - reserve } else { 0u64 };
+        let i = 0u64;
+        while i < L {
+            let fci = m241_rd(out, from_base + (c * (L + 1u64) + i) * 8u64);
+            if fci == ~0u64 { i += 1u64; continue; }
+            let sum = 0u64;
+            let j = i;
+            while j < L {
+                sum += m241_rd(inp, layer_base + j * 8u64);
+                if h * sum > cap { break; }
+                let nxt = from_base + ((c + 1u64) * (L + 1u64) + (j + 1u64)) * 8u64;
+                if m241_rd(out, nxt) == ~0u64 { m241_wr(mut out, nxt, i); }
+                j += 1u64;
+            }
+            i += 1u64;
+        }
+        c += 1u64;
+    }
+    if m241_rd(out, from_base + (n * (L + 1u64) + L) * 8u64) == ~0u64 { return false; }
+    // reconstruct lo / hi: for c = n down to 1, i = L.
+    let i = L;
+    let cc = n;
+    while cc > 0 {
+        m241_wr(mut out, hi_base + (cc - 1u64) * 8u64, i);
+        i = m241_rd(out, from_base + (cc * (L + 1u64) + i) * 8u64);
+        m241_wr(mut out, lo_base + (cc - 1u64) * 8u64, i);
+        cc -= 1u64;
+    }
+    true
+}
+
+@export("m241_peer_block")
+pub fn m241_peer_block(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m241: input too short"); return 1u64; }
+    let mode = m241_rd(inp, 0u64);
+
+    if mode == 0u64 {   // split_by_bytes: the DP + binary search for the most second-card homes.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m241: split_by_bytes input too short"); return 1u64; }
+        let L = m241_rd(inp, 8u64);
+        let n = m241_rd(inp, 16u64);
+        let n_expert = m241_rd(inp, 24u64);
+        let layer_base = 32u64;
+        let room_base = layer_base + L * 8u64;
+        let res_base = room_base + n * 8u64;
+        if inp.len() < res_base + n * 8u64 { m193_write_str(mut err, "m241: split_by_bytes arrays truncated"); return 1u64; }
+        let lo_base = 16u64;
+        let hi_base = lo_base + n * 8u64;
+        let from_base = hi_base + n * 8u64;
+        let best_lo_base = from_base + (n + 1u64) * (L + 1u64) * 8u64;
+        let best_hi_base = best_lo_base + n * 8u64;
+        // best = split_layers(L, n): each = L / n, extra = L % n; contiguous, the larger first.
+        let best_homes = 0u64;
+        let each = if n > 0u64 { L / n } else { 0u64 };
+        let extra = if n > 0u64 { L % n } else { 0u64 };
+        let at = 0u64;
+        let c = 0u64;
+        while c < n {
+            m241_wr(mut out, lo_base + c * 8u64, at);
+            at += each + (if c < extra { 1u64 } else { 0u64 });
+            m241_wr(mut out, hi_base + c * 8u64, at);
+            c += 1u64;
+        }
+        // initialize the best lo / hi with the split_layers init (kept when no fill succeeds, homes 0).
+        let k0 = 0u64;
+        while k0 < n {
+            m241_wr(mut out, best_lo_base + k0 * 8u64, m241_rd(out, lo_base + k0 * 8u64));
+            m241_wr(mut out, best_hi_base + k0 * 8u64, m241_rd(out, hi_base + k0 * 8u64));
+            k0 += 1u64;
+        }
+        if n < 1u64 || n > L {
+            m241_wr(mut out, 0u64, best_homes);
+            m241_wr(mut out, 8u64, n);
+            return 0u64;
+        }
+        // binary search homes in [1, n_expert]: the most that fit.
+        let lo_h = 1u64;
+        let hi_h = n_expert;
+        while lo_h <= hi_h {
+            let mid = lo_h + (hi_h - lo_h) / 2u64;
+            if m241_fill(mut inp, mut out, mid, L, n, layer_base, room_base, res_base, lo_base, hi_base, from_base) {
+                best_homes = mid;
+                let k = 0u64;
+                while k < n {
+                    m241_wr(mut out, best_lo_base + k * 8u64, m241_rd(out, lo_base + k * 8u64));
+                    m241_wr(mut out, best_hi_base + k * 8u64, m241_rd(out, hi_base + k * 8u64));
+                    k += 1u64;
+                }
+                lo_h = mid + 1u64;
+            } else {
+                hi_h = mid - 1u64;
+            }
+        }
+        // copy the best lo / hi to out[lo_base] / out[hi_base].
+        let k = 0u64;
+        while k < n {
+            m241_wr(mut out, lo_base + k * 8u64, m241_rd(out, best_lo_base + k * 8u64));
+            m241_wr(mut out, hi_base + k * 8u64, m241_rd(out, best_hi_base + k * 8u64));
+            k += 1u64;
+        }
+        m241_wr(mut out, 0u64, best_homes);
+        m241_wr(mut out, 8u64, n);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // compact_peer_slots: the most peer slots a layer gets, each sized to its expert's 256-aligned blob.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m241: compact_peer_slots input too short"); return 1u64; }
+        let n_cards = m241_rd(inp, 8u64);
+        let n_expert = m241_rd(inp, 16u64);
+        let read_past = m241_rd(inp, 24u64);
+        let lo_base = 32u64;
+        let hi_base = lo_base + n_cards * 8u64;
+        let ranked_base = hi_base + n_cards * 8u64;
+        // L = number of layers = ranked_bytes rows. We need L; infer from rank_offset base? The caller
+        // packs L at in[32 + n_cards*16 + L*n_expert*8 ...]. Simpler: L = n_cards is wrong; pack L explicitly.
+        // Layout: [32] lo[n], [32+n*8] hi[n], [32+n*16] L, [40+n*16] ranked_bytes[L*n_expert],
+        // [40+n*16+L*n_expert*8] rank_offset[L], then room[n], reserve[n].
+        let L = m241_rd(inp, 32u64 + n_cards * 16u64);
+        let ranked_base2 = 40u64 + n_cards * 16u64;
+        let rank_off_base = ranked_base2 + L * n_expert * 8u64;
+        let room_base = rank_off_base + L * 8u64;
+        let res_base = room_base + n_cards * 8u64;
+        if inp.len() < res_base + n_cards * 8u64 { m193_write_str(mut err, "m241: compact_peer_slots arrays truncated"); return 1u64; }
+        if n_expert == 0u64 { m241_wr(mut out, 0u64, 0u64); return 0u64; }
+        let best = n_expert;
+        let c = 0u64;
+        while c < n_cards {
+            let room_c = m241_rd(inp, room_base + c * 8u64);
+            let res_c = m241_rd(inp, res_base + c * 8u64);
+            let cap = if room_c > res_c + read_past { room_c - res_c - read_past } else { 0u64 };
+            let lo_c = m241_rd(inp, lo_base + c * 8u64).to_i64();
+            let hi_c = m241_rd(inp, hi_base + c * 8u64).to_i64();
+            let max_c = n_expert;
+            let l = lo_c;
+            while l < hi_c {
+                if l < 0i64 || l >= L.to_i64() { m241_wr(mut out, 0u64, 0u64); return 0u64; }
+                let off = m241_rd(inp, rank_off_base + l.to_u64() * 8u64);
+                let offc = if off > 0 { off } else { 0u64 };
+                let avail = if n_expert < n_expert { n_expert } else { n_expert } - offc;   // ranked_bytes[l].size() = n_expert
+                let av = if avail < 0 { 0u64 } else { avail };
+                if av < max_c { max_c = av; }
+                l += 1i64;
+            }
+            let used = 0u64;
+            let h = 0u64;
+            while h < max_c {
+                let step = 0u64;
+                let l2 = lo_c;
+                while l2 < hi_c {
+                    let off = m241_rd(inp, rank_off_base + l2.to_u64() * 8u64);
+                    let offc = if off > 0 { off } else { 0u64 };
+                    let b = m241_rd(inp, ranked_base2 + (l2.to_u64() * n_expert + offc + h) * 8u64);
+                    step += (b + 255u64) / 256u64 * 256u64;
+                    l2 += 1i64;
+                }
+                if used + step > cap { break; }
+                used += step;
+                h += 1u64;
+            }
+            if h < best { best = h; }
+            c += 1u64;
+        }
+        m241_wr(mut out, 0u64, best);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // uniform_peer_slots: the fewest any card holds for its own block.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m241: uniform_peer_slots input too short"); return 1u64; }
+        let n = m241_rd(inp, 8u64);
+        let n_expert = m241_rd(inp, 16u64);
+        let reserve = m241_rd(inp, 24u64);
+        let room_base = 32u64;
+        let block_base = room_base + n * 8u64;
+        if inp.len() < block_base + n * 8u64 { m193_write_str(mut err, "m241: uniform_peer_slots arrays truncated"); return 1u64; }
+        let slots = n_expert;
+        let c = 0u64;
+        while c < n {
+            let room_c = m241_rd(inp, room_base + c * 8u64);
+            let bb = m241_rd(inp, block_base + c * 8u64);
+            let v = if room_c > reserve && bb > 0u64 { (room_c - reserve) / bb } else { 0u64 };
+            if v < slots { slots = v; }
+            c += 1u64;
+        }
+        m241_wr(mut out, 0u64, slots);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m241: unknown mode");
+    return 1u64;
+}

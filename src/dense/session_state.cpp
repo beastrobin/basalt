@@ -1,6 +1,7 @@
 // src/dense/session_state.cpp - a dense session's state out of the forward: the running state's checkpoints, the cells'
 // save and restore, and the KV pool's growth and trim.
 #include "session_internal.hpp"
+#include "basalt/core/mf13_dense_session_state.hpp"
 
 namespace basalt::dense {
 
@@ -14,6 +15,17 @@ bool Session::disk_identity_extra(std::string& out) const {
 
 Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     if (save) {
+        // MF13: the running state's checkpoint validation in pure Blood under BLOOD_MF13_DENSE_SESSION_STATE (mode 0):
+        // pos < 0 || pos > cells_valid -> fail "checkpoint past valid KV cells".
+#ifdef BLOOD_MF13_DENSE_SESSION_STATE
+        if (basalt::core::mf13::blood_mf13_enabled()) {
+            auto v = basalt::core::mf13::blood_running_state_validate(pos, cells_valid_, (uint64_t) m_.n_gdn,
+                    (uint64_t) st_.gdn_floats, (uint64_t) g_.n_embd, block_ != 0,
+                    (int64_t) m_.w.dflash.window, (int64_t) st_.dctx_cap, (int64_t) st_.dctx_from);
+            if (basalt::core::mf13::last_status() == basalt::core::mf13::Mf13Status::Ok && !v.ok)
+                return fail(m_.o.arch + ": checkpoint past valid KV cells");
+        }
+#endif
         if (pos < 0 || pos > cells_valid_) return fail(m_.o.arch + ": checkpoint past valid KV cells");
         if (Result r = settle(pos); !r.ok()) return r;
         const int64_t W = block_ ? std::min<int64_t>(m_.w.dflash.window, st_.dctx_cap) : 0;
@@ -67,6 +79,19 @@ Result Session::running_restored(int64_t pos, const uint8_t* head) {
     std::memcpy(h, head, sizeof h);
     const int64_t W = block_ ? std::min<int64_t>(m_.w.dflash.window, st_.dctx_cap) : 0;
     const bool coordinates = std::all_of(h + 4, h + 7, [](int64_t n) { return n >= INT32_MIN && n <= INT32_MAX; });
+    // MF13: the restore validation in pure Blood under BLOOD_MF13_DENSE_SESSION_STATE (mode 1): pos < 0 || pos >
+    // cells_valid || h[1] != pos || h[3] < 0 || h[3] > W || h[3] > pos || !coordinates || (h[7] != 0 && h[7] != 1)
+    // -> fail "restoring the state failed: its head does not match the position", cells_valid_out = 0, dctx_from = pos.
+#ifdef BLOOD_MF13_DENSE_SESSION_STATE
+    if (basalt::core::mf13::blood_mf13_enabled()) {
+        auto v = basalt::core::mf13::blood_running_restored_validate(pos, cells_valid_, h[1], h[3], W, coordinates, h[7]);
+        if (basalt::core::mf13::last_status() == basalt::core::mf13::Mf13Status::Ok && !v.ok) {
+            cells_valid_ = 0;
+            st_.dctx_from = pos;
+            return fail("restoring the state failed: its head does not match the position");
+        }
+    }
+#endif
     if (pos < 0 || pos > cells_valid_ || h[1] != pos || h[3] < 0 || h[3] > W || h[3] > pos ||
         !coordinates || (h[7] != 0 && h[7] != 1)) {
         cells_valid_ = 0;
@@ -86,6 +111,15 @@ bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyP
     if (&from == this || &from.m_ != &m_ || positions < 0 || positions > from.cells_valid_ || positions > m_.o.max_context ||
         drafter_ != from.drafter_ || block_ != from.block_ || st_.dctx_cap != from.st_.dctx_cap ||
         st_.dk.size() != from.st_.dk.size() || st_.dv.size() != from.st_.dv.size()) return false;
+    // MF13: the cells copy plan validation in pure Blood under BLOOD_MF13_DENSE_SESSION_STATE (mode 2): positions < 0
+    // || positions > from.cells_valid || positions > max_context || !drafter_match || !block_match || !dctx_cap_match -> false.
+#ifdef BLOOD_MF13_DENSE_SESSION_STATE
+    if (basalt::core::mf13::blood_mf13_enabled()) {
+        auto v = basalt::core::mf13::blood_cells_plan_validate(positions, from.cells_valid_, (int64_t) m_.o.max_context,
+                drafter_ == from.drafter_, block_ == from.block_, st_.dctx_cap == from.st_.dctx_cap);
+        if (basalt::core::mf13::last_status() == basalt::core::mf13::Mf13Status::Ok && !v.ok) return false;
+    }
+#endif
     const SessionState* a = &st_;
     const SessionState* b = &from.st_;
     for (; a != nullptr && b != nullptr; a = a->peer.get(), b = b->peer.get()) {

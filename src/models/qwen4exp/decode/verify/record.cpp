@@ -2,6 +2,7 @@
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/m290_blood_record_lifecycle.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -34,9 +35,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
     if (!inputs()) return false;
+#ifdef BLOOD_M290_RECORD_LIFECYCLE
+    // M290: Blood plans the run() lifecycle - fuse_head_gr, the per-layer post / pre order + counts, the
+    // lz_open join, the layer split's hand-off copies + the next stage's signal flag, the df_taps_event
+    // decision + the terminal. C keeps the pre / post / head calls, the copies, the signal, the events.
+    const bool m290_on = basalt::core::m290::blood_record_lifecycle_enabled();
+    basalt::core::m290::RunLifecyclePlanM m290_lp{};
+    if (m290_on)
+        m290_lp = basalt::core::m290::blood_run_lifecycle_plan(
+            (uint64_t) T, (uint64_t) g.n_layers, (uint64_t) v_.lb_, (uint64_t) v_.le_,
+            v_.head_ != nullptr && v_.head_->loaded(), v_.tp_head_w_ != nullptr, steered(g.n_layers - 1),
+            lz_open, v_.batch_rec_, v_.next_ != nullptr,
+            v_.next_ != nullptr && v_.next_->m_flag_ != nullptr, v_.df_taps_event() != nullptr,
+            v_.df_layers_.empty(),
+            std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) != v_.df_layers_.end(),
+            cs == v_.cs_, (uint64_t) HC, (uint64_t) N);
+    const bool m290_ok = m290_on && m290_lp.ok;
+    fuse_head_gr = m290_ok ? m290_lp.fuse_head_gr != 0
+        : (v_.le_ == g.n_layers) && ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
+              !steered(g.n_layers - 1);
+#else
     fuse_head_gr = (v_.le_ == g.n_layers) &&
                    ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
                    !steered(g.n_layers - 1);
+#endif
     if (!pre(v_.lb_)) return false;
     for (int64_t l = v_.lb_; l < v_.le_; ++l) {
         if (!post(l)) return false;
@@ -45,17 +67,35 @@ bool Verifier::WindowRecorder::run() {
     if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = v_.hand_out_;
-        copy_from_mapped(hout, v_.R_, (int64_t) T * HC * N, cs);
-        copy_from_mapped(hout + (size_t) T * HC * N, v_.bo_, (int64_t) T * N, cs);
-        copy_from_mapped(hout + (size_t) T * (HC + 1) * N, v_.inj2_, (int64_t) T * HC, cs);
-        if (!v_.batch_rec_ && v_.next_ != nullptr && v_.next_->m_flag_ != nullptr) signal_flag(v_.next_->m_flag_ + 12, 1, cs);
+#ifdef BLOOD_M290_RECORD_LIFECYCLE
+        const uint64_t cR = m290_ok ? m290_lp.copy_R : (uint64_t) T * HC * N;
+        const uint64_t cbo = m290_ok ? m290_lp.copy_bo : (uint64_t) T * N;
+        const uint64_t cij = m290_ok ? m290_lp.copy_inj2 : (uint64_t) T * HC;
+        const bool sig = m290_ok ? m290_lp.signal_flag != 0
+                                 : (!v_.batch_rec_ && v_.next_ != nullptr && v_.next_->m_flag_ != nullptr);
+#else
+        const uint64_t cR = (uint64_t) T * HC * N;
+        const uint64_t cbo = (uint64_t) T * N;
+        const uint64_t cij = (uint64_t) T * HC;
+        const bool sig = (!v_.batch_rec_ && v_.next_ != nullptr && v_.next_->m_flag_ != nullptr);
+#endif
+        copy_from_mapped(hout, v_.R_, (int64_t) cR, cs);
+        copy_from_mapped(hout + (size_t) T * HC * N, v_.bo_, (int64_t) cbo, cs);
+        copy_from_mapped(hout + (size_t) T * (HC + 1) * N, v_.inj2_, (int64_t) cij, cs);
+        if (sig) signal_flag(v_.next_->m_flag_ + 12, 1, cs);
         return true;
     }
     // the layers are done, so are a solo window's taps: the drafter's commit of its rows may start beside the head
     // (df_taps_event; beside the layers it would slow their full-GPU kernels by as much as it saves)
-    if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty() &&
-        std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) == v_.df_layers_.end())
-        cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+#ifdef BLOOD_M290_RECORD_LIFECYCLE
+    const bool m290_df = m290_ok ? m290_lp.df_taps != 0
+        : (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty() &&
+           std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) == v_.df_layers_.end());
+#else
+    const bool m290_df = (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty() &&
+        std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) == v_.df_layers_.end());
+#endif
+    if (m290_df) cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
     return head();
 }
 

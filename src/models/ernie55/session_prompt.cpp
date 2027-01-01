@@ -1,5 +1,6 @@
 // src/models/ernie55/session_prompt.cpp - ERNIE-5.5-Flash session: the prompt file reader, the prompt buffers and the opening and release of a prompt on each card.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/core/mf18_ernie55_decode_forward_prompt.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -92,6 +93,16 @@ void PromptFileReader::shutdown() {
 bool ErnieSession::make_prompt_bufs(PromptBufs& b, int R, std::string& err, uint64_t* count_only) {
     namespace mmq = prefill::mmq;
     b.release();
+    // MF18: the prompt bufs alloc in pure Blood under BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT (mode 4): bytes = R *
+    // H * 4 + R * 4 (the x_in float R*H*4 + the pos int32 R*4); count_only_bytes = (bytes + (alloc_granule - 1)) /
+    // alloc_granule * alloc_granule (the make_prompt_bufs alloc granule rounding).
+#ifdef BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf18::blood_mf18_enabled()) {
+        auto v = basalt::core::mf18::blood_prompt_bufs_alloc((uint64_t) R, (uint64_t) g_.n_embd, (uint64_t) (2ull << 20));
+        if (basalt::core::mf18::last_status() == basalt::core::mf18::Mf18Status::Ok && count_only)
+            *count_only += v.count_only_bytes;
+    }
+#endif
     bool ok = true;
     auto alloc_bytes = [&](size_t bytes) -> void* {
         const size_t n = std::max<size_t>(bytes, 16);

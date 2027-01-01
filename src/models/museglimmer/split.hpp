@@ -8,6 +8,7 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
+#include "basalt/core/mf30_museglimmer_split_routing.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,7 +28,18 @@ struct CardCut {
     std::vector<int> devices{0};
     int n_layers = 0;
     int cards() const { return (int) first.size(); }
-    bool split() const { return cards() > 1; }
+    bool split() const {
+        // MF30: the card cut split decision in pure Blood under BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING (mode 1): split =
+        // cards() > 1 (the card cut is a split when it takes more than one card).
+#ifdef BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING
+        if (basalt::core::mf30::blood_mf30_enabled()) {
+            auto split_b = basalt::core::mf30::blood_card_cut_split((int64_t) cards());
+            if (basalt::core::mf30::last_status() == basalt::core::mf30::Mf30Status::Ok)
+                return split_b != 0;
+        }
+#endif
+        return cards() > 1;
+    }
     int begin(int card) const { return first[(size_t) card]; }
     int end(int card) const { return card + 1 < cards() ? first[(size_t) card + 1] : n_layers; }
     int card_of(int l) const;
@@ -39,6 +51,24 @@ struct CardCut {
 enum class SplitStage { None, Whole, Slabs };
 
 inline SplitStage split_stage(const Pack& pack, const CardCut& cut, int l0, KvType kv) {
+    // MF30: the split stage in pure Blood under BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING (mode 2): cards() != 2 || has_stq
+    // || kv != KvType::I8 -> None (0); !mx8 && device_of(0) != device_of(1) -> Slabs (1); else the else stage (2: l0 == 0
+    // ? None : Whole).
+#ifdef BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING
+    if (basalt::core::mf30::blood_mf30_enabled()) {
+        // MF30 P1 fix: the original short-circuits (cards() != 2 -> return None) before device_of(1), so devices[1] is
+        // only valid when cards() >= 2. Guard the device_of(1) call; when cards() < 2, dev_neq = false (blood returns
+        // None anyway since cards != 2).
+        bool dev_neq = cut.cards() >= 2 ? (cut.device_of(0) != cut.device_of(1)) : false;
+        auto stage = basalt::core::mf30::blood_split_stage((int64_t) cut.cards(), pack.has_stq, kv == KvType::I8,
+                pack.mx8, dev_neq);
+        if (basalt::core::mf30::last_status() == basalt::core::mf30::Mf30Status::Ok) {
+            if (stage == 0) return SplitStage::None;
+            if (stage == 1) return SplitStage::Slabs;
+            return l0 == 0 ? SplitStage::None : SplitStage::Whole;
+        }
+    }
+#endif
     if (cut.cards() != 2 || pack.has_stq || kv != KvType::I8) return SplitStage::None;
     if (!pack.mx8 && cut.device_of(0) != cut.device_of(1)) return SplitStage::Slabs;
     return l0 == 0 ? SplitStage::None : SplitStage::Whole;
@@ -66,6 +96,17 @@ struct SplitFitMiss {
 
 /// Whether the split cut was picked automatically and may retry a nearby cut on a post-load floor miss.
 inline bool split_auto_cut(const model::GpuCards& gpus) {
+    // MF30: the split auto cut in pure Blood under BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING (mode 3): mode == Split &&
+    // cards.size() > 1 && given.empty() && diag_cut <= 0 -> true (the cut was picked automatically and may retry a
+    // nearby cut on a post-load floor miss); the stock also requires !diag_same.
+#ifdef BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING
+    if (basalt::core::mf30::blood_mf30_enabled()) {
+        auto auto_cut = basalt::core::mf30::blood_split_auto_cut(gpus.mode == program::GpuMode::Split,
+                gpus.cards.size() > 1, gpus.given.empty(), gpus.diag_cut <= 0);
+        if (basalt::core::mf30::last_status() == basalt::core::mf30::Mf30Status::Ok)
+            return auto_cut != 0 && !gpus.diag_same;
+    }
+#endif
     return gpus.mode == program::GpuMode::Split && gpus.cards.size() > 1 && gpus.given.empty() && gpus.diag_cut <= 0 &&
            !gpus.diag_same;
 }

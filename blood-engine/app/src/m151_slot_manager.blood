@@ -1,0 +1,326 @@
+namespace bbm5a
+
+// M138: the M134 scheduler + the M137 slot manager, upgraded to N INDEPENDENT mock session handles
+// over the mode-aware-gated bb88 DLL (m138-multislot/bb88_bridge.dll). The DLL's g_busy single-
+// bridge rule now gates the REAL arm only; CPU-mock bridges count independently (kMockBridgeMax=16)
+// because the mock is pure host - no engine tables, no weights, no CUDA. The shim (src/m89_bridge.c,
+// patched copy) routes every op by the h parameter: the handle IS the bb88_bridge* pointer, so N
+// handles coexist and each request runs on its OWN bridge with its OWN worker thread, mailbox,
+// ring[4096] and stats counters.
+//
+// What this proves on CPU: four requests on four handles generate CONCURRENTLY (four worker
+// threads pacing independently), token-level interleaved - one step pass polls every handle, so a
+// pass can collect tokens from several requests at once. One request completing or being cancelled
+// leaves the others untouched (their bridges keep running). Per-handle error isolation: an enqueue
+// refusal on one handle does not touch the others.
+//
+// What this is NOT: not real GPU concurrency. The mock tokens are synthetic (f(prompt[0], step));
+// the REAL arm still holds ONE bridge (g_busy untouched) and would load weights PER open_real -
+// four real handles today = four weight loads. The shared-weight real multi-slot path is audited
+// in the receipt.
+
+
+// the bridge states the poll packs: 0 LOADING, 1 IDLE, 2 RUNNING, 3 DONE, 4 CANCELLED, 5 FAILED
+const NS_BRIDGE_DONE: u64 = 3u64
+const NS_BRIDGE_CANCELLED: u64 = 4u64
+const NS_BRIDGE_FAILED: u64 = 5u64
+
+// a slot request's phase
+const NSPH_WAITING: u8 = 0u8     // admitted by the scheduler, not yet bound/enqueued on a handle
+const NSPH_ACTIVE: u8 = 1u8      // enqueued on its handle; that bridge is generating it
+const NSPH_DRAINED: u8 = 2u8     // finished on the bridge (or refused before it started)
+
+const NS_SLOTS_CLOSED: u8 = 20u8
+
+struct NsSlotRequest {
+    id: u64,
+    prompt: Vec<u32>,
+    max_new: u64,
+    gen: Vec<u32>,
+    handle: u64,           // the bound bridge handle; 0 while unbound
+    phase: u8,
+    cancelled_mark: bool,
+}
+
+struct NsSlotManager {
+    sched: NsScheduler,
+    reqs: Vec<NsSlotRequest>,
+    handles: Vec<u64>,     // the N independent mock bridges (opened once, per-handle lifecycle)
+    active: Vec<u64>,      // parallel to handles: the request id on that handle, 0 = free
+    open: bool,
+    max_context: u64,
+    max_new_cap: u64,
+}
+
+// the mock worker sets IDLE at thread start; open_mock returns while the state is still LOADING and
+// enqueue on LOADING is BB88_RC_BUSY. Poll until the bridge leaves LOADING (state >= 1).
+fn wait_idle(h: u64) -> u64 needs { BB88Bridge } {
+    let tokbuf = Vec.filled<u32>(16, 0u32);
+    let spins = 0u64;
+    let state = 0u64;
+    while state < 1u64 && spins < 400000000u64 {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 16u64));
+        if packed < 0 { return 900u64; }
+        let pu = packed.to_u64();
+        state = pu / 1000000u64;
+        spins += 1u64;
+    }
+    state
+}
+
+fn ns_mgr_closed(max_context: u64, max_new_cap: u64) -> NsSlotManager {
+    NsSlotManager {
+        sched: NsScheduler {
+            max_running: 1u64, queue_max: 1u64, context: 1u64, token_budget: 1u64, next_id: 1u64,
+            waiters: Vec.new(), running: Vec.new(), finished_ids: Vec.new(), finished_states: Vec.new(),
+        },
+        reqs: Vec.new(), handles: Vec.new(), active: Vec.new(), open: false,
+        max_context: max_context, max_new_cap: max_new_cap,
+    }
+}
+
+fn ns_mgr_of(move sched: NsScheduler, move reqs: Vec<NsSlotRequest>, move handles: Vec<u64>, move active: Vec<u64>,
+             open: bool, max_context: u64, max_new_cap: u64) -> NsSlotManager {
+    NsSlotManager {
+        sched: sched, reqs: reqs, handles: handles, active: active, open: open,
+        max_context: max_context, max_new_cap: max_new_cap,
+    }
+}
+
+fn ns_slots_find(reqs: Vec<NsSlotRequest>, id: u64) -> (u64, bool) {
+    let i = 0u64;
+    while i < reqs.len() {
+        if reqs[i].id == id { return (i, true); }
+        i += 1u64;
+    }
+    (0u64, false)
+}
+
+fn ns_slot_set(reqs: Vec<NsSlotRequest>, ri: u64, id: u64, prompt: Vec<u32>, max_new: u64,
+               gen: Vec<u32>, handle: u64, phase: u8, mark: bool) -> Vec<NsSlotRequest> {
+    let out: Vec<NsSlotRequest> = Vec.with_capacity(reqs.len());
+    let k = 0u64;
+    while k < reqs.len() {
+        if k == ri {
+            out.push(NsSlotRequest { id: id, prompt: prompt.clone(), max_new: max_new, gen: gen.clone(),
+                                     handle: handle, phase: phase, cancelled_mark: mark });
+        } else {
+            let .Some(x) = reqs.get_cloned(k) else { continue; };
+            out.push(x);
+        }
+        k += 1u64;
+    }
+    out
+}
+
+fn ns_active_set(active: Vec<u64>, hi: u64, val: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(active.len());
+    let k = 0u64;
+    while k < active.len() {
+        if k == hi { out.push(val); } else { out.push(active[k]); }
+        k += 1u64;
+    }
+    out
+}
+
+// open N independent mock bridges (the mode-aware gate allows it), each waited to IDLE. The
+// scheduler runs at max_running = N (the production shape is 4).
+fn ns_slots_open(n_handles: u64, max_context: u64, max_new_cap: u64, queue_max: u64, max_running: u64) -> (NsSlotManager, i32) needs { BB88Bridge } {
+    let lr = BB88Bridge.load(0u64);
+    if lr != 0 { return (ns_mgr_closed(max_context, max_new_cap), lr); }
+    let handles: Vec<u64> = Vec.with_capacity(n_handles);
+    let active: Vec<u64> = Vec.with_capacity(n_handles);
+    let i = 0u64;
+    let failed = 0i32;
+    while i < n_handles && failed == 0 {
+        let orc = BB88Bridge.open_mock(max_context, max_new_cap);
+        if orc != 0 {
+            failed = orc;
+        } else {
+            let h = BB88Bridge.handle();
+            let _wi = wait_idle(h);
+            handles.push(h);
+            active.push(0u64);
+        }
+        i += 1u64;
+    }
+    if failed != 0 {
+        let k = 0u64;
+        while k < handles.len() {
+            let _rel = BB88Bridge.release(handles[k]);
+            k += 1u64;
+        }
+        return (ns_mgr_closed(max_context, max_new_cap), failed);
+    }
+    let .Some(sched) = ns_new(max_running, queue_max, max_context, max_context * max_running) else {
+        let k = 0u64;
+        while k < handles.len() {
+            let _rel = BB88Bridge.release(handles[k]);
+            k += 1u64;
+        }
+        return (ns_mgr_closed(max_context, max_new_cap), -1);
+    };
+    (ns_mgr_of(sched, Vec.new(), handles, active, true, max_context, max_new_cap), 0)
+}
+
+// submit: the M134 admission (context check, queue-full, monotonic id, FIFO) + the slot record.
+fn ns_slots_submit(move mgr: NsSlotManager, prompt: Vec<u32>, max_new: u64) -> (NsSlotManager, u8, u64) {
+    if !mgr.open { return (mgr, NS_SLOTS_CLOSED, 0u64); }
+    let rq = mgr.reqs.clone();
+    let (sched2, outcome, id) = ns_submit(mgr.sched, prompt.len(), max_new);
+    if outcome == NS_OK {
+        rq.push(NsSlotRequest { id: id, prompt: prompt.clone(), max_new: max_new, gen: Vec.new(),
+                                handle: 0u64, phase: NSPH_WAITING, cancelled_mark: false });
+    }
+    let m2 = ns_mgr_of(sched2, rq, mgr.handles, mgr.active, mgr.open, mgr.max_context, mgr.max_new_cap);
+    return (m2, outcome, id);
+}
+
+// ONE pass over every handle - the token-level interleaving step:
+//   - an active handle: poll its real ring, append the tokens to its request's gen; DONE/CANCELLED
+//     retires it through the scheduler (a cancel mark retires it CANCELLED) and frees the handle;
+//     FAILED retires it FAILED and recovers THAT handle alone (release + reopen + wait idle).
+//   - a free handle: bind the next scheduler-admitted unbound request (FIFO = running order),
+//     enqueue it on THIS handle; a request cancelled while unbound is enqueued and cancelled at once
+//     (the worker's cooperative cancel fires at its first check).
+// returns (manager, rc, total_new_tokens_this_pass). rc > 0 is a bridge enqueue rc on some handle.
+fn ns_slots_step(move mgr: NsSlotManager) -> (NsSlotManager, i32, u64) needs { BB88Bridge } {
+    if !mgr.open { return (mgr, -1, 0u64); }
+    let reqs = mgr.reqs.clone();
+    let sched = mgr.sched;
+    let handles = mgr.handles.clone();
+    let active = mgr.active.clone();
+    let total_new = 0u64;
+    let rc_out = 0i32;
+    let hi = 0u64;
+    while hi < handles.len() {
+        let h = handles[hi];
+        let act = active[hi];
+        if act != 0u64 {
+            let tokbuf = Vec.filled<u32>(256, 0u32);
+            let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 256u64));
+            if packed >= 0 {
+                let pu = packed.to_u64();
+                let state = pu / 1000000u64;
+                let n = pu - state * 1000000u64;
+                let (ri, found) = ns_slots_find(reqs, act);
+                if found {
+                    let .Some(r) = reqs.get_cloned(ri) else { hi += 1u64; continue; };
+                    let gen2 = r.gen.clone();
+                    let i2 = 0u64;
+                    while i2 < n { gen2.push(tokbuf[i2]); i2 += 1u64; }
+                    let phase2 = if state >= NS_BRIDGE_DONE { NSPH_DRAINED } else { r.phase };
+                    reqs = ns_slot_set(reqs, ri, r.id, r.prompt, r.max_new, gen2, r.handle, phase2, r.cancelled_mark);
+                    if state == NS_BRIDGE_DONE || state == NS_BRIDGE_CANCELLED {
+                        let (sched2, _ocr) = ns_complete(sched, act);
+                        sched = sched2;
+                        active = ns_active_set(active, hi, 0u64);
+                    } else if state == NS_BRIDGE_FAILED {
+                        let (sched2, _ocr) = ns_fail(sched, act);
+                        sched = sched2;
+                        active = ns_active_set(active, hi, 0u64);
+                        // recover THIS handle alone; the others keep running
+                        let _rel = BB88Bridge.release(h);
+                        let orc = BB88Bridge.open_mock(mgr.max_context, mgr.max_new_cap);
+                        if orc == 0 {
+                            let h2 = BB88Bridge.handle();
+                            let _wi2 = wait_idle(h2);
+                            handles = ns_active_set(handles, hi, h2);
+                        }
+                    }
+                }
+            }
+        } else {
+            // bind the next admitted unbound request on this free handle
+            let running_ids = ns_running_ids(sched);
+            let i = 0u64;
+            let bound = false;
+            while i < running_ids.len() && !bound {
+                let rid = running_ids[i];
+                let (ri, found) = ns_slots_find(reqs, rid);
+                if found {
+                    let .Some(r) = reqs.get_cloned(ri) else { i += 1u64; continue; };
+                    if r.phase == NSPH_WAITING && r.handle == 0u64 {
+                        let erc = BB88Bridge.enqueue(h, r.prompt.view_of(), r.max_new);
+                        if erc != 0 {
+                            rc_out = erc;
+                        } else {
+                            reqs = ns_slot_set(reqs, ri, r.id, r.prompt, r.max_new, r.gen, h, NSPH_ACTIVE, r.cancelled_mark);
+                            active = ns_active_set(active, hi, rid);
+                            if r.cancelled_mark {
+                                let _crc = BB88Bridge.cancel(h);
+                            }
+                            bound = true;
+                        }
+                    }
+                }
+                i += 1u64;
+            }
+        }
+        hi += 1u64;
+    }
+    let m2 = ns_mgr_of(sched, reqs, handles, active, mgr.open, mgr.max_context, mgr.max_new_cap);
+    return (m2, rc_out, total_new);
+}
+
+// safe cancel: the scheduler mark (M134) + the real bb_m89_cancel on the request's OWN handle when
+// it is active. An admitted-but-unbound request is marked; the real cancel fires when it binds.
+// A queued (not admitted) request just leaves the line. Other handles are untouched.
+fn ns_slots_cancel(move mgr: NsSlotManager, id: u64) -> (NsSlotManager, u8) needs { BB88Bridge } {
+    if !mgr.open { return (mgr, NS_SLOTS_CLOSED); }
+    let (sched2, socr) = ns_cancel(mgr.sched, id);
+    let reqs = mgr.reqs.clone();
+    let (ri, found) = ns_slots_find(reqs, id);
+    let reqs2 = if found {
+        let .Some(r) = reqs.get_cloned(ri) else { return (ns_mgr_of(sched2, reqs, mgr.handles, mgr.active, mgr.open, mgr.max_context, mgr.max_new_cap), socr); };
+        ns_slot_set(reqs, ri, r.id, r.prompt, r.max_new, r.gen, r.handle, r.phase, true)
+    } else {
+        reqs
+    };
+    if found {
+        let .Some(r) = reqs2.get_cloned(ri) else { return (ns_mgr_of(sched2, reqs2, mgr.handles, mgr.active, mgr.open, mgr.max_context, mgr.max_new_cap), socr); };
+        if r.phase == NSPH_ACTIVE && r.handle != 0u64 {
+            let _crc = BB88Bridge.cancel(r.handle);
+        }
+    }
+    let m2 = ns_mgr_of(sched2, reqs2, mgr.handles, mgr.active, mgr.open, mgr.max_context, mgr.max_new_cap);
+    return (m2, socr);
+}
+
+// error release for a request the bridge refused before it started (enqueue rc != 0): the scheduler
+// retires it FAILED; its handle (if any) and all other handles keep serving.
+fn ns_slots_fail(move mgr: NsSlotManager, id: u64) -> (NsSlotManager, u8) {
+    if !mgr.open { return (mgr, NS_SLOTS_CLOSED); }
+    let (sched2, socr) = ns_fail(mgr.sched, id);
+    let reqs = mgr.reqs.clone();
+    let (ri, found) = ns_slots_find(reqs, id);
+    let reqs2 = if found {
+        let .Some(r) = reqs.get_cloned(ri) else { return (ns_mgr_of(sched2, reqs, mgr.handles, mgr.active, mgr.open, mgr.max_context, mgr.max_new_cap), socr); };
+        ns_slot_set(reqs, ri, r.id, r.prompt, r.max_new, r.gen, r.handle, NSPH_DRAINED, r.cancelled_mark)
+    } else {
+        reqs
+    };
+    let m2 = ns_mgr_of(sched2, reqs2, mgr.handles, mgr.active, mgr.open, mgr.max_context, mgr.max_new_cap);
+    return (m2, socr);
+}
+
+// the real per-handle counters (bb88_stats_of on THAT bridge): requests / resets / prompt_tokens /
+// emitted / cancelled - independent sessions, independent books.
+fn ns_slot_stats(mgr: NsSlotManager, hi: u64) -> (u64, u64, u64, u64, u64) needs { BB88Bridge } {
+    let buf = Vec.filled<u64>(6, 0u64);
+    let h = mgr.handles[hi];
+    let _rc = BB88Bridge.stats(h, mut buf.items.slice_mut(0u64, 6u64));
+    (buf[0], buf[1], buf[2], buf[3], buf[4])
+}
+
+// close every handle (the DLL's quit + worker join per bridge).
+fn ns_slots_close(move mgr: NsSlotManager) -> i32 needs { BB88Bridge } {
+    if !mgr.open { return -1; }
+    let rc = 0i32;
+    let k = 0u64;
+    while k < mgr.handles.len() {
+        rc = BB88Bridge.release(mgr.handles[k]);
+        k += 1u64;
+    }
+    rc
+}

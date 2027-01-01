@@ -1,0 +1,154 @@
+namespace bbm5a
+
+// MF1: the Mistral5 pack geometry + expert-admission planning in pure Blood (mistral5 pack.hpp /
+// places.hpp are free of CUDA so a CPU test can drive them). Blood is the decision-maker for the
+// MXFP8 tensor byte size the loader packs, the ExpertTier admission claims / promote cap / per-layer
+// slot weights / admit margin / victim half-life, the place index the dispatcher computes, and the
+// geometry layer counts; C keeps the irreplaceable device memory, the CUDA streams and the model
+// state. The decisions:
+//   mx8_bytes             - rows * (K / 128) * 132, the MXFP8 matrix byte size (pack.hpp mx8_bytes);
+//   admit_claims          - kAdmitUses * ceil(n_rows / kClaimsPerRow), the ExpertTier admission claims;
+//   promote_cap           - min(kClaimsPerRow * max(kept_n, 1), kPromoteCap), the TpExpertStore promote cap;
+//   slot_weight           - kLayerSlotWeights[layer] (f32 bits), the per-layer slot weight (29 layers);
+//   admit_margin          - kAdmitMargin (2);
+//   victim_half_life      - kVictimHalfLife (256);
+//   place_index           - mixer * At::kCount + at (places.hpp place_of, At::kCount 13);
+//   geometry_layer_counts - the Sdsa / Gdp layer counts of a block-kind list (pack.hpp Geometry).
+// Constants mirror src/models/mistral5/pack.hpp + tp_experts_impl.hpp + places.hpp exactly:
+//   kAdmitUses 2, kClaimsPerRow 128, kVictimHalfLife 256, kAdmitMargin 2, kPromoteCap 1024,
+//   At::kCount 13, kLayerSlotWeights[29] (f32 bits below).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF1_K_ADMIT_USES: i64 = 2i64
+const MF1_K_CLAIMS_PER_ROW: i64 = 128i64
+const MF1_K_VICTIM_HALF_LIFE: i64 = 256i64
+const MF1_K_ADMIT_MARGIN: i64 = 2i64
+const MF1_K_PROMOTE_CAP: i64 = 1024i64
+const MF1_K_AT_COUNT: i64 = 13i64
+const MF1_K_N_LAYERS: i64 = 29i64
+
+// kLayerSlotWeights[29] as f32 bit patterns (little-endian u32, zero-extended to u64).
+// Mirrors src/models/mistral5/pack.hpp:108-110 exactly: {1.412,1.412,1.412,1.265,1.353,1.294,1.0,0.971,1.088,0.824,
+// 0.882,0.824,0.912,0.853,1.0,0.735,0.971,0.794,1.059,1.0,0.941,0.735,0.794,0.794,0.824,0.824,0.971,1.059,1.9}.
+const MF1_SLOT_BITS: [u64; 29] = [
+    1068809322u64, 1068809322u64, 1068809322u64, 1067576197u64, 1068314395u64, 1067819467u64,
+    1065353216u64, 1064866677u64, 1066091414u64, 1062400426u64, 1063373505u64, 1062400426u64,
+    1063876821u64, 1062886965u64, 1065353216u64, 1060907254u64, 1064866677u64, 1061897110u64,
+    1065848144u64, 1065353216u64, 1064363360u64, 1060907254u64, 1061897110u64, 1061897110u64,
+    1062400426u64, 1062400426u64, 1064866677u64, 1065848144u64, 1072902963u64,
+]
+
+fn mf1_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf1_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn mf1_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf1_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn mf1_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+// mx8_bytes(rows, K) = rows * (K / 128) * 132 (pack.hpp:18).
+fn mf1_mx8_bytes(rows: i64, K: i64) -> u64 {
+    rows.to_u64() * (K / 128i64).to_u64() * 132u64
+}
+
+// admit_claims(n_rows) = kAdmitUses * ceil(n_rows / kClaimsPerRow) (the ExpertTier admission claims;
+// n_rows < 0 -> 0).
+fn mf1_admit_claims(n_rows: i64) -> u64 {
+    if n_rows <= 0i64 { 0u64 }
+    else { MF1_K_ADMIT_USES.to_u64() * ((n_rows.to_u64() + MF1_K_CLAIMS_PER_ROW.to_u64() - 1u64) / MF1_K_CLAIMS_PER_ROW.to_u64()) }
+}
+
+// promote_cap(kept_n) = min(kClaimsPerRow * max(kept_n, 1), kPromoteCap) (tp_experts_impl.hpp:368).
+fn mf1_promote_cap(kept_n: i64) -> i64 {
+    mf1_min_i(MF1_K_CLAIMS_PER_ROW * mf1_max_i(kept_n, 1i64), MF1_K_PROMOTE_CAP)
+}
+
+@export("mf1_mistral5_pack")
+pub fn mf1_mistral5_pack(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf1: input too short"); return 1u64; }
+    let mode = mf1_rd(inp, 0u64);
+
+    if mode == 0u64 {   // mx8_bytes(rows, K).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf1: mx8_bytes input too short"); return 1u64; }
+        let rows = mf1_rd(inp, 8u64).to_i64();
+        let K = mf1_rd(inp, 16u64).to_i64();
+        mf1_wr(mut out, 0u64, mf1_mx8_bytes(rows, K));
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // admit_claims(n_rows).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf1: admit_claims input too short"); return 1u64; }
+        let n_rows = mf1_rd(inp, 8u64).to_i64();
+        mf1_wr(mut out, 0u64, mf1_admit_claims(n_rows));
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // promote_cap(kept_n).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf1: promote_cap input too short"); return 1u64; }
+        let kept_n = mf1_rd(inp, 8u64).to_i64();
+        mf1_wr(mut out, 0u64, mf1_promote_cap(kept_n).to_u64());
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // slot_weight(layer) -> kLayerSlotWeights[layer] f32 bits; layer out of [0,29) -> 0 (reject).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf1: slot_weight input too short"); return 1u64; }
+        let layer = mf1_rd(inp, 8u64).to_i64();
+        if layer < 0i64 || layer >= MF1_K_N_LAYERS { mf1_wr(mut out, 0u64, 0u64); return 0u64; }
+        mf1_wr(mut out, 0u64, MF1_SLOT_BITS[layer.to_u64()]);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // admit_margin().
+        mf1_wr(mut out, 0u64, MF1_K_ADMIT_MARGIN.to_u64());
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // victim_half_life().
+        mf1_wr(mut out, 0u64, MF1_K_VICTIM_HALF_LIFE.to_u64());
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // place_index(mixer, at) = mixer * At::kCount + at (places.hpp:15).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf1: place_index input too short"); return 1u64; }
+        let mixer = mf1_rd(inp, 8u64).to_i64();
+        let at = mf1_rd(inp, 16u64).to_i64();
+        mf1_wr(mut out, 0u64, (mixer * MF1_K_AT_COUNT + at).to_u64());
+        return 0u64;
+    }
+
+    if mode == 7u64 {   // geometry_layer_counts(n_blocks, kinds[]): sdsa_count (kind==1), gdp_count (kind==2).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf1: geometry_layer_counts input too short"); return 1u64; }
+        let n_blocks = mf1_rd(inp, 8u64);
+        if inp.len() < 16u64 + n_blocks * 8u64 { m193_write_str(mut err, "mf1: geometry_layer_counts input too short"); return 1u64; }
+        let sdsa = 0u64;
+        let gdp = 0u64;
+        let i = 0u64;
+        while i < n_blocks {
+            let kind = mf1_rd(inp, 16u64 + i * 8u64);
+            if kind == 1u64 { sdsa += 1u64; }   // Kind::Sdsa
+            if kind == 0u64 { gdp += 1u64; }    // Kind::Gdp
+            i += 1u64;
+        }
+        mf1_wr(mut out, 0u64, sdsa);
+        mf1_wr(mut out, 8u64, gdp);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf1: unknown mode");
+    return 1u64;
+}

@@ -1,5 +1,6 @@
 // src/core/expert_tier_peer.cpp - peer placement at startup and exchanges during decode.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/m233_blood_tier.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -204,7 +205,14 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
         }
         if (vram_by_use()) {
             const uint16_t lv = looks_[base + po];
-            if (slot < 0 || core::policy::yields_before(lv, st, best_looks, best_stamp)) {
+            if (slot < 0 || (
+#ifdef _WIN32
+                // M233: the yields-before comparison (fewer lookups first, the longest ago among equals)
+                // is the pure Blood decision under opt-in.
+                m233::blood_tier_policy_enabled() ? m233::blood_yields_before(lv, st, best_looks, best_stamp)
+                                                  :
+#endif
+                core::policy::yields_before(lv, st, best_looks, best_stamp))) {
                 best_looks = lv;
                 best_stamp = st;
                 slot = (int32_t) s;

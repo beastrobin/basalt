@@ -1,0 +1,391 @@
+// M287: the BLOOD-IFIED MMPROJ GGUF HEADER PARSE (bbm287p). The pure host GGUF byte parsing that
+// was C++ (src/vision/mmproj.cpp Mmproj::open): the GGUF header (magic 0x46554747, version 3,
+// n_tensors, n_kv), the KV metadata loop (the key string + the type + the value via the recursive
+// read_value: scalars 0=u8 1=i8 2=u16 3=i16 4=u32 5=i32 6=f32 7=bool 10=u64 11=i64 12=f64, arrays
+// t==9 with the element type + count + the esz skip, strings t==8), the arch / clip.projector_type
+// string capture, the hyper-parameter extraction (clip.vision.image_size / patch_size /
+// embedding_length / feed_forward_length / block_count / attention.head_count / spatial_merge_size /
+// image_min_pixels / projection_dim / attention.layer_norm_epsilon / rope.freq_base +
+// general.alignment), the hyper-parameter validation, the image_mean / image_std 3-element arrays,
+// the tensor directory (n_tensors Info {name, rank<=4, dims, type, off}) + the tensor data offset
+// computation (data0 = align(hdr, alignment), esz by type, elems = prod(ne), bytes = elems*esz,
+// data = base + data0 + off). The C++ keeps the file read/map (platform::MappedFile), the tensor
+// reference construction (the find/need map + the data pointers) + the Hparams/TensorRef structs.
+// The raw GGUF byte reads stay in C (m287_read_u8/u16/u32/i32/u64/i64/f32_bits/f64_bits); the
+// parsing orchestration (the KV loop, the read_value dispatch, the key match, the hyper-parameter
+// extraction / validation, the tensor directory, the data offset computation) is Blood.
+namespace bbm287p
+
+extern service M287Abi {
+    fn m287_input_ptr() -> u64 = "m287_input_ptr";
+    fn m287_input_len() -> u64 = "m287_input_len";
+    fn m287_g_proj(which: u64) -> u64 = "m287_g_proj";
+    fn m287_read_u8(off: u64) -> u64 = "m287_read_u8";
+    fn m287_read_u16(off: u64) -> u64 = "m287_read_u16";
+    fn m287_read_u32(off: u64) -> u64 = "m287_read_u32";
+    fn m287_read_i32(off: u64) -> i64 = "m287_read_i32";
+    fn m287_read_u64(off: u64) -> u64 = "m287_read_u64";
+    fn m287_read_i64(off: u64) -> i64 = "m287_read_i64";
+    fn m287_read_f32_bits(off: u64) -> u64 = "m287_read_f32_bits";
+    fn m287_read_f64_bits(off: u64) -> u64 = "m287_read_f64_bits";
+    fn m287_set_hp(which: u64, val: u64) = "m287_set_hp";
+    fn m287_get_hp(which: u64) -> u64 = "m287_get_hp";
+    fn m287_set_tensor(t: u64, field: u64, val: u64) = "m287_set_tensor";
+    fn m287_get_tensor(t: u64, field: u64) -> u64 = "m287_get_tensor";
+    fn m287_set_n_tensors(n: u64) = "m287_set_n_tensors";
+    fn m287_get_n_tensors() -> u64 = "m287_get_n_tensors";
+    fn m287_set_rc(rc: i64) = "m287_set_rc";
+}
+
+// the GGUF scalar type -> byte size (0 = unsupported)
+fn m287_scalar_size(t: u64) -> u64 {
+    if t == 0u64 || t == 1u64 || t == 7u64 { return 1u64; }
+    if t == 2u64 || t == 3u64 { return 2u64; }
+    if t == 4u64 || t == 5u64 || t == 6u64 { return 4u64; }
+    if t == 10u64 || t == 11u64 || t == 12u64 { return 8u64; }
+    return 0u64;
+}
+
+// read n bytes (n <= 8) at off as a u64 LE, zero-padded (the raw read stays in C)
+fn m287_bytes_at(off: u64, n: u64) -> u64 needs { bbm287p.M287Abi } {
+    let v = 0u64;
+    let i = 0u64;
+    while i < n {
+        let b = M287Abi.m287_read_u8(off + i);
+        v = v | (b << (i * 8u64));
+        i = i + 1u64;
+    }
+    return v;
+}
+
+// compare the key bytes at (off, len) to the expected pattern (up to 5 u64 LE chunks, exp_len bytes)
+fn m287_key_eq(off: u64, len: u64, c0: u64, c1: u64, c2: u64, c3: u64, c4: u64, exp_len: u64) -> bool needs { bbm287p.M287Abi } {
+    if len != exp_len { return false; }
+    // chunk 0 (bytes 0-7): the shortest key is 17 bytes, so chunk 0 is always full
+    if m287_bytes_at(off, 8u64) != c0 { return false; }
+    if len <= 8u64 { return true; }
+    // chunk 1 (bytes 8-15)
+    if m287_bytes_at(off + 8u64, 8u64) != c1 { return false; }
+    if len <= 16u64 { return true; }
+    // chunk 2 (bytes 16-23): only (len - 16) valid bytes for a partial last chunk
+    let n2 = if len < 24u64 { len - 16u64 } else { 8u64 };
+    if m287_bytes_at(off + 16u64, n2) != c2 { return false; }
+    if len <= 24u64 { return true; }
+    // chunk 3 (bytes 24-31)
+    let n3 = if len < 32u64 { len - 24u64 } else { 8u64 };
+    if m287_bytes_at(off + 24u64, n3) != c3 { return false; }
+    if len <= 32u64 { return true; }
+    // chunk 4 (bytes 32-39)
+    let n4 = if len < 40u64 { len - 32u64 } else { 8u64 };
+    if m287_bytes_at(off + 32u64, n4) != c4 { return false; }
+    return true;
+}
+
+// find the KV entry whose key matches the pattern; returns idx+1 (0 = not found)
+fn m287_kv_find(koff: Vec<u64>, klen: Vec<u64>, n: u64, c0: u64, c1: u64, c2: u64, c3: u64, c4: u64, exp_len: u64) -> u64 needs { bbm287p.M287Abi } {
+    let i = 0u64;
+    while i < n {
+        if m287_key_eq(koff.items[i ], klen.items[i ], c0, c1, c2, c3, c4, exp_len) {
+            return i + 1u64;
+        }
+        i = i + 1u64;
+    }
+    return 0u64;
+}
+
+// the f32-bits finite check (exponent all-ones = Inf/NaN)
+fn m287_f32_finite(bits: u64) -> bool {
+    let e = (bits & 0x7F800000u64) >> 23u64;
+    return e != 0xFFu64;
+}
+
+pub fn main() -> u8 {
+    provide { bbm287p.M287Abi } {
+    let base_len = M287Abi.m287_input_len();
+    // ---- the GGUF header ----
+    if base_len < 4u64 { M287Abi.m287_set_rc(1i64); return 0u8; }
+    let magic = M287Abi.m287_read_u32(0u64);
+    if magic != 0x46554747u64 { M287Abi.m287_set_rc(1i64); return 0u8; }
+    if base_len < 8u64 { M287Abi.m287_set_rc(2i64); return 0u8; }
+    let version = M287Abi.m287_read_u32(4u64);
+    if version != 3u64 { M287Abi.m287_set_rc(2i64); return 0u8; }
+    if base_len < 24u64 { M287Abi.m287_set_rc(3i64); return 0u8; }
+    let n_tensors = M287Abi.m287_read_u64(8u64);
+    let n_kv = M287Abi.m287_read_u64(16u64);
+    let p = 24u64;
+    if n_tensors == 0u64 || n_tensors > 2048u64 { M287Abi.m287_set_rc(3i64); return 0u8; }
+    if n_kv > (base_len - p) / 12u64 { M287Abi.m287_set_rc(3i64); return 0u8; }
+
+    // ---- the KV metadata loop ----
+    let kv_key_off = Vec.with_capacity<u64>(512u64);
+    let kv_key_len = Vec.with_capacity<u64>(512u64);
+    let kv_num = Vec.with_capacity<u64>(512u64);
+    let kv_d_bits = Vec.with_capacity<u64>(512u64);
+    let kv_arr_off = Vec.with_capacity<u64>(512u64);
+    let kv_arr_len = Vec.with_capacity<u64>(512u64);
+    let i = 0u64;
+    let trunc = false;
+    while i < n_kv {
+        if p + 8u64 > base_len { trunc = true; break; }
+        let key_len = M287Abi.m287_read_u64(p);
+        p = p + 8u64;
+        if p + key_len > base_len { trunc = true; break; }
+        let key_off = p;
+        p = p + key_len;
+        if p + 4u64 > base_len { trunc = true; break; }
+        let t = M287Abi.m287_read_u32(p);
+        p = p + 4u64;
+        let num = 0u64;
+        let d_bits = 0u64;
+        let arr_off = 0u64;
+        let arr_len = 0u64;
+        if t == 8u64 {
+            // string value (arch / proj_type): store the string off/len in arr
+            if p + 8u64 > base_len { trunc = true; break; }
+            let s_len = M287Abi.m287_read_u64(p);
+            p = p + 8u64;
+            if p + s_len > base_len { trunc = true; break; }
+            arr_off = p; arr_len = s_len;
+            p = p + s_len;
+        } else if t == 9u64 {
+            // array: element type + count; flat scalar arrays store arr_off/len, strings/nested skipped
+            if p + 12u64 > base_len { trunc = true; break; }
+            let et = M287Abi.m287_read_u32(p);
+            p = p + 4u64;
+            let n = M287Abi.m287_read_u64(p);
+            p = p + 8u64;
+            if et == 8u64 || et == 9u64 {
+                arr_off = 0u64; arr_len = 0u64;
+                p = p + n * 8u64;   // approximate skip for string / nested arrays
+            } else {
+                let esz = m287_scalar_size(et);
+                if esz == 0u64 { trunc = true; break; }
+                arr_off = p; arr_len = n;
+                p = p + n * esz;
+            }
+        } else {
+            // scalar: read by type, store the raw bits in d_bits (signed types sign-extended)
+            num = 1u64;
+            if t == 0u64 || t == 7u64 {
+                d_bits = M287Abi.m287_read_u8(p); p = p + 1u64;
+            } else if t == 1u64 {
+                let b = M287Abi.m287_read_u8(p).to_i64();
+                let v = if b >= 128i64 { b - 256i64 } else { b };
+                d_bits = v.to_u64(); p = p + 1u64;
+            } else if t == 2u64 {
+                d_bits = M287Abi.m287_read_u16(p); p = p + 2u64;
+            } else if t == 3u64 {
+                let w = M287Abi.m287_read_u16(p).to_i64();
+                let v = if w >= 32768i64 { w - 65536i64 } else { w };
+                d_bits = v.to_u64(); p = p + 2u64;
+            } else if t == 4u64 {
+                d_bits = M287Abi.m287_read_u32(p); p = p + 4u64;
+            } else if t == 5u64 {
+                d_bits = M287Abi.m287_read_i32(p).to_u64(); p = p + 4u64;
+            } else if t == 6u64 {
+                d_bits = M287Abi.m287_read_f32_bits(p); p = p + 4u64;
+            } else if t == 10u64 {
+                d_bits = M287Abi.m287_read_u64(p); p = p + 8u64;
+            } else if t == 11u64 {
+                d_bits = M287Abi.m287_read_i64(p).to_u64(); p = p + 8u64;
+            } else if t == 12u64 {
+                d_bits = M287Abi.m287_read_f64_bits(p); p = p + 8u64;
+            } else {
+                trunc = true; break;
+            }
+        }
+        kv_key_off.push(key_off); kv_key_len.push(key_len);
+        kv_num.push(num); kv_d_bits.push(d_bits); kv_arr_off.push(arr_off); kv_arr_len.push(arr_len);
+        i = i + 1u64;
+    }
+    if trunc { M287Abi.m287_set_rc(3i64); return 0u8; }
+
+    // ---- the arch / proj_type string capture (key match -> the string off/len) ----
+    let arch_off = 0u64; let arch_len = 0u64;
+    let proj_type_off = 0u64; let proj_type_len = 0u64;
+    // "general.architecture" (20) = 0x2e6c6172656e6567 0x6365746968637261 0x65727574
+    let a = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x2e6c6172656e6567u64, 0x6365746968637261u64, 0x65727574u64, 0u64, 0u64, 20u64);
+    if a != 0u64 { arch_off = kv_arr_off.items[(a - 1u64) ]; arch_len = kv_arr_len.items[(a - 1u64) ]; }
+    // "clip.projector_type" (19) = 0x6f72702e70696c63 0x745f726f7463656a 0x657079
+    let pt = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x6f72702e70696c63u64, 0x745f726f7463656au64, 0x657079u64, 0u64, 0u64, 19u64);
+    if pt != 0u64 { proj_type_off = kv_arr_off.items[(pt - 1u64) ]; proj_type_len = kv_arr_len.items[(pt - 1u64) ]; }
+    // "clip.vision.projector_type" (26) = 0x7369762e70696c63 0x6a6f72702e6e6f69 0x79745f726f746365 0x6570
+    let pt2 = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x6a6f72702e6e6f69u64, 0x79745f726f746365u64, 0x6570u64, 0u64, 26u64);
+    if pt2 != 0u64 { proj_type_off = kv_arr_off.items[(pt2 - 1u64) ]; proj_type_len = kv_arr_len.items[(pt2 - 1u64) ]; }
+    M287Abi.m287_set_hp(18u64, arch_off); M287Abi.m287_set_hp(19u64, arch_len);
+    M287Abi.m287_set_hp(20u64, proj_type_off); M287Abi.m287_set_hp(21u64, proj_type_len);
+
+    // ---- the hyper-parameter extraction (key match -> the d_bits / arr) ----
+    // int hyperparams: 0=image_size 1=patch 2=embd 3=ffn 4=layers 5=heads 6=merge 7=min_pixels 8=proj
+    // f32 hyperparams: 9=eps_bits 10=rope_theta_bits; 11=alignment; 12-14=mean_bits 15-17=std_bits
+    let hp_err = false;
+    // image_size "clip.vision.image_size" (22)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x67616d692e6e6f69u64, 0x657a69735f65u64, 0u64, 0u64, 22u64);
+    if k != 0u64 { M287Abi.m287_set_hp(0u64, kv_d_bits.items[(k - 1u64) ]); } else { hp_err = true; }
+    // patch "clip.vision.patch_size" (22)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x637461702e6e6f69u64, 0x657a69735f68u64, 0u64, 0u64, 22u64);
+    if k != 0u64 { M287Abi.m287_set_hp(1u64, kv_d_bits.items[(k - 1u64) ]); } else { hp_err = true; }
+    // embd "clip.vision.embedding_length" (28)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x65626d652e6e6f69u64, 0x656c5f676e696464u64, 0x6874676eu64, 0u64, 28u64);
+    if k != 0u64 { M287Abi.m287_set_hp(2u64, kv_d_bits.items[(k - 1u64) ]); } else { hp_err = true; }
+    // ffn "clip.vision.feed_forward_length" (31)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x646565662e6e6f69u64, 0x64726177726f665fu64, 0x6874676e656c5fu64, 0u64, 31u64);
+    if k != 0u64 { M287Abi.m287_set_hp(3u64, kv_d_bits.items[(k - 1u64) ]); } else { hp_err = true; }
+    // layers "clip.vision.block_count" (23)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x636f6c622e6e6f69u64, 0x746e756f635f6bu64, 0u64, 0u64, 23u64);
+    if k != 0u64 { M287Abi.m287_set_hp(4u64, kv_d_bits.items[(k - 1u64) ]); } else { hp_err = true; }
+    // heads "clip.vision.attention.head_count" (32)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x657474612e6e6f69u64, 0x65682e6e6f69746eu64, 0x746e756f635f6461u64, 0u64, 32u64);
+    if k != 0u64 { M287Abi.m287_set_hp(5u64, kv_d_bits.items[(k - 1u64) ]); } else { hp_err = true; }
+    // merge "clip.vision.spatial_merge_size" (30), default 2 (scale_factor fallback)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x746170732e6e6f69u64, 0x6772656d5f6c6169u64, 0x657a69735f65u64, 0u64, 30u64);
+    if k != 0u64 { M287Abi.m287_set_hp(6u64, kv_d_bits.items[(k - 1u64) ]); }
+    else { M287Abi.m287_set_hp(6u64, 2u64); }
+    // min_pixels "clip.vision.image_min_pixels" (28), optional default 0
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x67616d692e6e6f69u64, 0x69705f6e696d5f65u64, 0x736c6578u64, 0u64, 28u64);
+    if k != 0u64 { M287Abi.m287_set_hp(7u64, kv_d_bits.items[(k - 1u64) ]); }
+    // proj "clip.vision.projection_dim" (26)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x6a6f72702e6e6f69u64, 0x645f6e6f69746365u64, 0x6d69u64, 0u64, 26u64);
+    if k != 0u64 { M287Abi.m287_set_hp(8u64, kv_d_bits.items[(k - 1u64) ]); } else { hp_err = true; }
+    // eps "clip.vision.attention.layer_norm_epsilon" (40), optional default 1e-6 (f32 bits)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x657474612e6e6f69u64, 0x616c2e6e6f69746eu64, 0x6d726f6e5f726579u64, 0x6e6f6c697370655fu64, 40u64);
+    if k != 0u64 { M287Abi.m287_set_hp(9u64, kv_d_bits.items[(k - 1u64) ]); }
+    else { M287Abi.m287_set_hp(9u64, 0x358637BDu64); }   // 1e-6 f32 bits
+    // rope_theta "clip.vision.rope.freq_base" (26), optional default 0
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x65706f722e6e6f69u64, 0x61625f716572662eu64, 0x6573u64, 0u64, 26u64);
+    if k != 0u64 { M287Abi.m287_set_hp(10u64, kv_d_bits.items[(k - 1u64) ]); }
+    // alignment "general.alignment" (17), optional default 32
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x2e6c6172656e6567u64, 0x6e656d6e67696c61u64, 0x74u64, 0u64, 0u64, 17u64);
+    let align = 32u64;
+    if k != 0u64 { align = kv_d_bits.items[(k - 1u64) ]; }
+    M287Abi.m287_set_hp(11u64, align);
+
+    // ---- the hyper-parameter validation ----
+    let image_size = M287Abi.m287_get_hp(0u64).to_i64();
+    let patch = M287Abi.m287_get_hp(1u64).to_i64();
+    let embd = M287Abi.m287_get_hp(2u64).to_i64();
+    let ffn = M287Abi.m287_get_hp(3u64).to_i64();
+    let layers = M287Abi.m287_get_hp(4u64).to_i64();
+    let heads = M287Abi.m287_get_hp(5u64).to_i64();
+    let merge = M287Abi.m287_get_hp(6u64).to_i64();
+    let min_pixels = M287Abi.m287_get_hp(7u64).to_i64();
+    let proj = M287Abi.m287_get_hp(8u64).to_i64();
+    let eps_bits = M287Abi.m287_get_hp(9u64);
+    let rope_bits = M287Abi.m287_get_hp(10u64);
+    if hp_err { M287Abi.m287_set_rc(41i64); return 0u8; }
+    if patch <= 0i64 { M287Abi.m287_set_rc(42i64); return 0u8; }
+    if embd <= 0i64 { M287Abi.m287_set_rc(43i64); return 0u8; }
+    if ffn <= 0i64 { M287Abi.m287_set_rc(44i64); return 0u8; }
+    if layers <= 0i64 { M287Abi.m287_set_rc(45i64); return 0u8; }
+    if heads <= 0i64 { M287Abi.m287_set_rc(46i64); return 0u8; }
+    if merge <= 0i64 { M287Abi.m287_set_rc(47i64); return 0u8; }
+    if proj <= 0i64 { M287Abi.m287_set_rc(48i64); return 0u8; }
+    if heads != 0i64 && embd % heads != 0i64 { M287Abi.m287_set_rc(49i64); return 0u8; }
+    if image_size < 0i64 { M287Abi.m287_set_rc(50i64); return 0u8; }
+    if min_pixels < 0i64 { M287Abi.m287_set_rc(51i64); return 0u8; }
+    if !m287_f32_finite(eps_bits) { M287Abi.m287_set_rc(52i64); return 0u8; }
+    if !m287_f32_finite(rope_bits) { M287Abi.m287_set_rc(53i64); return 0u8; }
+    if (eps_bits & 0x80000000u64) != 0u64 { M287Abi.m287_set_rc(54i64); return 0u8; }
+    if (rope_bits & 0x80000000u64) != 0u64 { M287Abi.m287_set_rc(55i64); return 0u8; }
+
+    // ---- the image_mean / image_std 3-element f32 arrays ----
+    // "clip.vision.image_mean" (22)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x67616d692e6e6f69u64, 0x6e61656d5f65u64, 0u64, 0u64, 22u64);
+    if k == 0u64 || kv_arr_len.items[(k - 1u64) ] != 3u64 { M287Abi.m287_set_rc(5i64); return 0u8; }
+    let mo = kv_arr_off.items[(k - 1u64) ];
+    let mi = 0u64;
+    while mi < 3u64 {
+        let fb = M287Abi.m287_read_f32_bits(mo + mi * 4u64);
+        if !m287_f32_finite(fb) { M287Abi.m287_set_rc(6i64); return 0u8; }
+        M287Abi.m287_set_hp(12u64 + mi, fb);
+        mi = mi + 1u64;
+    }
+    // "clip.vision.image_std" (21)
+    let k = m287_kv_find(kv_key_off, kv_key_len, n_kv, 0x7369762e70696c63u64, 0x67616d692e6e6f69u64, 0x6474735f65u64, 0u64, 0u64, 21u64);
+    if k == 0u64 || kv_arr_len.items[(k - 1u64) ] != 3u64 { M287Abi.m287_set_rc(5i64); return 0u8; }
+    let so = kv_arr_off.items[(k - 1u64) ];
+    let si = 0u64;
+    while si < 3u64 {
+        let fb = M287Abi.m287_read_f32_bits(so + si * 4u64);
+        // std must be finite AND > 0 (the sign bit clear + non-zero mantissa/exponent)
+        if !m287_f32_finite(fb) || (fb & 0x7F800000u64) == 0u64 || (fb & 0x80000000u64) != 0u64 {
+            M287Abi.m287_set_rc(6i64); return 0u8;
+        }
+        M287Abi.m287_set_hp(15u64 + si, fb);
+        si = si + 1u64;
+    }
+
+    // ---- the alignment (power of two) ----
+    if align < 1u64 || align > 16777216u64 || (align & (align - 1u64)) != 0u64 {
+        M287Abi.m287_set_rc(7i64); return 0u8;
+    }
+
+    // ---- the tensor directory ----
+    if n_tensors > (base_len - p) / 24u64 { M287Abi.m287_set_rc(8i64); return 0u8; }
+    let t = 0u64;
+    while t < n_tensors {
+        if p + 8u64 > base_len { M287Abi.m287_set_rc(8i64); return 0u8; }
+        let name_len = M287Abi.m287_read_u64(p);
+        p = p + 8u64;
+        if p + name_len > base_len { M287Abi.m287_set_rc(8i64); return 0u8; }
+        let name_off = p;
+        p = p + name_len;
+        if p + 4u64 > base_len { M287Abi.m287_set_rc(8i64); return 0u8; }
+        let rank = M287Abi.m287_read_u32(p);
+        p = p + 4u64;
+        if rank > 4u64 { M287Abi.m287_set_rc(9i64); return 0u8; }
+        let dims_off = p;
+        p = p + rank * 8u64;
+        if p + 4u64 > base_len { M287Abi.m287_set_rc(8i64); return 0u8; }
+        let ttype = M287Abi.m287_read_u32(p);
+        p = p + 4u64;
+        if p + 8u64 > base_len { M287Abi.m287_set_rc(8i64); return 0u8; }
+        let toff = M287Abi.m287_read_u64(p);
+        p = p + 8u64;
+        // elems = prod(dims)
+        let elems = 1u64;
+        let di = 0u64;
+        while di < rank {
+            let dim = M287Abi.m287_read_u64(dims_off + di * 8u64);
+            if dim == 0u64 { M287Abi.m287_set_rc(10i64); return 0u8; }
+            elems = elems * dim;
+            di = di + 1u64;
+        }
+        // esz by type: 0 -> 4 (f32), 1 / 30 -> 2 (f16 / bf16), else unsupported
+        let esz = if ttype == 0u64 { 4u64 } else if ttype == 1u64 || ttype == 30u64 { 2u64 } else { 0u64 };
+        if esz == 0u64 { M287Abi.m287_set_rc(11i64); return 0u8; }
+        let bytes = elems * esz;
+        M287Abi.m287_set_tensor(t, 0u64, name_off);
+        M287Abi.m287_set_tensor(t, 1u64, name_len);
+        M287Abi.m287_set_tensor(t, 2u64, rank);
+        M287Abi.m287_set_tensor(t, 3u64, dims_off);
+        M287Abi.m287_set_tensor(t, 4u64, ttype);
+        M287Abi.m287_set_tensor(t, 5u64, toff);
+        M287Abi.m287_set_tensor(t, 6u64, elems);
+        M287Abi.m287_set_tensor(t, 7u64, bytes);
+        t = t + 1u64;
+    }
+    M287Abi.m287_set_n_tensors(n_tensors);
+
+    // ---- the tensor data offset computation ----
+    let hdr = p;
+    if hdr > base_len { M287Abi.m287_set_rc(12i64); return 0u8; }
+    let data0 = (hdr + align - 1u64) / align * align;
+    if data0 > base_len { M287Abi.m287_set_rc(13i64); return 0u8; }
+    let avail = base_len - data0;
+    let base_ptr = M287Abi.m287_input_ptr();
+    let t2 = 0u64;
+    while t2 < n_tensors {
+        let toff = M287Abi.m287_get_tensor(t2, 5u64);
+        let bytes = M287Abi.m287_get_tensor(t2, 7u64);
+        if toff > avail || bytes > avail - toff { M287Abi.m287_set_rc(14i64); return 0u8; }
+        let data_ptr = base_ptr + data0 + toff;
+        M287Abi.m287_set_tensor(t2, 8u64, data_ptr);
+        t2 = t2 + 1u64;
+    }
+    M287Abi.m287_set_hp(22u64, data0);
+    M287Abi.m287_set_hp(23u64, hdr);
+    M287Abi.m287_set_rc(0i64);
+    return 0u8;
+    }
+}

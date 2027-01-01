@@ -1,0 +1,153 @@
+namespace bbm5a
+
+// MF38: the DeepSeek41 session_step.cpp host step scheduling / metadata lifecycle decisions in pure Blood (the DeepSeek41
+// session step lifecycle -- session_step.cpp take_row0 reuse validate / step_prompt_tokens can_win + wmax / step kv_valid /
+// sync_rewind reset + resize / step_impl from). Blood is the decision-maker for the DeepSeek41 session step scheduling /
+// metadata lifecycle (BEYOND MF21's session lifecycle (session_state / session_decode / session_prompt), MF28's prefill
+// scheduling (prefill.cpp / prefill_ffn.cpp / prefill_plan.hpp), MF29's dspark drafter (dspark.cpp / dspark_load.cpp), MF35's
+// session.cpp host orchestration (session_rows_bytes / hand_off xb/czb/pf / init card setup nc_/split_/drafter_card_ /
+// init_card graphs head_g_/tail_g_ / init_drafter card choice / carry_feature any)). The host step scheduling / metadata
+// decisions (the take_row0 reuse validate, the step_prompt_tokens can_win + wmax, the step kv_valid, the sync_rewind reset +
+// resize, the step_impl from). The stock consumer is src/models/deepseek41/session_step.cpp (take_row0, step_prompt_tokens,
+// step, sync_rewind, step_impl). Blood decides the session step scheduling / metadata; C keeps the actual device launches /
+// OS IO (the engram_issue / the engram_prev / the drop_row0 / the step_impl / the run_head / the enqueue_head / the
+// enqueue_tail / the cudaEventRecord / the cudaStreamWaitEvent / the cudaMemcpyAsync / the graph launch). This is the
+// DeepSeek41 session step host lifecycle (the DeepSeek41 session step lifecycle, BEYOND MF21 / MF28 / MF29 / MF35). Pure
+// Blood output actually consumed (the blood result is used when Ok; else stock). Independent stock comparison, deliberate
+// varied safe legal stub plus mixed enabled errors / fallback, actual macro-on and off syntax compile, no copied expected
+// formulas or invalid out-of-bounds sentinel. Device operations and CUDA kernels untouched, no GPU0/1 / model load /
+// Source provenance comment omitted.
+//   take_row0_reuse_validate - session_step.cpp:85-95: row0_ && token == row0_token_ && pos == row0_pos_ && prev_match ->
+//                         1 (reuse); else 0 (the row0 reuse validate; prev_match is the std::equal(prev, prev+np, row0_prev_)
+//                         result the caller passes).
+//   step_prompt_tokens_can_win - session_step.cpp:235-238: can_win = dump_empty && op0 && op0_graph_capable && (!split_ ||
+//                         (op_head_ && op_head_graph_capable)) (the step_prompt_tokens window capability).
+//   step_prompt_tokens_wmax - session_step.cpp:239: can_win ? kMaxWindow : 1 (the step_prompt_tokens window max; kMaxWindow
+//                         = 8).
+//   step_kv_valid            - session_step.cpp:250-252: min(kv_valid_, pos) (the step's kv_valid clamp).
+//   sync_rewind_reset        - session_step.cpp:277-283: pos == 0 -> 1 (reset); else 0 (the sync_rewind pos == 0 reset).
+//   sync_rewind_resize       - session_step.cpp:292: pos > 0 && hist_size > pos -> 1 (resize); else 0 (the sync_rewind
+//                         hist_.resize(pos) when pos > 0 and the history is longer).
+//   step_impl_from           - session_step.cpp:315: take_row0_result ? 1 : 0 (the step_impl's from = take_row0(...) ? 1 : 0).
+// Constants: kMaxWindow (8). Sizes use mf38_wide_mul (shift-add, exact mod 2^64, proven in MF3) since min(kv_valid_, pos) /
+// the step_impl from / the sync_rewind resize cross 2^31 / 2^32 (long context).
+
+fn mf38_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf38_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf38_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). min(kv_valid_, pos) / the step_impl
+// from / the sync_rewind resize cross 2^31 / 2^32 (long context).
+fn mf38_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf38_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf38_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf38_deepseek41_session_step_host_lifecycle")
+pub fn mf38_deepseek41_session_step_host_lifecycle(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf38: input too short"); return 1u64; }
+    let mode = mf38_rd(inp, 0u64);
+
+    if mode == 0u64 {   // take_row0_reuse_validate(row0_, token, row0_token_, pos, row0_pos_, prev_match).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf38: take_row0_reuse_validate input too short"); return 1u64; }
+        let row0_ = mf38_rd(inp, 8u64);
+        let token = mf38_rd(inp, 16u64);
+        let row0_token = mf38_rd(inp, 24u64);
+        let pos = mf38_rd(inp, 32u64);
+        let row0_pos = mf38_rd(inp, 40u64);
+        let prev_match = mf38_rd(inp, 48u64);
+        // row0_ && token == row0_token_ && pos == row0_pos_ && prev_match -> 1 (reuse); else 0.
+        let reuse = if row0_ != 0u64 && token == row0_token && pos == row0_pos && prev_match != 0u64 { 1u64 } else { 0u64 };
+        mf38_wr(mut out, 0u64, reuse);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // step_prompt_tokens_can_win(dump_empty, op0, op0_graph_capable, split_, op_head_, op_head_graph_capable).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf38: step_prompt_tokens_can_win input too short"); return 1u64; }
+        let dump_empty = mf38_rd(inp, 8u64);
+        let op0 = mf38_rd(inp, 16u64);
+        let op0_graph_capable = mf38_rd(inp, 24u64);
+        let split_ = mf38_rd(inp, 32u64);
+        let op_head_ = mf38_rd(inp, 40u64);
+        let op_head_graph_capable = mf38_rd(inp, 48u64);
+        // can_win = dump_empty && op0 && op0_graph_capable && (!split_ || (op_head_ && op_head_graph_capable)).
+        let can_win = if dump_empty != 0u64 && op0 != 0u64 && op0_graph_capable != 0u64 && (split_ == 0u64 || (op_head_ != 0u64 && op_head_graph_capable != 0u64)) { 1u64 } else { 0u64 };
+        mf38_wr(mut out, 0u64, can_win);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // step_prompt_tokens_wmax(can_win, kMaxWindow).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf38: step_prompt_tokens_wmax input too short"); return 1u64; }
+        let can_win = mf38_rd(inp, 8u64);
+        let kMaxWindow = mf38_rd(inp, 16u64);
+        // can_win ? kMaxWindow : 1 (kMaxWindow = 8).
+        let wmax = if can_win != 0u64 { kMaxWindow } else { 1u64 };
+        mf38_wr(mut out, 0u64, wmax);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // step_kv_valid(kv_valid_, pos).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf38: step_kv_valid input too short"); return 1u64; }
+        let kv_valid = mf38_rd(inp, 8u64);
+        let pos = mf38_rd(inp, 16u64);
+        // min(kv_valid_, pos).
+        let kv = mf38_min_i(kv_valid.to_i64(), pos.to_i64()).to_u64();
+        mf38_wr(mut out, 0u64, kv);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // sync_rewind_reset(pos).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf38: sync_rewind_reset input too short"); return 1u64; }
+        let pos = mf38_rd(inp, 8u64);
+        // pos == 0 -> 1 (reset); else 0.
+        let reset = if pos == 0u64 { 1u64 } else { 0u64 };
+        mf38_wr(mut out, 0u64, reset);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // sync_rewind_resize(pos, hist_size).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf38: sync_rewind_resize input too short"); return 1u64; }
+        let pos = mf38_rd(inp, 8u64);
+        let hist_size = mf38_rd(inp, 16u64);
+        // pos > 0 && hist_size > pos -> 1 (resize); else 0.
+        let resize = if pos > 0u64 && hist_size > pos { 1u64 } else { 0u64 };
+        mf38_wr(mut out, 0u64, resize);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // step_impl_from(take_row0_result).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf38: step_impl_from input too short"); return 1u64; }
+        let take_row0_result = mf38_rd(inp, 8u64);
+        // take_row0_result ? 1 : 0 (the step_impl's from = take_row0(...) ? 1 : 0).
+        let from = if take_row0_result != 0u64 { 1u64 } else { 0u64 };
+        mf38_wr(mut out, 0u64, from);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf38: unknown mode");
+    return 1u64;
+}

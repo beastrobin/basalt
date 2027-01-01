@@ -6,6 +6,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mf6_deepseek41_split.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
@@ -49,8 +50,19 @@ constexpr uint64_t kSplitPromptFloor = 1ull << 30;
 
 /// The device bytes of the layer's window ring and compressed caches at `positions` (ops_kernels.cpp's allocations).
 uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFormat f) {
-    uint64_t bytes = (uint64_t) kWindowSlots * (uint64_t) win_row_bytes(f);   // its window ring
     const int ratio = g.compress_ratio[(size_t) il];
+    // MF6: the per-layer device cache bytes in pure Blood under BLOOD_MF6_DEEPSEEK41_SPLIT (mf6 mode 0); rows *
+    // (latent_row_bytes + index_row_bytes) crosses 2^31 at long context (512K), so the Blood uses wide mul.
+#ifdef BLOOD_MF6_DEEPSEEK41_SPLIT
+    if (basalt::core::mf6::blood_mf6_enabled()) {
+        const bool oc = ratio != 0 && ctxp::owns_cache(il, ratio);
+        const uint64_t rows = oc ? ctxp::cache_rows(positions, ratio) : 0;
+        uint64_t b = basalt::core::mf6::blood_layer_cache_bytes(kWindowSlots, win_row_bytes(f), ratio, oc, rows,
+            ctxp::latent_row_bytes(f), ctxp::index_row_bytes(f), kLatent, compress_workspace_bytes());
+        if (basalt::core::mf6::last_status() == basalt::core::mf6::Mf6Status::Ok) return b;
+    }
+#endif
+    uint64_t bytes = (uint64_t) kWindowSlots * (uint64_t) win_row_bytes(f);   // its window ring
     if (ratio == 0) return bytes;
     if (ctxp::owns_cache(il, ratio)) {   // the caches, the compressor's partial-group state and its workspace
         const uint64_t rows = ctxp::cache_rows(positions, ratio);
@@ -69,11 +81,18 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     const int64_t want = req_ && req_->max_context > 0 ? req_->max_context : ctxp_default();
     model::SplitSpec s;
     for (int l = 0; l < g.n_layers; ++l) {
-        uint64_t bytes = 0;
+        uint64_t tensor_bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
-        bytes += layer_cache_bytes(g, l, want, cache_format_);
-        s.layer.push_back(bytes);
+            if (model::pack_json::tensor_layer(name) == l) tensor_bytes += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
+        uint64_t lcb = layer_cache_bytes(g, l, want, cache_format_);
+        // MF6: the per-layer split bytes (tensor + cache) in pure Blood under BLOOD_MF6_DEEPSEEK41_SPLIT (mode 1).
+#ifdef BLOOD_MF6_DEEPSEEK41_SPLIT
+        if (basalt::core::mf6::blood_mf6_enabled()) {
+            uint64_t b = basalt::core::mf6::blood_split_layer_bytes(tensor_bytes, lcb);
+            if (basalt::core::mf6::last_status() == basalt::core::mf6::Mf6Status::Ok) { s.layer.push_back(b); continue; }
+        }
+#endif
+        s.layer.push_back(tensor_bytes + lcb);
     }
     // what each card holds whatever its layers: the head side's global tensors, the decode indexer workspace,
     // the drafter on its card, and the prompt buffers' floor on both
@@ -89,8 +108,15 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         std::string derr;
         if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
             // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
-            split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
+            // MF6: the dspark drafter split bytes in pure Blood under BLOOD_MF6_DEEPSEEK41_SPLIT (mode 5).
+#ifdef BLOOD_MF6_DEEPSEEK41_SPLIT
+            if (basalt::core::mf6::blood_mf6_enabled()) {
+                auto ds = basalt::core::mf6::blood_dspark_split_bytes(dsp, kDrafterScratch, ow ? ow->bytes : 0);
+                if (basalt::core::mf6::last_status() == basalt::core::mf6::Mf6Status::Ok) { split_dsp_head_ = ds.dsp_head; split_dsp_card0_ = ds.dsp_card0; }
+            }
+#endif
+            split_dsp_head_ = dsp + kDrafterScratch;
             split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
             if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
                 req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
@@ -102,6 +128,14 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         } else
             basalt::log::warn("basalt deepseek41", "the drafter's bytes cannot be counted: %s", derr.c_str());
     }
+    // MF6: the split fixed bytes (the prompt floor + the workspace + the head/card0 side) in pure Blood under
+    // BLOOD_MF6_DEEPSEEK41_SPLIT (mode 3).
+#ifdef BLOOD_MF6_DEEPSEEK41_SPLIT
+    if (basalt::core::mf6::blood_mf6_enabled()) {
+        auto fx = basalt::core::mf6::blood_split_fixed(kSplitPromptFloor, ws_bytes, card0_side, head_side);
+        if (basalt::core::mf6::last_status() == basalt::core::mf6::Mf6Status::Ok) s.fixed = {fx.fixed0, fx.fixed1};
+    }
+#endif
     s.fixed = {kSplitPromptFloor + ws_bytes + card0_side, kSplitPromptFloor + ws_bytes + head_side};
     split_room_.clear();
     uint64_t room_total = 0;
@@ -123,7 +157,15 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         if ((size_t) l < pack_.experts.size() && pack_.experts[(size_t) l].blob_bytes > 0) ++n_moe;
     }
     if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && n_moe > 0 && room_total > base_total) {
-        const uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
+        uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
+        // MF6: the per-MoE expert weight in pure Blood under BLOOD_MF6_DEEPSEEK41_SPLIT (mode 4);
+        // (room_total - base_total) * 3 crosses 2^32+ for multi-GiB cards, so the Blood uses wide mul.
+#ifdef BLOOD_MF6_DEEPSEEK41_SPLIT
+        if (basalt::core::mf6::blood_mf6_enabled()) {
+            uint64_t pm = basalt::core::mf6::blood_per_moe_weight(room_total, base_total, n_moe);
+            if (basalt::core::mf6::last_status() == basalt::core::mf6::Mf6Status::Ok) per_moe = pm;
+        }
+#endif
         for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
             const uint64_t full_e = pack_.experts[(size_t) l].total_bytes(g.n_expert);
             if (full_e > 0) s.layer[(size_t) l] += std::min(per_moe, full_e);

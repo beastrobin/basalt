@@ -327,14 +327,7 @@ inline uint64_t cgroup_ram_reserve(uint64_t reserve) {
 }
 
 /// The host and all ancestors keep the full reserve. Only the visible leaf gets the smaller cushion.
-inline uint64_t ram_usable(const HostMemory& m, uint64_t reserve, bool pinned = true) {
-    const uint64_t host = m.shared_room(pinned);
-    const uint64_t host_room = host > reserve ? host - reserve : 0;
-    if (m.cgroup_available == ~uint64_t{0}) return host_room;
-    const uint64_t cg_res = cgroup_ram_reserve(reserve);
-    const uint64_t cg_room = m.cgroup_available > cg_res ? m.cgroup_available - cg_res : 0;
-    return host_room < cg_room ? host_room : cg_room;
-}
+uint64_t ram_usable(const HostMemory& m, uint64_t reserve, bool pinned = true);
 
 /// Binding `(available, floor)` pair for the serving RAM guard and conversation admission. `commit`: `available` is the
 /// free commit charge, not RAM.
@@ -601,13 +594,7 @@ inline uint64_t capped_commit_available(uint64_t avail_phys, uint64_t avail_comm
 }
 
 /// The reading of an OS with a commit limit: `avail_phys` bytes of free RAM, `avail_commit` of free commit charge.
-inline HostMemory commit_limited_memory(uint64_t avail_phys, uint64_t avail_commit) {
-    HostMemory m;
-    m.available = m.pinnable = m.host_available = m.host_pinnable = capped_commit_available(avail_phys, avail_commit);
-    m.physical_available = avail_phys == 0 ? 1 : avail_phys;
-    m.commit_available = avail_commit;
-    return m;
-}
+HostMemory commit_limited_memory(uint64_t avail_phys, uint64_t avail_commit);
 
 /// Minimum allocation size backed directly by the OS on platforms whose CRT heap retains freed large blocks.
 constexpr size_t kReclaimableAllocThreshold = 256 * 1024;

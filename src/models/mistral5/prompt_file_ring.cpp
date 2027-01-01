@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt_file_ring.cpp - the reads of a prompt pass's file-only experts, ahead of their copies in.
 #include "models/mistral5/prompt_file_ring.hpp"
+#include "basalt/core/mf31_mistral5_prompt_planning.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -8,11 +9,32 @@
 namespace basalt::models::mistral5 {
 
 int PromptFileRing::banks_in(uint64_t room, uint64_t largest) {
+    // MF31: the file ring banks in in pure Blood under BLOOD_MF31_MISTRAL5_PROMPT_PLANNING (mode 3): banks_in = min(room
+    // / largest_bytes, kBanks) (the banks a prompt pass's file-only experts' reads can use; kBanks = 4).
+#ifdef BLOOD_MF31_MISTRAL5_PROMPT_PLANNING
+    if (basalt::core::mf31::blood_mf31_enabled()) {
+        auto banks_in_b = basalt::core::mf31::blood_prompt_file_ring_banks_in(room, bytes(largest, 1), (uint64_t) kBanks);
+        if (basalt::core::mf31::last_status() == basalt::core::mf31::Mf31Status::Ok)
+            return (int) banks_in_b;
+    }
+#endif
     return (int) std::min<uint64_t>(room / bytes(largest, 1), (uint64_t) kBanks);
 }
 
 bool PromptFileRing::open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err) {
     close();
+    // MF31: the file ring open validate in pure Blood under BLOOD_MF31_MISTRAL5_PROMPT_PLANNING (mode 4): !host || banks
+    // < 1 || host % kAlign != 0 -> err "no aligned banks for the file reads"; else ok (kAlign = 4096).
+#ifdef BLOOD_MF31_MISTRAL5_PROMPT_PLANNING
+    if (basalt::core::mf31::blood_mf31_enabled()) {
+        auto v = basalt::core::mf31::blood_prompt_file_ring_open_validate(host == nullptr, (int64_t) banks,
+                host ? (reinterpret_cast<uintptr_t>(host) % kAlign) : 0u);
+        if (basalt::core::mf31::last_status() == basalt::core::mf31::Mf31Status::Ok && !v.ok) {
+            err = "no aligned banks for the file reads";
+            return false;
+        }
+    }
+#endif
     if (!host || banks < 1 || reinterpret_cast<uintptr_t>(host) % kAlign != 0) {
         err = "no aligned banks for the file reads";
         return false;

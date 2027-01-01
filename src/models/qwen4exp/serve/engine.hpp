@@ -168,6 +168,10 @@ public:
     int init();
     int init_slots();
     int batch_check(basalt::model::Started& started);
+    /// M88/M139 bridge-era (stage-local, restored): the Blood bridge's serve warm - bb88_bridge.cpp
+    /// defines the body (slot_shared.set_slots + the four warms + loan_return_ready_); the bridge's
+    /// bb88_serve_hook calls it before the mailbox loop, exactly as Engine::serve runs the warms.
+    int warm_serving(Session& s);
 
 private:
     friend class Session;

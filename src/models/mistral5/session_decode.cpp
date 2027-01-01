@@ -4,6 +4,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/mf24_mistral5_decode_forward_prompt_mtp.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -28,6 +29,20 @@ void Session::end_prompt() {
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    // MF24: the decode window validate in pure Blood under BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP (mode 0):
+    // n_tokens < 1 -> Error "mistral5: an empty window"; stale && pos > 0 -> stale(); pos + n_tokens > context ->
+    // Refused "mistral5: the window runs past the context".
+#ifdef BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP
+    if (basalt::core::mf24::blood_mf24_enabled()) {
+        auto v = basalt::core::mf24::blood_decode_window_validate((int64_t) r.n_tokens, (int64_t) r.pos, stale_,
+                (int64_t) m_.context(), (int64_t) cells_valid_);
+        if (basalt::core::mf24::last_status() == basalt::core::mf24::Mf24Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "mistral5: an empty window"};
+            if (v.error_code == 2) return stale();
+            if (v.error_code == 3) return {model::Status::Refused, "mistral5: the window runs past the context"};
+        }
+    }
+#endif
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
@@ -41,12 +56,47 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
-    for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
-        const int n = std::min(w_.R, r.n_tokens - t0);
-        const bool last = t0 + n == r.n_tokens;
+    // MF24: the decode window chunks in pure Blood under BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP (mode 1):
+    // n_chunks = (n_tokens + w_R - 1) / w_R; last_chunk_rows = n_tokens - (n_chunks - 1) * w_R (the stock keeps the
+    // for t0 step w_.R loop).
+    // M322: consume the Blood decode window chunks (n_chunks / last_chunk_rows) on a clean result; the stock
+    // ceil-div recompute is the typed fallback (the Blood chunks used to be discarded).
+    int n_chunks = 0, last_rows = 0;
+    bool chunks_ok = false;
+#ifdef BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP
+    if (basalt::core::mf24::blood_mf24_enabled()) {
+        auto v = basalt::core::mf24::blood_decode_window_chunks((int64_t) r.n_tokens, (int64_t) w_.R);
+        if (basalt::core::mf24::last_status() == basalt::core::mf24::Mf24Status::Ok) {
+            n_chunks = (int) v.n_chunks; last_rows = (int) v.last_chunk_rows; chunks_ok = true;
+        }
+    }
+#endif
+    if (!chunks_ok) {
+        n_chunks = (r.n_tokens + w_.R - 1) / w_.R;
+        last_rows = r.n_tokens - (n_chunks - 1) * w_.R;
+    }
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int t0 = ci * w_.R;
+        const int n = (ci == n_chunks - 1) ? last_rows : w_.R;
+        const bool last = (ci == n_chunks - 1);
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        const bool want = r.row_tokens || (last && (r.next_token || r.logits));
-        const int head = !want ? 0 : r.row_tokens ? n : 1;
+        // MF24: the decode window head in pure Blood under BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP (mode 2):
+        // want = row_tokens || (last && (next_token || logits)); head = !want ? 0 : row_tokens ? n : 1.
+        // M322: consume the Blood want/head on a clean result; the stock computation is the typed fallback.
+        bool want = false; int head = 0; bool head_ok = false;
+#ifdef BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP
+        if (basalt::core::mf24::blood_mf24_enabled()) {
+            auto h = basalt::core::mf24::blood_decode_window_head((int64_t) n, r.row_tokens != nullptr, last,
+                    r.next_token != nullptr, r.logits != nullptr);
+            if (basalt::core::mf24::last_status() == basalt::core::mf24::Mf24Status::Ok) {
+                want = h.want; head = (int) h.head; head_ok = true;
+            }
+        }
+#endif
+        if (!head_ok) {
+            want = r.row_tokens || (last && (r.next_token || r.logits));
+            head = !want ? 0 : r.row_tokens ? n : 1;
+        }
         const bool no_modifiers =
             draws_.bias() == nullptr &&
             (r.sampling == nullptr ||

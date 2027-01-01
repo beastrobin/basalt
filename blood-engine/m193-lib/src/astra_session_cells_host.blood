@@ -1,0 +1,172 @@
+namespace bbm5a
+
+// Astra P2 (M321): the qwen4exp session_cells.cpp host planning in pure Blood. The consumers are Session::
+// cells_capture_bytes / copies_cells / can_copy_cells_from / idle_copy_limit / copy_idle_end / streams_cells /
+// cells_source / restore_cells_read (session_cells.cpp). Blood is the decision-maker for the host planning; C++ keeps
+// the actual copy / restore / sync side effects (the cudaMemcpyAsync DeviceToDevice / the cudaStreamSynchronize / the
+// running_state / the running_restored / the slot_copy_cells / the slot_cells_source / the slot_restore_cells_read /
+// the clear_drawn / the copy_cells_from) + the exact ordering. No new CUDA kernels. This is the session KV cell
+// planning (BEYOND the M320 Astra P1 batch window assembly + the M319 loans.cpp request_chunk): the cells_capture_bytes
+// base + sum(max(peak - fresh, 0)) with the SIZE_MAX overflow + the missing reuse + the capture error, the reuse
+// order across stages / TP, the copies_cells / can_copy_cells_from / idle_copy_limit / streams_cells boolean planning,
+// the copy_idle_end header / regions validation + the zero-regions / copy-failure sync order, and the cells_source /
+// restore_cells_read streams gate. Coordinate with TK (the conversation_kv_capture_bytes / conversation_kv_bytes core
+// computation + the expert cache stay C++); M292 untouched (OFF both arms). The real callers: session_copy.cpp
+// (can_copy_cells_from / copy_idle_end / copy_cells_from / cells_capture_bytes), session_park.cpp (streams_cells),
+// request_restore.cpp (idle_copy_limit).
+//
+// mode 0 (cells_capture_bytes planning). in[8]=base bytes (cells_bytes(positions)), in[16]=n_qsa (total qsa slots
+// across stages + TP), in[24]=reuse_short (u64, i >= reuse->kv.size()), in[32]=any_capture_error (u64),
+// in[40]=qsa_data_offset. qsa data: per-qsa (peak i64, fresh i64) x n_qsa, in stage / TP reuse order.
+//   out[0] = cells_capture_bytes (or SIZE_MAX = 18446744073709551615 on overflow / missing reuse / capture error).
+// mode 1 (boolean planning). in[8]=batch, in[16]=draft_cells, in[24]=batch_spec, in[32]=same_engine, in[40]=diff_slot,
+//   in[48]=can_copy_store, in[56]=multi_gpu, in[64]=tp_active, in[72]=stages_empty, in[80]=df_on, in[88]=dm_on,
+//   in[96]=peer_valid, in[104]=xpeers_empty, in[112]=mtp_on, in[120]=kv_int8, in[128]=short_read (i64),
+//   in[136]=n_stages (i64).
+//   out[0]=copies_cells, out[8]=can_copy_from, out[16]=idle_copy_limit (0 or short_read), out[24]=streams_cells.
+// mode 2 (copy_idle_end validation + sync order). in[8]=idle_limit_le0, in[16]=can_copy, in[24]=head_size_src (i64),
+//   in[32]=head_size_dst (i64), in[40]=n_regions_src (i64), in[48]=n_regions_dst (i64), in[56]=region_data_offset.
+//   region data: per-region (bytes_src i64, bytes_dst i64, dev_src_present u64, dev_dst_present u64) x n_regions_src.
+//   out[0]=validation_code (0 ok / 1 head mismatch / 2 regions count mismatch / 3 region bytes mismatch / 4 region dev
+//   missing), out[8]=gate_error (idle_limit<=0 || !can_copy -> error before copy), out[16]=sync_on_copy_failure (the
+//   order: a copy failure syncs before returning the error).
+// mode 3 (cells_source / restore_cells_read streams gate). in[8]=streams_cells. out[0]=cells_source_not_implemented,
+//   out[8]=restore_cells_read_not_implemented.
+
+fn ac_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn ac_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn ac_rd64s(b: [u8], at: u64) -> i64 { ac_rd(b, at).to_i64() }
+
+@export("astra_session_cells_host")
+pub fn astra_session_cells_host(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "astra-cells: input too short"); return 1u64; }
+    let mode = ac_rd(inp, 0u64);
+    let size_max = 18446744073709551615u64;   // SIZE_MAX
+
+    if mode == 0u64 {   // cells_capture_bytes planning.
+        if inp.len() < 48u64 { m193_write_str(mut err, "astra-cells: mode 0 header too short"); return 1u64; }
+        let base = ac_rd(inp, 8u64);
+        let n_qsa = ac_rd(inp, 16u64);
+        let reuse_short = ac_rd(inp, 24u64) != 0u64;
+        let any_capture_error = ac_rd(inp, 32u64) != 0u64;
+        let qsa_off = ac_rd(inp, 40u64);
+        // missing reuse (i >= reuse->kv.size()) or a capture error -> SIZE_MAX.
+        if reuse_short || any_capture_error {
+            ac_wr(mut out, 0u64, size_max);
+            return 0u64;
+        }
+        // base + sum(max(peak - fresh, 0)) across the stages / TP in reuse order, SIZE_MAX on overflow (the running
+        // total base + sum never exceeds SIZE_MAX: each step checks extra <= SIZE_MAX - (base + sum)).
+        let sum = 0u64;
+        let i = 0u64;
+        let of = false;
+        while i < n_qsa {
+            let peak = ac_rd64s(inp, qsa_off + i * 16u64);
+            let fresh = ac_rd64s(inp, qsa_off + i * 16u64 + 8u64);
+            let extra: u64 = if peak > fresh { (peak - fresh).to_u64() } else { 0u64 };
+            if extra > size_max - (base + sum) { of = true; }
+            sum += extra;
+            i += 1;
+        }
+        if of { ac_wr(mut out, 0u64, size_max); } else { ac_wr(mut out, 0u64, base + sum); }
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // boolean planning.
+        if inp.len() < 144u64 { m193_write_str(mut err, "astra-cells: mode 1 header too short"); return 1u64; }
+        let batch = ac_rd64s(inp, 8u64);
+        let draft_cells = ac_rd(inp, 16u64) != 0u64;
+        let batch_spec = ac_rd(inp, 24u64) != 0u64;
+        let same_engine = ac_rd(inp, 32u64) != 0u64;
+        let diff_slot = ac_rd(inp, 40u64) != 0u64;
+        let can_copy_store = ac_rd(inp, 48u64) != 0u64;
+        let multi_gpu = ac_rd(inp, 56u64) != 0u64;
+        let tp_active = ac_rd(inp, 64u64) != 0u64;
+        let stages_empty = ac_rd(inp, 72u64) != 0u64;
+        let df_on = ac_rd(inp, 80u64) != 0u64;
+        let dm_on = ac_rd(inp, 88u64) != 0u64;
+        let peer_valid = ac_rd(inp, 96u64) != 0u64;
+        let xpeers_empty = ac_rd(inp, 104u64) != 0u64;
+        let mtp_on = ac_rd(inp, 112u64) != 0u64;
+        let kv_int8 = ac_rd(inp, 120u64) != 0u64;
+        let short_read = ac_rd64s(inp, 128u64);
+        let n_stages = ac_rd64s(inp, 136u64);
+        // copies_cells = batch > 1 && (!draft_cells || batch_spec).
+        let copies_cells = batch > 1i64 && (!draft_cells || batch_spec);
+        // can_copy_cells_from = same_engine && diff_slot && copies_cells && (!draft_cells || can_copy_store).
+        let can_copy_from = same_engine && diff_slot && copies_cells && (!draft_cells || can_copy_store);
+        // idle_copy_limit = (any disqualifier) ? 0 : short_read.
+        let idle_limit: i64 = if !copies_cells || multi_gpu || tp_active || !stages_empty || df_on || dm_on ||
+            peer_valid || !xpeers_empty || !batch_spec || !mtp_on || !kv_int8 { 0i64 } else { short_read };
+        // streams_cells = n_stages <= 1 && !tp_active.
+        let streams = n_stages <= 1i64 && !tp_active;
+        ac_wr(mut out, 0u64, if copies_cells { 1u64 } else { 0u64 });
+        ac_wr(mut out, 8u64, if can_copy_from { 1u64 } else { 0u64 });
+        ac_wr(mut out, 16u64, idle_limit.to_u64());
+        ac_wr(mut out, 24u64, if streams { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // copy_idle_end validation + sync order.
+        if inp.len() < 64u64 { m193_write_str(mut err, "astra-cells: mode 2 header too short"); return 1u64; }
+        let idle_limit_le0 = ac_rd(inp, 8u64) != 0u64;
+        let can_copy = ac_rd(inp, 16u64) != 0u64;
+        let head_src = ac_rd64s(inp, 24u64);
+        let head_dst = ac_rd64s(inp, 32u64);
+        let n_reg_src = ac_rd64s(inp, 40u64);
+        let n_reg_dst = ac_rd64s(inp, 48u64);
+        let reg_off = ac_rd(inp, 56u64);
+        // gate: idle_copy_limit() <= 0 || !can_copy_cells_from -> error before the copy.
+        let gate_error = idle_limit_le0 || !can_copy;
+        // header / regions validation.
+        let vcode = 0i64;
+        if head_src != head_dst { vcode = 1; }
+        else if n_reg_src != n_reg_dst { vcode = 2; }
+        else {
+            let n = if n_reg_src < n_reg_dst { n_reg_src } else { n_reg_dst };
+            let i = 0i64;
+            while i < n {
+                let bytes_src = ac_rd64s(inp, reg_off + i.to_u64() * 32u64);
+                let bytes_dst = ac_rd64s(inp, reg_off + i.to_u64() * 32u64 + 8u64);
+                let dev_src = ac_rd(inp, reg_off + i.to_u64() * 32u64 + 16u64) != 0u64;
+                let dev_dst = ac_rd(inp, reg_off + i.to_u64() * 32u64 + 24u64) != 0u64;
+                if bytes_src != bytes_dst { vcode = 3; }
+                else if bytes_src > 0i64 && (!dev_src || !dev_dst) { vcode = 4; }
+                i += 1;
+            }
+        }
+        // the order: a copy failure syncs (cudaStreamSynchronize) before returning the error; zero regions copy fine.
+        ac_wr(mut out, 0u64, vcode.to_u64());
+        ac_wr(mut out, 8u64, if gate_error { 1u64 } else { 0u64 });
+        ac_wr(mut out, 16u64, 1u64);   // sync_on_copy_failure (the stock order).
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // cells_source / restore_cells_read streams gate.
+        if inp.len() < 16u64 { m193_write_str(mut err, "astra-cells: mode 3 header too short"); return 1u64; }
+        let streams = ac_rd(inp, 8u64) != 0u64;
+        // !streams_cells -> NotImplemented "a layer split's cells are copied".
+        ac_wr(mut out, 0u64, if streams { 0u64 } else { 1u64 });   // cells_source_not_implemented
+        ac_wr(mut out, 8u64, if streams { 0u64 } else { 1u64 });   // restore_cells_read_not_implemented
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "astra-cells: unknown mode");
+    return 1u64;
+}

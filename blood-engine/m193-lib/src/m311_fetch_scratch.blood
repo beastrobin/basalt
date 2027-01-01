@@ -1,0 +1,73 @@
+namespace bbm5a
+// Version 2, exact 88-byte input / 80-byte output. All fields are initialized
+// before marker publication; malformed buffers return 1 and unsupported
+// arithmetic returns 2, without presenting a valid decision.
+fn m311_write(mut out: [u8], code: u64, headroom: u64, keep: u64, avail: u64,
+              want: u64, min_bank: u64, banks: u64, bytes: u64, total: u64) -> u64 {
+    m306_wr(mut out, 0u64, code);
+    m306_wr(mut out, 8u64, headroom);
+    m306_wr(mut out, 16u64, keep);
+    m306_wr(mut out, 24u64, avail);
+    m306_wr(mut out, 32u64, want);
+    m306_wr(mut out, 40u64, min_bank);
+    m306_wr(mut out, 48u64, banks);
+    m306_wr(mut out, 56u64, bytes);
+    m306_wr(mut out, 64u64, total);
+    m306_wr(mut out, 72u64, 31102u64);
+    0u64
+}
+
+@export("m311_fetch_scratch_plan_v2")
+pub fn m311_fetch_scratch_plan_v2(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() != 88u64 || out.len() != 80u64 { return 1u64; }
+    let free_b = m306_rd(inp, 0);
+    let free_floor = m306_rd(inp, 8);
+    let after_reclaim = m306_rd(inp, 16);
+    let fetch_scratch = m306_rd(inp, 24);
+    let max_blob = m306_rd(inp, 32);
+    let admit_uses = m306_rd(inp, 40);
+    let direct_vram_ssd = m306_rd(inp, 48);
+    let diag_tier_frozen = m306_rd(inp, 56);
+    let cover = m306_rd(inp, 64);
+    let reads_open = m306_rd(inp, 72);
+    let fetch_spill_hits = m306_rd(inp, 80);
+    if after_reclaim > 1u64 || direct_vram_ssd > 1u64 || diag_tier_frozen > 1u64 ||
+       reads_open > 1u64 || fetch_spill_hits > 1u64 { return 2u64; }
+    if fetch_scratch == 0u64 || max_blob == 0u64 || direct_vram_ssd != 0u64 ||
+       diag_tier_frozen != 0u64 || cover == 0u64 || (reads_open != 0u64 && fetch_spill_hits == 0u64) {
+        return m311_write(mut out, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    let max_u = 18446744073709551615u64;
+    let headroom = if after_reclaim != 0u64 { 64u64 << 20 } else { 192u64 << 20 };
+    if free_floor > max_u - headroom { return 2u64; }
+    let keep = free_floor + headroom;
+    if free_b <= keep { return m311_write(mut out, 1, headroom, keep, 0, 0, 0, 0, 0, 0); }
+    let avail = free_b - keep;
+    if fetch_scratch > max_u / max_blob { return 2u64; }
+    let want = (fetch_scratch * max_blob) & ~255u64;
+    if want < max_blob { return m311_write(mut out, 1, headroom, keep, avail, want, 0, 0, 0, 0); }
+    // Reject wraparound stock arithmetic rather than change its behavior.
+    if max_blob > max_u / 4u64 || want > max_u / 2u64 { return 2u64; }
+    let four = 4u64 * max_blob;
+    let min_bank = if want < four { want } else { four };
+    let banks = 0u64;
+    let bytes = 0u64;
+    if avail >= 2u64 * want {
+        banks = 2u64;
+        bytes = want;
+    } else if admit_uses == 0u64 && avail >= 2u64 * min_bank {
+        banks = 2u64;
+        bytes = (avail / 2u64) & ~255u64;
+    } else if avail >= want {
+        banks = 1u64;
+        bytes = want;
+    } else if avail >= min_bank {
+        banks = 1u64;
+        bytes = avail & ~255u64;
+    } else {
+        return m311_write(mut out, 1, headroom, keep, avail, want, min_bank, 0, 0, 0);
+    }
+    if bytes == 0u64 || bytes < max_blob || (bytes & 255u64) != 0u64 ||
+       bytes > avail / banks { return 2u64; }
+    return m311_write(mut out, 0, headroom, keep, avail, want, min_bank, banks, bytes, banks * bytes);
+}

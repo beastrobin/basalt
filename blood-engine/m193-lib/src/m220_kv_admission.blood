@@ -1,0 +1,158 @@
+namespace bbm5a
+
+// M220: the KV pool's host admission / ownership / capacity-boundary policy in pure Blood - the
+// reservoir's page admission (hold: the pages a floor needs and how many it lacks over what it owns,
+// the floor boundary; take: a free page or a new one; give: kept under the floor or released over it),
+// the pooled session's slot admission (back: the bytes each cache wants for `positions`, the growth
+// the pool must take, and whether the pool has the room; trim: the bytes given back), and the floor
+// hold's room / admission (hold_kv_floor: the room a floor may take and whether it fits; check_kv_floors:
+// the budget less the unmapped bytes). Blood is the decision-maker; C keeps the irreplaceable GPU
+// allocation / IO (the reservoir's VMM page create / release, the caches' VMM maps, the pool's take /
+// give reservation, the free-page handles, the ElasticArray growth arithmetic).
+//
+// Input `in` (little-endian), `in[0]` = mode:
+//   mode 0 (reservoir_hold): [8] bytes, [16] granule, [24] owned, [32] floor.
+//        out [0] pages, [8] lack, [16] new_floor, [24] ok.
+//   mode 1 (reservoir_take):  [8] free_count, [16] owned.   out [0] create(0/1), [8] new_owned.
+//   mode 2 (reservoir_give):  [8] owned, [16] floor.        out [0] keep(0/1), [8] new_owned.
+//   mode 3 (back_admit):      [8] backed(i64), [16] positions(i64), [24] unmapped, [32] n_arrays,
+//                             [40] pool_free, [48] per_cell[n], [then fixed[n], capacity[n],
+//                             growth[n], host_vmm[n]] (each n u64). out [0] grow, [8] rejected(0/1),
+//                             [16] want_bytes[n].
+//   mode 4 (trim_give):       [8] freed, [16] positions(i64), [24] unmapped.   out [0] give.
+//   mode 5 (hold_room):       [8] floor_bytes, [16] budget, [24] free, [32] reservoir_owned, [40] after.
+//        out [0] room, [8] admitted(0/1).
+
+fn m220_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m220_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m220_kv_admission")
+pub fn m220_kv_admission(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m220: input too short"); return 1u64; }
+    let mode = m220_rd(inp, 0u64);
+
+    if mode == 0u64 {   // reservoir_hold: the pages a floor needs, how many it lacks, the floor boundary.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m220: hold input too short"); return 1u64; }
+        let bytes = m220_rd(inp, 8u64);
+        let granule = m220_rd(inp, 16u64);
+        let owned = m220_rd(inp, 24u64);
+        let floor = m220_rd(inp, 32u64);
+        // ok: the floor is not already held, a granule and bytes are given.
+        let ok = floor == 0u64 && granule > 0u64 && bytes > 0u64;
+        let pages = if ok && granule > 0u64 { (bytes + granule - 1u64) / granule } else { 0u64 };
+        let lack = if pages > owned { pages - owned } else { 0u64 };
+        let new_floor = if ok { pages } else { floor };
+        m220_wr(mut out, 0u64, pages);
+        m220_wr(mut out, 8u64, lack);
+        m220_wr(mut out, 16u64, new_floor);
+        m220_wr(mut out, 24u64, if ok { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // reservoir_take: a free page (the latest given first) or a new one.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m220: take input too short"); return 1u64; }
+        let free_count = m220_rd(inp, 8u64);
+        let owned = m220_rd(inp, 16u64);
+        let create = if free_count == 0u64 { 1u64 } else { 0u64 };
+        let new_owned = if create == 1u64 { owned + 1u64 } else { owned };
+        m220_wr(mut out, 0u64, create);
+        m220_wr(mut out, 8u64, new_owned);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // reservoir_give: kept under the floor (a free page) or released over it.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m220: give input too short"); return 1u64; }
+        let owned = m220_rd(inp, 8u64);
+        let floor = m220_rd(inp, 16u64);
+        let keep = if owned <= floor { 1u64 } else { 0u64 };
+        let new_owned = if keep == 1u64 { owned } else { if owned > 0u64 { owned - 1u64 } else { 0u64 } };
+        m220_wr(mut out, 0u64, keep);
+        m220_wr(mut out, 8u64, new_owned);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // back_admit: the bytes each cache wants, the growth the pool takes, the admission.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m220: back input too short"); return 1u64; }
+        let backed = m220_rd(inp, 8u64).to_i64();
+        let positions = m220_rd(inp, 16u64).to_i64();
+        let unmapped = m220_rd(inp, 24u64);
+        let n = m220_rd(inp, 32u64);
+        let pool_free = m220_rd(inp, 40u64);
+        let per_cell_base = 48u64;
+        let fixed_base = per_cell_base + n * 8u64;
+        let cap_base = fixed_base + n * 8u64;
+        let growth_base = cap_base + n * 8u64;
+        let hv_base = growth_base + n * 8u64;
+        if inp.len() < hv_base + n * 8u64 { m193_write_str(mut err, "m220: back arrays truncated"); return 1u64; }
+        let grow = if backed == 0i64 && positions > 0i64 { unmapped } else { 0u64 };
+        let ai = 0u64;
+        while ai < n {
+            let per_cell = m220_rd(inp, per_cell_base + ai * 8u64);
+            let fixed = m220_rd(inp, fixed_base + ai * 8u64);
+            let capacity = m220_rd(inp, cap_base + ai * 8u64);
+            let growth = m220_rd(inp, growth_base + ai * 8u64);
+            let host_vmm = m220_rd(inp, hv_base + ai * 8u64) != 0u64;
+            // want_bytes: positions <= 0 -> 0; per_cell > 0 -> min(positions * per_cell, capacity); else fixed.
+            let wb = if positions <= 0i64 {
+                0u64
+            } else if per_cell > 0u64 {
+                let want = positions.to_u64() * per_cell;
+                if want < capacity { want } else { capacity }
+            } else {
+                fixed
+            };
+            m220_wr(mut out, 16u64 + ai * 8u64, wb);
+            if !host_vmm { grow = grow + growth; }
+            ai += 1;
+        }
+        let rejected = if grow > pool_free { 1u64 } else { 0u64 };
+        m220_wr(mut out, 0u64, grow);
+        m220_wr(mut out, 8u64, rejected);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // trim_give: the bytes given back to the pool.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m220: trim input too short"); return 1u64; }
+        let freed = m220_rd(inp, 8u64);
+        let positions = m220_rd(inp, 16u64).to_i64();
+        let unmapped = m220_rd(inp, 24u64);
+        let give = freed + if positions == 0i64 { unmapped } else { 0u64 };
+        m220_wr(mut out, 0u64, give);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // hold_room: the room a floor may take and whether it fits.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m220: hold_room input too short"); return 1u64; }
+        let floor_bytes = m220_rd(inp, 8u64);
+        let budget = m220_rd(inp, 16u64);
+        let free = m220_rd(inp, 24u64);
+        let reservoir_owned = m220_rd(inp, 32u64);
+        let after = m220_rd(inp, 40u64);
+        // room = kv_floor_room(budget, free + reservoir_owned, after) = min(budget, free+owned > after ? free+owned-after : 0).
+        let avail = free + reservoir_owned;
+        let r = if avail > after { avail - after } else { 0u64 };
+        let room = if budget < r { budget } else { r };
+        let admitted = if floor_bytes > 0u64 && floor_bytes <= room { 1u64 } else { 0u64 };
+        m220_wr(mut out, 0u64, room);
+        m220_wr(mut out, 8u64, admitted);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m220: unknown mode");
+    return 1u64;
+}

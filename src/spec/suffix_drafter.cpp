@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <limits>
+#include "sol_common_spec.hpp"
 
 namespace basalt::spec {
 
@@ -149,10 +151,63 @@ void SuffixDrafter::push(Slot* s, size_t end) {
     s->latest = (uint32_t) end;
 }
 
+#ifdef BLOOD_SOL_COMMON_SPEC
+int SuffixDrafter::blood_propose(const int32_t* extra, size_t extra_n, int max_k, int32_t* out,
+                                 int& match, size_t& next) const {
+    if (!sol::enabled()) return -1;
+    const size_t base = hist_.size(), limit = (size_t) std::numeric_limits<int>::max();
+    if (base > limit || extra_n > limit - base || (extra_n > 0 && !extra)) return -1;
+    const size_t total = base + extra_n;
+    if (total < 4 || max_k <= 0) return -1;
+    const size_t cur = total - 1;
+    const auto at = [&](size_t i) { return i < base ? hist_[i] : extra[i - base]; };
+    const uint64_t a0 = (uint32_t) at(cur - 2), b0 = (uint32_t) at(cur - 1), c0 = (uint32_t) at(cur);
+    const uint64_t tri_key = mix(a0 * 0x9E3779B97F4A7C15ull ^ mix(b0 + 0x632BE59BD9B4E019ull) ^ (c0 << 1)) | 1ull;
+    const Slot* long_slot = nullptr;
+    if (total >= (size_t) LONG_ORDER) {
+        uint64_t key = 0x9E3779B97F4A7C15ull;
+        for (int i = 0; i < LONG_ORDER; ++i) key = mix(key ^ (uint32_t) at(cur - (size_t) i)) + (uint64_t) i;
+        long_slot = find_slot_ro(long_, key | 1ull);
+    }
+    const Slot* slots[]{long_slot, find_slot_ro(table_, tri_key)};
+    std::array<uint64_t, 5 + 2 * WAYS> a{sol::Suffix, (uint64_t) min_match_, (uint64_t) max_match_, cursor_next_};
+    for (const Slot* s : slots) {
+        if (!s) continue;
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
+            if (p < cur) {
+                a[5 + a[4]] = p;
+                ++a[4];
+            }
+        }
+    }
+    std::array<uint64_t, 2> result{};
+    if (sol::dispatch({a.data(), 5 + (size_t) a[4]}, std::as_bytes(std::span{hist_}),
+                      std::as_bytes(std::span{extra, extra_n}), std::as_writable_bytes(std::span{result})) != sol::Status::Ok)
+        return -1;
+    const auto [pos, len] = result;
+    if (pos > cur || (pos == 0 ? len != 0 : len < (uint64_t) min_match_ ||
+                                             len > (uint64_t) max_match_ || len > pos)) return -1;
+    next = (size_t) pos;
+    match = (int) len;
+    int k = 0;
+    if (next != 0) {
+        for (size_t q = next; q <= cur && k < max_k; ++q) out[k++] = at(q);
+    }
+    sol::consumed(sol::Suffix);
+    return k;
+}
+#endif
+
 int SuffixDrafter::propose(int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
-    if (n < 4 || max_k <= 0) return 0;
+    if (n < 4 || max_k <= 0 || !out) return 0;
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (const int k = blood_propose(nullptr, 0, max_k, out, last_match_, cursor_next_); k >= 0) return k;
+#endif
     const size_t cur = n - 1;
     // Read on from the position the last proposal used while the history still reproduces it: no search, and no
     // chance of answering with another occurrence of the same suffix. The source has to still clear min_match_,
@@ -214,8 +269,17 @@ const SuffixDrafter::Slot* SuffixDrafter::find_slot_ro(const std::vector<Slot>& 
 
 int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out) const {
     if (match_out) *match_out = 0;
+    if (!out || (extra_n > 0 && !extra) || extra_n > std::numeric_limits<size_t>::max() - hist_.size()) return 0;
     const size_t base_n = hist_.size(), tot = base_n + extra_n;
     if (tot < 4 || max_k <= 0) return 0;
+#ifdef BLOOD_SOL_COMMON_SPEC
+    int match = 0;
+    size_t next = 0;
+    if (const int k = blood_propose(extra, extra_n, max_k, out, match, next); k >= 0) {
+        if (match_out) *match_out = match;
+        return k;
+    }
+#endif
     const size_t cur = tot - 1;
     const auto at = [&](size_t idx) -> int32_t {
         return idx < base_n ? hist_[idx] : extra[idx - base_n];

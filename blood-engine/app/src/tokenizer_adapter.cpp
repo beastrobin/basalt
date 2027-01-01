@@ -27,7 +27,7 @@ extern "C" uint64_t bb_qwen_tok_new(const char *vocab, size_t vocab_len,
 
 extern "C" int32_t bb_qwen_tok_encode(uint64_t id, const char *text, size_t size,
                                        uint32_t *out, size_t capacity) {
-    if (!id || !text || !out || !size || size > 8192 || !capacity || capacity > 2048) return -1;
+    if (!id || !text || !out || !size || size > 1048576 || !capacity || capacity > 262144) return -1;
     auto *tok = reinterpret_cast<Tokenizer *>(uintptr_t(id));
     try {
         std::vector<int32_t> tokens;
@@ -52,7 +52,7 @@ extern "C" int32_t bb_qwen_tok_encode(uint64_t id, const char *text, size_t size
 // stays verbatim.
 extern "C" int32_t bb_qwen_tok_encode_chat(uint64_t id, const char *text, size_t size,
                                            uint32_t *out, size_t capacity) {
-    if (!id || !text || !out || !size || size > 8192 || !capacity || capacity > 2048) return -1;
+    if (!id || !text || !out || !size || size > 1048576 || !capacity || capacity > 262144) return -1;
     auto *tok = reinterpret_cast<Tokenizer *>(uintptr_t(id));
     try {
         std::vector<int32_t> tokens;
@@ -68,14 +68,22 @@ extern "C" int32_t bb_qwen_tok_encode_chat(uint64_t id, const char *text, size_t
 }
 
 extern "C" int32_t bb_qwen_tok_decode(uint64_t id, const uint32_t *tokens, size_t count,
-                                       char *out, size_t capacity) {
-    if (!id || !tokens || !out || !count || count > 2048 || !capacity || capacity > 1024u*1024) return -1;
+                                       char *out, size_t capacity, int32_t preserve_tool_delims) {
+    if (!id || !tokens || !out || !count || count > 65536 || !capacity || capacity > 64u*1024*1024) return -1;
     const auto *tok = reinterpret_cast<const Tokenizer *>(uintptr_t(id));
     size_t at = 0;
     for (size_t i = 0; i < count; ++i) {
         if (tokens[i] >= tok->vocab_size()) return -2;
-        if (tok->is_special((int32_t)tokens[i])) continue;
         const auto& piece = tok->token_bytes((int32_t)tokens[i]);
+        if (tok->is_special((int32_t)tokens[i])) {
+            // M124: the tool-call boundary specials (the <tool_call> / </tool_call> literals) must
+            // survive decode on a tool request - the reply parser reads them as the call envelope.
+            // They are identified by their own vocab literal (the GPT-2 byte alphabet is undone at
+            // load, so the piece is the raw "<tool_call>" / "</tool_call>"), not a hardcoded id, so
+            // a pack variant that numbers them differently still works. Every other special
+            // (think / im_end / endoftext / bos) stays suppressed exactly as before.
+            if (!preserve_tool_delims || (piece != "<tool_call>" && piece != "</tool_call>")) continue;
+        }
         if (piece.size() > capacity - at) return -2;
         memcpy(out + at, piece.data(), piece.size());
         at += piece.size();
@@ -150,5 +158,156 @@ extern "C" int32_t bb_muse_tok_decode(uint64_t id, const uint32_t *tokens, size_
 }
 
 extern "C" void bb_muse_tok_free(uint64_t id) {
+    delete reinterpret_cast<Tokenizer *>(uintptr_t(id));
+}
+
+// M107: Gemma4. The checkpoint's tokenizer has no pre-tokenizer (its split on spaces runs after the
+// normalizer has replaced them): a span between special tokens is one piece. SentencePiece BPE with
+// byte fallback, merges applied (the pack's tokenizer.json declares pre="gemma4").
+static void pretok_gemma4(const char *, size_t size, std::vector<size_t> &ends) {
+    ends.clear();
+    if (size > 0) ends.push_back(size);
+}
+
+extern "C" uint64_t bb_gemma_tok_new(const char *vocab, size_t vocab_len,
+                                     const char *merges, size_t merges_len,
+                                     const char *types, size_t types_len) {
+    if (!vocab || !merges || !types || !vocab_len || !merges_len || !types_len ||
+        vocab_len > 16u*1024*1024 || merges_len > 16u*1024*1024 || types_len > 2u*1024*1024) return 0;
+    try {
+        auto tok = std::make_unique<Tokenizer>();
+        tok->set_pretokenize(pretok_gemma4);
+        tok->set_sentencepiece(true);
+        std::string err;
+        if (!tok->load({vocab, vocab_len}, {merges, merges_len}, {types, types_len}, err)) return 0;
+        return (uint64_t)(uintptr_t)tok.release();
+    } catch (...) { return 0; }
+}
+
+extern "C" int32_t bb_gemma_tok_encode(uint64_t id, const char *text, size_t size,
+                                       uint32_t *out, size_t capacity) {
+    if (!id || !text || !out || !size || size > 262144 || !capacity || capacity > 262144) return -1;
+    auto *tok = reinterpret_cast<Tokenizer *>(uintptr_t(id));
+    try {
+        std::vector<int32_t> tokens;
+        std::string err;
+        // one encode of the whole rendered prompt, parse_special=True (the stock serve's form): the
+        // framing specials (<bos>, <|turn>, <turn|>, <|think|>, <|channel>, <channel|>) become their single ids.
+        if (!tok->encode({text, size}, true, {}, {}, tokens, err) || tokens.empty() || tokens.size() > capacity) return -2;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] < 0 || (size_t)tokens[i] >= tok->vocab_size()) return -2;
+            out[i] = (uint32_t)tokens[i];
+        }
+        return (int32_t)tokens.size();
+    } catch (...) { return -3; }
+}
+
+extern "C" int32_t bb_gemma_tok_decode(uint64_t id, const uint32_t *tokens, size_t count,
+                                       char *out, size_t capacity) {
+    if (!id || !tokens || !out || !count || count > 8192 || !capacity || capacity > 1024u*1024) return -1;
+    const auto *tok = reinterpret_cast<const Tokenizer *>(uintptr_t(id));
+    size_t at = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (tokens[i] >= tok->vocab_size()) return -2;
+        const auto &piece = tok->token_bytes((int32_t)tokens[i]);
+        if (piece.size() > capacity - at) return -2;
+        memcpy(out + at, piece.data(), piece.size());
+        at += piece.size();
+    }
+    return (int32_t)at;
+}
+
+extern "C" void bb_gemma_tok_free(uint64_t id) {
+    delete reinterpret_cast<Tokenizer *>(uintptr_t(id));
+}
+
+// ---- M111: Mistral5 (the release's Tekken v15 instruct tokenizer). The pack's tokenizer.json names
+// pre="mistral5" (model gpt2, vocab 262144, ignore_merges): the cased letter runs WITHOUT contractions and
+// the digits in groups of three from the run's end - pretok_cased {false, true}, exactly the stock adapter's
+// pretok_mistral5 (models/mistral5/adapter.cpp). A piece that is a vocabulary entry is that one token
+// (ignore_merges). The stock serve tokenizes each rendered segment on its own: the template's control
+// literals (<s>, [INST], [/INST], [SYSTEM_PROMPT], [/SYSTEM_PROMPT], [MODEL_SETTINGS], [/MODEL_SETTINGS],
+// [THINK], [/THINK], [TOOL_CALLS], [ARGS], [TOOL_RESULTS], [/TOOL_RESULTS], [AVAILABLE_TOOLS],
+// [/AVAILABLE_TOOLS], </s>, [IMG]) through parse_special, the message text plain (a control literal inside
+// it stays text). bb_mistral_tok_encode is the plain completion encode (data segments), bb_mistral_tok_
+// encode_chat the parse_special encode (control segments); decode spells every token - the framing
+// specials come back as their literal text, which is what the reply parser reads.
+namespace {
+void pretok_mistral5(const char *text, size_t size, std::vector<size_t> &ends) {
+    basalt::program::tokenizer::pretok_cased(text, size, ends, {false, true});
+}
+}  // namespace
+
+extern "C" uint64_t bb_mistral_tok_new(const char *vocab, size_t vocab_len,
+                                       const char *merges, size_t merges_len,
+                                       const char *types, size_t types_len) {
+    if (!vocab || !merges || !types || !vocab_len || !merges_len || !types_len ||
+        vocab_len > 16u*1024*1024 || merges_len > 16u*1024*1024 || types_len > 2u*1024*1024) return 0;
+    try {
+        auto tok = std::make_unique<Tokenizer>();
+        tok->set_pretokenize(pretok_mistral5);
+        tok->set_ignore_merges(true);
+        std::string err;
+        if (!tok->load({vocab, vocab_len}, {merges, merges_len}, {types, types_len}, err)) return 0;
+        return (uint64_t)(uintptr_t)tok.release();
+    } catch (...) { return 0; }
+}
+
+extern "C" int32_t bb_mistral_tok_encode(uint64_t id, const char *text, size_t size,
+                                         uint32_t *out, size_t capacity) {
+    if (!id || !text || !out || !size || size > 65536 || !capacity || capacity > 65536) return -1;
+    auto *tok = reinterpret_cast<Tokenizer *>(uintptr_t(id));
+    try {
+        std::vector<int32_t> tokens;
+        std::string err;
+        // a data segment: the whole text plain (parse_special=false), so a control literal inside the
+        // message text stays text exactly as the instruct tokenizer encodes it.
+        if (!tok->encode({text, size}, false, {{0, size}}, {}, tokens, err) ||
+            tokens.empty() || tokens.size() > capacity) return -2;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] < 0 || (size_t)tokens[i] >= tok->vocab_size()) return -2;
+            out[i] = (uint32_t)tokens[i];
+        }
+        return (int32_t)tokens.size();
+    } catch (...) { return -3; }
+}
+
+extern "C" int32_t bb_mistral_tok_encode_chat(uint64_t id, const char *text, size_t size,
+                                              uint32_t *out, size_t capacity) {
+    if (!id || !text || !out || !size || size > 65536 || !capacity || capacity > 65536) return -1;
+    auto *tok = reinterpret_cast<Tokenizer *>(uintptr_t(id));
+    try {
+        std::vector<int32_t> tokens;
+        std::string err;
+        // a control segment: parse_special=true, so the template's framing literals become their single
+        // special ids exactly like the stock serve encodes them.
+        if (!tok->encode({text, size}, true, {}, {}, tokens, err) ||
+            tokens.empty() || tokens.size() > capacity) return -2;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] < 0 || (size_t)tokens[i] >= tok->vocab_size()) return -2;
+            out[i] = (uint32_t)tokens[i];
+        }
+        return (int32_t)tokens.size();
+    } catch (...) { return -3; }
+}
+
+extern "C" int32_t bb_mistral_tok_decode(uint64_t id, const uint32_t *tokens, size_t count,
+                                         char *out, size_t capacity) {
+    if (!id || !tokens || !out || !count || count > 8192 || !capacity || capacity > 1024u*1024) return -1;
+    const auto *tok = reinterpret_cast<const Tokenizer *>(uintptr_t(id));
+    size_t at = 0;
+    // spell every token - the framing specials ([THINK], [/THINK], </s>, [TOOL_CALLS], ...) come back as
+    // their literal text, which is what the reply parser reads (no is_special skip).
+    for (size_t i = 0; i < count; ++i) {
+        if (tokens[i] >= tok->vocab_size()) return -2;
+        const auto &piece = tok->token_bytes((int32_t)tokens[i]);
+        if (piece.size() > capacity - at) return -2;
+        memcpy(out + at, piece.data(), piece.size());
+        at += piece.size();
+    }
+    return (int32_t)at;
+}
+
+extern "C" void bb_mistral_tok_free(uint64_t id) {
     delete reinterpret_cast<Tokenizer *>(uintptr_t(id));
 }

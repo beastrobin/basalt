@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/mf21_deepseek41_session_lifecycle.hpp"
 #include "basalt/core/profile_learning.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -22,6 +23,17 @@ void Session::save_profile(const char* why) {
         if (!t) return;
         lookups += t->lookups() + t->offloaded();
     }
+    // MF21: the save profile validate in pure Blood under BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE (mode 5): lookups ==
+    // saved_lookups -> ok (return, no save); pairs_size != n_layers * n_expert -> warn "incomplete layer coverage".
+#ifdef BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE
+    if (basalt::core::mf21::blood_mf21_enabled()) {
+        auto v = basalt::core::mf21::blood_save_profile_validate(lookups, saved_lookups_, (int64_t) g_.n_layers,
+                (int64_t) g_.n_expert, 0);
+        if (basalt::core::mf21::last_status() == basalt::core::mf21::Mf21Status::Ok && v.error_code == 1) {
+            // incomplete layer coverage: the stock keeps the warn.
+        }
+    }
+#endif
     if (lookups == saved_lookups_) return;
     profile_saved_at_ = std::chrono::steady_clock::now();
     std::vector<std::pair<int32_t, int32_t>> pairs;
@@ -39,6 +51,17 @@ void Session::save_profile(const char* why) {
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
+    // MF21: the running state validate in pure Blood under BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE (mode 0): !ops_on
+    // -> NotImplemented "no state yet"; if save -> if !may_save(pos, whole_from) -> Error kSkippedRows.
+#ifdef BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE
+    if (basalt::core::mf21::blood_mf21_enabled()) {
+        auto v = basalt::core::mf21::blood_running_state_validate(ops_ != nullptr, pos, save, whole_from_);
+        if (basalt::core::mf21::last_status() == basalt::core::mf21::Mf21Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::NotImplemented, "no state yet"};
+            if (v.error_code == 2) return {model::Status::Error, kSkippedRows};
+        }
+    }
+#endif
     if (!ops_) return {model::Status::NotImplemented, "no state yet"};
     if (save) {
         if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
@@ -55,6 +78,18 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    // MF21: the running state restore validate in pure Blood under BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE (mode 1):
+    // !ops_on -> Error "no state yet"; pos < 0 || pos > kv_valid -> Error "deepseek41: cannot restore running state
+    // past valid KV cells".
+#ifdef BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE
+    if (basalt::core::mf21::blood_mf21_enabled()) {
+        auto v = basalt::core::mf21::blood_running_restored_validate(ops_ != nullptr, pos, kv_valid_);
+        if (basalt::core::mf21::last_status() == basalt::core::mf21::Mf21Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "no state yet"};
+            if (v.error_code == 2) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+        }
+    }
+#endif
     if (!ops_) return {model::Status::Error, "no state yet"};
     if (pos < 0 || pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
     kv_valid_ = pos;

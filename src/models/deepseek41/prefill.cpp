@@ -154,6 +154,19 @@ public:
             cudaEventRecord(cd.stage_free, st_[c]);
             const EngramInfo& en0 = m_.pack().engram;
             if (!en0.layers.empty()) {
+                // MF28: the prefill stage raw bytes in pure Blood under BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING (mode
+                // 4): cap * n_cols * row_bytes (the Engram rows staged for the card to expand).
+                // MF28 P1 fix: when blood Ok, the blood bytes determine cd.stage_raw_bytes; else the stock.
+#ifdef BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING
+                if (basalt::core::mf28::blood_mf28_enabled()) {
+                    auto bytes = basalt::core::mf28::blood_prefill_stage_raw_bytes((uint64_t) cap_,
+                            (uint64_t) en0.hash.n_cols(), (uint64_t) en0.row_bytes);
+                    if (basalt::core::mf28::last_status() == basalt::core::mf28::Mf28Status::Ok)
+                        cd.stage_raw_bytes = (size_t) bytes;
+                    else
+                        cd.stage_raw_bytes = (size_t) cap_ * (size_t) en0.hash.n_cols() * en0.row_bytes;
+                } else
+#endif
                 cd.stage_raw_bytes = (size_t) cap_ * (size_t) en0.hash.n_cols() * en0.row_bytes;
                 if (cudaMalloc((void**) &cd.stage_raw, cd.stage_raw_bytes) != cudaSuccess) {
                     err = "out of device memory for the Engram rows";
@@ -207,6 +220,19 @@ public:
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
+        // MF28: the prefill cut scheduling in pure Blood under BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING (mode 1): cut =
+        // far_below(pos0 + n + rows_after, n_layers, yl, window) = (pos0 + n + rows_after) - (n_layers - yl) * (window -
+        // 1) - window; left_rows = cut > pos0 (the prefill cut scheduling: the first position that stops a read's rows
+        // short of the last layers).
+#ifdef BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING
+        if (basalt::core::mf28::blood_mf28_enabled() && yl > 0 && rows_after >= 0) {
+            auto v = basalt::core::mf28::blood_prefill_cut(pos0, n, rows_after, g_.n_layers, yl, kWindow);
+            if (basalt::core::mf28::last_status() == basalt::core::mf28::Mf28Status::Ok) {
+                cut_ = v.cut;
+                left_rows_ = v.left_rows != 0;
+            }
+        }
+#endif
         left_rows_ = cut_ > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n);
     }

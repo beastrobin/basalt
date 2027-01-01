@@ -1,0 +1,191 @@
+namespace bbm5a
+
+// MF45: the Inkling2 dflash2/dspark host planning + effective metadata in pure Blood (dflash2.cpp dflash2_plan validate /
+// dflash2_plan targets validate / dflash2_session_bytes / dflash2_pool_bytes / load_draft_vocab_validate; meta.hpp
+// validate_meta / describe_meta). Blood is the decision-maker for the Inkling2 dflash2/dspark host planning + effective
+// metadata (BEYOND MF10's Inkling2 session memory planning (memory_plan.cpp layer dense bytes / split visit kv / layer split's
+// share / experts' total bytes + caches.hpp visit_cells), MF16's Inkling2 session_state, MF17's Inkling2 session_decode /
+// session_forward / session_prompt (decode window validate / decode window chunks / lookups increment), MF42's Inkling2
+// adapter.cpp reads_beside + cpu_experts.cpp CpuExperts::make geometry validate / expert format validate / leave / run
+// max_peer_rows / run peer kind / serve take_rows). The dflash2/dspark host planning + effective metadata (the dflash2_plan
+// validate: the DFlash 2 layout validation; the dflash2_plan targets validate: the target visits validation (in order within
+// the target's visits + the last target is the target's final normed state); the dflash2_session_bytes: present ? 4096 : 0;
+// the dflash2_pool_bytes: b = min(ring_cells, positions + kDf2Block) * kDf2KV * 2; return n_layers * 2 * ((b + gran - 1) /
+// gran * gran); the load_draft_vocab_validate: path == "none" -> empty; else load; the validate_meta: the arch check + the
+// key_u == 0 check; the describe_meta: the n_vocab from tokenizer.ggml.tokens count). The stock consumer is
+// src/models/inkling2/dflash2.cpp (dflash2_plan, dflash2_session_bytes, dflash2_pool_bytes, load_draft_vocab) +
+// src/models/inkling2/meta.hpp (validate_meta, describe_meta). Blood decides the dflash2/dspark host planning + effective
+// metadata; C keeps the actual device launches / OS IO / GGUF meta reading (the cudaMalloc / the cudaFree / the cudaHostAlloc
+// / the cudaHostGetDevicePointer / the cudaMemcpyAsync / the cudaStreamSynchronize / the gg.get / the MetaValue / the key_u /
+// the read_draft_vocab / the wgemm / the nvfp4p / the q8_bytes). This is the Inkling2 dflash2/dspark host planning + effective
+// metadata (BEYOND MF10 / MF16 / MF17 / MF42). Pure Blood output actually consumed (the blood result is used when Ok; else
+// stock). Actual consumed output, independent CPU differential + legal changed sentinel and partial failure, typed fallback,
+// Source provenance comment omitted.
+//   dflash2_plan_validate    - dflash2.cpp:117-123: n_layers < 1 || n_layers > kDf2MaxLayers || block != kDf2Block ||
+//                         n_head != kDf2Heads || n_head_kv != kDf2KvHeads || head_dim != kDf2HeadDim || conv_kernel != 2 ||
+//                         conv_group != kDf2ConvGroup || selector_rank != kDf2Rank || selector_top_k != kDf2TopK || n_ff <= 0
+//                         || n_ff % 256 || window <= 0 || mask_id < 0 || mask_id >= n_vocab || targets_size != kDf2Targets ||
+//                         n_embd != kE -> 1 (fail); else 0 (pass) (the DFlash 2 layout validation).
+//   dflash2_targets_validate - dflash2.cpp:124-129: targets_in_order && last_target_is_final -> 1 (ok); else 0 (the target
+//                         visits validation: in order within the target's visits + the last target is the target's final normed
+//                         state).
+//   dflash2_session_bytes    - dflash2.cpp:381: present -> 4096; else 0 (the dflash2_session_bytes).
+//   dflash2_pool_bytes       - dflash2.cpp:383-388: b = min(ring_cells, positions + kDf2Block) * kDf2KV * 2; return
+//                         n_layers * 2 * ((b + gran - 1) / gran * gran) (the dflash2_pool_bytes).
+//   load_draft_vocab_validate - dflash2.cpp:91: path == "none" -> 0 (empty); else 1 (load) (the load_draft_vocab validate).
+//   validate_meta_arch       - meta.hpp:19-27: arch_ok && keys_nonzero -> 1 (ok); else 0 (the validate_meta: the arch check +
+//                         the key_u == 0 check for block_count / embedding_length / expert_count / expert_used_count /
+//                         expert_feed_forward_length / loop.start / loop.end / loop.count / attention.sliding_window).
+//   describe_meta_n_vocab    - meta.hpp:29-40: has_tokens -> n_vocab; else 0 (the describe_meta: the n_vocab from
+//                         tokenizer.ggml.tokens count).
+// Constants: kDf2MaxLayers (8), kDf2Block (8), kDf2Heads (32), kDf2KvHeads (8), kDf2HeadDim (128), kDf2ConvGroup (16),
+// kDf2Rank (256), kDf2TopK (16), kDf2Targets (4), kE (2304), kDf2KV (kDf2KvHeads * kDf2HeadDim = 1024), kDf2Q (kDf2Heads *
+// kDf2HeadDim = 4096). Sizes use mf45_wide_mul (shift-add, exact mod 2^64, proven in MF3) since ring_cells * kDf2KV * 2 /
+// n_layers * 2 / (b + gran - 1) / gran * gran cross 2^31 / 2^32 (large pools).
+
+fn mf45_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf45_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf45_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). ring_cells * kDf2KV * 2 / n_layers * 2 /
+// (b + gran - 1) / gran * gran cross 2^31 / 2^32 (large pools).
+fn mf45_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf45_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@export("mf45_inkling2_dflash2_dspark_host_planning")
+pub fn mf45_inkling2_dflash2_dspark_host_planning(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf45: input too short"); return 1u64; }
+    let mode = mf45_rd(inp, 0u64);
+
+    if mode == 0u64 {   // dflash2_plan_validate(n_layers, kDf2MaxLayers, block, kDf2Block, n_head, kDf2Heads, n_head_kv, kDf2KvHeads, head_dim, kDf2HeadDim, conv_kernel, conv_group, kDf2ConvGroup, selector_rank, kDf2Rank, selector_top_k, kDf2TopK, n_ff, window, mask_id, n_vocab, targets_size, kDf2Targets, n_embd, kE).
+        if inp.len() < 208u64 { m193_write_str(mut err, "mf45: dflash2_plan_validate input too short"); return 1u64; }
+        let n_layers = mf45_rd(inp, 8u64).to_i64();
+        let kDf2MaxLayers = mf45_rd(inp, 16u64).to_i64();
+        let block = mf45_rd(inp, 24u64).to_i64();
+        let kDf2Block = mf45_rd(inp, 32u64).to_i64();
+        let n_head = mf45_rd(inp, 40u64).to_i64();
+        let kDf2Heads = mf45_rd(inp, 48u64).to_i64();
+        let n_head_kv = mf45_rd(inp, 56u64).to_i64();
+        let kDf2KvHeads = mf45_rd(inp, 64u64).to_i64();
+        let head_dim = mf45_rd(inp, 72u64).to_i64();
+        let kDf2HeadDim = mf45_rd(inp, 80u64).to_i64();
+        let conv_kernel = mf45_rd(inp, 88u64).to_i64();
+        let conv_group = mf45_rd(inp, 96u64).to_i64();
+        let kDf2ConvGroup = mf45_rd(inp, 104u64).to_i64();
+        let selector_rank = mf45_rd(inp, 112u64).to_i64();
+        let kDf2Rank = mf45_rd(inp, 120u64).to_i64();
+        let selector_top_k = mf45_rd(inp, 128u64).to_i64();
+        let kDf2TopK = mf45_rd(inp, 136u64).to_i64();
+        let n_ff = mf45_rd(inp, 144u64).to_i64();
+        let window = mf45_rd(inp, 152u64).to_i64();
+        let mask_id = mf45_rd(inp, 160u64).to_i64();
+        let n_vocab = mf45_rd(inp, 168u64).to_i64();
+        let targets_size = mf45_rd(inp, 176u64).to_i64();
+        let kDf2Targets = mf45_rd(inp, 184u64).to_i64();
+        let n_embd = mf45_rd(inp, 192u64).to_i64();
+        let kE = mf45_rd(inp, 200u64).to_i64();
+        // n_layers < 1 || n_layers > kDf2MaxLayers || block != kDf2Block || n_head != kDf2Heads || n_head_kv != kDf2KvHeads
+        // || head_dim != kDf2HeadDim || conv_kernel != 2 || conv_group != kDf2ConvGroup || selector_rank != kDf2Rank ||
+        // selector_top_k != kDf2TopK || n_ff <= 0 || n_ff % 256 || window <= 0 || mask_id < 0 || mask_id >= n_vocab ||
+        // targets_size != kDf2Targets || n_embd != kE -> 1 (fail); else 0 (pass).
+        let fail = if n_layers < 1i64 || n_layers > kDf2MaxLayers || block != kDf2Block || n_head != kDf2Heads ||
+            n_head_kv != kDf2KvHeads || head_dim != kDf2HeadDim || conv_kernel != 2i64 || conv_group != kDf2ConvGroup ||
+            selector_rank != kDf2Rank || selector_top_k != kDf2TopK || n_ff <= 0i64 || (n_ff % 256i64) != 0i64 ||
+            window <= 0i64 || mask_id < 0i64 || mask_id >= n_vocab || targets_size != kDf2Targets || n_embd != kE { 1u64 } else { 0u64 };
+        mf45_wr(mut out, 0u64, fail);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // dflash2_targets_validate(targets_in_order, last_target_is_final).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf45: dflash2_targets_validate input too short"); return 1u64; }
+        let targets_in_order = mf45_rd(inp, 8u64);
+        let last_target_is_final = mf45_rd(inp, 16u64);
+        // targets_in_order && last_target_is_final -> 1 (ok); else 0 (the target visits validation: in order within the
+        // target's visits + the last target is the target's final normed state).
+        let ok = if targets_in_order != 0u64 && last_target_is_final != 0u64 { 1u64 } else { 0u64 };
+        mf45_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // dflash2_session_bytes(present).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf45: dflash2_session_bytes input too short"); return 1u64; }
+        let present = mf45_rd(inp, 8u64);
+        // present -> 4096; else 0 (the dflash2_session_bytes).
+        let bytes = if present != 0u64 { 4096u64 } else { 0u64 };
+        mf45_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // dflash2_pool_bytes(ring_cells, positions, kDf2Block, kDf2KV, n_layers, gran).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf45: dflash2_pool_bytes input too short"); return 1u64; }
+        let ring_cells = mf45_rd(inp, 8u64);
+        let positions = mf45_rd(inp, 16u64);
+        let kDf2Block = mf45_rd(inp, 24u64);
+        let kDf2KV = mf45_rd(inp, 32u64);
+        let n_layers = mf45_rd(inp, 40u64);
+        let gran = mf45_rd(inp, 48u64);
+        // b = min(ring_cells, positions + kDf2Block) * kDf2KV * 2; return n_layers * 2 * ((b + gran - 1) / gran * gran)
+        // (the dflash2_pool_bytes).
+        let b = mf45_wide_mul(mf45_min_u(ring_cells, positions + kDf2Block), mf45_wide_mul(kDf2KV, 2u64));
+        let pool = mf45_wide_mul(mf45_wide_mul(n_layers, 2u64), (b + gran - 1u64) / gran * gran);
+        mf45_wr(mut out, 0u64, pool);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // load_draft_vocab_validate(path_is_none).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf45: load_draft_vocab_validate input too short"); return 1u64; }
+        let path_is_none = mf45_rd(inp, 8u64);
+        // path == "none" -> 0 (empty); else 1 (load) (the load_draft_vocab validate).
+        let load = if path_is_none != 0u64 { 0u64 } else { 1u64 };
+        mf45_wr(mut out, 0u64, load);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // validate_meta_arch(arch_ok, keys_nonzero).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf45: validate_meta_arch input too short"); return 1u64; }
+        let arch_ok = mf45_rd(inp, 8u64);
+        let keys_nonzero = mf45_rd(inp, 16u64);
+        // arch_ok && keys_nonzero -> 1 (ok); else 0 (the validate_meta: the arch check + the key_u == 0 check).
+        let ok = if arch_ok != 0u64 && keys_nonzero != 0u64 { 1u64 } else { 0u64 };
+        mf45_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // describe_meta_n_vocab(has_tokens, n_vocab).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf45: describe_meta_n_vocab input too short"); return 1u64; }
+        let has_tokens = mf45_rd(inp, 8u64);
+        let n_vocab = mf45_rd(inp, 16u64);
+        // has_tokens -> n_vocab; else 0 (the describe_meta: the n_vocab from tokenizer.ggml.tokens count).
+        let nv = if has_tokens != 0u64 { n_vocab } else { 0u64 };
+        mf45_wr(mut out, 0u64, nv);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf45: unknown mode");
+    return 1u64;
+}

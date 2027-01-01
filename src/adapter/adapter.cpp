@@ -1,5 +1,6 @@
 // src/adapter/adapter.cpp - the files of one adapter, checked against the model's places and summed at each.
 #include "steps.hpp"
+#include "sol_adapter_plan.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <iterator>
 #include <set>
 
 namespace basalt::adapter {
@@ -40,6 +42,31 @@ void add_steps(std::vector<Step>& steps, const Places& places, const Names& name
                int64_t out_rows, int64_t experts, const Step& made) {
     const auto range = names.equal_range(name);
     require(range.first != range.second, shown(name) + " is not supported by this model");
+#ifdef BLOOD_SOL_ADAPTER_PLAN
+    if (sol::enabled()) {
+        const size_t n = (size_t) std::distance(range.first, range.second);
+        if (n <= kMaxTensors) {
+            std::vector<uint64_t> wire{sol::Target, n, (uint64_t) in, (uint64_t) out_rows, (uint64_t) experts};
+            for (auto it = range.first; it != range.second; ++it) {
+                const Place& p = places.list[(size_t) it->second.first];
+                const Source& src = *it->second.second;
+                wire.insert(wire.end(), {(uint64_t) p.in, (uint64_t) p.out, (uint64_t) p.experts, (uint64_t) src.rows,
+                                         (uint64_t) src.row, (uint64_t) src.take, (uint64_t) src.at});
+            }
+            std::array<uint64_t,1> out{};
+            if (sol::run(wire,out) == sol::Status::Ok && out_rows > 0 && out[0] == (uint64_t) out_rows) {
+                for (auto it = range.first; it != range.second; ++it) {
+                    Step step = made;
+                    step.place = it->second.first;
+                    step.source = it->second.second;
+                    steps.push_back(step);
+                }
+                sol::consumed(sol::Target);
+                return;
+            }
+        }
+    }
+#endif
     int64_t taken = 0;
     for (auto it = range.first; it != range.second; ++it) {
         const Place& p = places.list[(size_t) it->second.first];
@@ -50,7 +77,14 @@ void add_steps(std::vector<Step>& steps, const Places& places, const Names& name
                                       std::to_string(rows) + ")");
         require(experts == std::max(p.experts, 1), shown(name) + ": factors for " + std::to_string(experts) + " experts, this model has " +
                                                        std::to_string(p.experts));
-        taken += s->rows ? s->take : p.out;
+        require(p.in > 0 && p.out > 0 && p.experts >= 0 &&
+                (!s->rows || (s->rows > 0 && s->row >= 0 && s->row <= s->rows &&
+                              s->take >= 0 && s->take <= s->rows - s->row &&
+                              s->at >= 0 && s->at <= p.out && s->take <= p.out - s->at)),
+                shown(name) + ": invalid model target slice");
+        const int count = s->rows ? s->take : p.out;
+        require(taken <= INT64_MAX - count, shown(name) + ": the model does not take all of its outputs");
+        taken += count;
         Step step = made;
         step.place = it->second.first;
         step.source = s;
@@ -119,22 +153,50 @@ std::map<int, Sum> sums(const std::vector<Open>& files, const Places& places) {
         for (const Step& s : f.steps) {
             Sum& m = out[s.place];
             m.steps.emplace_back(&f, &s);
-            m.rank += s.rank;
-            m.bias |= s.kind == Step::Kind::Add;
+            // Rank/type/bias and byte layout are decided once per place below.
         }
     for (auto& [at, m] : out) {
         const Place& p = places.list[(size_t) at];
-        require(m.rank <= kMaxRank, "the files together have rank " + std::to_string(m.rank) + " at one place, at most " + std::to_string(kMaxRank));
+        require(p.in > 0 && p.out > 0 && p.experts >= 0, "invalid adapter place dimensions");
+#ifdef BLOOD_SOL_ADAPTER_PLAN
+        if (sol::enabled() && m.steps.size() <= kMaxTensors) {
+            std::vector<uint64_t> wire{sol::Sum, m.steps.size(), (uint64_t) p.in, (uint64_t) p.out,
+                                       (uint64_t) std::max(p.experts,1)};
+            for (const auto& pair : m.steps) {
+                const Step& s = *pair.second;
+                wire.insert(wire.end(), {(uint64_t) s.rank, (uint64_t) s.kind, (uint64_t) s.a.type,
+                                         (uint64_t) s.b.type, (uint64_t) s.a.q8, (uint64_t) s.b.q8});
+            }
+            std::array<uint64_t,5> o{};
+            if (sol::run(wire,o) == sol::Status::Ok && o[0] <= kMaxRank && o[1] <= 1 && o[2] <= 2 &&
+                o[4] >= o[3] && o[4] % kSlabAlign == 0 && o[3] <= SIZE_MAX) {
+                m.rank = (int) o[0]; m.bias = o[1] != 0; m.type = (Num) o[2]; m.bytes = o[3]; m.slab = o[4];
+                sol::consumed(sol::Sum);
+                continue;
+            }
+        }
+#endif
+        uint64_t total_rank = 0;
+        for (const auto& pair : m.steps) {
+            const Step& s = *pair.second;
+            require(s.rank >= 0, "invalid adapter rank");
+            total_rank = checked_add(total_rank, (uint64_t) s.rank);
+            m.bias |= s.kind == Step::Kind::Add;
+        }
+        require(total_rank <= kMaxRank, "the files together have rank " + std::to_string(total_rank) + " at one place, at most " + std::to_string(kMaxRank));
+        m.rank = (int) total_rank;
         // keep the file's 16-bit factors when one LoRA step supplies both sides in the same type (FP32 and Q8_0 stay FP32;
         // a sum of steps folds each step's scale into B, so it widens to FP32)
         const Step& s = *m.steps[0].second;
         if (m.steps.size() == 1 && s.kind == Step::Kind::LowRank && s.a.type == s.b.type && !s.a.q8 && !s.b.q8) m.type = s.a.type;
         const uint64_t e = (uint64_t) std::max(p.experts, 1), r = (uint64_t) m.rank, u = size_of(m.type);
-        const uint64_t a_bytes = e * r * (uint64_t) p.in * u;
-        const uint64_t b_bytes = e * r * (uint64_t) p.out * u;
+        const uint64_t a_bytes = checked_mul(checked_mul(e * r, (uint64_t) p.in), u);
+        const uint64_t b_bytes = checked_mul(checked_mul(e * r, (uint64_t) p.out), u);
         const uint64_t bias_bytes = m.bias ? (uint64_t) p.out * 4 : 0;
-        m.bytes = a_bytes + b_bytes + bias_bytes;
-        m.slab = (r > 0 ? slab_aligned(a_bytes) + slab_aligned(b_bytes) : 0) + (m.bias ? slab_aligned(bias_bytes) : 0);
+        m.bytes = checked_add(checked_add(a_bytes, b_bytes), bias_bytes);
+        require(m.bytes <= SIZE_MAX, "adapter factor byte count overflows");
+        const auto aligned = [](uint64_t n) { return checked_add(n, kSlabAlign - 1) & ~(kSlabAlign - 1); };
+        m.slab = checked_add(checked_add(aligned(a_bytes), aligned(b_bytes)), aligned(bias_bytes));
     }
     return out;
 }
@@ -261,6 +323,16 @@ void fill(Factors& out, const Sum& sum, const Place& p) {
 }
 
 uint64_t mix(uint64_t h, const void* data, size_t n) {
+#ifdef BLOOD_SOL_ADAPTER_PLAN
+    if (sol::enabled() && n <= (32u << 20)) {
+        const std::array<uint64_t,2> in{sol::Identity,h};
+        std::array<uint64_t,1> out{};
+        if (sol::run(in,out,{static_cast<const uint8_t*>(data),n}) == sol::Status::Ok) {
+            sol::consumed(sol::Identity);
+            return out[0];
+        }
+    }
+#endif
     const auto* p = static_cast<const uint8_t*>(data);
     const auto word = [&](uint64_t w) {
         h = (h ^ w) * 0x9e3779b97f4a7c15ull;
@@ -336,7 +408,8 @@ bool measure(const std::vector<File>& files, const Places& places, Cost& cost, s
     return detail::with_files(files, places, err, [&](const std::map<int, detail::Sum>& sums) {
         for (const auto& [at, m] : sums) {
             const bool experts = places.list[(size_t) at].experts > 0;
-            (experts ? cost.experts : cost.dense) += m.bytes;
+            uint64_t& sum = experts ? cost.experts : cost.dense;
+            sum = detail::checked_add(sum, m.bytes);
             if (!experts) cost.rank = std::max(cost.rank, m.rank);
         }
     });
@@ -469,17 +542,32 @@ bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std:
                 }
                 for (const auto& [at, m] : sums) {
                     const bool experts = places.list[(size_t) at].experts > 0;
-                    (experts ? experts_slab : dense_slab) += m.slab;
+                    uint64_t& sum = experts ? experts_slab : dense_slab;
+                    sum = detail::checked_add(sum, m.slab);
                     if (!experts) out.rank = std::max(out.rank, m.rank);
                 }
             }))
             return false;
     }
-    if (dense_slab > 0) out.dense = core::cuda_malloc_bytes(dense_slab);
-    if (!named.empty() && !places.list.empty())
-        out.dense += core::cuda_malloc_bytes((uint64_t) named.size() * (uint64_t) places.list.size() * sizeof(kernels::adapter::Factors));
-    if (experts_slab > 0) out.experts = core::cuda_malloc_bytes(experts_slab);
-    return true;
+    // This is a host estimate only; protect the legacy granularity helper from
+    // wraparound, including the separately allocated factor table.
+    try {
+        const auto allocation = [](uint64_t n) {
+            detail::require(n <= UINT64_MAX - ((2ull << 20) - 1), "adapter allocation byte count overflows");
+            return core::cuda_malloc_bytes(n);
+        };
+        if (dense_slab > 0) out.dense = allocation(dense_slab);
+        if (!named.empty() && !places.list.empty()) {
+            const auto table = detail::checked_mul(detail::checked_mul(named.size(), places.list.size()), sizeof(kernels::adapter::Factors));
+            out.dense = detail::checked_add(out.dense, allocation(table));
+        }
+        if (experts_slab > 0) out.experts = allocation(experts_slab);
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("adapters: ") + e.what();
+        out = Cost{};
+        return false;
+    }
 }
 
 void add_expert(const Factors& f, const Place& p, int expert, const float* h, float* y) {

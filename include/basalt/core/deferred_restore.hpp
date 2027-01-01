@@ -4,22 +4,40 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#if defined(BLOOD_M306_RESTORE_PREDICATES) && BLOOD_M306_RESTORE_PREDICATES
+#include "basalt/core/m306_blood_restore.hpp"
+#endif
 
 namespace basalt::core {
 
 /// True when a tier may defer missing peer-homed copy refills past decode windows.
 inline bool can_defer_peer_restore(bool has_peers, bool has_file_homes, bool multi_class) {
-    return has_peers && !has_file_homes && !multi_class;
+    const bool stock = has_peers && !has_file_homes && !multi_class;
+#if defined(BLOOD_M306_RESTORE_PREDICATES) && BLOOD_M306_RESTORE_PREDICATES
+    return m306::predicate_or_stock(m306::Predicate::CanDeferPeer, has_peers, has_file_homes, multi_class, stock);
+#else
+    return stock;
+#endif
 }
 
 /// True when a missing copy should stay deferred on its peer card rather than copying over PCIe during TTFT.
 inline bool should_defer_slot(bool ram_homed, bool has_peer_blob) {
-    return !ram_homed && has_peer_blob;
+    const bool stock = !ram_homed && has_peer_blob;
+#if defined(BLOOD_M306_RESTORE_PREDICATES) && BLOOD_M306_RESTORE_PREDICATES
+    return m306::predicate_or_stock(m306::Predicate::ShouldDeferSlot, ram_homed, has_peer_blob, false, stock);
+#else
+    return stock;
+#endif
 }
 
 /// True when PromptPath::end() must drain a deferred restore even though no prompt workspace is currently open.
 inline bool prompt_end_drains_deferred(bool began, bool defer_peer, bool has_deferred) {
-    return !began && !defer_peer && has_deferred;
+    const bool stock = !began && !defer_peer && has_deferred;
+#if defined(BLOOD_M306_RESTORE_PREDICATES) && BLOOD_M306_RESTORE_PREDICATES
+    return m306::predicate_or_stock(m306::Predicate::PromptEndDrains, began, defer_peer, has_deferred, stock);
+#else
+    return stock;
+#endif
 }
 
 /// Runs `drain()` only when PromptPath::end() is called with no open prompt, defer_peer=false, and queued refills.

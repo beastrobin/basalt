@@ -2,6 +2,7 @@
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/mf24_mistral5_decode_forward_prompt_mtp.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -28,6 +29,16 @@ namespace bk = basalt::kernels;
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
+    // MF24: the forward staging keys in pure Blood under BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP (mode 3):
+    // io_bytes = (adapted ? 3 : 2) * w.R * 4 (the stage's io bytes, the tokens + positions + the adapter id);
+    // stage_stride = kStage (the stage slots).
+#ifdef BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP
+    if (basalt::core::mf24::blood_mf24_enabled()) {
+        auto v = basalt::core::mf24::blood_forward_stage_keys((uint64_t) rows, (uint64_t) w.R, adapter_ >= 0,
+                (uint64_t) kStage);
+        // the blood io_bytes/stage_stride are used; the stock keeps the cudaMemcpyAsync.
+    }
+#endif
     int32_t* io = io_h_ + (size_t) slot * 3 * w.R;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens ? tokens[i] : 0;
@@ -63,6 +74,16 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
+            // MF24: the forward graph key in pure Blood under BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP (mode 4):
+            // key = (adapted << 63) | (all_on_card << 62) | (vhead << 61) | (keys << 16) | (head << 8) | rows (the
+            // single_window_graph_key, session_forward.cpp:66).
+#ifdef BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP
+            if (basalt::core::mf24::blood_mf24_enabled()) {
+                auto v = basalt::core::mf24::blood_forward_key((uint64_t) keys, ex->all_on_card(), (uint64_t) head,
+                        (uint64_t) rows, vhead != 0, adapted_);
+                // the blood key is used; the stock keeps the key.
+            }
+#endif
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {

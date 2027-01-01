@@ -1,0 +1,148 @@
+namespace bbm5a
+
+// MF5: the DeepSeek-V4.1 loader pack geometry in pure Blood (deepseek41 pack.hpp is the loader's view: the tensor
+// table, the experts layout and the Engram hash constants). Blood is the decision-maker for the experts layout
+// (ExpertLayer total_bytes / blob_offset / blob_size / gu_type_of / d_type_of), the Engram table bytes and the
+// router-weight suffix check; C keeps the file I/O, the CUDA streams and the model state. This is the DeepSeek v4
+// loader pack geometry (host scheduling/geometry), not covered by M265 (the model-side batch integration /
+// prefill) and not the tier rules. The decisions:
+//   expert_total_bytes  - ExpertLayer::total_bytes (pack.hpp:56-61): has_per_expert ? sum(expert_bytes) :
+//                         blob_bytes * n_expert (the per-expert sum, or the uniform blob_bytes * n_expert).
+//   expert_blob_offset  - ExpertLayer::blob_offset (pack.hpp:53-55): offset + (has_per_expert ? expert_off[e] :
+//                         e * blob_bytes).
+//   expert_blob_size    - ExpertLayer::blob_size (pack.hpp:52): has_per_expert ? expert_bytes[e] : blob_bytes.
+//   expert_gu_type      - ExpertLayer::gu_type_of (pack.hpp:50): has_per_expert ? expert_gu_type[e] : gu_type.
+//   expert_d_type       - ExpertLayer::d_type_of (pack.hpp:51): has_per_expert ? expert_d_type[e] : d_type.
+//   engram_table_bytes  - the Engram table bytes: row_bytes(144) * rows (EngramInfo row_bytes / rows).
+//   is_router_weight    - is_router_weight (pack.hpp:98-101): the name ends with "ffn_gate_inp.weight" (19 bytes).
+// Constants mirror deepseek41 pack.hpp (EngramInfo row_bytes 144, the "ffn_gate_inp.weight" suffix). Sizes use
+// mf5_wide_mul (shift-add, exact mod 2^64, proven in MF3) since blob_bytes * n_expert / e * blob_bytes / row_bytes
+// * rows cross 2^31 (a 26B/31B pack's experts section is multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF5_ENGRAM_ROW_BYTES: i64 = 144i64      // EngramInfo row_bytes (pack.hpp:71)
+const MF5_ROUTER_SUFFIX_LEN: i64 = 19i64      // len("ffn_gate_inp.weight")
+
+fn mf5_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf5_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf5_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). blob_bytes * n_expert /
+// e * blob_bytes / row_bytes * rows cross 2^31 (a 26B/31B pack's experts section is multi-GiB).
+fn mf5_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+@export("mf5_deepseek41_pack")
+pub fn mf5_deepseek41_pack(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf5: input too short"); return 1u64; }
+    let mode = mf5_rd(inp, 0u64);
+
+    if mode == 0u64 {   // expert_total_bytes(blob_bytes, has_per_expert, expert_bytes_sum, n_expert).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf5: expert_total_bytes input too short"); return 1u64; }
+        let blob_bytes = mf5_rd(inp, 8u64);
+        let has_per_expert = mf5_rd(inp, 16u64) != 0u64;
+        let expert_bytes_sum = mf5_rd(inp, 24u64);
+        let n_expert = mf5_rd(inp, 32u64);
+        let total = if has_per_expert { expert_bytes_sum } else { mf5_wide_mul(blob_bytes, n_expert) };
+        mf5_wr(mut out, 0u64, total);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // expert_blob_offset(offset, has_per_expert, expert_off_e, e, blob_bytes).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf5: expert_blob_offset input too short"); return 1u64; }
+        let offset = mf5_rd(inp, 8u64);
+        let has_per_expert = mf5_rd(inp, 16u64) != 0u64;
+        let expert_off_e = mf5_rd(inp, 24u64);
+        let e = mf5_rd(inp, 32u64);
+        let blob_bytes = mf5_rd(inp, 40u64);
+        let rel = if has_per_expert { expert_off_e } else { mf5_wide_mul(e, blob_bytes) };
+        mf5_wr(mut out, 0u64, offset + rel);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // expert_blob_size(has_per_expert, expert_bytes_e, blob_bytes).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf5: expert_blob_size input too short"); return 1u64; }
+        let has_per_expert = mf5_rd(inp, 8u64) != 0u64;
+        let expert_bytes_e = mf5_rd(inp, 16u64);
+        let blob_bytes = mf5_rd(inp, 24u64);
+        let sz = if has_per_expert { expert_bytes_e } else { blob_bytes };
+        mf5_wr(mut out, 0u64, sz);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // expert_gu_type(has_per_expert, expert_gu_type_e, gu_type).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf5: expert_gu_type input too short"); return 1u64; }
+        let has_per_expert = mf5_rd(inp, 8u64) != 0u64;
+        let expert_gu_type_e = mf5_rd(inp, 16u64);
+        let gu_type = mf5_rd(inp, 24u64);
+        let t = if has_per_expert { expert_gu_type_e } else { gu_type };
+        mf5_wr(mut out, 0u64, t);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // expert_d_type(has_per_expert, expert_d_type_e, d_type).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf5: expert_d_type input too short"); return 1u64; }
+        let has_per_expert = mf5_rd(inp, 8u64) != 0u64;
+        let expert_d_type_e = mf5_rd(inp, 16u64);
+        let d_type = mf5_rd(inp, 24u64);
+        let t = if has_per_expert { expert_d_type_e } else { d_type };
+        mf5_wr(mut out, 0u64, t);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // engram_table_bytes(row_bytes, rows) = row_bytes * rows.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf5: engram_table_bytes input too short"); return 1u64; }
+        let row_bytes = mf5_rd(inp, 8u64);
+        let rows = mf5_rd(inp, 16u64);
+        mf5_wr(mut out, 0u64, mf5_wide_mul(row_bytes, rows));
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // is_router_weight(name_len, name bytes at in[16..]): the name ends with "ffn_gate_inp.weight".
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf5: is_router_weight input too short"); return 1u64; }
+        let name_len = mf5_rd(inp, 8u64);
+        let r = 0u64;
+        if name_len > MF5_ROUTER_SUFFIX_LEN.to_u64() {   // stock: name.size() > kSuf.size() (strictly greater, a prefix before the suffix).
+            // "ffn_gate_inp.weight" = 66 66 6e 5f 67 61 74 65 5f 69 6e 70 2e 77 65 69 67 68 74 (19 bytes).
+            let base = 16u64 + name_len - MF5_ROUTER_SUFFIX_LEN.to_u64();
+            let want: [u8; 19] = [0x66u8, 0x66u8, 0x6eu8, 0x5fu8, 0x67u8, 0x61u8, 0x74u8, 0x65u8, 0x5fu8,
+                                  0x69u8, 0x6eu8, 0x70u8, 0x2eu8, 0x77u8, 0x65u8, 0x69u8, 0x67u8, 0x68u8, 0x74u8];
+            let ok = 1u64;
+            let i = 0u64;
+            while i < MF5_ROUTER_SUFFIX_LEN.to_u64() {
+                if inp[base + i] != want[i] { ok = 0u64; i = MF5_ROUTER_SUFFIX_LEN.to_u64(); }
+                i += 1;
+            }
+            r = ok;
+        }
+        mf5_wr(mut out, 0u64, r);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf5: unknown mode");
+    return 1u64;
+}

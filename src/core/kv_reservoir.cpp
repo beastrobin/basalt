@@ -1,5 +1,6 @@
 // src/core/kv_reservoir.cpp - the driver as a reservoir's page source (kv_reservoir.hpp).
 #include "basalt/core/kv_reservoir.hpp"
+#include "basalt/core/m220_blood_kv_admission.hpp"
 #include "basalt/core/vmm.hpp"
 
 namespace basalt::core {
@@ -22,6 +23,42 @@ bool KvReservoir::open(uint64_t granule, PageSource src) {
 
 bool KvReservoir::hold(uint64_t bytes, uint64_t granule, PageSource src, std::string& err) {
     const std::lock_guard<std::mutex> lk(mu_);
+#ifdef _WIN32
+    // M220: the page admission (the pages a floor needs, how many it lacks, the floor boundary) is the
+    // pure Blood decision; C keeps the actual VMM page creation and the free-page handles.
+    if (m220::blood_kv_admission_enabled()) {
+        const auto h = m220::blood_reservoir_hold(bytes, granule, owned_, floor_.load(std::memory_order_acquire));
+        if (!h.ok || (gran_ > 0 && gran_ != granule)) {
+            err = "the KV floor is already held or empty";
+            return false;
+        }
+        const bool opened = gran_ > 0;
+        if (!opened) {
+            src_ = std::move(src);
+            gran_ = granule;
+        }
+        const size_t had = free_.size();
+        free_.reserve(had + (size_t) h.lack);
+        for (uint64_t i = 0; i < h.lack; ++i) {
+            const unsigned long long pg = src_.create(granule, nullptr);
+            if (pg == 0) {
+                err = "the card gave " + std::to_string(((owned_ + i) * granule) >> 20) + " of the " +
+                      std::to_string((h.pages * granule) >> 20) + " MiB of the KV floor";
+                while (free_.size() > had) {
+                    src_.release(free_.back());
+                    free_.pop_back();
+                }
+                if (!opened) gran_ = 0;
+                return false;
+            }
+            free_.push_back(pg);
+        }
+        owned_ += h.lack;
+        floor_.store(h.new_floor, std::memory_order_release);
+        open_.store(true, std::memory_order_release);
+        return true;
+    }
+#endif
     if (floor_ > 0 || granule == 0 || bytes == 0 || (gran_ > 0 && gran_ != granule)) {
         err = "the KV floor is already held or empty";
         return false;
@@ -57,6 +94,22 @@ bool KvReservoir::hold(uint64_t bytes, uint64_t granule, PageSource src, std::st
 unsigned long long KvReservoir::take(bool* out_of_memory) {
     const std::lock_guard<std::mutex> lk(mu_);
     if (out_of_memory) *out_of_memory = false;
+#ifdef _WIN32
+    // M220: the take decision (a free page of the floor, else a new one) is the pure Blood decision;
+    // C keeps the actual VMM page creation and the free-page handles.
+    if (m220::blood_kv_admission_enabled()) {
+        const auto t = m220::blood_reservoir_take(free_.size(), owned_);
+        if (!t.create) {
+            const unsigned long long h = free_.back();   // the latest given first: warm in the TLB
+            free_.pop_back();
+            return h;
+        }
+        const unsigned long long h = src_.create(gran_, out_of_memory);
+        if (h == 0) return 0;
+        owned_ = t.new_owned;
+        return h;
+    }
+#endif
     if (!free_.empty()) {
         const unsigned long long h = free_.back();   // the latest given first: warm in the TLB
         free_.pop_back();
@@ -71,6 +124,20 @@ unsigned long long KvReservoir::take(bool* out_of_memory) {
 void KvReservoir::give(unsigned long long h) {
     if (h == 0) return;
     const std::lock_guard<std::mutex> lk(mu_);
+#ifdef _WIN32
+    // M220: the give decision (kept under the floor, or released over it) is the pure Blood decision;
+    // C keeps the actual VMM page release and the free-page handles.
+    if (m220::blood_kv_admission_enabled()) {
+        const auto g = m220::blood_reservoir_give(owned_, floor_.load(std::memory_order_acquire));
+        if (g.keep) {
+            free_.push_back(h);
+            return;
+        }
+        src_.release(h);
+        owned_ = g.new_owned;
+        return;
+    }
+#endif
     if (owned_ <= floor_) {
         free_.push_back(h);
         return;

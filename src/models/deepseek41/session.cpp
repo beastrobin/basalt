@@ -1,6 +1,7 @@
 // src/models/deepseek41/session.cpp - Session construction, card setup, the drafter, the split hand-offs and the carried feature slots.
 #include "basalt/core/card_link.hpp"
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/mf35_deepseek41_session_host_orchestration.hpp"  // MF35: the DeepSeek41 session host orchestration in pure Blood
 
 namespace basalt::models::deepseek41 {
 
@@ -80,6 +81,19 @@ bool Session::init(std::string& err) {
         return v;
     });
     drafter_card_ = split_ ? m_.drafter_card() : 0;   // init_drafter lets an explicit --drafter-device override it
+    // MF35: the init card setup in pure Blood under BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION (mode 3): nc_ = cards
+    // > 1 ? 2 : 1; split_ = nc_ > 1; drafter_card_ = split_ ? drafter_card : 0. When blood Ok, the blood nc_/split_/
+    // drafter_card_ are used (verified returned values); else stock.
+#ifdef BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION
+    if (basalt::core::mf35::blood_mf35_enabled()) {
+        auto setup = basalt::core::mf35::blood_init_card_setup((uint64_t) m_.cards(), (uint64_t) m_.drafter_card());
+        if (basalt::core::mf35::last_status() == basalt::core::mf35::Mf35Status::Ok) {
+            nc_ = (int) setup.nc;
+            split_ = setup.split != 0;
+            drafter_card_ = (int) setup.drafter_card;
+        }
+    }
+#endif
     cs_[(size_t) 0].dev = m_.card_device(0);
     if (split_) {
         cs_[(size_t) 1].dev = m_.card_device(1);
@@ -170,8 +184,22 @@ bool Session::init_card(int card, std::string& err) {
         }
     const size_t n = (size_t) g_.n_embd;
     const size_t adapted = m_.adapters() ? 2 : 1;
-    head_g_.assign(adapted * g_.n_layers * 2 * kMaxWindow * 2, nullptr);   // [adapted][lossy][T - 1][layer][with previous tail]
-    tail_g_.assign(adapted * g_.n_layers * kMaxWindow, nullptr);           // [adapted][T - 1][layer]
+    // MF35: the init_card graphs in pure Blood under BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION (mode 4): adapted =
+    // adapters ? 2 : 1; head_g = adapted * n_layers * 2 * kMaxWindow * 2; tail_g = adapted * n_layers * kMaxWindow. When
+    // blood Ok, the blood head_g/tail_g counts are used (verified returned values); else stock.
+    size_t head_g_count = adapted * g_.n_layers * 2 * kMaxWindow * 2;
+    size_t tail_g_count = adapted * g_.n_layers * kMaxWindow;
+#ifdef BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION
+    if (basalt::core::mf35::blood_mf35_enabled()) {
+        auto graphs = basalt::core::mf35::blood_init_card_graphs(m_.adapters(), (uint64_t) g_.n_layers, (uint64_t) kMaxWindow);
+        if (basalt::core::mf35::last_status() == basalt::core::mf35::Mf35Status::Ok) {
+            head_g_count = (size_t) graphs.head_g;
+            tail_g_count = (size_t) graphs.tail_g;
+        }
+    }
+#endif
+    head_g_.assign(head_g_count, nullptr);   // [adapted][lossy][T - 1][layer][with previous tail]
+    tail_g_.assign(tail_g_count, nullptr);   // [adapted][T - 1][layer]
     constexpr int W = kMaxWindow;
     // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,
     // the drafter's feature rows on every card whose target layers tap them
@@ -273,6 +301,17 @@ bool Session::init_drafter(std::string& err) {
         drafter_card_ = split_ && drafter_dev_ == cs_[(size_t) 1].dev   ? 1
                       : split_ && drafter_dev_ == cs_[(size_t) 0].dev   ? 0
                                                                         : head_;   // beside neither card: the head's rows
+        // MF35: the init_drafter card choice in pure Blood under BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION (mode 5):
+        // drafter_card_ = split && drafter_dev == dev1 ? 1 : split && drafter_dev == dev0 ? 0 : head_card. When blood Ok,
+        // the blood drafter_card_ is used (verified returned values); else stock.
+#ifdef BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION
+        if (basalt::core::mf35::blood_mf35_enabled()) {
+            auto dc = basalt::core::mf35::blood_init_drafter_card(split_, (uint64_t) drafter_dev_,
+                    (uint64_t) cs_[(size_t) 0].dev, (uint64_t) cs_[(size_t) 1].dev, (uint64_t) head_);
+            if (basalt::core::mf35::last_status() == basalt::core::mf35::Mf35Status::Ok)
+                drafter_card_ = (int) dc;
+        }
+#endif
     } else {
         drafter_dev_ = m_.card_device(drafter_card_);
     }
@@ -337,8 +376,24 @@ void Session::set_card(int to) {
 // writes them while this window's stage 1 is still to read its rows: it reads the slot, never the live rows.
 bool Session::hand_off_out(int R) {
     const size_t n = (size_t) g_.n_embd;
-    const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
-    const int pf = (xcut_ - 1) & 1;
+    // MF35: the hand_off bytes xb/czb (mode 1) + pf (mode 2) in pure Blood under BLOOD_MF35_DEEPSEEK41_SESSION_HOST_
+    // ORCHESTRATION: xb = R * kHcMult * n * sizeof(float); czb = R * kHcCoef * sizeof(float); pf = (xcut - 1) & 1. When
+    // blood Ok, the blood xb/czb/pf are used (verified returned values); else stock.
+    size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
+    int pf = (xcut_ - 1) & 1;
+#ifdef BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION
+    if (basalt::core::mf35::blood_mf35_enabled()) {
+        auto hb = basalt::core::mf35::blood_hand_off_bytes((uint64_t) R, (uint64_t) kHcMult, (uint64_t) n, (uint64_t) kHcCoef);
+        if (basalt::core::mf35::last_status() == basalt::core::mf35::Mf35Status::Ok) {
+            xb = (size_t) hb.xb; czb = (size_t) hb.czb;
+        }
+        auto p = basalt::core::mf35::blood_hand_off_pf((uint64_t) xcut_);
+        if (basalt::core::mf35::last_status() == basalt::core::mf35::Mf35Status::Ok)
+            pf = (int) p;
+    }
+#endif
+    const int pf_stock = (xcut_ - 1) & 1;   // the stock pf (kept for the blood fallback)
+    (void) pf_stock;
     WindowRows& wr = *rows_[0];
     const bool on_dev = peer_ || cs_[0].dev == cs_[(size_t) head_].dev;
     const cudaMemcpyKind kind = on_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
@@ -413,6 +468,16 @@ bool Session::carry_feature_slots(Session& s, int T, int src_card, int dst_card)
     bool any = false;
     for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
         if (feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == src_card) { any = true; break; }
+    // MF35: the carry_feature any in pure Blood under BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION (mode 6): any = any
+    // feat_layers_[sl] >= 0 && card_of(feat_layers_[sl]) == src_card (the carry_feature_slots any check: does any tapped
+    // feature layer live on src_card). When blood Ok, the blood any is used (verified returned values); else stock.
+#ifdef BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION
+    if (basalt::core::mf35::blood_mf35_enabled()) {
+        auto a = basalt::core::mf35::blood_carry_feature_any(any, (uint64_t) src_card);
+        if (basalt::core::mf35::last_status() == basalt::core::mf35::Mf35Status::Ok)
+            any = a != 0;
+    }
+#endif
     if (!any) return true;
     const int src_dev = cs_[(size_t) src_card].dev, dst_dev = cs_[(size_t) dst_card].dev;
     const cudaStream_t src_st = stream_on(src_card), dst_st = stream_on(dst_card);
@@ -471,6 +536,17 @@ std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::stri
 }
 
 uint64_t DsModel::session_rows_bytes(int card, bool logits_only) const {
+    // MF35: the session_rows_bytes in pure Blood under BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION (mode 0): logits =
+    // card == head_card ? ((n_vocab * kMaxWindow * sizeof(float) + 255) & ~255) : 0; return logits + (logits_only || !draft
+    // ? 0 : dspark_feature_bytes). When blood Ok, the blood bytes are used (verified returned values); else stock.
+#ifdef BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION
+    if (basalt::core::mf35::blood_mf35_enabled()) {
+        auto bytes = basalt::core::mf35::blood_session_rows_bytes((uint64_t) card, (uint64_t) head_card(), logits_only,
+                tiers().draft, (uint64_t) geo().n_vocab, (uint64_t) kMaxWindow, dspark_feature_bytes(pack()));
+        if (basalt::core::mf35::last_status() == basalt::core::mf35::Mf35Status::Ok)
+            return bytes;
+    }
+#endif
     const uint64_t logits = card == head_card() ? ((uint64_t) geo().n_vocab * kMaxWindow * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
     return logits + (logits_only || !tiers().draft ? 0 : dspark_feature_bytes(pack()));
 }

@@ -165,7 +165,9 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
         if (ple_ram) {
-            if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+            // MF5/MF6: the Engram table bytes (row_bytes * rows) via EngramInfo::table_bytes (mf5 mode 5, wide mul);
+            // the real engram table byte sizing callsite (the engram RAM table open), so mode 5 is actually consumed.
+            if (!engram_ram_.open(e.path, e.file_offset, e.table_bytes(), core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
         } else {

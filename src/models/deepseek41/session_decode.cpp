@@ -1,9 +1,23 @@
 // src/models/deepseek41/session_decode.cpp - Session drafting and decode windows, row resampling, logprobs, device bias and mask, and the draw prepare.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/mf21_deepseek41_session_lifecycle.hpp"
 
 namespace basalt::models::deepseek41 {
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    // MF21: the draft begin validate in pure Blood under BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE (mode 2): !drafter_on
+    // -> NotImplemented "deepseek41: no drafter is loaded"; cap = min(max_window() - 1, kDsparkBlock); if cap < 1 ->
+    // Error "deepseek41: drafting requires a decode window of at least 2".
+#ifdef BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE
+    if (basalt::core::mf21::blood_mf21_enabled()) {
+        auto v = basalt::core::mf21::blood_draft_begin_validate(drafter_ != nullptr, (int64_t) max_window(),
+                (int64_t) kDsparkBlock, (int64_t) n);
+        if (basalt::core::mf21::last_status() == basalt::core::mf21::Mf21Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+            if (v.error_code == 2) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
+        }
+    }
+#endif
     if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
     holding_ = false;   // drafts a batch left unread are another round's
     last_drawn_.drawn = false;
@@ -37,6 +51,27 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 // All sessions share the model's drafter: flush every slot's features, overlap each slot's window commit and row-0
 // prefetch, and run the drafter in batched GPU passes. Each session's draft_end returns the drafts stored in held_.
 model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
+    // MF21: the draft batch validate in pure Blood under BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE (mode 3): count <= 0
+    // -> ok (return {}); count == 1 -> ok; same_model_count < count -> Error "deepseek41: a draft batch of sessions of
+    // another model"; drafters_loaded_count < count -> NotImplemented "deepseek41: no drafter is loaded".
+#ifdef BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE
+    if (basalt::core::mf21::blood_mf21_enabled()) {
+        int same_model_count = 0, drafters_loaded_count = 0;
+        for (int i = 0; i < count; ++i) {
+            Session* s = peers[i] ? static_cast<Session*>(peers[i]) : nullptr;
+            // M316 fix: Main's DsModel has no model() method; the draft batch shares one DsModel
+            // instance, so the same-model check is the instance identity (&s->m_ == &m_).
+            if (s && &s->m_ == &m_) ++same_model_count;
+            if (s && s->drafter_) ++drafters_loaded_count;
+        }
+        auto v = basalt::core::mf21::blood_draft_batch_validate((int64_t) count, (int64_t) same_model_count,
+                (int64_t) drafters_loaded_count);
+        if (basalt::core::mf21::last_status() == basalt::core::mf21::Mf21Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "deepseek41: a draft batch of sessions of another model"};
+            if (v.error_code == 2) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+        }
+    }
+#endif
     if (count <= 0) return {};
     if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
     std::vector<Session*> ss((size_t) count);

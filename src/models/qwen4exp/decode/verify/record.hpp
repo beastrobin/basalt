@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/adapters.hpp"
+#include "basalt/core/m290_blood_record_lifecycle.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -80,20 +81,52 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.batch_rec_ ? v_.batch_tail(T) : v_.tail_on() && T <= v_.dm_rows_;   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
+#ifdef BLOOD_M290_RECORD_LIFECYCLE
+    // M290: Blood plans the window's dispatch selection (the fused hc read, the programmatic dependent
+    // launch, the adapted window, the device-planned tail) from the explicit current state; C keeps the
+    // kernels / launches / events / streams. A missing DLL or a Blood error (ok = false) keeps the stock
+    // derivation (safe fallback).
+    const bool m290_dp_on = basalt::core::m290::blood_record_lifecycle_enabled();
+    const basalt::core::m290::DispatchPlanM m290_dp =
+        m290_dp_on ? m290_dispatch_plan() : basalt::core::m290::DispatchPlanM{};
+    const bool m290_dp_ok = m290_dp_on && m290_dp.ok;
+    const bool dm = m290_dp_ok ? m290_dp.dm != 0
+        : (v_.batch_rec_ ? v_.batch_tail(T) : v_.tail_on() && T <= v_.dm_rows_);   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
     // the fused read: Flash-Next's widths, and the 2048-wide shape's build of it (no router there)
+    const bool dec_hc = m290_dp_ok ? m290_dp.dec_hc != 0
+        : (kernels::hc_fused_supported() && !g.dense() &&
+           (basalt::models::qwen4exp::shape_is_flash() ||
+            basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape));
+    // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
+    // is one of them or another plain kernel; never with the profile's stamps.
+    const bool pdl = m290_dp_ok ? m290_dp.pdl != 0 : (v_.pdl_rec_ && !v_.prof_on_);
+    const bool adapted = m290_dp_ok ? m290_dp.adapted != 0 : (v_.batch_rec_ ? v_.adapted_ : ss.adapter >= 0);
+    // the chain's kernels let their dependents in early (pdl.hpp), which stage their weights
+    const bool pdl2 = m290_dp_ok ? m290_dp.pdl2 != 0 : (pdl && kernels::pdl2_requested());
+#else
+    const bool dm = v_.batch_rec_ ? v_.batch_tail(T) : v_.tail_on() && T <= v_.dm_rows_;
     const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
                         (basalt::models::qwen4exp::shape_is_flash() ||
                          basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
-    // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
-    // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
     const bool adapted = v_.batch_rec_ ? v_.adapted_ : ss.adapter >= 0;
-    // the chain's kernels let their dependents in early (pdl.hpp), which stage their weights
     const bool pdl2 = pdl && kernels::pdl2_requested();
+#endif
+#ifdef BLOOD_M290_RECORD_LIFECYCLE
+    // M290: the blood dispatch plan for this window (the member initializer above calls it; the
+    // complete-class context lets it reference the members declared above it).
+    basalt::core::m290::DispatchPlanM m290_dispatch_plan() const {
+        return basalt::core::m290::blood_dispatch_plan(
+            kernels::hc_fused_supported(), g.dense(), basalt::models::qwen4exp::shape_is_flash(),
+            basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape,
+            v_.pdl_rec_, v_.prof_on_, kernels::pdl2_requested(), v_.batch_rec_,
+            v_.adapted_ ? 1u : 0u, ss.adapter >= 0 ? 1u : 0u, v_.tail_on(), (uint64_t) T,
+            (uint64_t) v_.dm_rows_, v_.batch_tail(T) ? 1u : 0u);
+    }
+#endif
 
     bool ple_side = false;
     bool ple_open = false;   // the PLE side branch is forked and not joined yet

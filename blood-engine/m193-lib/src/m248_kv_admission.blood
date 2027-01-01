@@ -1,0 +1,152 @@
+namespace bbm5a
+
+// M248: the request KV admission policy in pure Blood - how far a request's KV read may take the
+// expert cache down (the admission floor slots), whether a cold prompt preempts (parks) the idle
+// conversations ahead of the read, and the preempt shortfall the read then asks for. Consumed by
+// the stock serve admission sites (kv.cpp's shrink floor, prompt_read.cpp's cold-read preempt +
+// shortfall, slots.cpp's growth floor now/after) under BLOOD_M248_KV_ADMISSION=1. Blood is the
+// decision-maker; C keeps the irreplaceable GPU side (the VMM cell mapping, the cache shrink, the
+// room computation, the mapped/full byte bookkeeping). The decisions mirror the stock inline
+// admission.hpp control flow exactly (the parity battery proves it).
+//
+// Input `in` (little-endian), `in[0]` = mode:
+//   mode 0 (admission_floor): [8] floor(i64), [16] split_floor(i64), [24] new_cells(i64),
+//                             [32] read_cells(i64), [40] peers(i64).
+//        out [0] floor_slots(i64). Stock: peers > 0 && new_cells >= read_cells
+//                             ? max(floor, split_floor) : floor.
+//   mode 1 (prompt_preempt):  [8] prompt_tokens(i64), [16] short_read(i64), [24] read_cells(i64),
+//                             [32] add_bytes(i64), [40] room_bytes(i64), [48] live_slots(i64),
+//                             [56] slots_after(i64), [64] slots_best(i64), [72] floor_slots(i64),
+//                             [80] want_chunk(i64), [88] chunk_after(i64).
+//        out [0] preempt(0/1). Stock prompt_preempt_needed.
+//   mode 2 (preempt_shortfall): [8] add_bytes(i64), [16] room_bytes(i64), [24] full_b(u64),
+//                             [32] mapped(u64).
+//        out [0] shortfall(u64). Stock: add > max(0, room) ? add - max(0, room)
+//                             : max(1, full_b - mapped).
+//
+// The i64 values ride as two's-complement u64; the signed compares below are the stock's.
+
+fn m248_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m248_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// signed (i64) helpers over the two's-complement u64 bits
+fn m248_slt(a: u64, b: u64) -> bool {
+    // i64 a < b over the two's-complement u64 bits
+    let sa = a >> 63u64;
+    let sb = b >> 63u64;
+    if sa != sb {
+        return sa == 1u64;   // a negative, b not -> a < b
+    }
+    return a < b;            // same sign: the unsigned compare IS the signed one
+}
+
+fn m248_sle0(a: u64) -> bool {
+    return m248_slt(a, 1u64);   // a <= 0
+}
+
+fn m248_sgt0(a: u64) -> bool {
+    return m248_slt(0u64, a);   // a > 0
+}
+
+fn m248_smax(a: u64, b: u64) -> u64 {
+    if m248_slt(a, b) {
+        return b;
+    }
+    return a;
+}
+
+@export("m248_kv_admission")
+pub fn m248_kv_admission(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m248: input too short"); return 1u64; }
+    let mode = m248_rd(inp, 0u64);
+
+    if mode == 0u64 {   // admission_floor: the cache floor a read keeps.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m248: floor input too short"); return 1u64; }
+        let floor = m248_rd(inp, 8u64);
+        let split_floor = m248_rd(inp, 16u64);
+        let new_cells = m248_rd(inp, 24u64);
+        let read_cells = m248_rd(inp, 32u64);
+        let peers = m248_rd(inp, 40u64);
+        // stock: peers > 0 && new_cells >= read_cells ? max(floor, split_floor) : floor
+        let upgraded = m248_sgt0(peers) && !m248_slt(new_cells, read_cells);
+        let result = if upgraded { m248_smax(floor, split_floor) } else { floor };
+        m248_wr(mut out, 0u64, result);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // prompt_preempt: whether a cold prompt parks the idle conversations.
+        if inp.len() < 96u64 { m193_write_str(mut err, "m248: preempt input too short"); return 1u64; }
+        let prompt_tokens = m248_rd(inp, 8u64);
+        let short_read = m248_rd(inp, 16u64);
+        let read_cells = m248_rd(inp, 24u64);
+        let add_bytes = m248_rd(inp, 32u64);
+        let room_bytes = m248_rd(inp, 40u64);
+        let live_slots = m248_rd(inp, 48u64);
+        let slots_after = m248_rd(inp, 56u64);
+        let slots_best = m248_rd(inp, 64u64);
+        let floor_slots = m248_rd(inp, 72u64);
+        let want_chunk = m248_rd(inp, 80u64);
+        let chunk_after = m248_rd(inp, 88u64);
+        // stock prompt_preempt_needed, exactly.
+        let preempt = false;
+        if m248_sle0(prompt_tokens) {
+            preempt = false;
+        } else if m248_slt(short_read, prompt_tokens) && m248_sgt0(want_chunk)
+                  && m248_slt(chunk_after, want_chunk) {
+            // (1) a chunked read would run in a narrower chunk than with idle KV freed.
+            preempt = true;
+        } else {
+            let free_room = if m248_sle0(room_bytes) { 0u64 } else { room_bytes };
+            if m248_slt(free_room, add_bytes) {   // add_bytes > free_room
+                if m248_sgt0(floor_slots) && m248_slt(slots_after, floor_slots) {
+                    // (2) the grow would push the expert cache below its admission floor.
+                    preempt = true;
+                } else if !m248_slt(prompt_tokens, read_cells)   // prompt_tokens >= read_cells
+                          && m248_sgt0(live_slots)
+                          && m248_slt(slots_after, slots_best)   // slots_best > slots_after
+                          && m248_slt(slots_after * 2u64, live_slots) {
+                    // (3) a large cold read cuts the live expert cache by more than half while
+                    // freeing idle KV recovers slots.
+                    preempt = true;
+                }
+            }
+        }
+        m248_wr(mut out, 0u64, if preempt { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 2u64 {
+        if inp.len() < 40u64 { m193_write_str(mut err, "m248: shortfall input too short"); return 1u64; }
+        let add_bytes = m248_rd(inp, 8u64);
+        let room_bytes = m248_rd(inp, 16u64);
+        let diff = m248_rd(inp, 24u64);   // C++ computed full_b - mapped (the deterministic u64 wrap)
+        // free_room = max(0, room_bytes)
+        let free_room = if m248_sle0(room_bytes) { 0u64 } else { room_bytes };
+        // stock gap = max<int64_t>(1, diff): diff rides as i64, so a wrapped (full < mapped) huge
+        // diff reads NEGATIVE as i64 -> max(1, negative) = 1. m248_slt(1, diff) = 1 < diff (signed).
+        let gap = if m248_slt(1u64, diff) { diff } else { 1u64 };
+        // shortfall = add > free_room ? add - free_room : gap
+        let add_gt_free = m248_slt(free_room, add_bytes);
+        let shortfall = if add_gt_free { add_bytes - free_room } else { gap };
+        m248_wr(mut out, 0u64, shortfall);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m248: unknown mode");
+    return 1u64;
+}

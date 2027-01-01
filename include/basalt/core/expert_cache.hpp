@@ -198,6 +198,13 @@ public:
     bool grow(int64_t want_bytes, std::string& err);
     /// The number of leading slots that fit wholly inside the first `bytes` mapped bytes, a sized slot with kReadPast after it.
     int64_t slots_within(int64_t bytes) const;
+    // M309 harness access: the segment layout + mapped count + blob_ + segment count - the same values
+    // ExpertCache::shrink / grow hand the Blood shrink/grow host decision (blood-engine m309).
+    const std::vector<int64_t>& m309_off() const { return layout_.off; }
+    const std::vector<int64_t>& m309_size() const { return layout_.size; }
+    int64_t m309_mapped_segs() const { return mapped_segs_; }
+    int64_t m309_blob() const { return blob_; }
+    int64_t m309_nsegs() const { return (int64_t) segs_.size(); }
     /// Leading sized slots (cumulative ends `off[1..n]`) that retain `kReadPast` mapped bytes inside `bytes`.
     static int64_t sized_slots_within(const std::vector<uint64_t>& off, int64_t bytes) {
         if (bytes <= (int64_t) kReadPast || off.size() < 2) return 0;

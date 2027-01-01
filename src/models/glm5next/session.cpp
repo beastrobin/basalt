@@ -17,6 +17,9 @@
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
+#include "basalt/core/mf8_glm5next_session.hpp"  // MF8: the GLM5Next session memory / cache planning in pure Blood
+#include "basalt/core/mf33_glm5next_session_lifecycle.hpp"  // MF33: the GLM5Next session host lifecycle in pure Blood
+#include "basalt/core/mf37_glm5next_host_scheduling_metadata.hpp"  // MF37: the GLM5Next session host scheduling / metadata lifecycle in pure Blood
 #include "basalt/kernels/sampler.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/model.hpp"
@@ -96,13 +99,34 @@ namespace {
 /// prefillp::kMlaRows rows at a time, so its workspace grows with the window up to that many rows and then stays.
 uint64_t mla_scratch_units(const Geometry& g, uint64_t context) {
     const int kp = g.kpool > 0 ? g.kpool : 1;
-    const int n_top = std::max(1, std::min((int) (context / (uint64_t) kp), g.idx_top_k / kp));
+    // MF37: the mla_scratch_units n_top in pure Blood under BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA (mode 0): kp =
+    // kpool > 0 ? kpool : 1; n_top = max(1, min(context / kp, idx_top_k / kp)). When blood Ok, the blood n_top is used
+    // (pure Blood output actually consumed); else stock.
+    int n_top = std::max(1, std::min((int) (context / (uint64_t) kp), g.idx_top_k / kp));
+#ifdef BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA
+    if (basalt::core::mf37::blood_mf37_enabled()) {
+        auto nt = basalt::core::mf37::blood_mla_scratch_units_n_top((int64_t) g.kpool, context, (int64_t) g.idx_top_k);
+        if (basalt::core::mf37::last_status() == basalt::core::mf37::Mf37Status::Ok)
+            n_top = (int) nt;
+    }
+#endif
     return mla_sparse_workspace_floats(1, g.n_head, cell_expand_n_sel(g.kpool, n_top, true));
 }
 
 /// The scratch a window of `tokens` takes beside window_units: the sparse attention's workspace for the rows one read
 /// covers, and the KDA runs' rows. Both stop growing at their run's length.
 uint64_t fixed_units(const Geometry& g, uint64_t context, int tokens) {
+    // MF37: the fixed_units in pure Blood under BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA (mode 1): mla_scratch_units_val
+    // * min(tokens, kMlaRows) + kda_units_val. When blood Ok, the blood fixed_units is used (pure Blood output actually
+    // consumed); else stock.
+#ifdef BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA
+    if (basalt::core::mf37::blood_mf37_enabled()) {
+        auto fu = basalt::core::mf37::blood_fixed_units(mla_scratch_units(g, context), (uint64_t) tokens,
+                (uint64_t) prefillp::kMlaRows, prefillp::kda_units(g, tokens));
+        if (basalt::core::mf37::last_status() == basalt::core::mf37::Mf37Status::Ok)
+            return fu;
+    }
+#endif
     return mla_scratch_units(g, context) * (uint64_t) std::min(tokens, prefillp::kMlaRows) + prefillp::kda_units(g, tokens);
 }
 
@@ -111,16 +135,39 @@ uint64_t fixed_units(const Geometry& g, uint64_t context, int tokens) {
 int fit_window(const Geometry& g, uint64_t context, uint64_t avail) {
     const int run = std::max(prefillp::kMlaRows, prefillp::kKdaRows);
     const uint64_t full = 4ull * fixed_units(g, context, run);
+    const uint64_t per_token = (fixed_units(g, context, run) + (uint64_t) run - 1) / (uint64_t) run;
+    // MF37: the fit_window in pure Blood under BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA (mode 2): run = max(kMlaRows,
+    // kKdaRows); full = 4 * fixed_units_run; if (avail > full && max_chunk_val_a >= run) return max_chunk_val_a; return
+    // max_chunk_val_b. When blood Ok, the blood fit_window is used (pure Blood output actually consumed); else stock. The
+    // max_chunk_val_a / max_chunk_val_b are the prefillp::max_chunk results the caller passes.
+    const int max_chunk_val_a = prefillp::max_chunk(g, context, avail > full ? avail - full : 0);
+    const int max_chunk_val_b = prefillp::max_chunk(g, context, avail, per_token);
+#ifdef BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA
+    if (basalt::core::mf37::blood_mf37_enabled()) {
+        auto fw = basalt::core::mf37::blood_fit_window((uint64_t) fixed_units(g, context, run), avail,
+                (uint64_t) prefillp::kMlaRows, (uint64_t) prefillp::kKdaRows, (uint64_t) max_chunk_val_a, (uint64_t) max_chunk_val_b);
+        if (basalt::core::mf37::last_status() == basalt::core::mf37::Mf37Status::Ok)
+            return (int) fw;
+    }
+#endif
     if (avail > full) {
         const int cap = prefillp::max_chunk(g, context, avail - full);
         if (cap >= run) return cap;
     }
-    const uint64_t per_token = (fixed_units(g, context, run) + (uint64_t) run - 1) / (uint64_t) run;
     return prefillp::max_chunk(g, context, avail, per_token);
 }
 
 /// The bytes a window of `tokens` takes, those included.
 uint64_t window_cost(const Geometry& g, uint64_t context, int tokens) {
+    // MF37: the window_cost in pure Blood under BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA (mode 3): window_bytes_val + 4
+    // * fixed_units_val. When blood Ok, the blood window_cost is used (pure Blood output actually consumed); else stock.
+#ifdef BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA
+    if (basalt::core::mf37::blood_mf37_enabled()) {
+        auto wc = basalt::core::mf37::blood_window_cost(prefillp::window_bytes(g, context, tokens), fixed_units(g, context, tokens));
+        if (basalt::core::mf37::last_status() == basalt::core::mf37::Mf37Status::Ok)
+            return wc;
+    }
+#endif
     return prefillp::window_bytes(g, context, tokens) + 4ull * fixed_units(g, context, tokens);
 }
 }  // namespace
@@ -154,7 +201,17 @@ int GlmSession::window_cap() {
         }
         core::ExpertTier* t = model_.tier();
         if (!t) return 0;
-        const uint64_t need = own + one + prefillp::kMargin > free_bytes ? own + one + prefillp::kMargin - free_bytes : 1;
+        // MF37: the window_cap need in pure Blood under BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA (mode 4): need = own +
+        // one + kMargin > free_bytes ? own + one + kMargin - free_bytes : 1. When blood Ok, the blood need is used (pure
+        // Blood output actually consumed); else stock.
+        uint64_t need = own + one + prefillp::kMargin > free_bytes ? own + one + prefillp::kMargin - free_bytes : 1;
+#ifdef BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA
+        if (basalt::core::mf37::blood_mf37_enabled()) {
+            auto nd = basalt::core::mf37::blood_window_cap_need(own, one, prefillp::kMargin, free_bytes);
+            if (basalt::core::mf37::last_status() == basalt::core::mf37::Mf37Status::Ok)
+                need = nd;
+        }
+#endif
         lent_ = true;
         if (!t->partial_lend()) {
             t->shrink();
@@ -179,7 +236,18 @@ model::Result GlmSession::check_fits(int n_tokens) {
     // A window the scratch already covers allocates nothing: a decode step after a prompt always runs.
     if (forward_ && n_tokens <= forward_->window_cap()) return {model::Status::Ok, ""};
     const int cap = window_cap();
-    if (n_tokens <= cap) return {model::Status::Ok, ""};
+    // MF37: the check_fits validate in pure Blood under BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA (mode 5): n_tokens <=
+    // cap -> ok (1); else refused (0). When blood Ok, the blood validate is used (pure Blood output actually consumed); else
+    // stock.
+    bool fits = n_tokens <= cap;
+#ifdef BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA
+    if (basalt::core::mf37::blood_mf37_enabled()) {
+        auto ok = basalt::core::mf37::blood_check_fits_validate((uint64_t) n_tokens, (uint64_t) cap);
+        if (basalt::core::mf37::last_status() == basalt::core::mf37::Mf37Status::Ok)
+            fits = ok != 0;
+    }
+#endif
+    if (fits) return {model::Status::Ok, ""};
     return {model::Status::Refused,
             "glm5next: a window of " + std::to_string(n_tokens) +
                 " tokens does not fit in the free device memory; about " + std::to_string(cap) + " fits right now"};
@@ -259,6 +327,16 @@ model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, cons
 int GlmSession::max_window() const {
     if (!model_.wide_windows_asked()) return 1;   // --spec governs the window, as it does for every drafter
     const Geometry& g = model_.geo();
+    // MF33: the max_window in pure Blood under BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE (mode 0): wide_windows_asked ?
+    // (nextn > 0 && index_share_mtp ? 2 : 1) : 1. When blood Ok, the blood result is used (Astra P1 lesson: returned
+    // value used not discarded); else stock.
+#ifdef BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE
+    if (basalt::core::mf33::blood_mf33_enabled()) {
+        auto mw = basalt::core::mf33::blood_max_window(true, (int64_t) g.nextn, g.index_share_mtp);
+        if (basalt::core::mf33::last_status() == basalt::core::mf33::Mf33Status::Ok)
+            return (int) mw;
+    }
+#endif
     // The tier of the block's own experts is not asked for here: without it `draft_begin` says the block cannot draft,
     // which the generate loop takes as a window of one row, and an oracle's tokens need no tier at all.
     return g.nextn > 0 && g.index_share_mtp ? 2 : 1;
@@ -294,6 +372,15 @@ std::string GlmSession::info_words() const {
 
 model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     draft_ready_ = false;
+    // MF33: the draft_begin guard in pure Blood under BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE (mode 1): max_window < 2 ||
+    // n < 1 -> return (no draft); else proceed. When blood Ok, the blood guard is used (Astra P1 lesson).
+#ifdef BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE
+    if (basalt::core::mf33::blood_mf33_enabled()) {
+        auto guard = basalt::core::mf33::blood_draft_begin_guard((uint64_t) max_window(), (int64_t) n);
+        if (basalt::core::mf33::last_status() == basalt::core::mf33::Mf33Status::Ok && guard == 1)
+            return {};
+    }
+#endif
     if (max_window() < 2 || n < 1) return {};
     std::string err;
     GlmForward* f = forward(err);
@@ -313,8 +400,19 @@ model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {
 
 model::Result GlmSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     n = 0;
-    if (!draft_ready_) return {};   // draft_begin refused, or never came: no drafts, nothing to verify
-    n = std::min(max_n, 1);         // one next-n block, one draft
+    // MF33: the draft_end n in pure Blood under BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE (mode 2): draft_ready ? min(max_n,
+    // 1) : 0 (one next-n block, one draft). When blood Ok, the blood n is used (Astra P1 lesson).
+#ifdef BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE
+    if (basalt::core::mf33::blood_mf33_enabled()) {
+        auto n_b = basalt::core::mf33::blood_draft_end_n(draft_ready_, (int64_t) max_n);
+        if (basalt::core::mf33::last_status() == basalt::core::mf33::Mf33Status::Ok)
+            n = (int) n_b;
+    }
+#endif
+    if (n == 0) {
+        if (!draft_ready_) return {};   // draft_begin refused, or never came: no drafts, nothing to verify
+        n = std::min(max_n, 1);         // blood gave n == 0 but draft_ready_ is true (max_n <= 0): stock min(max_n, 1)
+    }         // one next-n block, one draft
     if (n > 0) {
         ids[0] = draft_id_;
         if (conf) conf[0] = draft_conf_;
@@ -445,11 +543,30 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
 
 size_t GlmSession::running_bytes() const {
     size_t n = GlmForward::checkpoint_bytes(model_.geo(), context_);
+    // MF8: the cache blocks (the KDA state + conv windows + pending indexer window, the state not indexed by position)
+    // in pure Blood under BLOOD_MF8_GLM5NEXT_SESSION (mode 3); the drafter's checkpoint_bytes (above) is kept.
+#ifdef BLOOD_MF8_GLM5NEXT_SESSION
+    if (basalt::core::mf8::blood_mf8_enabled()) {
+        auto d = cache_dims(model_.geo());
+        uint64_t blocks = basalt::core::mf8::blood_state_restoration_bytes(d.kda_state_elems, d.kda_conv_elems, d.idx_pending_elems, 1);
+        if (basalt::core::mf8::last_status() == basalt::core::mf8::Mf8Status::Ok) return n + (size_t) blocks;
+    }
+#endif
     for (const auto& b : caches_.running_blocks(0)) n += b.second * sizeof(float);
     return n;
 }
 
 model::Result GlmSession::running_state(int64_t pos, bool save, core::RunningState& st) {
+    // MF33: the running_state pos validate in pure Blood under BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE (mode 3): pos < 0 ||
+    // pos > context || (save && pos > cells_valid) -> error "glm5next: checkpoint exceeds valid cells" (ec 1); else ok.
+    // When blood Ok, the blood validate is used (Astra P1 lesson).
+#ifdef BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE
+    if (basalt::core::mf33::blood_mf33_enabled()) {
+        auto v = basalt::core::mf33::blood_running_state_validate(pos, (uint64_t) context_, save, (uint64_t) cells_valid_);
+        if (basalt::core::mf33::last_status() == basalt::core::mf33::Mf33Status::Ok && !v.ok)
+            return {model::Status::Error, "glm5next: checkpoint exceeds valid cells"};
+    }
+#endif
     if (pos < 0 || (uint64_t) pos > context_ || (save && pos > cells_valid_))
         return {model::Status::Error, "glm5next: checkpoint exceeds valid cells"};
     std::string err;
@@ -469,6 +586,16 @@ model::Result GlmSession::running_state(int64_t pos, bool save, core::RunningSta
 }
 
 model::Result GlmSession::running_restored(int64_t pos, const uint8_t* head) {
+    // MF33: the running_restored pos validate in pure Blood under BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE (mode 4): pos < 0
+    // || pos > cells_valid -> error "glm5next: checkpoint exceeds valid cells" (ec 1); else ok. When blood Ok, the blood
+    // validate is used (Astra P1 lesson).
+#ifdef BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE
+    if (basalt::core::mf33::blood_mf33_enabled()) {
+        auto v = basalt::core::mf33::blood_running_restored_validate(pos, (uint64_t) cells_valid_);
+        if (basalt::core::mf33::last_status() == basalt::core::mf33::Mf33Status::Ok && !v.ok)
+            return {model::Status::Error, "glm5next: checkpoint exceeds valid cells"};
+    }
+#endif
     if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "glm5next: checkpoint exceeds valid cells"};
     std::string err;
     GlmForward* f = forward(err);
@@ -488,12 +615,35 @@ constexpr int kCellFormat = 2;   // fp32 rows
 int64_t pooled_rows_for(const CacheDims& d, uint64_t context, int64_t positions) {
     const int64_t kp = d.kpool > 0 ? d.kpool : 1;
     const int64_t cap = std::max<int64_t>(1, (int64_t) d.n_pools(context));
-    return std::min<int64_t>(positions / kp + 1, cap);
+    // MF37: the pooled_rows_for in pure Blood under BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA (mode 6): kp = kpool > 0 ?
+    // kpool : 1; cap = max(1, n_pools_val); return min(positions / kp + 1, cap). When blood Ok, the blood pooled_rows is
+    // used (pure Blood output actually consumed); else stock.
+    int64_t rows = std::min<int64_t>(positions / kp + 1, cap);
+#ifdef BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA
+    if (basalt::core::mf37::blood_mf37_enabled()) {
+        auto pr = basalt::core::mf37::blood_pooled_rows_for((int64_t) d.kpool, (uint64_t) positions, (int64_t) d.n_pools(context));
+        if (basalt::core::mf37::last_status() == basalt::core::mf37::Mf37Status::Ok)
+            rows = (int64_t) pr;
+    }
+#endif
+    return rows;
 }
 }  // namespace
 
 size_t GlmSession::cells_bytes(int64_t positions) const {
     const CacheDims& d = caches_.dims();
+    // MF33: the cells_bytes in pure Blood under BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE (mode 5): lat = positions *
+    // kv_lora * 4; pool = (positions / max(1, kpool) + 1) * idx_dim * 4; return n_mla * (lat + pool) + n_mla_draft * lat
+    // (the positional cells: the MLA latents + the indexer's pooled keys + the drafter's latents; kCellFormat = 2 = fp32;
+    // sizeof(float) = 4). When blood Ok, the blood bytes are used (Astra P1 lesson).
+#ifdef BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE
+    if (basalt::core::mf33::blood_mf33_enabled()) {
+        auto bytes = basalt::core::mf33::blood_cells_bytes((uint64_t) positions, (uint64_t) d.kv_lora,
+                (uint64_t) d.kpool, (uint64_t) d.idx_dim, (uint64_t) d.n_mla, (uint64_t) d.n_mla_draft);
+        if (basalt::core::mf33::last_status() == basalt::core::mf33::Mf33Status::Ok)
+            return (size_t) bytes;
+    }
+#endif
     const size_t lat = (size_t) positions * d.kv_lora * sizeof(float);
     const size_t pool = (size_t) (positions / std::max(1, d.kpool) + 1) * d.idx_dim * sizeof(float);
     return (size_t) d.n_mla * (lat + pool) + (size_t) d.n_mla_draft * lat;
@@ -503,6 +653,26 @@ int64_t GlmSession::disk_row_cells() const { return std::max(1, caches_.dims().k
 
 bool GlmSession::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
     const auto* src = dynamic_cast<const GlmSession*>(&from);
+    // MF33: the can_copy_cells_from validate in pure Blood under BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE (mode 6): src null /
+    // src == this / &src->model_ != &model_ / device_ != src->device_ / positions < 0 / positions > context / positions >
+    // src->cells_valid_ / context_ != src->context_ / n_seq_ != src->n_seq_ / shape mismatch -> false (0); else true (1).
+    // When blood Ok, the blood validate is used (Astra P1 lesson); the caches_.context() / latent null checks stay in the
+    // stock fallback.
+#ifdef BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE
+    if (basalt::core::mf33::blood_mf33_enabled() && src) {
+        const auto& d = caches_.dims();
+        const auto& sd = src->caches_.dims();
+        bool shape_neq = d.n_kda != sd.n_kda || d.n_mla != sd.n_mla || d.n_idx != sd.n_idx || d.n_head != sd.n_head ||
+            d.head_dim != sd.head_dim || d.conv != sd.conv || d.kv_lora != sd.kv_lora || d.idx_dim != sd.idx_dim ||
+            d.kpool != sd.kpool || d.n_mla_draft != sd.n_mla_draft;
+        auto valid = basalt::core::mf33::blood_can_copy_cells_validate(
+                &src->model_ == &model_, device_ != src->device_, positions < 0,
+                (uint64_t) positions > context_, positions > src->cells_valid_, context_ != src->context_,
+                n_seq_ != src->n_seq_, shape_neq);
+        if (basalt::core::mf33::last_status() == basalt::core::mf33::Mf33Status::Ok)
+            return valid != 0;
+    }
+#endif
     if (!src || src == this || &src->model_ != &model_ || device_ != src->device_ || positions < 0 ||
         (uint64_t) positions > context_ || positions > src->cells_valid_ || context_ != src->context_ ||
         n_seq_ != src->n_seq_ || caches_.context() != context_ || src->caches_.context() != context_) return false;

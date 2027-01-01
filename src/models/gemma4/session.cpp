@@ -1,6 +1,7 @@
 // src/models/gemma4/session.cpp - a Gemma 4 session's setup: the forward scratch its sessions share, the session's own
 // buffers, and make_session.
 #include "models/gemma4/session_internal.hpp"
+#include "basalt/core/mf32_gemma4_session_state.hpp"
 #include "basalt/core/alloc_granule.hpp"
 
 namespace basalt::models::gemma4 {
@@ -83,12 +84,16 @@ uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_
         sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
         return mark;
     };
+    uint64_t shared_b = 0;
     {
         Shared s;
+        uint64_t before = sum;
         lay_shared(s, g, n_ff_pad, mlp_nvfp4, window_rows(sessions, true), sessions > 1, count);
         if (sessions > 1) lay_shared(s, g, n_ff_pad, mlp_nvfp4, kRows, false, count);   // the side scratch
+        shared_b = sum - before;
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8));
+    uint64_t prompt_b = core::cuda_malloc_bytes(PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8));
+    sum += prompt_b;
     DraftWidths d;
     if (drafter) {
         const DrafterGeometry& dg = g.drafter;
@@ -106,7 +111,19 @@ uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_
     Drafts ds;
     int32_t* pick = nullptr;
     float* lp = nullptr;
+    uint64_t before_own = sum;
     for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(ds, pick, lp, g, drafter ? &d : nullptr, count);
+    uint64_t drafter_b = sum - before_own;
+    // MF32: the attach bytes in pure Blood under BLOOD_MF32_GEMMA4_SESSION_STATE (mode 4): shared + prompt + drafter (the
+    // attach bytes). shared_b / prompt_b / drafter_b are the cuda_malloc_bytes-rounded component sums (matching the
+    // stock count lambda), so the blood attach == the stock sum.
+#ifdef BLOOD_MF32_GEMMA4_SESSION_STATE
+    if (basalt::core::mf32::blood_mf32_enabled()) {
+        auto attach = basalt::core::mf32::blood_attach_bytes_one(shared_b, prompt_b, drafter_b);
+        if (basalt::core::mf32::last_status() == basalt::core::mf32::Mf32Status::Ok)
+            return attach;
+    }
+#endif
     return sum;
 }
 
@@ -175,7 +192,19 @@ bool Session::init(std::string& err) {
     // range of the context, the window layers' rings side by side in one range of the ring (mapped as far as the
     // conversation reaches, like vLLM's sliding-window blocks); the logits are a fixed region, mapped while the session
     // holds a conversation
-    const size_t logit_bytes = (size_t) kRows * g_.n_vocab * 4, tap_bytes = m_.drafter() ? (size_t) kRows * g_.n_embd * 4 : 0;
+    size_t logit_bytes = (size_t) kRows * g_.n_vocab * 4, tap_bytes = m_.drafter() ? (size_t) kRows * g_.n_embd * 4 : 0;
+    // MF32: the session init logit / tap bytes in pure Blood under BLOOD_MF32_GEMMA4_SESSION_STATE (mode 2): logit_bytes
+    // = kRows * n_vocab * 4; tap_bytes = drafter ? kRows * n_embd * 4 : 0 (kRows = 8192).
+#ifdef BLOOD_MF32_GEMMA4_SESSION_STATE
+    if (basalt::core::mf32::blood_mf32_enabled()) {
+        auto lt = basalt::core::mf32::blood_session_init_logit_tap_bytes((uint64_t) kRows, (uint64_t) g_.n_vocab,
+                (uint64_t) g_.n_embd, m_.drafter() != nullptr);
+        if (basalt::core::mf32::last_status() == basalt::core::mf32::Mf32Status::Ok) {
+            logit_bytes = (size_t) lt.logit_bytes;
+            tap_bytes = (size_t) lt.tap_bytes;
+        }
+    }
+#endif
     uint8_t* fixed = nullptr;
     std::vector<void*> full_at, ring_at;
     int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
@@ -190,6 +219,15 @@ bool Session::init(std::string& err) {
         }
         if (!full.empty() && (full_cs = pooled_.add_cells(full, m_.context(), full_at, err)) == 0) return false;
         if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
+        // MF32: the pool cells validate in pure Blood under BLOOD_MF32_GEMMA4_SESSION_STATE (mode 3): full not empty &&
+        // full_cs == 0 -> fail (ec 1); ring not empty && ring_cs == 0 -> fail (ec 2); else ok (ec 0).
+#ifdef BLOOD_MF32_GEMMA4_SESSION_STATE
+        if (basalt::core::mf32::blood_mf32_enabled()) {
+            auto v = basalt::core::mf32::blood_pool_cells_validate(!full.empty(), (uint64_t) full_cs, !ring.empty(),
+                    (uint64_t) ring_cs);
+            if (basalt::core::mf32::last_status() == basalt::core::mf32::Mf32Status::Ok && !v.ok) return false;
+        }
+#endif
     }
     const auto carve = [&](size_t bytes) {
         void* p = fixed;
@@ -200,6 +238,16 @@ bool Session::init(std::string& err) {
         const LayerShape s = g_.shape(l);
         SegKv& c = caches_[(size_t) l];
         c.cap = s.window > 0 ? (int64_t) s.window + kChunk : m_.context();
+        // MF32: the session init segment caches cap in pure Blood under BLOOD_MF32_GEMMA4_SESSION_STATE (mode 1): cap =
+        // window > 0 ? window + kChunk : context (the segment caches' cap; kChunk = 4096).
+#ifdef BLOOD_MF32_GEMMA4_SESSION_STATE
+        if (basalt::core::mf32::blood_mf32_enabled()) {
+            auto cap = basalt::core::mf32::blood_session_init_seg_cap((int64_t) s.window, (uint64_t) kChunk,
+                    (uint64_t) m_.context());
+            if (basalt::core::mf32::last_status() == basalt::core::mf32::Mf32Status::Ok)
+                c.cap = (int64_t) cap;
+        }
+#endif
         if (s.window > 0) {
             c.k = ring_at[ring_next++];
             if (!s.one) c.v = ring_at[ring_next++];

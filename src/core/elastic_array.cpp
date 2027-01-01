@@ -1,8 +1,12 @@
 // src/core/elastic_array.cpp - see elastic_array.hpp.
 #include "basalt/core/elastic_array.hpp"
 
+// M225: the ElasticArray's host resize / growth / trim / reservation policy is the pure Blood decision
+// under BLOOD_M225_ELASTIC_POLICY=1; C keeps the actual VMM reserve / map / unmap / create, the
+// cudaMalloc, the device synchronize, the page handles and the extents_ vector.
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/m225_blood_elastic.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
@@ -99,6 +103,24 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
     if (use_host || vmm::supported()) {
         constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
         const uint64_t g = use_host ? vmm::host_granularity() : vmm::granularity();
+#ifdef _WIN32
+        // M225: the reservation an open lays down (the bytes rounded up to the granule, the step the
+        // granules x step_granules) is the pure Blood decision under opt-in; C keeps the actual VMM reserve.
+        if (m225::blood_elastic_enabled()) {
+            const auto rr = m225::blood_open_reservation(bytes, g, step_granules);
+            if (rr.ok) {
+                if (uint8_t* va = vmm::reserve(rr.res, g); va != nullptr) {   // on a granule, so a segment can be another array's
+                    device_ = dev;
+                    gran_ = g;
+                    step_ = rr.step;
+                    reserved_ = rr.res;
+                    base_ = va;
+                    host_vmm_ = use_host;
+                    return true;
+                }
+            }
+        } else
+#endif
         if (g > 0 && bytes <= kMax - (g - 1)) {
             const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
             const uint64_t step = g <= kMax / mult ? g * mult : g;
@@ -156,6 +178,12 @@ bool ElasticArray::open_at(uint8_t* base, uint64_t bytes, std::string& err, uint
 }
 
 uint64_t ElasticArray::span(uint64_t bytes) const {
+#ifdef _WIN32
+    // M225: the span a grow maps (rounded up to the step, capped by the reservation) is the pure Blood
+    // decision under opt-in; the stock C++ span is the default.
+    if (m225::blood_elastic_enabled())
+        return m225::blood_span(bytes, reserved_, gran_, step_, base_ != nullptr, plain_);
+#endif
     if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes == 0 || bytes > reserved_) return 0;
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     const uint64_t rounded = bytes <= kMax - (step_ - 1) ? (bytes + step_ - 1) / step_ * step_ : reserved_;
@@ -163,6 +191,11 @@ uint64_t ElasticArray::span(uint64_t bytes) const {
 }
 
 uint64_t ElasticArray::growth(uint64_t bytes) const {
+#ifdef _WIN32
+    // M225: the growth a grow needs beyond what is backed is the pure Blood decision under opt-in.
+    if (m225::blood_elastic_enabled())
+        return m225::blood_growth(bytes, backed_, reserved_, gran_, step_, base_ != nullptr, plain_);
+#endif
     if (bytes <= backed_) return 0;
     const uint64_t target = span(bytes);
     return target > backed_ ? target - backed_ : 0;
@@ -191,11 +224,32 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
 bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* res) {
     // Cap each non-shareable VMM extent so trim() can always reclaim unused tail VRAM even after a large single-shot grow.
     constexpr uint64_t kMaxExtentBytes = 8ull << 20;
+#ifdef _WIN32
+    // M225: the chunking (the per-extent cap, the chunk cap, the page count, the fresh bytes a grow
+    // needs from the device) is the pure Blood decision under opt-in; C keeps the actual VMM map / create.
+    uint64_t max_chunk, chunk_cap, pages, fresh;
+    if (m225::blood_elastic_enabled()) {
+        const auto ch = m225::blood_ensure_chunk(n, gran_, step_, res != nullptr, shareable_, host_vmm_,
+                                                 res ? res->free_pages() : 0);
+        max_chunk = ch.max_chunk;
+        chunk_cap = ch.chunk_cap;
+        pages = ch.pages;
+        fresh = ch.fresh;
+        (void) max_chunk;
+    } else {
+        max_chunk = step_ >= kMaxExtentBytes ? step_ : ((kMaxExtentBytes + step_ - 1) / step_) * step_;
+        chunk_cap = (res || shareable_) ? gran_ : max_chunk;
+        pages = (n + chunk_cap - 1) / chunk_cap;
+        const uint64_t free_pages = res ? res->free_pages() : 0;
+        fresh = host_vmm_ ? 0 : (res ? (pages > free_pages ? (pages - free_pages) * gran_ : 0) : n);
+    }
+#else
     const uint64_t max_chunk = step_ >= kMaxExtentBytes ? step_ : ((kMaxExtentBytes + step_ - 1) / step_) * step_;
     const uint64_t chunk_cap = (res || shareable_) ? gran_ : max_chunk;
     const uint64_t pages = (n + chunk_cap - 1) / chunk_cap;
     const uint64_t free_pages = res ? res->free_pages() : 0;
     const uint64_t fresh = host_vmm_ ? 0 : (res ? (pages > free_pages ? (pages - free_pages) * gran_ : 0) : n);
+#endif
     if (!check_keep_free(fresh, keep_free, err)) return false;
 
     const uint64_t start = backed_;
@@ -267,6 +321,17 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
 }
 
 uint64_t ElasticArray::reclaimable(uint64_t bytes) const {
+#ifdef _WIN32
+    // M225: the bytes a trim can reclaim (the whole exclusive extents past the kept range) are the pure
+    // Blood decision under opt-in; C keeps the extents_ vector and the page handles.
+    if (m225::blood_elastic_enabled()) {
+        std::vector<m225::Extent> ext;
+        ext.reserve(extents_.size());
+        for (const auto& e : extents_)
+            ext.push_back({e.off, e.bytes, (!e.page || e.page.use_count() == 1) ? 1u : 0u});
+        return m225::blood_reclaimable(extents_.size(), bytes, unusable_, plain_, base_ != nullptr, ext);
+    }
+#endif
     if (unusable_ || plain_ || !base_) return 0;
     uint64_t freed = 0;
     for (auto it = extents_.rbegin(); it != extents_.rend() && it->off >= bytes; ++it)
@@ -281,6 +346,30 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
         unusable_ = true;
         return;
     }
+#ifdef _WIN32
+    // M225: the trim's decision (how many extents come off the back, where backed_ lands) is the pure
+    // Blood decision under opt-in; C keeps the actual VMM unmap, the page handles and the extents_ vector.
+    if (m225::blood_elastic_enabled()) {
+        std::vector<m225::Extent> ext;
+        ext.reserve(extents_.size());
+        for (const auto& e : extents_) ext.push_back({e.off, e.bytes, 0u});
+        const auto tp = m225::blood_trim_policy(extents_.size(), bytes, backed_, unusable_, plain_,
+                                                base_ != nullptr, ext);
+        for (uint64_t i = 0; i < tp.n_trim && !extents_.empty(); ++i) {
+            Extent& e = extents_.back();
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // its record stays: the range is not reused
+                unusable_ = true;
+                break;
+            }
+            e.page.reset();
+            extents_.pop_back();
+        }
+        backed_ = tp.new_backed;
+        if (extents_.empty()) reservoir_ = nullptr;
+        recompute_read_only_end();
+        return;
+    }
+#endif
     while (!extents_.empty() && extents_.back().off >= bytes) {
         Extent& e = extents_.back();
         if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // its record stays: the range is not reused

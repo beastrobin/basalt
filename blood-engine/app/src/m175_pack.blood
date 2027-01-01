@@ -1,0 +1,188 @@
+namespace bbm5a
+
+// M175: the Blood-native pack reader. The BASALTMF header/section parse, the UTF-8 path gate,
+// the UTF-16LE encoding CreateFileW wants, and the read scheduling (offset-overflow guard,
+// >16MiB chunking, short-read aggregation) all live here; the C side (m175_pack_file.c) is only
+// the raw Win32 syscalls (CreateFileW/GetFileSizeEx/SetFilePointerEx+ReadFile/CloseHandle).
+// Opt-in: BLOOD_M175_NATIVE_PACKREAD=1 routes the tokenizer chain (m135tok fixture + tokenizer_table)
+// through this reader; the default keeps the pack_file.c + pack.blood path untouched.
+
+extern service M175Pack {
+    fn open(wide: [u16]) -> u64 = "bb_m175_open";
+    fn size(id: u64) -> u64 = "bb_m175_size";
+    fn read(id: u64, offset: u64, mut bytes: [u8]) -> i64 = "bb_m175_read";
+    fn close(id: u64) -> i32 = "bb_m175_close";
+}
+
+const M175_CHUNK: u64 = 16777216
+
+fn m175_native_packread() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M175_NATIVE_PACKREAD").unwrap_or("");
+    v == "1"
+}
+
+// Strict UTF-8 -> UTF-16LE (the encoding CreateFileW consumes). Rejects truncated sequences,
+// invalid continuation bytes, overlongs, lone surrogates and > U+10FFFF - the same acceptance
+// MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS) gave bb_pack_open.
+fn m175_utf16_le(path: [u8]) -> (Vec<u16>, bool) {
+    let out = Vec.with_capacity<u16>(path.len());
+    let i = 0u64;
+    let ok = true;
+    let n = path.len();
+    while i < n {
+        let b = path[i].to_u64();
+        let cp = 0u64;
+        let adv = 0u64;
+        if b < 0x80u64 {
+            cp = b;
+            adv = 1u64;
+        } else if (b >> 5u32) == 6u64 {
+            if i + 1u64 >= n { return (out, false); }
+            let c1 = path[i + 1u64].to_u64();
+            if (c1 >> 6u32) != 2u64 { return (out, false); }
+            cp = ((b & 0x1Fu64) << 6u32) | (c1 & 0x3Fu64);
+            if cp < 0x80u64 { return (out, false); }
+            adv = 2u64;
+        } else if (b >> 4u32) == 14u64 {
+            if i + 2u64 >= n { return (out, false); }
+            let c1 = path[i + 1u64].to_u64();
+            let c2 = path[i + 2u64].to_u64();
+            if (c1 >> 6u32) != 2u64 || (c2 >> 6u32) != 2u64 { return (out, false); }
+            cp = ((b & 0x0Fu64) << 12u32) | ((c1 & 0x3Fu64) << 6u32) | (c2 & 0x3Fu64);
+            if cp < 0x800u64 { return (out, false); }
+            adv = 3u64;
+        } else if (b >> 3u32) == 30u64 {
+            if i + 3u64 >= n { return (out, false); }
+            let c1 = path[i + 1u64].to_u64();
+            let c2 = path[i + 2u64].to_u64();
+            let c3 = path[i + 3u64].to_u64();
+            if (c1 >> 6u32) != 2u64 || (c2 >> 6u32) != 2u64 || (c3 >> 6u32) != 2u64 { return (out, false); }
+            cp = ((b & 0x07u64) << 18u32) | ((c1 & 0x3Fu64) << 12u32) | ((c2 & 0x3Fu64) << 6u32) | (c3 & 0x3Fu64);
+            if cp < 0x10000u64 { return (out, false); }
+            adv = 4u64;
+        } else {
+            return (out, false);
+        }
+        if cp > 0x10FFFFu64 { return (out, false); }
+        if cp >= 0xD800u64 && cp <= 0xDFFFu64 { return (out, false); }
+        if cp < 0x10000u64 {
+            out.push(cp.to_u16());
+        } else {
+            let v = cp - 0x10000u64;
+            out.push((0xD800u64 | (v >> 10u32)).to_u16());
+            out.push((0xDC00u64 | (v & 0x3FFu64)).to_u16());
+        }
+        i += adv;
+    }
+    (out, ok)
+}
+
+fn m175_open(path: [u8]) -> u64 needs { M175Pack } {
+    if path.len() == 0u64 || path.len() >= 32767u64 { return 0u64; }
+    for b in path { if b == 0u8 { return 0u64; } }
+    let (wide, ok) = m175_utf16_le(path);
+    if !ok { return 0u64; }
+    wide.push(0u16);   // CreateFileW wants a NUL-terminated wide string
+    M175Pack.open(wide.view_of())
+}
+
+fn m175_size(id: u64) -> u64 needs { M175Pack } {
+    M175Pack.size(id)
+}
+
+fn m175_close(id: u64) -> i32 needs { M175Pack } {
+    M175Pack.close(id)
+}
+
+// Blood read scheduling: offset-overflow guard, >16MiB chunking, short-read aggregation. The C
+// side is one raw ReadFile at an offset; everything around it is here.
+fn m175_read(id: u64, offset: u64, length: u64) -> Vec<u8> needs { M175Pack } fails { Invalid } {
+    if length == 0u64 { return Vec.with_capacity<u8>(0u64); }
+    if offset + length < offset { fail Invalid { reason: "read_offset_overflow" }; }
+    let data = Vec.filled<u8>(length, 0u8);
+    let done = 0u64;
+    while done < length {
+        let room = length - done;
+        let chunk = if room > M175_CHUNK { M175_CHUNK } else { room };
+        if offset + done + chunk < offset + done { fail Invalid { reason: "read_offset_overflow" }; }
+        let rc = M175Pack.read(id, offset + done, mut data.items.slice_mut(done, done + chunk));
+        if rc <= 0 { fail Invalid { reason: "short_range_read" }; }
+        done += rc.to_u64();
+    }
+    data
+}
+
+// m175_inspect: the pack.blood inspect() parse, verbatim, on the m175 reader. Same BASALTMF header
+// gate, same section table walk (name NUL+padding, offset>=ALIGN+aligned+<=file_size, bytes<=file_size-
+// offset, duplicate/overlap), same meta JSON + qwen4exp geometry + experts.layout directory check.
+fn m175_inspect(id: u64) -> Pack needs { M175Pack } fails { Invalid } {
+    let file_size = M175Pack.size(id);
+    let buffer = m175_read(id, 0u64, HEADER)?;
+    let h = buffer.view_of();
+    let version = std.bytes.load_u32_le(h, 8u64);
+    let count = std.bytes.load_u32_le(h, 12u64).to_u64();
+    if utf8(h[0u64..8u64])? != "BASALTMF" || (version != 2u32 && version != 3u32) ||
+        u64_at(h, 16u64) != file_size || count == 0u64 || count > 511u64 {
+        fail Invalid { reason: "header_shape" };
+    }
+    for i in 24u64..64u64 {
+        if h[i] != 0u8 { fail Invalid { reason: "multipart_or_reserved_header" }; }
+    }
+    let sections: Vec<Section> = Vec.with_capacity(count);
+    for i in 0u64..count {
+        let start = 64u64 + 128u64 * i;
+        let end = start + 64u64;
+        let name_end = start;
+        while name_end < end && h[name_end] != 0u8 { name_end += 1u64; }
+        if name_end == start || name_end == end { fail Invalid { reason: "section_name" }; }
+        for j in name_end..end { if h[j] != 0u8 { fail Invalid { reason: "section_name_padding" }; } }
+        let name = utf8(h[start..name_end])?;
+        let offset = u64_at(h, end);
+        let bytes = u64_at(h, end + 8u64);
+        if offset < ALIGN || offset % ALIGN != 0u64 || offset > file_size ||
+            bytes == 0u64 || bytes > file_size - offset {
+            fail Invalid { reason: "section_range" };
+        }
+        for j in start + 112u64..start + 128u64 {
+            if h[j] != 0u8 { fail Invalid { reason: "multipart_or_reserved_section" }; }
+        }
+        for other in sections {
+            if other.name == name || (offset < other.offset + other.bytes && other.offset < offset + bytes) {
+                fail Invalid { reason: "duplicate_or_overlapping_section" };
+            }
+        }
+        sections.push(Section { name, offset, bytes });
+    }
+    let meta = section(sections.view_of(), "meta")?;
+    if meta.bytes > 16777216u64 {
+        fail Invalid { reason: "unsupported_profile_size" };
+    }
+    let metadata = m175_read(id, meta.offset, meta.bytes)?;
+    let meta_value = std.json.Value.parse(utf8(metadata.view_of())?) ?? std.json.Value.Null;
+    let arch = "";
+    if meta_value.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(a) { arch = a.as_str() ?? ""; }
+    }
+    if arch == "qwen4exp" {
+        let experts = section(sections.view_of(), "experts")?;
+        let layout = section(sections.view_of(), "experts.layout")?;
+        if experts.bytes != TOTAL_EXPERT_BYTES || layout.bytes > 4096u64 {
+            fail Invalid { reason: "unsupported_profile_size" };
+        }
+        if !check_meta(meta_value) { fail Invalid { reason: "unsupported_model_geometry" }; }
+        let expected = "# experts v6: layer gu_type d_type offset blob_bytes (n_expert $EXPERTS, total $TOTAL_EXPERT_BYTES); an NVFP4 blob ends in FP32 {s_gate, s_up, s_down, 0}\n";
+        for layer in 0u64..LAYERS {
+            let offset = layer * EXPERTS * BLOB_BYTES;
+            expected = "${expected}$layer 40 40 $offset $BLOB_BYTES\n";
+        }
+        let text = m175_read(id, layout.offset, layout.bytes)?;
+        if utf8(text.view_of())? != expected { fail Invalid { reason: "unsupported_experts_layout" }; }
+        Pack { version, experts, sections, meta: meta_value }
+    } else {
+        let experts = Section { name: "experts", offset: 0u64, bytes: 0u64 };
+        for entry in sections {
+            if entry.name == "experts" { experts = entry.clone(); break; }
+        }
+        Pack { version, experts, sections, meta: meta_value }
+    }
+}

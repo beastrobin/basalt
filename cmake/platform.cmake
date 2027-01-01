@@ -68,6 +68,11 @@ add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp ${BASALT_CMAKE_ROOT}/src/platform/log.cpp ${BASALT_CMAKE_ROOT}/src/platform/throw.cpp)
+option(BLOOD_SOL_PLATFORM_MEMORY "Build the opt-in platform memory measurement-to-budget policy" OFF)
+if(BLOOD_SOL_PLATFORM_MEMORY)
+  target_sources(platform PRIVATE ${BASALT_CMAKE_ROOT}/src/platform/sol_platform_memory.cpp)
+  target_compile_definitions(platform PRIVATE BLOOD_SOL_PLATFORM_MEMORY)
+endif()
 target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
@@ -79,6 +84,11 @@ endif()
 
 # The GGUF reader and a split model's shards (host-only like `platform`).
 add_library(artifact STATIC ${BASALT_CMAKE_ROOT}/src/artifact/gguf_file.cpp ${BASALT_CMAKE_ROOT}/src/artifact/gguf_split.cpp)
+option(BLOOD_SOL_GGUF_PARSE "Build the opt-in generic Blood GGUF metadata reader" OFF)
+if(BLOOD_SOL_GGUF_PARSE)
+  target_sources(artifact PRIVATE ${BASALT_CMAKE_ROOT}/src/artifact/sol_gguf_parse.cpp)
+  target_compile_definitions(artifact PRIVATE BLOOD_SOL_GGUF_PARSE)
+endif()
 target_include_directories(artifact PUBLIC ${BASALT_CMAKE_ROOT}/include)
 target_link_libraries(artifact PUBLIC platform warnings)
 

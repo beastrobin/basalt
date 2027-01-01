@@ -1,5 +1,6 @@
 // src/model/multi_gpu.cpp - see include/basalt/model/multi_gpu.hpp.
 #include "basalt/model/multi_gpu.hpp"
+#include "basalt/core/m304_blood_split_cut.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -124,6 +125,49 @@ SplitCut split_cut(const GpuCards& c, const SplitSpec& s) {
     SplitCut cut;
     const size_t n = c.cards.size();
     const int L = (int) s.layer.size();
+#ifdef BLOOD_M304_SPLIT_CUT
+    // M304: Blood cuts the model's layers over the cards of a gpu-mode split (the cumulative per-layer
+    // bytes, the --diag-gpu-cut override, the main-first greedy cut, the share-based cut, the nearest-fit
+    // repair, the per-card need and the refusals); C keeps the shares_for reading (gpu-share / bandwidth
+    // / free VRAM), the error text (card labels, shares, gib) and the device memory. This is the split
+    // lifecycle, distinct from the M298 expert tier and the M301 peer deal.
+    const bool m304_on = basalt::core::m304::blood_split_cut_enabled();
+    if (m304_on) {
+        const Shares sh = shares_for(c, ShareUse::Split);
+        std::vector<uint64_t> m304_fixed(n, 0), m304_room(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            m304_fixed[i] = i < s.fixed.size() ? s.fixed[i] : 0;
+            m304_room[i] = i < s.room.size() ? s.room[i] : 0;
+        }
+        const auto bc = basalt::core::m304::blood_split_cut(n, L, s.layer, m304_fixed, m304_room, c.diag_cut,
+                                                             c.main_first, sh.from == "gpu-share", sh.of);
+        if (bc.ok) {
+            cut.first = bc.first;
+            cut.need = bc.need;
+            if (bc.error == 1) {
+                cut.error = "gpu-mode split: " + std::to_string(L) + " layers over " + std::to_string(n) + " cards";
+            } else if (bc.error == 2) {
+                cut.error = "--diag-gpu-cut " + std::to_string(c.diag_cut) + ": expected a layer from 1 to " +
+                            std::to_string(L - 1) + " with two cards";
+            } else if (bc.error == 3) {
+                cut.error = "gpu-mode split: " + c.cards[bc.error_card].label + " would hold nothing: its share " +
+                            share_text(sh.of[bc.error_card]) + " (" + sh.from +
+                            ") is less than a layer; raise its gpu-share or leave it out of gpu";
+            } else if (bc.error == 4) {
+                const std::string m304_ctx =
+                    c.diag_cut > 0
+                        ? " at --diag-gpu-cut " + std::to_string(c.diag_cut)
+                        : (c.main_first && sh.from != "gpu-share") ? std::string(" with the cards before it full")
+                                                                   : " at share " + share_text(sh.of[bc.error_card]);
+                cut.error = "gpu-mode split: " + c.cards[bc.error_card].label + " takes " +
+                            cut_layers(cut, bc.error_card, L) + m304_ctx + " and needs " +
+                            gib(cut.need[bc.error_card]) + ", " + gib(m304_room[bc.error_card]) +
+                            " free; lower its gpu-share, max-context or parallel";
+            }
+            return cut;
+        }
+    }
+#endif
     auto fixed = [&](size_t i) { return i < s.fixed.size() ? s.fixed[i] : 0; };
     auto room = [&](size_t i) { return i < s.room.size() ? s.room[i] : 0; };
     if (n < 2 || L < (int) n) {

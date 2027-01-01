@@ -1,10 +1,29 @@
 // src/models/inkling2/session_state.cpp - a session's cache state: positions, trims, copies, saved cells, KV room and the experts' counts.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/core/mf16_inkling2_session_state.hpp"
 
 namespace basalt::models::inkling2 {
 
 // False once a cache's backing could not be confirmed (a clear or a release): the model stops then.
 bool Session::caches_usable() {
+    // MF16: the caches usable in pure Blood under BLOOD_MF16_INKLING2_SESSION_STATE (mode 0): ok = dspark_usable &&
+    // every pooled KV usable (bit i of pooled_usable = pooled[i].usable()).
+#ifdef BLOOD_MF16_INKLING2_SESSION_STATE
+    if (basalt::core::mf16::blood_mf16_enabled()) {
+        uint64_t pooled_usable = 0;
+        // M312 fix: Main's pooled_ is the fixed array core::PooledKv pooled_[2] (session_internal.hpp), not a vector -
+        // the Blood path counts it with sizeof (2), the loop bound stays < 64 for the pooled_usable bitmask.
+        for (size_t i = 0; i < sizeof(pooled_) / sizeof(pooled_[0]) && i < 64; ++i) if (pooled_[i].usable()) pooled_usable |= (1ull << i);
+        bool ok = basalt::core::mf16::blood_caches_usable(dspark_.usable(), (uint64_t)(sizeof(pooled_) / sizeof(pooled_[0])), pooled_usable);
+        if (basalt::core::mf16::last_status() == basalt::core::mf16::Mf16Status::Ok) {
+            if (!ok && !m_.wedged()) {
+                m_.wedge();
+                basalt::log::error("basalt inkling2", "a cache's device memory could not be confirmed: every later request is refused");
+            }
+            return ok;
+        }
+    }
+#endif
     bool ok = dspark_.usable();   // DSPARK HOOK
     for (const core::PooledKv& p : pooled_) ok = ok && p.usable();
     if (!ok && !m_.wedged()) {
@@ -16,6 +35,21 @@ bool Session::caches_usable() {
 
 // The positions every full-attention cache backs: the visits' and the drafter's full layers'.
 void Session::count_backed() {
+    // MF16: the positions backed in pure Blood under BLOOD_MF16_INKLING2_SESSION_STATE (mode 1): backed = context;
+    // for each PooledKv p, if !p.empty() backed = min(backed, cell_backing / position_bytes); if dspark_on backed =
+    // min(backed, max(0, dspark_backed_cells - kDsBlock)). The harness passes a single cell_backing/position_bytes (the
+    // minimum over the pooled caches).
+#ifdef BLOOD_MF16_INKLING2_SESSION_STATE
+    if (basalt::core::mf16::blood_mf16_enabled()) {
+        int64_t min_cb = -1; uint64_t min_pb = 0;
+        for (const core::PooledKv& p : pooled_)
+            if (!p.empty()) { if (min_cb < 0 || p.cell_backing() < (uint64_t) min_cb) { min_cb = (int64_t) p.cell_backing(); min_pb = p.position_bytes(); } }
+        if (min_cb < 0) min_cb = 0;
+        int64_t backed = basalt::core::mf16::blood_count_backed((int64_t) m_.context(), (uint64_t)(sizeof(pooled_) / sizeof(pooled_[0])),
+                (uint64_t) min_cb, min_pb, dspark_.on(), (int64_t) dspark_.backed_cells(), (int64_t) kDsBlock);
+        if (basalt::core::mf16::last_status() == basalt::core::mf16::Mf16Status::Ok) { backed_ = backed; return; }
+    }
+#endif
     backed_ = m_.context();
     for (const core::PooledKv& p : pooled_)   // the positions the mapped granules hold
         if (!p.empty()) backed_ = std::min(backed_, (int64_t) (p.cell_backing() / p.position_bytes()));
@@ -28,6 +62,21 @@ void Session::count_backed() {
 bool Session::drop_stale_read_ahead(std::string& err) {
     const uint64_t epoch = m_.placement_epoch();
     if (seen_epoch_ == epoch) return true;
+    // MF16: the read-ahead records dropped in pure Blood under BLOOD_MF16_INKLING2_SESSION_STATE (mode 2):
+    // memset_bytes = visits * 4 (the read-ahead records dropped).
+#ifdef BLOOD_MF16_INKLING2_SESSION_STATE
+    if (basalt::core::mf16::blood_mf16_enabled()) {
+        uint64_t memset_bytes = basalt::core::mf16::blood_drop_stale_read_ahead((uint64_t) g_.visits.size());
+        if (basalt::core::mf16::last_status() == basalt::core::mf16::Mf16Status::Ok) {
+            if (cudaMemsetAsync(rec_n_, 0, (size_t) memset_bytes, stream_) != cudaSuccess) {
+                err = "inkling2: the read-ahead records could not be dropped";
+                return false;
+            }
+            seen_epoch_ = epoch;
+            return true;
+        }
+    }
+#endif
     if (cudaMemsetAsync(rec_n_, 0, (size_t) g_.visits.size() * 4, stream_) != cudaSuccess) {
         err = "inkling2: the read-ahead records could not be dropped";
         return false;
@@ -43,8 +92,21 @@ bool Session::drop_stale_read_ahead(std::string& err) {
 // changes then), or when even without any copy the card has no room.
 bool Session::ensure_positions(int64_t positions, std::string& err) {
     if (positions <= backed_) return true;
+    // MF16: the KV pool target in pure Blood under BLOOD_MF16_INKLING2_SESSION_STATE (mode 3): positions <= backed ->
+    // ok, target = positions; else target = min(context, (positions + kv_step - 1) / kv_step * kv_step). The stock
+    // keeps the grow (the pool first, the copies go back, the map, the dspark); the blood target is used.
+    int64_t target;
+#ifdef BLOOD_MF16_INKLING2_SESSION_STATE
+    if (basalt::core::mf16::blood_mf16_enabled()) {
+        auto v = basalt::core::mf16::blood_ensure_positions_target(positions, backed_, (int64_t) m_.context(),
+                (int64_t) kv_step());
+        target = (basalt::core::mf16::last_status() == basalt::core::mf16::Mf16Status::Ok && v.ok) ? v.target
+                 : std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
+    } else { target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step()); }
+#else
+    target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
+#endif
     const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
-    const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
     // without --vram-reserve-mib a slot that takes a conversation beside another one counts its window graphs at their
     // cap (InklingModel::slots_holding): the keep counts one slot's
     const bool takes = !holding_;
@@ -295,6 +357,23 @@ bool Session::disk_identity_extra(std::string& out) const {
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
+    // MF16: the running state checkpoint in pure Blood under BLOOD_MF16_INKLING2_SESSION_STATE (mode 4): pos < 0 ||
+    // pos > context || (save && pos > cells_valid) -> error_code 1 "inkling2: checkpoint past valid cells"; save &&
+    // stale -> error_code 2 stale; save && hist_size - pos > kWindowRows -> error_code 3 "inkling2: the rings have
+    // moved on more than N positions past the checkpoint"; save && pos > hist_size -> error_code 4 "inkling2: a
+    // checkpoint past the session's position".
+#ifdef BLOOD_MF16_INKLING2_SESSION_STATE
+    if (basalt::core::mf16::blood_mf16_enabled()) {
+        auto v = basalt::core::mf16::blood_running_state_validate(pos, (int64_t) m_.context(), cells_valid_, save,
+                stale_, (int64_t) hist_.size(), (int64_t) kWindowRows);
+        if (basalt::core::mf16::last_status() == basalt::core::mf16::Mf16Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "inkling2: checkpoint past valid cells"};
+            if (v.error_code == 2) return stale();
+            if (v.error_code == 3) return {model::Status::Error, "inkling2: the rings have moved on more than " + std::to_string(kWindowRows) + " positions past the checkpoint"};
+            if (v.error_code == 4) return {model::Status::Error, "inkling2: a checkpoint past the session's position"};
+        }
+    }
+#endif
     if (pos < 0 || pos > m_.context() || (save && pos > cells_valid_))
         return {model::Status::Error, "inkling2: checkpoint past valid cells"};
     if (save && stale_) return stale();
@@ -397,6 +476,17 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
+    // MF16: the cached cells in pure Blood under BLOOD_MF16_INKLING2_SESSION_STATE (mode 5): cells_bytes = n_full_visits
+    // * 2 * positions * cell_bytes + dspark_cells_bytes (the full visits' k + v).
+#ifdef BLOOD_MF16_INKLING2_SESSION_STATE
+    if (basalt::core::mf16::blood_mf16_enabled()) {
+        uint64_t n_full_visits = 0;
+        for (const VisitCache& c : vc_) if (!c.ring) ++n_full_visits;
+        uint64_t b = basalt::core::mf16::blood_cells_bytes(positions, n_full_visits, (uint64_t) cell_bytes(),
+                (uint64_t) dspark_.cells_bytes(positions));
+        if (basalt::core::mf16::last_status() == basalt::core::mf16::Mf16Status::Ok) return (size_t) b;
+    }
+#endif
     size_t n = 0;
     for (const VisitCache& c : vc_)
         if (!c.ring) n += 2 * (size_t) positions * cell_bytes();

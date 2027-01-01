@@ -479,7 +479,8 @@ int64_t Engine::room_above_reserve(int side) const {
 
 
 int Engine::slot_kv_fits_after(int b, int64_t positions, int freed_b) {
-    if (kv_floor <= 0) return -1;
+    basalt::core::m248::m248_note_kv_fits_after_entry();   // M323: the scheduler entry (via session_pool preempt_for; the m170cb bridge lane bypasses it)
+    if (kv_floor <= 0) { basalt::core::m248::m248_note_skip_kv_floor0(); return -1; }   // M323: the elastic KV floor is off
     std::vector<basalt::core::KvCardNeed> cards;
     cards.reserve(stages.size() + 2);
     const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -498,8 +499,8 @@ int Engine::slot_kv_fits_after(int b, int64_t positions, int freed_b) {
         const int peers_now = k == 0 && o.batch > 1 ? peers_with_cells(sd, u) : 0;
         const int freed_peer = &u_freed != &u && basalt::core::session_kv_cells(u_freed) > 0 ? 1 : 0;
         const int peers_after = std::max(0, peers_now - freed_peer);
-        const int64_t floor_now = admission_floor_slots(base_floor, split_floor, read_new, kReadCells, peers_now);
-        const int64_t floor_after = admission_floor_slots(base_floor, split_floor, read_new, kReadCells, peers_after);
+        const int64_t floor_now = admission_floor_slots_blood(base_floor, split_floor, read_new, kReadCells, peers_now);     // M293: the Blood admission floor now/after
+        const int64_t floor_after = admission_floor_slots_blood(base_floor, split_floor, read_new, kReadCells, peers_after);
         const uint64_t spare_now = (uint64_t) kv_spare_bytes(sd, floor_now);
         const uint64_t spare_after = (uint64_t) kv_spare_bytes(sd, floor_after);
         const uint64_t extra_floor = spare_after > spare_now ? spare_after - spare_now : 0;

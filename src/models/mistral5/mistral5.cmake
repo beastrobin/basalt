@@ -20,6 +20,12 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
   src/models/mistral5/vision.cpp)
+# MF1/M286: the Mistral5 pack geometry + expert-admission Blood path (pack.hpp mx8_bytes / places.hpp
+# place_index / the admission decisions) gate under #ifdef BLOOD_MF1_MISTRAL5_PACK; the macro must be
+# defined for the Blood block to compile in (the runtime env then decides Blood vs stock) - the same
+# macro-not-compiled-in trap as the old M269. pack.hpp/places.hpp are inline headers included by the
+# model_mistral5 sources, so the macro is a target-wide definition.
+target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF1_MISTRAL5_PACK)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels

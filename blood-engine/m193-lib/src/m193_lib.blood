@@ -1,0 +1,1733 @@
+namespace bbm5a
+
+// M193: the thinnest ABI between the pure Blood dense.index parse/plan (m189_core) and the stock
+// WeightTable::load host planning. m193_plan_dense takes the index bytes, the arena size, the layer
+// count and the caller's skip names, runs the Blood parse + plan (placeholder skip merged in), and
+// writes a flat plan into the caller's buffer. The stock loader reads that buffer, builds its
+// WeightRefs from it and does the CUDA allocate/upload itself; a Blood error is returned as a
+// non-zero status so the loader fails closed (no CUDA) instead of falling back to its own parse.
+//
+// Flat `out` layout (all little-endian u64):
+//   [0]  pool        [8]  align       [16] n_tensors   [24] arena_bytes
+//   [32] shared      [40] n_layers    [48] n_rows
+//   [56 .. 56+8*n_layers)  per_layer[n_layers]
+//   [56+8*n_layers ..]     rows[n_rows], each M193_ROW_SZ (480) bytes:
+//     name[256] (NUL-padded char), then 28 u64 fields at +256 .. +472:
+//     file, kind, raw16, src_off, src_bytes, dst_off, dst_bytes, ne0, ne1, row_elems,
+//     code_bits, code_bias, group_elems, codebook, has_offset, codes_bytes, scales_bytes,
+//     offset_bytes, scales_fp16, act_kind, skipped, src_scale_bytes,
+//     plane_codes_src, plane_codes_dst, plane_scales_src, plane_scales_dst,
+//     plane_offset_src, plane_offset_dst.
+
+const M193_ROW_SZ: u64 = 480u64
+const M193_NAME_SZ: u64 = 256u64
+const M193_ERR_SZ: u64 = 512u64
+
+fn m193_write_str(mut buf: [u8], s: str) -> u64 {
+    let sb = std.bytes.of_str(s);
+    let n = if sb.len() < M193_ERR_SZ - 1u64 { sb.len() } else { M193_ERR_SZ - 1u64 };
+    let k = 0u64;
+    while k < n {
+        buf[k] = sb[k];
+        k += 1;
+    }
+    buf[n] = 0u8;
+    n
+}
+
+
+// write v as 8 little-endian bytes into buf[at..at+8] (the [u8] out buffer; std.bytes.store_u64_le
+// wants a buf<u8>, which the C slice parameter is not).
+fn m193_store_u64(mut buf: [u8], at: u64, v: u64) {
+    let x = v;
+    let i = 0u64;
+    while i < 8u64 {
+        buf[at + i] = (x % 256u64).to_u8();
+        x = x / 256u64;
+        i += 1;
+    }
+}
+
+@export("m193_plan_dense")
+pub fn m193_plan_dense(text: [u8], arena_bytes: u64, n_layers: i64, skip_names: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    let text_str = try { std.text.from_utf8_slice(text)? } catch {
+        std.Malformed { .. } => {
+            m193_write_str(mut err, "dense index: invalid utf8");
+            return 1u64;
+        }
+    };
+    let (idx, perr) = m189_parse_index(text_str);
+    if !perr.is_empty() {
+        m193_write_str(mut err, perr);
+        return 1u64;
+    }
+    // The skip set: the placeholder tensors (code_bits but no destination bytes - their bytes live in
+    // another section) merged with the caller's names (newline-separated).
+    let skip: Vec<str> = Vec.with_capacity(64u64);
+    let ri = 0u64;
+    while ri < idx.rows.len() {
+        let r = idx.rows[ri];
+        if r.dst_bytes == 0u64 && r.code_bits != 0i64 {
+            skip.push(r.name.clone());
+        }
+        ri += 1;
+    }
+    if skip_names.len() > 0u64 {
+        let sn = try { std.text.from_utf8_slice(skip_names)? } catch { std.Malformed { .. } => "" };
+        for nm in std.text.split(sn, "\n") {
+            let t = nm.trim();
+            if t.len() > 0 {
+                skip.push(t.clone());
+            }
+        }
+    }
+    let has_skip = skip.len() > 0u64;
+    let (plan, plerr) = m189_plan(idx, arena_bytes, skip.view_of(), has_skip, n_layers);
+    if !plerr.is_empty() {
+        m193_write_str(mut err, plerr);
+        return 2u64;
+    }
+    let n_layers_u = if n_layers > 0i64 { n_layers.to_u64() } else { 0u64 };
+    let n_rows = plan.rows.len();
+    m193_store_u64(mut out, 0u64, plan.pool);
+    m193_store_u64(mut out, 8u64, plan.align);
+    m193_store_u64(mut out, 16u64, plan.n_tensors);
+    m193_store_u64(mut out, 24u64, plan.arena_bytes);
+    m193_store_u64(mut out, 32u64, plan.shared);
+    m193_store_u64(mut out, 40u64, n_layers_u);
+    m193_store_u64(mut out, 48u64, n_rows);
+    let pl_base = 56u64;
+    let pi = 0u64;
+    while pi < n_layers_u {
+        m193_store_u64(mut out, pl_base + pi * 8u64, plan.per_layer[pi]);
+        pi += 1;
+    }
+    let row_base = pl_base + n_layers_u * 8u64;
+    let rri = 0u64;
+    while rri < n_rows {
+        let r = plan.rows[rri];
+        let rb = row_base + rri * M193_ROW_SZ;
+        let nb = std.bytes.of_str(r.name);
+        let cn = if nb.len() < M193_NAME_SZ { nb.len() } else { M193_NAME_SZ };
+        let k = 0u64;
+        while k < cn {
+            out[rb + k] = nb[k];
+            k += 1;
+        }
+        m193_store_u64(mut out, rb + 256u64, r.file.to_u64());
+        m193_store_u64(mut out, rb + 264u64, r.kind.to_u64());
+        m193_store_u64(mut out, rb + 272u64, if r.raw16 { 1u64 } else { 0u64 });
+        m193_store_u64(mut out, rb + 280u64, r.src_off);
+        m193_store_u64(mut out, rb + 288u64, r.src_bytes);
+        m193_store_u64(mut out, rb + 296u64, r.dst_off);
+        m193_store_u64(mut out, rb + 304u64, r.dst_bytes);
+        m193_store_u64(mut out, rb + 312u64, r.ne0.to_u64());
+        m193_store_u64(mut out, rb + 320u64, r.ne1.to_u64());
+        m193_store_u64(mut out, rb + 328u64, r.row_elems);
+        m193_store_u64(mut out, rb + 336u64, r.code_bits.to_u64());
+        m193_store_u64(mut out, rb + 344u64, r.code_bias.to_u64());
+        m193_store_u64(mut out, rb + 352u64, r.group_elems.to_u64());
+        m193_store_u64(mut out, rb + 360u64, r.codebook.to_u64());
+        m193_store_u64(mut out, rb + 368u64, r.has_offset.to_u64());
+        m193_store_u64(mut out, rb + 376u64, r.codes_bytes);
+        m193_store_u64(mut out, rb + 384u64, r.scales_bytes);
+        m193_store_u64(mut out, rb + 392u64, r.offset_bytes);
+        m193_store_u64(mut out, rb + 400u64, r.scales_fp16.to_u64());
+        m193_store_u64(mut out, rb + 408u64, r.act_kind.to_u64());
+        m193_store_u64(mut out, rb + 416u64, if r.skipped { 1u64 } else { 0u64 });
+        m193_store_u64(mut out, rb + 424u64, r.src_scale_bytes);
+        m193_store_u64(mut out, rb + 432u64, r.plane_codes_src);
+        m193_store_u64(mut out, rb + 440u64, r.plane_codes_dst);
+        m193_store_u64(mut out, rb + 448u64, r.plane_scales_src);
+        m193_store_u64(mut out, rb + 456u64, r.plane_scales_dst);
+        m193_store_u64(mut out, rb + 464u64, r.plane_offset_src);
+        m193_store_u64(mut out, rb + 472u64, r.plane_offset_dst);
+        rri += 1;
+    }
+    0u64
+}
+
+pub fn main() -> u8 {
+    0u8
+}
+
+// M197: the experts.layout schedule across the thinnest ABI. The pure Blood m189 experts parse
+// (m189_parse_experts_layout) runs over the section text; the geometry's n_layers is authoritative
+// (the stock loaders size p.experts by it and require every layer), while the Blood parser derives
+// n_layers from the max layer it saw - so the two are reconciled here and a mismatch fails closed.
+// Flat `out`: [0]=n_expert [8]=total [16]=n_layers, then n_layers x 32B per layer in layer order
+// (gu, dt, off, by as u64). A Blood error (bad line / missing layer / duplicate / out of range) is
+// returned as a non-zero status so the stock loader fails closed instead of falling back.
+@export("m197_experts_layout")
+pub fn m197_experts_layout(text: [u8], n_layers: i64, mut out: [u8], mut err: [u8]) -> u64 {
+    let text_str = try { std.text.from_utf8_slice(text)? } catch {
+        std.Malformed { .. } => {
+            m193_write_str(mut err, "experts.layout: invalid utf8");
+            return 1u64;
+        }
+    };
+    if n_layers <= 0i64 {
+        m193_write_str(mut err, "experts.layout: n_layers must be positive");
+        return 1u64;
+    }
+    let nl = n_layers.to_u64();
+    let (plan, perr) = m189_parse_experts_layout(text_str);
+    if !perr.is_empty() {
+        m193_write_str(mut err, perr);
+        return 2u64;
+    }
+    if plan.n_layers < nl {
+        let miss = plan.n_layers;
+        m193_write_str(mut err, "experts.layout: lists no experts for layer $miss");
+        return 2u64;
+    }
+    if plan.n_layers > nl {
+        m193_write_str(mut err, "experts.layout: layer out of range");
+        return 2u64;
+    }
+    m193_store_u64(mut out, 0u64, plan.n_expert);
+    m193_store_u64(mut out, 8u64, plan.total);
+    m193_store_u64(mut out, 16u64, nl);
+    let li = 0u64;
+    while li < plan.layers.len() {
+        let lyr = plan.layers[li];
+        let base = 24u64 + lyr.layer.to_u64() * 32u64;
+        m193_store_u64(mut out, base, lyr.gu.to_u64());
+        m193_store_u64(mut out, base + 8u64, lyr.dt.to_u64());
+        m193_store_u64(mut out, base + 16u64, lyr.off);
+        m193_store_u64(mut out, base + 24u64, lyr.by);
+        li += 1;
+    }
+    0u64
+}
+// Generic CPU-side speculation. C++ owns files, token history/index and learned state.
+// Blood consumes read-only slices and returns decisions without mutating the host.
+// Status 0=ok, 1=shape, 2=bounds, 3=numeric, 4=unknown. No successful output on error.
+fn sol_rd(b: [u8], word: u64) -> u64 {
+    let j = 0u64;
+    let v = 0u64;
+    while j < 8u64 { v = v | (b[word * 8u64 + j].to_u64() << (j * 8u64)); j += 1u64; }
+    v
+}
+
+fn sol_wr(mut b: [u8], word: u64, v: u64) {
+    let j = 0u64;
+    while j < 8u64 { b[word * 8u64 + j] = (v >> (j * 8u64)).to_u8(); j += 1u64; }
+}
+
+fn sol_f(b: [u8], word: u64) -> f64 { f64.from_bits(sol_rd(b, word)) }
+fn sol_finite(x: f64) -> bool { x == x && x - x == 0.0f64 }
+fn sol_prob(x: f64) -> bool { x >= 0.0f64 && x <= 1.0f64 }
+
+fn sol_controller(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 248u64 || out.len() < 32u64 { return 1u64; }
+    let nk = sol_rd(a, 1u64);
+    let mtp = sol_rd(a, 2u64);
+    if nk > 8u64 || mtp > 1u64 { return 2u64; }
+    let q = sol_f(a, 3u64);
+    let margin = sol_f(a, 4u64);
+    if !sol_prob(q) || !sol_finite(margin) { return 3u64; }
+    let d = sol_f(a, 13u64);
+    if !sol_finite(d) || d <= 0.0f64 { return 3u64; }
+    let baseline = 1.0f64 / d;
+    if !sol_finite(baseline) { return 3u64; }
+    let best = baseline;
+    let exp = 1.0f64;
+    let k_best = 0u64;
+    let source = 0u64;
+    let s = 1u64;
+    while s <= 2u64 {
+        let cap = if s == 1u64 { nk } else { 8u64 * mtp };
+        let costs = if s == 1u64 { 13u64 } else { 22u64 };
+        let e = 1.0f64;
+        let all = 1.0f64;
+        let k = 1u64;
+        while k <= cap {
+            let p = if s == 1u64 { q } else { sol_f(a, 4u64 + k) };
+            let cost = sol_f(a, costs + k);
+            if !sol_prob(p) || !sol_finite(cost) || cost <= 0.0f64 { return 3u64; }
+            all *= p;
+            e += all;
+            let r = e / cost;
+            if !sol_finite(r) { return 3u64; }
+            if r > best { best = r; exp = e; k_best = k; source = s; }
+            k += 1u64;
+        }
+        s += 1u64;
+    }
+    let threshold = baseline * (1.0f64 + margin);
+    if !sol_finite(threshold) { return 3u64; }
+    if source != 0u64 && best < threshold { source = 0u64; k_best = 0u64; exp = 1.0f64; best = baseline; }
+    sol_wr(mut out, 0u64, source);
+    sol_wr(mut out, 1u64, k_best);
+    sol_wr(mut out, 2u64, exp.to_bits());
+    sol_wr(mut out, 3u64, best.to_bits());
+    0u64
+}
+
+fn sol_width_rate(a: [u8], t: u64, e: f64) -> f64 {
+    let base = 5u64 + 3u64 * (t - 1u64);
+    let r = e / sol_f(a, base);
+    if sol_rd(a, base + 2u64) != 0u64 { r * 1.015f64 } else { r }
+}
+
+fn sol_probe(a: [u8], t: u64) -> bool { sol_rd(a, 6u64 + 3u64 * (t - 1u64)) != 0u64 }
+fn sol_chance(a: [u8], i: u64) -> f64 { sol_f(a, 101u64 + i) }
+
+fn sol_window(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 1056u64 || out.len() < 8u64 { return 1u64; }
+    let mode = sol_rd(a, 1u64);
+    let most = sol_rd(a, 2u64);
+    let limit = sol_rd(a, 3u64);  // widest neural window in tail mode; draft index j in verify mode
+    let hi = sol_f(a, 4u64);
+    if most == 0u64 || most > 32u64 || mode > 3u64 { return 2u64; }
+    if (mode == 2u64 && (limit == 0u64 || limit > most)) ||
+       (mode == 3u64 && (limit >= most - 1u64 || !sol_prob(hi))) { return 2u64; }
+    let rows = if mode == 3u64 { limit + 1u64 } else { most - 1u64 };
+    let i = 0u64;
+    while i < most {
+        let base = 5u64 + 3u64 * i;
+        let cost = sol_f(a, base);
+        if !sol_finite(cost) || cost <= 0.0f64 || !sol_finite(34.0f64 / cost) { return 3u64; }
+        if sol_rd(a, base + 1u64) > 1u64 || sol_rd(a, base + 2u64) > 1u64 { return 2u64; }
+        if i < rows && !sol_prob(sol_chance(a, i)) { return 3u64; }
+        i += 1u64;
+    }
+    let best = sol_width_rate(a, 1u64, 1.0f64);
+    let best_t = 1u64;
+    let e = 1.0f64;
+    let all = 1.0f64;
+    let t = 2u64;
+    if mode == 3u64 {
+        while t <= limit + 1u64 {
+            all *= sol_chance(a, t - 2u64);
+            e += all;
+            let r = sol_width_rate(a, t, e);
+            if r > best { best = r; best_t = t; }
+            t += 1u64;
+        }
+        let joint = all * sol_chance(a, limit);
+        while t <= most {
+            all *= if t == limit + 2u64 { sol_chance(a, limit) } else { hi };
+            e += all;
+            if sol_width_rate(a, t, e) > best { sol_wr(mut out, 0u64, 1u64); return 0u64; }
+            t += 1u64;
+        }
+        let probe = best_t == limit + 1u64 && sol_probe(a, limit + 2u64) && joint >= 0.85f64;
+        sol_wr(mut out, 0u64, if probe { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    let head = if mode == 2u64 { limit } else { most };
+    while t <= head {
+        all *= sol_chance(a, t - 2u64);
+        e += all;
+        let r = sol_width_rate(a, t, e);
+        if r > best { best = r; best_t = t; }
+        else if mode != 0u64 {
+            if sol_probe(a, t) && all >= 0.85f64 { best_t = t; }
+            break;
+        }
+        t += 1u64;
+    }
+    if mode == 0u64 && best_t < most && sol_probe(a, best_t + 1u64) {
+        let joint = 1.0f64;
+        let j = 0u64;
+        while j < best_t { joint *= sol_chance(a, j); j += 1u64; }
+        if joint >= 0.85f64 { best_t += 1u64; }
+    }
+    if mode == 2u64 && best_t == head && head < most {
+        best = sol_width_rate(a, head, e);
+        t = head + 1u64;
+        while t <= most {
+            all *= sol_chance(a, t - 2u64);
+            e += all;
+            let r = sol_width_rate(a, t, e);
+            if r > best { best = r; best_t = t; }
+            t += 1u64;
+        }
+    }
+    sol_wr(mut out, 0u64, best_t);
+    0u64
+}
+
+fn sol_lookup(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() < 56u64 || out.len() < 16u64 { return 1u64; }
+    let t = sol_rd(a, 1u64);
+    let last = sol_rd(a, 2u64);
+    let base = sol_f(a, 3u64);
+    let margin = sol_f(a, 4u64);
+    let q = sol_f(a, 5u64);
+    let probe = sol_rd(a, 6u64);
+    if t == 0u64 || t > 32u64 || last == 0u64 || last > 32u64 || probe > 1u64 { return 2u64; }
+    if a.len() != (last + 6u64) * 8u64 { return 1u64; }
+    let threshold = base * (1.0f64 + margin);
+    if !sol_finite(threshold) || !sol_prob(q) { return 3u64; }
+    let e = 1.0f64;
+    let qi = 1.0f64;
+    let best = 0.0f64;
+    let best_t = 0u64;
+    let j = 2u64;
+    while j <= last {
+        qi *= q;
+        e += qi;
+        let cost = sol_f(a, j + 5u64);
+        if !sol_finite(cost) || cost <= 0.0f64 { return 3u64; }
+        let rate = e / cost;
+        if !sol_finite(rate) { return 3u64; }
+        if rate > best { best = rate; best_t = j; }
+        j += 1u64;
+    }
+    if !(best_t > 0u64 && best > threshold) {
+        best_t = if last > t && probe != 0u64 && q >= 0.85f64 { last } else { 0u64 };
+    }
+    sol_wr(mut out, 0u64, if best_t != 0u64 { 1u64 } else { 0u64 });
+    sol_wr(mut out, 1u64, if best_t != 0u64 { best_t } else { t });
+    0u64
+}
+
+fn sol_vocab(a: [u8], rank: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 16u64 || rank.len() % 4u64 != 0u64 || out.len() != rank.len() { return 1u64; }
+    let n = rank.len() / 4u64;
+    let chunk = sol_rd(a, 1u64);
+    if n > 1048576u64 || chunk == 0u64 || chunk > 2147483647u64 { return 2u64; }
+    if n == 0u64 { return 0u64; }
+    let chunks = (n - 1u64) / chunk + 1u64;
+    let short = n - chunk * (chunks - 1u64);
+    let full_cycles = short * chunks;
+    let i = 0u64;
+    while i < n {
+        let c = if i < full_cycles { i % chunks } else { (i - full_cycles) % (chunks - 1u64) };
+        let row = if i < full_cycles { i / chunks } else { short + (i - full_cycles) / (chunks - 1u64) };
+        let dst = (c * chunk + row) * 4u64;
+        let from = i * 4u64;
+        let byte = 0u64;
+        while byte < 4u64 { out[dst + byte] = rank[from + byte]; byte += 1u64; }
+        i += 1u64;
+    }
+    0u64
+}
+
+fn sol_tok(hist: [u8], extra: [u8], base: u64, i: u64) -> u64 {
+    let j = if i < base { i * 4u64 } else { (i - base) * 4u64 };
+    if i < base {
+        hist[j].to_u64() | (hist[j + 1u64].to_u64() << 8u64) |
+        (hist[j + 2u64].to_u64() << 16u64) | (hist[j + 3u64].to_u64() << 24u64)
+    } else {
+        extra[j].to_u64() | (extra[j + 1u64].to_u64() << 8u64) |
+        (extra[j + 2u64].to_u64() << 16u64) | (extra[j + 3u64].to_u64() << 24u64)
+    }
+}
+
+fn sol_match(hist: [u8], extra: [u8], base: u64, cap: u64, p: u64, cur: u64) -> u64 {
+    let k = 0u64;
+    while k < cap && k <= p && sol_tok(hist, extra, base, p - k) == sol_tok(hist, extra, base, cur - k) {
+        k += 1u64;
+    }
+    k
+}
+
+fn sol_suffix(a: [u8], hist: [u8], extra: [u8], mut out: [u8]) -> u64 {
+    if a.len() < 40u64 || hist.len() % 4u64 != 0u64 || extra.len() % 4u64 != 0u64 || out.len() < 16u64 {
+        return 1u64;
+    }
+    let base = hist.len() / 4u64;
+    let n = extra.len() / 4u64;
+    let cursor = sol_rd(a, 3u64);
+    let count = sol_rd(a, 4u64);
+    let lo = sol_rd(a, 1u64);
+    let hi = sol_rd(a, 2u64);
+    if base > 2147483647u64 || n > 2147483647u64 - base || cursor > base || count > 16u64 ||
+       lo < 3u64 || hi < lo || hi > 2147483647u64 { return 2u64; }
+    if a.len() != (5u64 + count) * 8u64 { return 1u64; }
+    if base + n < 4u64 { sol_wr(mut out, 0u64, 0u64); sol_wr(mut out, 1u64, 0u64); return 0u64; }
+    let cur = base + n - 1u64;
+    let i = 0u64;
+    while i < count { if sol_rd(a, 5u64 + i) >= cur { return 2u64; }; i += 1u64; }
+    if cursor != 0u64 {
+        let pos = cursor;
+        i = 0u64;
+        while i < n && pos < base + i && sol_tok(hist, extra, base, pos) == sol_tok(hist, extra, base, base + i) {
+            pos += 1u64; i += 1u64;
+        }
+        if i == n && pos <= cur {
+            let len = sol_match(hist, extra, base, hi, pos - 1u64, cur);
+            if len >= lo { sol_wr(mut out, 0u64, pos); sol_wr(mut out, 1u64, len); return 0u64; }
+        }
+    }
+    let best = 0u64;
+    let end = 0u64;
+    // New hypothetical occurrences precede indexed candidates on ties.
+    let step = cur;
+    while step > base {
+        step -= 1u64;
+        let len = sol_match(hist, extra, base, hi, step, cur);
+        if len > best { best = len; end = step; }
+    }
+    i = 0u64;
+    while i < count {
+        let p = sol_rd(a, 5u64 + i);
+        let len = sol_match(hist, extra, base, hi, p, cur);
+        if len > best { best = len; end = p; }
+        i += 1u64;
+    }
+    sol_wr(mut out, 0u64, if best >= lo { end + 1u64 } else { 0u64 });
+    sol_wr(mut out, 1u64, if best >= lo { best } else { 0u64 });
+    0u64
+}
+
+// Interleaved gap/word boundaries into text. Even spans are punctuation/gaps;
+// odd spans are ASCII letter or decimal runs. Zero words marks a rejected row.
+struct SolFieldRow {
+    words: u64,
+    edge: [u64; 34],
+}
+
+fn sol_kind(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { 1u64 }
+    else if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) { 2u64 }
+    else { 0u64 }
+}
+
+fn sol_row(s: [u8], begin: u64, end: u64) -> SolFieldRow {
+    let edge = [0u64; 34];
+    let n = 0u64;
+    let i = begin;
+    if end <= begin || end - begin > 256u64 { return SolFieldRow { words: 0u64, edge: edge }; }
+    while true {
+        edge[2u64 * n] = i;
+        while i < end && sol_kind(s[i]) == 0u64 {
+            let c = s[i];
+            if c > 126u8 || (c < 32u8 && c != 9u8 && c != 13u8 && c != 10u8) {
+                return SolFieldRow { words: 0u64, edge: edge };
+            }
+            i += 1u64;
+        }
+        edge[2u64 * n + 1u64] = i;
+        if i == end { return SolFieldRow { words: n, edge: edge }; }
+        if n == 16u64 { return SolFieldRow { words: 0u64, edge: edge }; }
+        let kind = sol_kind(s[i]);
+        i += 1u64;
+        while i < end && sol_kind(s[i]) == kind { i += 1u64; }
+        n += 1u64;
+    }
+    SolFieldRow { words: 0u64, edge: edge }
+}
+
+fn sol_span_eq(a: [u8], b: [u8], as_: u64, ae: u64, bs: u64, be: u64) -> bool {
+    if ae - as_ != be - bs { return false; }
+    let j = 0u64;
+    while j < ae - as_ { if a[as_ + j] != b[bs + j] { return false; }; j += 1u64; }
+    true
+}
+
+fn sol_row_eq(a: [u8], b: [u8], x: SolFieldRow, y: SolFieldRow) -> bool {
+    if x.words != y.words || x.words == 0u64 { return false; }
+    let j = 0u64;
+    while j <= x.words {
+        let i = 2u64 * j;
+        if !sol_span_eq(a, b, x.edge[i], x.edge[i + 1u64], y.edge[i], y.edge[i + 1u64]) { return false; }
+        j += 1u64;
+    }
+    true
+}
+
+fn sol_word_eq(a: [u8], b: [u8], x: SolFieldRow, y: SolFieldRow, j: u64, k: u64) -> bool {
+    let xi = 2u64 * j + 1u64;
+    let yi = 2u64 * k + 1u64;
+    sol_span_eq(a, b, x.edge[xi], x.edge[xi + 1u64], y.edge[yi], y.edge[yi + 1u64])
+}
+
+fn sol_rfind(s: [u8], before: u64, delim: u64) -> u64 {
+    let i = before;
+    while i >= delim {
+        i -= 1u64;
+        if delim == 1u64 && s[i] == 10u8 { return i; }
+        if delim == 2u64 && s[i - 1u64] == 125u8 && s[i] == 44u8 { return i - 1u64; }
+    }
+    s.len()
+}
+
+fn sol_line(s: [u8], begin: u64) -> u64 {
+    let end = begin;
+    while end < s.len() && s[end] != 10u8 { end += 1u64; }
+    end
+}
+
+fn sol_copy_tail(mut dst: [u8], s: [u8], begin: u64, end: u64, at: u64) -> u64 {
+    let i = 0u64;
+    while i < end - begin && at + i < dst.len() {
+        dst[at + i] = s[begin + i];
+        i += 1u64;
+    }
+    at + end - begin
+}
+
+fn sol_continue(source: [u8], reply: [u8], e0: SolFieldRow, e1: SolFieldRow, e2: SolFieldRow,
+                partial: u64, mut out: [u8]) {
+    let at = 0u64;
+    let prev0 = 0u64;
+    let prev1 = 0u64;
+    let run = 0u64;
+    let found = false;
+    let length = 0u64;
+    let tail = [0u8; 768];
+    while at < source.len() {
+        let end = sol_line(source, at);
+        let row = sol_row(source, at, end);
+        let next_at = if end == source.len() { end } else { end + 1u64 };
+        if row.words == 0u64 { run = 0u64; }
+        else {
+            if run >= 2u64 {
+                let r0 = sol_row(source, prev0, prev1 - 1u64);
+                let r1 = sol_row(source, prev1, at - 1u64);
+                if sol_row_eq(source, source, row, r0) && sol_row_eq(source, source, row, r1) {
+                    let candidate = [16u64; 16];
+                    let ok = true;
+                    let ambiguous = false;
+                    let j = 0u64;
+                    while j < e2.words && ok {
+                        if !(sol_word_eq(reply, reply, e0, e2, j, j) && sol_word_eq(reply, reply, e1, e2, j, j)) {
+                            let k = 0u64;
+                            while k < row.words {
+                                if sol_word_eq(source, reply, row, e2, k, j) &&
+                                   sol_word_eq(source, reply, r0, e0, k, j) && sol_word_eq(source, reply, r1, e1, k, j) {
+                                    if candidate[j] != 16u64 { ambiguous = true; }
+                                    candidate[j] = k;
+                                }
+                                k += 1u64;
+                            }
+                            if candidate[j] == 16u64 { ok = false; }
+                        }
+                        j += 1u64;
+                    }
+                    if ok {
+                        if ambiguous || found { return; }
+                        found = true;
+                        let ahead = next_at;
+                        let r = 0u64;
+                        while ahead < source.len() && r < 8u64 && length < 512u64 {
+                            let stop = sol_line(source, ahead);
+                            let next = sol_row(source, ahead, stop);
+                            if !sol_row_eq(source, source, row, next) { break; }
+                            j = 0u64;
+                            while j < e2.words {
+                                let i = 2u64 * j;
+                                length = sol_copy_tail(mut tail[..], reply, e2.edge[i], e2.edge[i + 1u64], length);
+                                if candidate[j] == 16u64 {
+                                    length = sol_copy_tail(mut tail[..], reply, e2.edge[i + 1u64], e2.edge[i + 2u64], length);
+                                } else {
+                                    let k = 2u64 * candidate[j] + 1u64;
+                                    length = sol_copy_tail(mut tail[..], source, next.edge[k], next.edge[k + 1u64], length);
+                                }
+                                j += 1u64;
+                            }
+                            let i = 2u64 * e2.words;
+                            length = sol_copy_tail(mut tail[..], reply, e2.edge[i], e2.edge[i + 1u64], length);
+                            ahead = if stop == source.len() { stop } else { stop + 1u64 };
+                            r += 1u64;
+                        }
+                    }
+                }
+            }
+            prev0 = prev1;
+            prev1 = at;
+            run += 1u64;
+        }
+        at = next_at;
+    }
+    let consumed = reply.len() - partial;
+    if !found || length <= consumed ||
+       !sol_span_eq(tail[..], reply, 0u64, consumed, partial, reply.len()) { return; }
+    let n = if length - consumed < 512u64 { length - consumed } else { 512u64 };
+    sol_copy_tail(mut out, tail[..], consumed, consumed + n, 8u64);
+    sol_wr(mut out, 0u64, n);
+}
+
+// True means this delimiter recognized the recent rows; stock falls back to the
+// other delimiter only when recent() failed, never after a failed source mapping.
+fn sol_recent(source: [u8], reply: [u8], delim: u64, mut out: [u8]) -> bool {
+    let e = sol_rfind(reply, reply.len(), delim);
+    if e == reply.len() || e < delim || reply.len() - e - delim > 256u64 { return false; }
+    let c = sol_rfind(reply, e, delim);
+    if c == reply.len() || c < delim { return false; }
+    let b = sol_rfind(reply, c, delim);
+    if b == reply.len() || b < delim { return false; }
+    let a = sol_rfind(reply, b, delim);
+    if a == reply.len() { return false; }
+    let r0 = sol_row(reply, a + delim, b + delim);
+    let r1 = sol_row(reply, b + delim, c + delim);
+    let r2 = sol_row(reply, c + delim, e + delim);
+    if !sol_row_eq(reply, reply, r0, r2) || !sol_row_eq(reply, reply, r1, r2) { return false; }
+    let changes = 0u64;
+    let j = 0u64;
+    while j < r2.words {
+        if !sol_word_eq(reply, reply, r0, r1, j, j) || !sol_word_eq(reply, reply, r1, r2, j, j) { changes += 1u64; }
+        j += 1u64;
+    }
+    if changes < 2u64 { return false; }
+    sol_continue(source, reply, r0, r1, r2, e + delim, mut out);
+    true
+}
+
+fn sol_fields(a: [u8], source: [u8], reply: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 16u64 || out.len() < 520u64 { return 1u64; }
+    let flags = sol_rd(a, 1u64);
+    if source.len() > 32768u64 || reply.len() > 32768u64 || flags > 3u64 { return 2u64; }
+    sol_wr(mut out, 0u64, 0u64);
+    let done = (flags & 1u64) != 0u64 && sol_recent(source, reply, 1u64, mut out);
+    if !done && (flags & 2u64) != 0u64 { sol_recent(source, reply, 2u64, mut out); }
+    0u64
+}
+
+@export("sol_common_spec_v1")
+pub fn sol_common_spec_v1(a: [u8], primary: [u8], extra: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if a.len() < 8u64 { return 1u64; }
+    let op = sol_rd(a, 0u64);
+    let st = if op == 0u64 { sol_controller(a, mut out) }
+        else if op == 1u64 { sol_window(a, mut out) }
+        else if op == 2u64 { sol_lookup(a, mut out) }
+        else if op == 3u64 { sol_vocab(a, primary, mut out) }
+        else if op == 4u64 { sol_suffix(a, primary, extra, mut out) }
+        else if op == 5u64 { sol_fields(a, primary, extra, mut out) }
+        else { 4u64 };
+    if st != 0u64 { m193_write_str(mut err, "sol_common_spec_v1: rejected request"); }
+    st
+}
+
+// Sol host model planning: stage timing/link cuts and shared batch segments.
+// Keep this versioned export independent of the common-spec ABI.
+fn sol_hp_rd(b: [u8], word: u64) -> u64 {
+    let i = 0u64; let v = 0u64;
+    while i < 8u64 { v = v | (b[word * 8u64 + i].to_u64() << (i * 8u64)); i += 1u64; }
+    v
+}
+fn sol_hp_wr(mut b: [u8], word: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 { b[word * 8u64 + i] = (v >> (i * 8u64)).to_u8(); i += 1u64; }
+}
+fn sol_hp_f(b: [u8], word: u64) -> f64 { f64.from_bits(sol_hp_rd(b, word)) }
+fn sol_hp_finite(v: f64) -> bool { v == v && v - v == 0.0f64 }
+
+fn sol_hp_read(end: u64, n1: u64, a: f64, b: f64, chunks: u64) -> f64 {
+    let n0 = (end - n1).to_f64();
+    let done = 0.0f64;
+    let j = 1u64;
+    while j <= chunks {
+        let v = j.to_f64() * n0 * a;
+        done = (if v < done { done } else { v }) + n1.to_f64() * b;
+        j += 1u64;
+    }
+    done + n1.to_f64() * a
+}
+fn sol_hp_stage(a: [u8], mut out: [u8], op: u64) -> u64 {
+    if out.len() < 8u64 { return 1u64; }
+    if op == 0u64 {
+        if a.len() != 48u64 { return 1u64; }
+        let end = sol_hp_rd(a, 1u64);
+        let n1 = sol_hp_rd(a, 2u64);
+        let chunks = sol_hp_rd(a, 3u64);
+        let va = sol_hp_f(a, 4u64);
+        let vb = sol_hp_f(a, 5u64);
+        if end > 2147483647u64 || n1 > end || chunks > 1048576u64 { return 2u64; }
+        if !sol_hp_finite(va) || !sol_hp_finite(vb) || va < 0.0f64 || vb < 0.0f64 { return 3u64; }
+        let result = sol_hp_read(end, n1, va, vb, chunks);
+        if !sol_hp_finite(result) { return 3u64; }
+        sol_hp_wr(mut out, 0u64, result.to_bits());
+        return 0u64;
+    }
+    if a.len() != 64u64 { return 1u64; }
+    let end = sol_hp_rd(a, 1u64);
+    let widest = sol_hp_rd(a, 2u64);
+    let prior = sol_hp_rd(a, 3u64);
+    let cut = sol_hp_rd(a, 4u64);
+    let chunks = sol_hp_rd(a, 5u64);
+    let total_ms = sol_hp_f(a, 6u64);
+    let stage_ms = sol_hp_f(a, 7u64);
+    if end == 0u64 || end > 4096u64 || widest > end || prior < widest || prior > end ||
+       cut == 0u64 || cut >= end || chunks < 4u64 || chunks > 1048576u64 ||
+       chunks * (end - widest + 49u64) > 16777216u64 { return 2u64; }
+    if !sol_hp_finite(total_ms) || !sol_hp_finite(stage_ms) || total_ms <= 0.0f64 || stage_ms <= 0.0f64 { return 3u64; }
+    let n1 = end - cut;
+    let b = stage_ms / (chunks.to_f64() * n1.to_f64());
+    let lo = 0.0f64;
+    let hi = total_ms / cut.to_f64();
+    let i = 0u64;
+    while i < 48u64 {
+        let mid = 0.5f64 * (lo + hi);
+        let ms = sol_hp_read(end, n1, mid, b, chunks);
+        if !sol_hp_finite(ms) { return 3u64; }
+        if ms < total_ms { lo = mid; } else { hi = mid; }
+        i += 1u64;
+    }
+    let va = 0.5f64 * (lo + hi);
+    let best = end - prior;
+    let best_ms = sol_hp_read(end, best, va, b, chunks);
+    if !sol_hp_finite(best_ms) { return 3u64; }
+    let keep_ms = best_ms;
+    i = 0u64;
+    while i <= end - widest {
+        let ms = sol_hp_read(end, i, va, b, chunks);
+        if !sol_hp_finite(ms) { return 3u64; }
+        if ms < best_ms { best = i; best_ms = ms; }
+        i += 1u64;
+    }
+    let next = if best != end - prior && best_ms < (1.0f64 - 0.03f64) * keep_ms { end - best } else { prior };
+    sol_hp_wr(mut out, 0u64, next);
+    0u64
+}
+
+fn sol_hp_links(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() < 32u64 { return 1u64; }
+    let n = sol_hp_rd(a, 1u64);
+    let layers = sol_hp_rd(a, 2u64);
+    let minmain = sol_hp_rd(a, 3u64);
+    if n < 2u64 || n > 64u64 || layers > 2147483647u64 || minmain < 1u64 || minmain >= layers { return 2u64; }
+    if a.len() != (4u64 + 3u64 * n) * 8u64 || out.len() < n * 8u64 { return 1u64; }
+    let base_bw = sol_hp_f(a, 5u64);
+    let base_link = sol_hp_f(a, 6u64);
+    if !sol_hp_finite(base_bw) || !sol_hp_finite(base_link) || base_bw <= 0.0f64 || base_link <= 0.0f64 { return 3u64; }
+    let w = [0.0f64; 64];
+    let capped = [false; 64];
+    let first = [0u64; 64];
+    w[0u64] = 1.0f64;
+    let any = false;
+    let i = 0u64;
+    while i < n {
+        let p = 4u64 + i * 3u64;
+        let start = sol_hp_rd(a, p);
+        let bw = sol_hp_f(a, p + 1u64);
+        let link = sol_hp_f(a, p + 2u64);
+        if start > layers { return 2u64; }
+        if !sol_hp_finite(bw) || bw < 0.0f64 || !sol_hp_finite(link) || link <= 0.0f64 { return 3u64; }
+        first[i] = start;
+        if i > 0u64 {
+            let rb = bw / base_bw;
+            let rl = link / base_link;
+            if !sol_hp_finite(rb) || !sol_hp_finite(rl) { return 3u64; }
+            capped[i] = rl < rb;
+            any = any || capped[i];
+            w[i] = if capped[i] { rl } else { rb };
+        }
+        i += 1u64;
+    }
+    if !any {
+        i = 0u64;
+        while i < n { sol_hp_wr(mut out, i, first[i]); i += 1u64; }
+        return 0u64;
+    }
+    let sum = 0.0f64;
+    let again = true;
+    while again {
+        sum = 0.0f64;
+        i = 0u64;
+        while i < n { sum += w[i]; i += 1u64; }
+        if !sol_hp_finite(sum) || sum <= 0.0f64 { return 3u64; }
+        again = false;
+        i = 1u64;
+        while i < n {
+            if w[i] > 0.0f64 && capped[i] && (w[i] / sum) * layers.to_f64() < 2.0f64 {
+                w[i] = 0.0f64; again = true;
+            }
+            i += 1u64;
+        }
+    }
+    let count = [0u64; 64];
+    let total = 0u64;
+    i = 1u64;
+    while i < n {
+        if w[i] > 0.0f64 {
+            let end = if i + 1u64 < n { first[i + 1u64] } else { layers };
+            let bw_cnt = if end > first[i] { end - first[i] } else { 0u64 };
+            let exact = (w[i] / sum) * layers.to_f64();
+            if !sol_hp_finite(exact) || exact < 0.0f64 || exact > layers.to_f64() { return 3u64; }
+            let floor = exact.to_u64();
+            let rnd = if exact - floor.to_f64() >= 0.5f64 { floor + 1u64 } else { floor };
+            let want = if rnd > 0u64 { rnd } else { 1u64 };
+            count[i] = if capped[i] && bw_cnt < want { bw_cnt } else { want };
+            total += count[i];
+        }
+        i += 1u64;
+    }
+    // Normally only rounding needs adjustment. Limit anomalously large forced reductions
+    // to the legacy fallback instead of monopolizing an engine thread.
+    let max_peer = layers - minmain;
+    if total > max_peer && total - max_peer > 1048576u64 { return 2u64; }
+    while total > max_peer {
+        let best = 0u64;
+        i = 1u64;
+        while i < n { if count[i] > count[best] { best = i; }; i += 1u64; }
+        if best == 0u64 || count[best] == 0u64 { break; }
+        count[best] -= 1u64; total -= 1u64;
+    }
+    let at = layers;
+    i = n;
+    while i > 1u64 { i -= 1u64; at -= count[i]; sol_hp_wr(mut out, i, at); }
+    sol_hp_wr(mut out, 0u64, 0u64);
+    0u64
+}
+
+// Batch build: metadata only. No device addresses or token dereferences cross into Blood.
+// Return row starts, total rows and max position; C owns token/position materialization.
+fn sol_hp_batch(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() < 32u64 { return 1u64; }
+    let n = sol_hp_rd(a, 1u64);
+    let cap = sol_hp_rd(a, 2u64);
+    let ctx = sol_hp_rd(a, 3u64);
+    if n == 0u64 || n > 64u64 || cap > 2147483647u64 || ctx > 9223372036854775807u64 { return 2u64; }
+    if a.len() != (4u64 + 3u64 * n) * 8u64 || out.len() < (2u64 + n) * 8u64 { return 1u64; }
+    let rows = 0u64;
+    let max_pos = 0u64;
+    let starts = [0u64; 64];
+    let i = 0u64;
+    while i < n {
+        let p = 4u64 + 3u64 * i;
+        let nr = sol_hp_rd(a, p);
+        let pos = sol_hp_rd(a, p + 1u64);
+        let have = sol_hp_rd(a, p + 2u64);
+        if nr == 0u64 || nr > 2147483647u64 || have != 1u64 || pos > ctx || nr > ctx - pos ||
+           pos > 2147483647u64 || nr - 1u64 > 2147483647u64 - pos || nr > 2147483647u64 - rows { return 2u64; }
+        starts[i] = rows;
+        rows += nr;
+        let last = pos + nr - 1u64;
+        if last > max_pos { max_pos = last; }
+        i += 1u64;
+    }
+    if rows > cap { return 2u64; }
+    sol_hp_wr(mut out, 0u64, rows);
+    sol_hp_wr(mut out, 1u64, max_pos);
+    i = 0u64;
+    while i < n { sol_hp_wr(mut out, 2u64 + i, starts[i]); i += 1u64; }
+    0u64
+}
+
+fn sol_hp_device(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() < 24u64 { return 1u64; }
+    let n = sol_hp_rd(a, 1u64);
+    let rows = sol_hp_rd(a, 2u64);
+    if n > 64u64 || rows > 2147483647u64 { return 2u64; }
+    if a.len() != (3u64 + n) * 8u64 || out.len() < (2u64 + n) * 8u64 { return 1u64; }
+    let i = 0u64; let prev = 0u64;
+    while i < n {
+        let r = sol_hp_rd(a, 3u64 + i);
+        if r >= rows || (i == 0u64 && r != 0u64) || (i > 0u64 && r <= prev) { return 2u64; }
+        prev = r;
+        i += 1u64;
+    }
+    if n == 0u64 && rows != 0u64 { return 2u64; }
+    sol_hp_wr(mut out, 0u64, n);
+    i = 0u64;
+    while i < n { sol_hp_wr(mut out, 1u64 + i, sol_hp_rd(a, 3u64 + i)); i += 1u64; }
+    sol_hp_wr(mut out, 1u64 + n, rows);
+    0u64
+}
+
+@export("sol_model_host_plan_v1")
+pub fn sol_model_host_plan_v1(a: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if a.len() < 8u64 { return 1u64; }
+    let op = sol_hp_rd(a, 0u64);
+    let st = if op <= 1u64 { sol_hp_stage(a, mut out, op) }
+        else if op == 2u64 { sol_hp_links(a, mut out) }
+        else if op == 3u64 { sol_hp_batch(a, mut out) }
+        else if op == 4u64 { sol_hp_device(a, mut out) }
+        else { 4u64 };
+    if st != 0u64 { m193_write_str(mut err, "sol_model_host_plan_v1: rejected request"); }
+    st
+}
+
+// Sol adapter metadata: GGUF/PEFT pair geometry, target matching, stacked
+// factor memory plans, and the existing cache identity (not a new hash).
+const SOL_AD_MAX: u64 = 18446744073709551615u64
+fn sol_ad_rd(b: [u8], word: u64) -> u64 {
+    let i = 0u64; let v = 0u64;
+    while i < 8u64 { v = v | (b[word * 8u64 + i].to_u64() << (i * 8u64)); i += 1u64; }
+    v
+}
+fn sol_ad_wr(mut b: [u8], word: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 { b[word * 8u64 + i] = (v >> (i * 8u64)).to_u8(); i += 1u64; }
+}
+fn sol_ad_geom(a: [u8], mut out: [u8], op: u64) -> u64 {
+    if a.len() != 120u64 || out.len() < 80u64 { return 1u64; }
+    let an = sol_ad_rd(a, 1u64);
+    let bn = sol_ad_rd(a, 2u64);
+    let embed = sol_ad_rd(a, 3u64);
+    let own = sol_ad_rd(a, 6u64);
+    if an == 0u64 || bn == 0u64 || an > 4u64 || bn > 4u64 || embed > 1u64 || own > 1u64 { return 2u64; }
+    let d = [1u64; 8];
+    let j = 0u64;
+    while j < an { d[j] = sol_ad_rd(a, 7u64 + j); if d[j] == 0u64 { return 2u64; }; j += 1u64; }
+    j = 0u64;
+    while j < bn { d[4u64+j] = sol_ad_rd(a, 11u64 + j); if d[4u64+j] == 0u64 { return 2u64; }; j += 1u64; }
+    let rank = 0u64; let inw = 0u64; let outw = 0u64; let experts = 0u64;
+    if op == 0u64 {
+        rank = d[4u64];
+        inw = if embed != 0u64 { d[1u64] } else { d[0u64] };
+        outw = d[5u64]; experts = d[6u64];
+        if d[3u64] != 1u64 || d[7u64] != 1u64 || d[2u64] != experts ||
+           (if embed != 0u64 { d[0u64] } else { d[1u64] }) != rank { return 2u64; }
+    } else {
+        experts = sol_ad_rd(a, 4u64);
+        if an != 2u64 || bn != 2u64 || d[0u64] != d[5u64] ||
+           experts == 0u64 || d[0u64] % experts != 0u64 { return 2u64; }
+        rank = d[0u64] / experts;
+        inw = d[1u64]; outw = d[4u64];
+        if own == 0u64 && f64.from_bits(sol_ad_rd(a, 5u64)) != rank.to_f64() { return 3u64; }
+    }
+    if rank == 0u64 || rank > 256u64 || inw > 2147483647u64 || outw > 2147483647u64 ||
+       experts > 2147483647u64 { return 2u64; }
+    sol_ad_wr(mut out, 0u64, rank); sol_ad_wr(mut out, 1u64, inw);
+    sol_ad_wr(mut out, 2u64, outw); sol_ad_wr(mut out, 3u64, experts);
+    sol_ad_wr(mut out, 4u64, inw * rank);
+    sol_ad_wr(mut out, 5u64, if op == 0u64 && embed != 0u64 { 1u64 } else { inw });
+    sol_ad_wr(mut out, 6u64, if op == 0u64 && embed != 0u64 { rank } else { 1u64 });
+    sol_ad_wr(mut out, 7u64, if op == 0u64 { rank * outw } else { 1u64 });
+    sol_ad_wr(mut out, 8u64, if op == 0u64 { 1u64 } else { experts });
+    sol_ad_wr(mut out, 9u64, if op == 0u64 { rank } else { rank * experts });
+    0u64
+}
+
+fn sol_ad_targets(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() < 40u64 || out.len() < 8u64 { return 1u64; }
+    let n = sol_ad_rd(a, 1u64);
+    let inw = sol_ad_rd(a, 2u64);
+    let outw = sol_ad_rd(a, 3u64);
+    let experts = sol_ad_rd(a, 4u64);
+    if n == 0u64 || n > 65536u64 || inw == 0u64 || outw == 0u64 || experts == 0u64 ||
+       inw > 2147483647u64 || outw > 2147483647u64 || experts > 2147483647u64 { return 2u64; }
+    if a.len() != (5u64 + n * 7u64) * 8u64 { return 1u64; }
+    let j = 0u64; let taken = 0u64;
+    while j < n {
+        let p = 5u64 + 7u64 * j;
+        let width = sol_ad_rd(a, p+1u64);
+        let exp = sol_ad_rd(a, p+2u64);
+        let rows = sol_ad_rd(a, p+3u64);
+        let row = sol_ad_rd(a, p+4u64);
+        let take = sol_ad_rd(a, p+5u64);
+        let at = sol_ad_rd(a, p+6u64);
+        if sol_ad_rd(a,p) != inw || width == 0u64 || width > 2147483647u64 ||
+           (if exp == 0u64 { 1u64 } else { exp }) != experts ||
+           (if rows == 0u64 { width } else { rows }) != outw { return 2u64; }
+        let count = if rows == 0u64 { width } else { take };
+        if rows != 0u64 && (row > rows || count > rows - row || at > width || count > width - at) { return 2u64; }
+        if count > outw - taken { return 2u64; }
+        taken += count;
+        j += 1u64;
+    }
+    if taken != outw { return 2u64; }
+    sol_ad_wr(mut out,0u64,taken);
+    0u64
+}
+
+fn sol_ad_product(a: u64, b: u64) -> (u64, bool) {
+    if a != 0u64 && b > SOL_AD_MAX / a { return (0u64,false); }
+    (a*b,true)
+}
+fn sol_ad_sum(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() < 40u64 || out.len() < 40u64 { return 1u64; }
+    let n = sol_ad_rd(a,1u64);
+    let inw = sol_ad_rd(a,2u64);
+    let outw = sol_ad_rd(a,3u64);
+    let exp = sol_ad_rd(a,4u64);
+    if n == 0u64 || n > 65536u64 || inw == 0u64 || outw == 0u64 || exp == 0u64 ||
+       inw > 2147483647u64 || outw > 2147483647u64 || exp > 2147483647u64 { return 2u64; }
+    if a.len() != (5u64+n*6u64)*8u64 { return 1u64; }
+    let rank = 0u64; let bias = false; let ty = 0u64;
+    let j = 0u64;
+    while j < n {
+        let p = 5u64 + j*6u64;
+        let r = sol_ad_rd(a,p);
+        let kind = sol_ad_rd(a,p+1u64);
+        let ta = sol_ad_rd(a,p+2u64); let tb = sol_ad_rd(a,p+3u64);
+        let qa = sol_ad_rd(a,p+4u64); let qb = sol_ad_rd(a,p+5u64);
+        if kind > 2u64 || ta > 2u64 || tb > 2u64 || qa > 1u64 || qb > 1u64 ||
+           (kind == 2u64 && r != 0u64) || (kind == 1u64 && r != 1u64) ||
+           (kind == 0u64 && r == 0u64) || r > 256u64-rank { return 2u64; }
+        rank += r;
+        bias = bias || kind == 2u64;
+        if n == 1u64 && kind == 0u64 && ta == tb && qa == 0u64 && qb == 0u64 { ty = ta; }
+        j += 1u64;
+    }
+    let e = exp*rank;
+    let unit = if ty == 0u64 { 4u64 } else { 2u64 };
+    let (a_count, ok_a) = sol_ad_product(e,inw*unit);
+    let (b_count, ok_b) = sol_ad_product(e,outw*unit);
+    let bi = if bias { outw*4u64 } else { 0u64 };
+    if !ok_a || !ok_b || a_count > SOL_AD_MAX-255u64 || b_count > SOL_AD_MAX-255u64 ||
+       a_count > SOL_AD_MAX-b_count || bi > SOL_AD_MAX-a_count-b_count { return 2u64; }
+    let sa = (a_count+255u64) & 18446744073709551360u64;
+    let sb = (b_count+255u64) & 18446744073709551360u64;
+    let si = (bi+255u64) & 18446744073709551360u64;
+    if sa > SOL_AD_MAX-sb || si > SOL_AD_MAX-sa-sb { return 2u64; }
+    sol_ad_wr(mut out,0u64,rank);
+    sol_ad_wr(mut out,1u64,if bias { 1u64 } else { 0u64 });
+    sol_ad_wr(mut out,2u64,ty);
+    sol_ad_wr(mut out,3u64,a_count+b_count+bi);
+    sol_ad_wr(mut out,4u64,sa+sb+si);
+    0u64
+}
+
+fn sol_ad_mix_word(h: u64, w: u64) -> u64 {
+    let x = h ^ w;
+    let k = 11400714819323198485u64;
+    let a0 = x & 4294967295u64; let a1 = x >> 32u64;
+    let b0 = k & 4294967295u64; let b1 = k >> 32u64;
+    let lo = a0*b0;
+    let mid = (lo >> 32u64) + ((a0*b1)&4294967295u64) + ((a1*b0)&4294967295u64);
+    let z = (lo & 4294967295u64) | (mid << 32u64);
+    z ^ (z >> 32u64)
+}
+fn sol_ad_identity(a: [u8], data: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 16u64 || out.len() < 8u64 { return 1u64; }
+    if data.len() > 33554432u64 { return 2u64; }
+    let h = sol_ad_mix_word(sol_ad_rd(a,1u64),data.len());
+    let i = 0u64;
+    while data.len()-i >= 8u64 {
+        h = sol_ad_mix_word(h,sol_ad_rd(data,i/8u64));
+        i += 8u64;
+    }
+    let w = 0u64; let j = 0u64;
+    while i+j < data.len() { w = w | (data[i+j].to_u64() << (8u64*j)); j += 1u64; }
+    sol_ad_wr(mut out,0u64,sol_ad_mix_word(h,w));
+    0u64
+}
+
+@export("sol_adapter_plan_v1")
+pub fn sol_adapter_plan_v1(a: [u8], data: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if a.len() < 8u64 { return 1u64; }
+    let op = sol_ad_rd(a,0u64);
+    let st = if op <= 1u64 { sol_ad_geom(a,mut out,op) }
+      else if op == 2u64 { sol_ad_targets(a,mut out) }
+      else if op == 3u64 { sol_ad_sum(a,mut out) }
+      else if op == 4u64 { sol_ad_identity(a,data,mut out) }
+      else { 4u64 };
+    if st != 0u64 { m193_write_str(mut err,"sol_adapter_plan_v1: rejected request"); }
+    st
+}
+
+// Generic GGUF metadata, header and directory continuation. Borrow the mapped
+// bytes; never copy a payload or allocate text in the Blood ABI.
+const SOL_GG_MAX: u64 = 18446744073709551615u64
+fn sol_gg_raw(b: [u8], at: u64, n: u64) -> u64 {
+    let i = 0u64; let v = 0u64;
+    while i < n { v = v | (b[at+i].to_u64() << (i*8u64)); i += 1u64; }
+    v
+}
+fn sol_gg_rd(b: [u8], word: u64) -> u64 { sol_gg_raw(b,word*8u64,8u64) }
+fn sol_gg_wr(mut b: [u8], word: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 { b[word*8u64+i] = (v >> (i*8u64)).to_u8(); i += 1u64; }
+}
+fn sol_gg_width(ty: u64) -> u64 {
+    if ty == 0u64 || ty == 1u64 || ty == 7u64 { 1u64 }
+    else if ty == 2u64 || ty == 3u64 { 2u64 }
+    else if ty >= 4u64 && ty <= 6u64 { 4u64 }
+    else if ty >= 10u64 && ty <= 12u64 { 8u64 }
+    else { 0u64 }
+}
+fn sol_gg_room(b: [u8], pos: u64, n: u64) -> bool { pos <= b.len() && n <= b.len()-pos }
+
+// Returned triples (consumed position, kept node count, typed status).
+// Preorder record [type,raw bits, string offset, string length/array count,
+//                   array element type, immediate kept children].
+// Numeric encodings are left as raw bits; the C++ materializer performs the
+// very same sign extension and FP32-to-FP64 conversion as the legacy reader.
+fn sol_gg_walk(data: [u8], start: u64, ty: u64, depth: u64, keep: bool,
+               mut out: [u8], used: u64) -> (u64,u64,u64) {
+    if depth > 2u64 { return (start,used,2u64); }
+    if keep && (out.len() < 16u64 || used >= (out.len()-16u64)/48u64 || used >= 1024u64) {
+        return (start,used,1u64);
+    }
+    let pos = start; let nodes = used;
+    let raw = 0u64; let off = 0u64; let len = 0u64; let elem = 4u64; let children = 0u64;
+    if keep { nodes += 1u64; }
+    let width = sol_gg_width(ty);
+    if width != 0u64 {
+        if !sol_gg_room(data,pos,width) { return (start,used,2u64); }
+        if keep { raw = sol_gg_raw(data,pos,width); }
+        pos += width;
+    } else if ty == 8u64 {
+        if !sol_gg_room(data,pos,8u64) { return (start,used,2u64); }
+        len = sol_gg_raw(data,pos,8u64);
+        pos += 8u64; off = pos;
+        if !sol_gg_room(data,pos,len) { return (start,used,2u64); }
+        pos += len;
+    } else if ty == 9u64 {
+        if !sol_gg_room(data,pos,12u64) { return (start,used,2u64); }
+        elem = sol_gg_raw(data,pos,4u64);
+        len = sol_gg_raw(data,pos+4u64,8u64);
+        if len > 16777216u64 || (len != 0u64 && depth == 2u64) { return (start,used,2u64); }
+        pos += 12u64;
+        children = if keep { if len < 64u64 { len } else { 64u64 } } else { 0u64 };
+        let i = 0u64;
+        while i < children {
+            let (next, nn, st) = sol_gg_walk(data,pos,elem,depth+1u64,true,mut out,nodes);
+            if st != 0u64 { return (start,used,st); }
+            pos = next; nodes = nn; i += 1u64;
+        }
+        let ew = sol_gg_width(elem);
+        if ew != 0u64 {
+            let bytes = (len-i)*ew;
+            if !sol_gg_room(data,pos,bytes) { return (start,used,2u64); }
+            pos += bytes;
+        } else {
+            // A zero-count array with an unknown element type is legal in the
+            // legacy reader (it has no element to decode). Nonzero gets refused.
+            while i < len {
+                let (next, nn, st) = sol_gg_walk(data,pos,elem,depth+1u64,false,mut out,nodes);
+                if st != 0u64 { return (start,used,st); }
+                pos = next; nodes = nn; i += 1u64;
+            }
+        }
+    } else { return (start,used,4u64); }
+    if keep {
+        let at = 2u64 + used*6u64;
+        sol_gg_wr(mut out,at,ty);
+        sol_gg_wr(mut out,at+1u64,raw);
+        sol_gg_wr(mut out,at+2u64,off);
+        sol_gg_wr(mut out,at+3u64,len);
+        sol_gg_wr(mut out,at+4u64,elem);
+        sol_gg_wr(mut out,at+5u64,children);
+    }
+    (pos,nodes,0u64)
+}
+
+fn sol_gg_value(a: [u8], data: [u8], mut out: [u8], op: u64) -> u64 {
+    if a.len() != 24u64 || out.len() < 16u64 { return 1u64; }
+    let (pos,nodes,st) = sol_gg_walk(data,0u64,sol_gg_rd(a,1u64),sol_gg_rd(a,2u64),
+                                  op == 0u64,mut out,0u64);
+    if st != 0u64 { return st; }
+    sol_gg_wr(mut out,0u64,pos);
+    sol_gg_wr(mut out,1u64,nodes);
+    0u64
+}
+fn sol_gg_prefix(a: [u8], data: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 8u64 || out.len() < 32u64 { return 1u64; }
+    if data.len() < 24u64 { return 2u64; }
+    if sol_gg_raw(data,0u64,4u64) != 1179993927u64 || sol_gg_raw(data,4u64,4u64) != 3u64 { return 4u64; }
+    let nt = sol_gg_raw(data,8u64,8u64);
+    let nk = sol_gg_raw(data,16u64,8u64);
+    if nk > (data.len()-24u64)/13u64 { return 2u64; }
+    sol_gg_wr(mut out,0u64,3u64); sol_gg_wr(mut out,1u64,nt);
+    sol_gg_wr(mut out,2u64,nk); sol_gg_wr(mut out,3u64,24u64);
+    0u64
+}
+fn sol_gg_tensor(a: [u8], data: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 8u64 || out.len() < 80u64 { return 1u64; }
+    if data.len() < 8u64 { return 2u64; }
+    let len = sol_gg_raw(data,0u64,8u64);
+    if !sol_gg_room(data,8u64,len) { return 2u64; }
+    let pos = 8u64+len;
+    if !sol_gg_room(data,pos,4u64) { return 2u64; }
+    let nd = sol_gg_raw(data,pos,4u64);
+    pos += 4u64;
+    if nd == 0u64 || nd > 4u64 || !sol_gg_room(data,pos,nd*8u64+12u64) { return 2u64; }
+    sol_gg_wr(mut out,0u64,pos+nd*8u64+12u64);
+    sol_gg_wr(mut out,1u64,8u64); sol_gg_wr(mut out,2u64,len); sol_gg_wr(mut out,3u64,nd);
+    let j = 0u64;
+    while j < 4u64 {
+        sol_gg_wr(mut out,4u64+j,if j < nd { sol_gg_raw(data,pos+j*8u64,8u64) } else { 0u64 });
+        j += 1u64;
+    }
+    pos += nd*8u64;
+    sol_gg_wr(mut out,8u64,sol_gg_raw(data,pos,4u64));
+    sol_gg_wr(mut out,9u64,sol_gg_raw(data,pos+4u64,8u64));
+    0u64
+}
+fn sol_gg_align(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 32u64 || out.len() < 8u64 { return 1u64; }
+    let pos = sol_gg_rd(a,1u64); let size = sol_gg_rd(a,2u64); let align = sol_gg_rd(a,3u64);
+    if pos > size || align == 0u64 { return 2u64; }
+    let rem = pos % align;
+    let pad = if rem == 0u64 { 0u64 } else { align-rem };
+    if pad > size-pos { return 2u64; }
+    sol_gg_wr(mut out,0u64,pos+pad);
+    0u64
+}
+fn sol_gg_payload(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() < 32u64 || out.len() < 8u64 { return 1u64; }
+    let n = sol_gg_rd(a,1u64); let be = sol_gg_rd(a,2u64); let bb = sol_gg_rd(a,3u64);
+    if n == 0u64 || n > 64u64 || be == 0u64 || bb == 0u64 { return 2u64; }
+    if a.len() != (4u64+n)*8u64 { return 1u64; }
+    if sol_gg_rd(a,4u64) % be != 0u64 { return 2u64; }
+    let i = 0u64; let elems = 1u64;
+    while i < n {
+        let d = sol_gg_rd(a,4u64+i);
+        if d == 0u64 || elems > SOL_GG_MAX/d { return 2u64; }
+        elems *= d; i += 1u64;
+    }
+    let blocks = elems/be;
+    if blocks > SOL_GG_MAX/bb { return 2u64; }
+    sol_gg_wr(mut out,0u64,blocks*bb);
+    0u64
+}
+
+@export("sol_gguf_parse_v1")
+pub fn sol_gguf_parse_v1(a: [u8], data: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if a.len() < 8u64 { return 1u64; }
+    let op = sol_gg_rd(a,0u64);
+    let st = if op <= 1u64 { sol_gg_value(a,data,mut out,op) }
+      else if op == 2u64 { sol_gg_prefix(a,data,mut out) }
+      else if op == 3u64 { sol_gg_tensor(a,data,mut out) }
+      else if op == 4u64 { sol_gg_align(a,mut out) }
+      else if op == 5u64 { sol_gg_payload(a,mut out) }
+      else { 4u64 };
+    if st != 0u64 { m193_write_str(mut err,"sol_gguf_parse_v1: rejected request"); }
+    st
+}
+
+// Model startup flags: optional route arguments, per-model routing resolution,
+// and the precedence/reset of CLI/metadata/default RoPE configuration.
+// No sampler, router math or rotation math in this ABI.
+fn sol_cfg_rd(b: [u8], word: u64) -> u64 {
+    let i = 0u64; let v = 0u64;
+    while i < 8u64 { v = v | (b[word*8u64+i].to_u64() << (i*8u64)); i += 1u64; }
+    v
+}
+fn sol_cfg_wr(mut b: [u8], word: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 { b[word*8u64+i] = (v >> (i*8u64)).to_u8(); i += 1u64; }
+}
+fn sol_cfg_f(b: [u8], w: u64) -> f64 { f64.from_bits(sol_cfg_rd(b,w)) }
+fn sol_cfg_finite(x: f64) -> bool { x == x && x-x == 0.0f64 }
+
+fn sol_cfg_route_read(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 32u64 || out.len() < 8u64 { return 1u64; }
+    let kind = sol_cfg_rd(a,1u64); let has = sol_cfg_rd(a,2u64); let bits = sol_cfg_rd(a,3u64);
+    if kind > 1u64 || has > 1u64 { return 2u64; }
+    let result = bits;
+    if kind == 0u64 {
+        if has == 0u64 { result = 18446744073709551615u64; }
+        else if bits < 1u64 || bits >= 16u64 { return 2u64; }
+    } else {
+        if has == 0u64 { result = (-1.0f32).to_bits().to_u64(); }
+        else {
+            if bits > 4294967295u64 { return 2u64; }
+            let v = f32.from_bits(bits.to_u32());
+            if !(v > 0.0f32 && v <= 16.0f32) { return 3u64; }
+        }
+    }
+    sol_cfg_wr(mut out,0u64,result);
+    0u64
+}
+
+fn sol_cfg_route_finish(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 40u64 || out.len() < 24u64 { return 1u64; }
+    let tail = sol_cfg_rd(a,1u64).to_i64();
+    let prior = sol_cfg_rd(a,2u64);
+    let top = sol_cfg_rd(a,3u64).to_i64();
+    let bare = sol_cfg_rd(a,4u64);
+    if tail < -2147483648i64 || tail > 2147483647i64 || top < -2147483648i64 || top > 2147483647i64 ||
+       prior > 4294967295u64 || bare > 4294967295u64 { return 2u64; }
+    if f32.from_bits(prior.to_u32()) == -1.0f32 { prior = bare; }
+    if tail != 0i64 {
+        if top < 2i64 { return 2u64; }
+        if tail == -1i64 { tail = top-1i64; }
+        if tail >= top { return 2u64; }
+    }
+    let effect = (if f32.from_bits(prior.to_u32()) > 0.0f32 { 1u64 } else { 0u64 }) |
+                 (if tail > 0i64 { 2u64 } else { 0u64 });
+    sol_cfg_wr(mut out,0u64,tail.to_u64());sol_cfg_wr(mut out,1u64,prior);
+    sol_cfg_wr(mut out,2u64,effect);
+    0u64
+}
+
+fn sol_cfg_rope_check(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 80u64 || out.len() < 8u64 { return 1u64; }
+    if sol_cfg_rd(a,1u64) > 3u64 { return 4u64; }
+    let i = 2u64;
+    while i < 10u64 { if !sol_cfg_finite(sol_cfg_f(a,i)) { return 3u64; }; i += 1u64; }
+    let scale = sol_cfg_f(a,2u64); let base = sol_cfg_f(a,3u64);
+    if (scale != 0.0f64 && scale < 1.0f64) || (base != 0.0f64 && base <= 1.0f64) ||
+       sol_cfg_f(a,4u64) < 0.0f64 || sol_cfg_f(a,5u64) < 0.0f64 ||
+       sol_cfg_f(a,6u64) < -1.0f64 || sol_cfg_f(a,7u64) <= 0.0f64 ||
+       sol_cfg_f(a,8u64) <= 0.0f64 || sol_cfg_f(a,9u64) <= 0.0f64 { return 2u64; }
+    sol_cfg_wr(mut out,0u64,1u64);
+    0u64
+}
+
+// Flags' raw order: scale, base, freq-scale, orig-ctx, ext, attn, fast, slow.
+// Configuration raw order: base, factor, freq-scale, orig-ctx, ext, attn,
+// fast, slow. String type mapping 0 absent, 1 none, 2 linear, 3 yarn, 4 other.
+fn sol_cfg_rope_resolve(a: [u8], mut out: [u8]) -> u64 {
+    if a.len() != 248u64 || out.len() < 80u64 { return 1u64; }
+    let ft = sol_cfg_rd(a,1u64);let kt = sol_cfg_rd(a,2u64);let ty = sol_cfg_rd(a,3u64);
+    if ft > 3u64 || kt > 4u64 || ty > 2u64 || (ft == 0u64 && kt == 4u64) { return 4u64; }
+    if ft != 0u64 { ty = ft-1u64; }
+    else if kt == 2u64 || kt == 3u64 { ty = kt-1u64; }
+    let c = [0u64;8];
+    let i = 0u64;
+    while i < 8u64 { c[i] = sol_cfg_rd(a,15u64+i); i+=1u64; }
+    // Select the raw field, rather than recomputing it, so IEEE bit patterns
+    // remain exactly those of the chosen source.
+    if sol_cfg_f(a,4u64)>0.0f64 { c[1u64]=sol_cfg_rd(a,4u64); }
+    else if sol_cfg_f(a,12u64)>1.0f64 { c[1u64]=sol_cfg_rd(a,12u64); }
+    if sol_cfg_f(a,5u64)>0.0f64 { c[0u64]=sol_cfg_rd(a,5u64); }
+    else if sol_cfg_f(a,14u64)>1.0f64 { c[0u64]=sol_cfg_rd(a,14u64); }
+    if sol_cfg_f(a,7u64)>0.0f64 { c[3u64]=sol_cfg_rd(a,7u64); }
+    else if sol_cfg_f(a,13u64)>=1.0f64 { c[3u64]=sol_cfg_rd(a,13u64); }
+    c[2u64]=sol_cfg_rd(a,6u64);
+    c[4u64]=if sol_cfg_f(a,8u64)>=0.0f64 { sol_cfg_rd(a,8u64) } else { (if ty==2u64 { 1.0f64 } else { 0.0f64 }).to_bits() };
+    c[5u64]=sol_cfg_rd(a,9u64);c[6u64]=sol_cfg_rd(a,10u64);c[7u64]=sol_cfg_rd(a,11u64);
+    let note = false;
+    if ty==0u64 {
+        note = sol_cfg_f(a,4u64)>1.0f64 || sol_cfg_f(a,6u64)>0.0f64 ||
+               sol_cfg_f(a,8u64)>0.0f64 || sol_cfg_f(a,9u64)!=1.0f64;
+        let base=c[0u64];let orig=c[3u64];
+        i=0u64;
+        while i<8u64 { c[i]=sol_cfg_rd(a,23u64+i);i+=1u64; }
+        c[0u64]=base;c[3u64]=orig;
+    }
+    sol_cfg_wr(mut out,0u64,ty);sol_cfg_wr(mut out,1u64,if note{1u64}else{0u64});
+    i=0u64;
+    while i<8u64 { sol_cfg_wr(mut out,2u64+i,c[i]);i+=1u64; }
+    0u64
+}
+fn sol_cfg_rope_words(a: [u8], mut out: [u8]) -> u64 {
+    if a.len()!=144u64 || out.len()<8u64 { return 1u64; }
+    let kind=sol_cfg_rd(a,1u64);
+    if kind>4u64 { return 2u64; }
+    let used=kind!=0u64;let i=0u64;
+    while i<8u64 {
+        if sol_cfg_f(a,2u64+i)!=sol_cfg_f(a,10u64+i){used=true;}
+        i+=1u64;
+    }
+    sol_cfg_wr(mut out,0u64,if used{1u64}else{0u64});
+    0u64
+}
+@export("sol_model_config_v1")
+pub fn sol_model_config_v1(a: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if a.len()<8u64 { return 1u64; }
+    let op=sol_cfg_rd(a,0u64);
+    let st=if op==0u64 { sol_cfg_route_read(a,mut out) }
+        else if op==1u64 { sol_cfg_route_finish(a,mut out) }
+        else if op==2u64 { sol_cfg_rope_check(a,mut out) }
+        else if op==3u64 { sol_cfg_rope_resolve(a,mut out) }
+        else if op==4u64 { sol_cfg_rope_words(a,mut out) }
+        else { 4u64 };
+    if st!=0u64 { m193_write_str(mut err,"sol_model_config_v1: rejected request"); }
+    st
+}
+
+// Platform RAM measurements and limit accounting. OS reads and container
+// path traversal stay in the host; this export consumes text or counter words.
+const SOL_MEM_MAX: u64 = 18446744073709551615u64
+fn sol_mem_rd(b: [u8], w: u64) -> u64 {
+    let i=0u64;let v=0u64;
+    while i<8u64 {v=v|(b[w*8u64+i].to_u64()<<(i*8u64));i+=1u64;}
+    v
+}
+fn sol_mem_wr(mut b:[u8],w:u64,v:u64){
+    let i=0u64;
+    while i<8u64 { b[w*8u64+i]=(v>>(i*8u64)).to_u8();i+=1u64; }
+}
+fn sol_mem_min(a:u64,b:u64)->u64{ if a<b {a}else{b} }
+fn sol_mem_max(a:u64,b:u64)->u64{ if a>b {a}else{b} }
+fn sol_mem_sub(a:u64,b:u64)->u64{ if a>b {a-b}else{0u64} }
+fn sol_mem_add(a:u64,b:u64)->u64{ if b>SOL_MEM_MAX-a {SOL_MEM_MAX}else{a+b} }
+fn sol_mem_space(c:u8)->bool{c==32u8 || (c>=9u8 && c<=13u8)}
+fn sol_mem_ws(d:[u8],start:u64,end:u64)->u64{
+    let p=start;
+    while p<end && sol_mem_space(d[p]){p+=1u64;}
+    p
+}
+fn sol_mem_word(d:[u8],start:u64,end:u64)->(u64,u64){
+    let p=sol_mem_ws(d,start,end);let q=p;
+    while q<end && !sol_mem_space(d[q]){q+=1u64;}
+    (p,q)
+}
+fn sol_mem_eq(d:[u8],lo:u64,hi:u64,key:str)->bool{
+    let k=std.bytes.of_str(key);
+    if hi-lo!=k.len(){return false;}
+    let i=0u64;
+    while i<k.len(){if d[lo+i]!=k[i]{return false;};i+=1u64;}
+    true
+}
+// Match classic C++ stream decimal extraction: optional sign, digits until
+// the first non-digit, overflow fails, negative unsigned is modulo 2^64.
+fn sol_mem_num(d:[u8],start:u64,end:u64)->(u64,u64,bool){
+    let p=sol_mem_ws(d,start,end);
+    let neg=false;
+    if p<end && (d[p]==43u8 || d[p]==45u8){neg=d[p]==45u8;p+=1u64;}
+    let begin=p;let v=0u64;
+    while p<end && d[p]>=48u8 && d[p]<=57u8{
+        let digit=(d[p]-48u8).to_u64();
+        if v>(SOL_MEM_MAX-digit)/10u64{return (0u64,p,false);}
+        v=v*10u64+digit;p+=1u64;
+    }
+    if p==begin{return (0u64,p,false);}
+    if neg && v!=0u64{v=SOL_MEM_MAX-v+1u64;}
+    (v,p,true)
+}
+fn sol_mem_ascii(d:[u8])->bool{
+    if d.len()>1048576u64{return false;}
+    let i=0u64;
+    while i<d.len(){if d[i]>127u8{return false;};i+=1u64;}
+    true
+}
+fn sol_mem_arc(a:[u8],d:[u8],mut out:[u8])->u64{
+    if a.len()!=8u64 || out.len()<8u64{return 1u64;}
+    let size=0u64;let minimum=0u64;let clean=0u64;let found=0u64;
+    let p=0u64;
+    while p<d.len(){
+        let end=p;while end<d.len()&&d[end]!=10u8{end+=1u64;}
+        let (lo,hi)=sol_mem_word(d,p,end);
+        p=if end<d.len(){end+1u64}else{end};
+        if lo==hi{continue;}
+        let (typ,at,tok)=sol_mem_num(d,hi,end);
+        if !tok{continue;}
+        let (value,after,ok)=sol_mem_num(d,at,end);
+        if !ok{continue;}
+        if sol_mem_eq(d,lo,hi,"size"){size=value;}
+        else if sol_mem_eq(d,lo,hi,"c_min"){minimum=value;}
+        else if sol_mem_eq(d,lo,hi,"mru_evictable_data") || sol_mem_eq(d,lo,hi,"mru_evictable_metadata") ||
+                sol_mem_eq(d,lo,hi,"mfu_evictable_data") || sol_mem_eq(d,lo,hi,"mfu_evictable_metadata"){
+            clean=sol_mem_add(clean,value);
+        }else{continue;}
+        found+=1u64;
+    }
+    if found!=6u64{return 2u64;}
+    clean=sol_mem_min(clean,size);
+    sol_mem_wr(mut out,0u64,sol_mem_min(clean,sol_mem_sub(size,minimum)));
+    0u64
+}
+fn sol_mem_info(a:[u8],d:[u8],mut out:[u8])->u64{
+    if a.len()!=8u64 || out.len()<32u64{return 1u64;}
+    let bytes=0u64;let free=0u64;let cma_free=0u64;let cma_total=0u64;
+    let p=0u64;
+    while p<d.len(){
+        let end=p;while end<d.len()&&d[end]!=10u8{end+=1u64;}
+        let (lo,hi)=sol_mem_word(d,p,end);
+        p=if end<d.len(){end+1u64}else{end};
+        if lo==hi{continue;}
+        let (value,at,ok)=sol_mem_num(d,hi,end);
+        if !ok || value>SOL_MEM_MAX/1024u64{continue;}
+        let (u,v)=sol_mem_word(d,at,end);
+        if !sol_mem_eq(d,u,v,"kB"){continue;}
+        let n=value*1024u64;
+        if sol_mem_eq(d,lo,hi,"MemAvailable:"){bytes=n;}
+        else if sol_mem_eq(d,lo,hi,"MemFree:"){free=n;}
+        else if sol_mem_eq(d,lo,hi,"CmaFree:"){cma_free=n;}
+        else if sol_mem_eq(d,lo,hi,"CmaTotal:"){cma_total=n;}
+    }
+    if bytes==0u64{return 2u64;}
+    sol_mem_wr(mut out,0u64,bytes);sol_mem_wr(mut out,1u64,free);
+    sol_mem_wr(mut out,2u64,cma_free);sol_mem_wr(mut out,3u64,cma_total);
+    0u64
+}
+fn sol_mem_v2(a:[u8],d:[u8],mut out:[u8])->u64{
+    if a.len()!=8u64 || out.len()<40u64{return 1u64;}
+    let fields=[0u64;5];let seen=0u64;let p=0u64;
+    while p<d.len(){
+        let end=p;while end<d.len()&&d[end]!=10u8{end+=1u64;}
+        let (lo,hi)=sol_mem_word(d,p,end);
+        p=if end<d.len(){end+1u64}else{end};
+        if lo==hi{return 3u64;}
+        let (v,at,ok)=sol_mem_num(d,hi,end);
+        if !ok || sol_mem_ws(d,at,end)!=end{return 3u64;}
+        let k=if sol_mem_eq(d,lo,hi,"inactive_file"){0u64}
+            else if sol_mem_eq(d,lo,hi,"file_dirty"){1u64}
+            else if sol_mem_eq(d,lo,hi,"file_writeback"){2u64}
+            else if sol_mem_eq(d,lo,hi,"file"){3u64}
+            else if sol_mem_eq(d,lo,hi,"shmem"){4u64}else{5u64};
+        if k==5u64{continue;}
+        let bit=1u64<<k;
+        if (seen&bit)!=0u64{return 2u64;}
+        seen=seen|bit;fields[k]=v;
+    }
+    if (seen&7u64)!=7u64{return 2u64;}
+    let i=0u64;
+    while i<5u64{sol_mem_wr(mut out,i,fields[i]);i+=1u64;}
+    0u64
+}
+fn sol_mem_v1(a:[u8],d:[u8],mut out:[u8])->u64{
+    if a.len()!=8u64 || out.len()<40u64{return 1u64;}
+    let inactive=0u64;let active=0u64;let dirty=0u64;let writeback=0u64;let seen=false;
+    let p=0u64;
+    while p<d.len(){
+        let(lo,hi)=sol_mem_word(d,p,d.len());
+        if lo==hi{break;}
+        let(v,at,ok)=sol_mem_num(d,hi,d.len());
+        if !ok{break;} // v1 stream historically stops after the first malformed pair
+        p=at;
+        if sol_mem_eq(d,lo,hi,"total_inactive_file"){inactive=v;seen=true;}
+        else if sol_mem_eq(d,lo,hi,"total_active_file"){active=v;}
+        else if sol_mem_eq(d,lo,hi,"total_dirty"){dirty=v;}
+        else if sol_mem_eq(d,lo,hi,"total_writeback"){writeback=v;}
+    }
+    if !seen{return 2u64;}
+    sol_mem_wr(mut out,0u64,inactive);sol_mem_wr(mut out,1u64,dirty);sol_mem_wr(mut out,2u64,writeback);
+    sol_mem_wr(mut out,3u64,sol_mem_add(inactive,active));sol_mem_wr(mut out,4u64,0u64);
+    0u64
+}
+
+fn sol_mem_available(a:[u8],mut out:[u8])->u64{
+    if a.len()!=64u64 || out.len()<8u64{return 1u64;}
+    let cap=sol_mem_rd(a,1u64);let current=sol_mem_rd(a,2u64);
+    let inactive=sol_mem_rd(a,3u64);let dirty=sol_mem_rd(a,4u64);let wb=sol_mem_rd(a,5u64);
+    let file=sol_mem_rd(a,6u64);let shmem=sol_mem_rd(a,7u64);
+    let reclaim=sol_mem_min(sol_mem_max(sol_mem_sub(file,shmem),inactive),current);
+    reclaim=sol_mem_sub(sol_mem_sub(reclaim,dirty),wb);
+    reclaim-=sol_mem_min(reclaim/2u64,cap/64u64);
+    sol_mem_wr(mut out,0u64,sol_mem_sub(cap,current-reclaim));
+    0u64
+}
+fn sol_mem_host(a:[u8],mut out:[u8])->u64{
+    if a.len()!=40u64 || out.len()<16u64{return 1u64;}
+    let avail=sol_mem_add(sol_mem_rd(a,1u64),sol_mem_rd(a,2u64));
+    sol_mem_wr(mut out,0u64,avail);
+    sol_mem_wr(mut out,1u64,sol_mem_sub(avail,sol_mem_max(sol_mem_rd(a,3u64),sol_mem_rd(a,4u64))));
+    0u64
+}
+fn sol_mem_account(a:[u8],mut out:[u8])->u64{
+    if a.len()!=104u64 || out.len()<56u64{return 1u64;}
+    let bytes=sol_mem_rd(a,1u64);let cap=sol_mem_rd(a,7u64);let room=sol_mem_rd(a,8u64);let raw=sol_mem_rd(a,9u64);
+    let leaf=sol_mem_rd(a,10u64);let floor=sol_mem_rd(a,11u64);let sample=sol_mem_rd(a,12u64);
+    if leaf>1u64 || sample>1u64 || room>cap || raw>cap{return 2u64;}
+    sol_mem_wr(mut out,0u64,sol_mem_min(bytes,room));
+    sol_mem_wr(mut out,1u64,sol_mem_min(sol_mem_rd(a,2u64),cap));
+    sol_mem_wr(mut out,2u64,sol_mem_min(sol_mem_rd(a,3u64),room));
+    sol_mem_wr(mut out,3u64,sol_mem_min(sol_mem_rd(a,4u64),raw));
+    let ancestor_avail=sol_mem_rd(a,5u64);let ancestor_limit=sol_mem_rd(a,6u64);
+    if leaf==0u64{ancestor_avail=sol_mem_min(ancestor_avail,room);ancestor_limit=sol_mem_min(ancestor_limit,cap);}
+    sol_mem_wr(mut out,4u64,ancestor_avail);sol_mem_wr(mut out,5u64,ancestor_limit);
+    sol_mem_wr(mut out,6u64,if sample!=0u64 && room<bytes && room<floor{1u64}else{0u64});
+    0u64
+}
+fn sol_mem_commit(a:[u8],mut out:[u8])->u64{
+    if a.len()!=24u64 || out.len()<16u64{return 1u64;}
+    let phys=sol_mem_rd(a,1u64);let commit=sol_mem_rd(a,2u64);
+    let usable=sol_mem_min(phys,commit);
+    sol_mem_wr(mut out,0u64,if usable==0u64{1u64}else{usable});
+    sol_mem_wr(mut out,1u64,if phys==0u64{1u64}else{phys});
+    0u64
+}
+fn sol_mem_usable(a:[u8],mut out:[u8])->u64{
+    if a.len()!=80u64 || out.len()<8u64{return 1u64;}
+    let host_a=sol_mem_rd(a,1u64);let host_p=sol_mem_rd(a,2u64);
+    let avail=sol_mem_rd(a,3u64);let pin=sol_mem_rd(a,4u64);
+    let anc=sol_mem_rd(a,5u64);let cg=sol_mem_rd(a,6u64);
+    let reserve=sol_mem_rd(a,7u64);let pinned=sol_mem_rd(a,8u64);let def=sol_mem_rd(a,9u64);
+    if pinned>1u64{return 2u64;}
+    let host=if host_a!=0u64{if pinned!=0u64{host_p}else{host_a}}
+             else{if pinned!=0u64{pin}else{avail}};
+    let host_room=sol_mem_sub(sol_mem_min(host,anc),reserve);
+    let room=if cg==SOL_MEM_MAX{host_room}else{sol_mem_min(host_room,sol_mem_sub(cg,sol_mem_min(reserve,def)))};
+    sol_mem_wr(mut out,0u64,room);
+    0u64
+}
+@export("sol_platform_memory_v1")
+pub fn sol_platform_memory_v1(a:[u8],data:[u8],mut out:[u8],mut err:[u8])->u64{
+    if a.len()<8u64{return 1u64;}
+    let op=sol_mem_rd(a,0u64);
+    if op<=3u64 && !sol_mem_ascii(data){return 2u64;}
+    let st=if op==0u64{sol_mem_arc(a,data,mut out)}
+      else if op==1u64{sol_mem_info(a,data,mut out)}
+      else if op==2u64{sol_mem_v2(a,data,mut out)}
+      else if op==3u64{sol_mem_v1(a,data,mut out)}
+      else if op==4u64{sol_mem_available(a,mut out)}
+      else if op==5u64{sol_mem_host(a,mut out)}
+      else if op==6u64{sol_mem_account(a,mut out)}
+      else if op==7u64{sol_mem_commit(a,mut out)}
+      else if op==8u64{sol_mem_usable(a,mut out)}
+      else{4u64};
+    if st!=0u64{m193_write_str(mut err,"sol_platform_memory_v1: rejected request");}
+    st
+}
+
+// Conversation restore policy: cut selection, layer extents, queue byte lengths and disk slice plans.
+// All offsets refer to already checked section records; no I/O, header, hash or device allocation.
+fn sol_cr_rd(b: [u8], w: u64) -> u64 {
+    let i=0u64;let v=0u64;
+    while i<8u64 {v=v|(b[w*8u64+i].to_u64()<<(i*8u64));i+=1u64;}
+    v
+}
+fn sol_cr_wr(mut b:[u8],w:u64,v:u64){
+    let i=0u64;
+    while i<8u64 { b[w*8u64+i]=(v>>(i*8u64)).to_u8();i+=1u64; }
+}
+const SOL_CR_MAX:u64=18446744073709551615u64;
+const SOL_CR_IMAX:u64=9223372036854775807u64;
+fn sol_cr_mul(a:u64,b:u64)->(u64,bool){
+    if a!=0u64 && b>SOL_CR_MAX/a{(0u64,false)}else{(a*b,true)}
+}
+fn sol_cr_cut(a:[u8],data:[u8],mut out:[u8])->u64{
+    if a.len()!=24u64 || out.len()<16u64{return 1u64;}
+    let tokens=sol_cr_rd(a,1u64).to_i64();let n=sol_cr_rd(a,2u64);
+    if n>2147483647u64 || data.len()!=n*8u64{return 2u64;}
+    let live=SOL_CR_MAX;let root=SOL_CR_MAX;let shortest=tokens;let j=0u64;
+    while j<n{
+        let at=sol_cr_rd(data,j).to_i64();
+        if at==tokens{live=j;}
+        if at<shortest{shortest=at;root=j;}
+        j+=1u64;
+    }
+    sol_cr_wr(mut out,0u64,live);sol_cr_wr(mut out,1u64,root);0u64
+}
+fn sol_cr_extents(a:[u8],mut out:[u8])->u64{
+    if a.len()!=40u64 || out.len()<16u64{return 1u64;}
+    let tokens=sol_cr_rd(a,1u64);let page=sol_cr_rd(a,2u64).to_i64();
+    let ib=sol_cr_rd(a,3u64);let pooled=sol_cr_rd(a,4u64);
+    if tokens>SOL_CR_IMAX || ib==0u64 || ib>SOL_CR_IMAX || pooled>1u64{return 2u64;}
+    let cells=0u64;let rows=0u64;
+    if page>0i64{
+        let p=page.to_u64();
+        if tokens>SOL_CR_IMAX-(p-1u64){return 3u64;}
+        cells=(tokens+p-1u64)/p*p;
+    }
+    if pooled!=0u64{
+        if tokens/ib==SOL_CR_IMAX{return 3u64;}
+        rows=tokens/ib+1u64;
+    }
+    sol_cr_wr(mut out,0u64,cells);sol_cr_wr(mut out,1u64,rows);0u64
+}
+fn sol_cr_queue(a:[u8],mut out:[u8])->u64{
+    if a.len()!=56u64 || out.len()<8u64{return 1u64;}
+    let kind=sol_cr_rd(a,1u64);let stored=sol_cr_rd(a,2u64);
+    if kind<21u64 || kind>25u64{return 2u64;}
+    let denom=sol_cr_rd(a,if kind==25u64{4u64}else{3u64}).to_i64();
+    let count=sol_cr_rd(a,if kind==25u64{6u64}else{5u64}).to_i64();
+    if denom<=0i64 || (kind==25u64 && count<=0i64){sol_cr_wr(mut out,0u64,0u64);return 0u64;}
+    if count<0i64{return 2u64;}
+    let(n,ok)=sol_cr_mul(stored/denom.to_u64(),count.to_u64());
+    if !ok || n>stored{return 3u64;}
+    sol_cr_wr(mut out,0u64,n);0u64
+}
+fn sol_cr_range(a:[u8],mut out:[u8])->u64{
+    if a.len()!=56u64 || out.len()<24u64{return 1u64;}
+    let from=sol_cr_rd(a,1u64).to_i64();let to=sol_cr_rd(a,2u64).to_i64();
+    let unit=sol_cr_rd(a,3u64);let section=sol_cr_rd(a,4u64);let total=sol_cr_rd(a,5u64);let covered=sol_cr_rd(a,6u64);
+    if to<=from || unit==0u64{
+        sol_cr_wr(mut out,0u64,0u64);sol_cr_wr(mut out,1u64,0u64);sol_cr_wr(mut out,2u64,covered);return 0u64;
+    }
+    if from<0i64{return 2u64;}
+    let(need,ok)=sol_cr_mul((to-from).to_u64(),unit);
+    let(base,ok2)=sol_cr_mul(from.to_u64(),unit);
+    if !ok || !ok2 || need>section || base>total || need>total-base || covered>total || need>total-covered{return 3u64;}
+    sol_cr_wr(mut out,0u64,base);sol_cr_wr(mut out,1u64,need);sol_cr_wr(mut out,2u64,covered+need);0u64
+}
+fn sol_cr_tail(a:[u8],mut out:[u8])->u64{
+    if a.len()!=56u64 || out.len()<8u64{return 1u64;}
+    let blocks=sol_cr_rd(a,1u64).to_i64();let b=sol_cr_rd(a,2u64).to_i64();let ib=sol_cr_rd(a,3u64).to_i64();
+    let refs=sol_cr_rd(a,4u64);let ids=sol_cr_rd(a,5u64);let all_ids=sol_cr_rd(a,6u64);
+    let tail=0u64;
+    if blocks>0i64{
+        if b<=0i64 || ib<=0i64 || b%ib!=0i64 || refs!=blocks.to_u64() || blocks.to_u64()>SOL_CR_IMAX/b.to_u64(){return 2u64;}
+        tail=blocks.to_u64()*b.to_u64();
+    }
+    if ids>SOL_CR_IMAX || tail>ids || ids!=all_ids{return 2u64;}
+    sol_cr_wr(mut out,0u64,tail);0u64
+}
+@export("sol_conversation_restore_v1")
+pub fn sol_conversation_restore_v1(a:[u8],data:[u8],mut out:[u8],mut err:[u8])->u64{
+    if a.len()<8u64{return 1u64;}
+    let op=sol_cr_rd(a,0u64);
+    let st=if op==0u64{sol_cr_cut(a,data,mut out)}
+      else if op==1u64{sol_cr_extents(a,mut out)}
+      else if op==2u64{sol_cr_queue(a,mut out)}
+      else if op==3u64{sol_cr_range(a,mut out)}
+      else if op==4u64{sol_cr_tail(a,mut out)}
+      else{4u64};
+    if st!=0u64{m193_write_str(mut err,"sol_conversation_restore_v1: rejected request");}
+    st
+}

@@ -52,6 +52,13 @@ add_library(vision_core STATIC
   ${VISION_ROOT}/src/vision/gemm_cpu.cpp
   ${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp)
 target_include_directories(vision_core PUBLIC ${VISION_ROOT}/include PRIVATE ${VISION_ROOT}/src/vision)
+# M293/CP M287: the Blood-ified MMproj GGUF header parse (bbm287p, m287_mmproj.dll) - mmproj.cpp's
+# Mmproj::open gates its Blood path under #ifdef BLOOD_M287_MMPROJ_BLOOD (the macro is the gate; the C++
+# keeps the file read/map + the tensor reference construction, the Blood code does the pure host GGUF byte
+# parsing). Defined target-wide for vision_core so the main engine's mmproj.cpp compiles the Blood path in;
+# bb88_bridge.dll links m287_mmproj.lib (the import library) and m287_mmproj.dll sits beside it at runtime.
+target_compile_definitions(vision_core PRIVATE BLOOD_M287_MMPROJ_BLOOD)
+
 if(BASALT_ARM64)
   # the NEON matrix product in place of the AVX2 and AVX-512 BF16 ones; preprocess uses its scalar path on Arm64
   basalt_drop_sources(vision_core "(gemm_cpu(_avx512)?|preprocess_avx2)\\.cpp$")
@@ -75,7 +82,17 @@ if(NOT BASALT_ARM64)
                                 PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512bf16;-mfma")
   endif()
 endif()
-target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)
+# No cross-checkout link: candidate uses a freshly built local sidecar.
+if(BLOOD_NATIVE_CANDIDATE)
+  set(_blood_mmproj_import "${BLOOD_NATIVE_SIDECAR_DIR}/m287_mmproj.lib")
+else()
+  set(_blood_mmproj_import "${VISION_ROOT}/blood-engine/m279-stq-vision-merge/m287_mmproj.lib")
+endif()
+target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads
+                              # M293/CP M287: the mmproj.cpp Blood path (BLOOD_M287_MMPROJ_BLOOD) references
+                              # the m287_* imports; the import library propagates PUBLIC to every target that
+                              # links vision_core (bb88_bridge.dll / basalt.exe / basalt-gguf.exe / basalt-vision.exe).
+                              "${_blood_mmproj_import}")
 
 # device side
 add_library(vision_cuda STATIC
@@ -94,7 +111,11 @@ endif()
 
 add_executable(basalt-vision vision.cpp)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
-target_link_libraries(basalt-vision PRIVATE vision_cuda)
+# M262: model_file.cpp's Blood dispatch (m204::blood_json_enabled/blood_parse_json +
+# m203::blood_pack_enabled/blood_pack_plan, the symbols ModelFile::open/parse_json reference)
+# lives in the core lib; the vision sidecar's chain (vision_cuda -> vision_core -> model_file)
+# never reached it, so basalt-vision failed with 4x LNK2019. Link core explicitly.
+target_link_libraries(basalt-vision PRIVATE vision_cuda core)
 basalt_ship_to_bin(basalt-vision)
 # The image and projector paths arrive on the command line, so this program needs the same manifest as the engine:
 # UTF-8 as the process code page and long paths. Built here directly rather than through the root project's helper,

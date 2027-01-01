@@ -1,0 +1,171 @@
+namespace bbm5a
+
+// MF34: the Muse Glimmer session.cpp host control decisions in pure Blood (the museglimmer session setup -- session.cpp
+// lay_shared QG / lay_shared reuse / lay_shared B / lay_own lp bytes / attach slots / Shared::init alias / Session::init
+// pipe_ev). Blood is the decision-maker for the Muse Glimmer session.cpp host control (the forward scratch its sessions
+// share, the session's own buffers, attach_bytes, later_card_bytes, Shared::init, Session::init, make_session; BEYOND
+// MF14's session_state.cpp (running_bytes / disk_identity_extra / running_state / cells_bytes / reusable_prefix / mode 5),
+// MF22's session_decode / session_forward / session_prompt, MF30's split host routing (split.cpp CardCut::card_of /
+// split_spec_of + split.hpp CardCut split / split_stage / split_auto_cut + split_run.hpp launch_split)). The host control
+// decisions (the lay_shared QG, the lay_shared reuse, the lay_shared B, the lay_own lp bytes, the attach slots, the
+// Shared::init alias, the Session::init pipe_ev). The stock consumer is src/models/museglimmer/session.cpp (lay_shared,
+// lay_own, attach_bytes, Shared::init, Session::init). Blood decides the session host control; C keeps the actual device
+// launches / OS IO (the cudaMalloc / cudaFree / cudaStreamCreate / cudaEventCreate / cudaMemset / the pool cells / the
+// caches / the prompt path / the drafter rings / the pinned staging / the logits). This is the Muse Glimmer session.cpp
+// host control (the museglimmer session, BEYOND MF14 / MF22 / MF30). Actual consumer with real returned values (the
+// blood result is used when Ok; else stock). CPU differential + fallback. No overlap CP video, no approximate vision, no
+// Source provenance comment omitted.
+//   lay_shared_QG          - session.cpp:28: QG = 2 * (n_head * hd) + 2 * n_kv * hd (the shared scratch qg dims; the
+//                         query-group width: the q head dim x2 (the q and the q_norm) + the kv head dim x2 (the k and v)).
+//   lay_shared_reuse       - session.cpp:43: reuse = text_split && sessions == 1 && R > kRows && R * vocab_rows <=
+//                         kChunk * E (a lone text split keeps its prompt buffers resident; kChunk = 4096).
+//   lay_shared_B           - session.cpp:45: B = main ? (blog ? R : kRows) : 0 (the drafter block's rows; blog = main &&
+//                         sessions > 1).
+//   lay_own_lp_bytes       - session.cpp:99: lp_bytes = (row_logprobs_scratch_floats(rows, n_vocab) + rows *
+//                         kLogprobStride) * 4, where row_logprobs_scratch_floats(rows, n_vocab) = rows *
+//                         row_logprobs_chunks(n_vocab) * (4 + 2 * kLogprobMaxTop), row_logprobs_chunks(n_vocab) =
+//                         (n_vocab + kLogprobChunk - 1) / kLogprobChunk (kLogprobChunk = 2048, kLogprobMaxTop = 64,
+//                         kLogprobStride = 2 + 2 * 64 = 130).
+//   attach_slots           - session.cpp:123: slots = kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1
+//                         ? 1 : 0) (the kv stage slots for attach_bytes).
+//   shared_init_alias      - session.cpp:170-171: alias = main && kv_alias_prompt; alloc_slots = alias ? 0 : n_slots (the
+//                         Shared::init alias decision).
+//   session_init_pipe_ev   - session.cpp:341-342: pipe_ev = cards == 2 && device_of(0) != device_of(1) && sessions > 1
+//                         (the Session::init pipe event condition).
+// Constants: kChunk (4096), kLogprobStride (130 = 2 + 2 * kLogprobMaxTop), kLogprobMaxTop (64), kLogprobChunk (2048),
+// kTreeNodes (32), kStage (4). Sizes use mf34_wide_mul (shift-add, exact mod 2^64, proven in MF3) since R * vocab_rows /
+// kChunk * E / rows * chunks * 132 / rows * 130 / (scratch + rows * 130) * 4 cross 2^31 / 2^32 (long context + multi-slot
+// multi-GiB).
+
+fn mf34_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf34_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf34_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). R * vocab_rows / kChunk * E /
+// rows * chunks * 132 / rows * 130 / (scratch + rows * 130) * 4 cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+fn mf34_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+@export("mf34_museglimmer_session_host_control")
+pub fn mf34_museglimmer_session_host_control(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf34: input too short"); return 1u64; }
+    let mode = mf34_rd(inp, 0u64);
+
+    if mode == 0u64 {   // lay_shared_QG(n_head, hd, n_kv).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf34: lay_shared_QG input too short"); return 1u64; }
+        let n_head = mf34_rd(inp, 8u64);
+        let hd = mf34_rd(inp, 16u64);
+        let n_kv = mf34_rd(inp, 24u64);
+        // QG = 2 * (n_head * hd) + 2 * n_kv * hd (the shared scratch qg dims).
+        let qd = mf34_wide_mul(n_head, hd);
+        let qg = mf34_wide_mul(2u64, qd) + mf34_wide_mul(2u64 * n_kv, hd);
+        mf34_wr(mut out, 0u64, qg);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // lay_shared_reuse(text_split, sessions, R, kRows, vocab_rows, kChunk, E).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf34: lay_shared_reuse input too short"); return 1u64; }
+        let text_split = mf34_rd(inp, 8u64) != 0u64;
+        let sessions = mf34_rd(inp, 16u64);
+        let R = mf34_rd(inp, 24u64);
+        let kRows = mf34_rd(inp, 32u64);
+        let vocab_rows = mf34_rd(inp, 40u64);
+        let kChunk = mf34_rd(inp, 48u64);
+        let E = mf34_rd(inp, 56u64);
+        // reuse = text_split && sessions == 1 && R > kRows && R * vocab_rows <= kChunk * E (kChunk = 4096).
+        let reuse = if text_split && sessions == 1u64 && R > kRows && mf34_wide_mul(R, vocab_rows) <= mf34_wide_mul(kChunk, E) { 1u64 } else { 0u64 };
+        mf34_wr(mut out, 0u64, reuse);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // lay_shared_B(main, blog, R, kRows).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf34: lay_shared_B input too short"); return 1u64; }
+        let main = mf34_rd(inp, 8u64) != 0u64;
+        let blog = mf34_rd(inp, 16u64) != 0u64;
+        let R = mf34_rd(inp, 24u64);
+        let kRows = mf34_rd(inp, 32u64);
+        // B = main ? (blog ? R : kRows) : 0 (the drafter block's rows; blog = main && sessions > 1).
+        let B = if main { if blog { R } else { kRows } } else { 0u64 };
+        mf34_wr(mut out, 0u64, B);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // lay_own_lp_bytes(rows, n_vocab).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf34: lay_own_lp_bytes input too short"); return 1u64; }
+        let rows = mf34_rd(inp, 8u64);
+        let n_vocab = mf34_rd(inp, 16u64);
+        // lp_bytes = (row_logprobs_scratch_floats(rows, n_vocab) + rows * kLogprobStride) * 4, where
+        // row_logprobs_scratch_floats(rows, n_vocab) = rows * row_logprobs_chunks(n_vocab) * (4 + 2 * kLogprobMaxTop),
+        // row_logprobs_chunks(n_vocab) = (n_vocab + kLogprobChunk - 1) / kLogprobChunk (kLogprobChunk = 2048,
+        // kLogprobMaxTop = 64, kLogprobStride = 130).
+        let kLogprobChunk = 2048u64;
+        let kLogprobMaxTop = 64u64;
+        let kLogprobStride = 130u64;   // 2 + 2 * 64.
+        let chunks = (n_vocab + kLogprobChunk - 1u64) / kLogprobChunk;
+        let scratch = mf34_wide_mul(mf34_wide_mul(rows, chunks), 4u64 + mf34_wide_mul(2u64, kLogprobMaxTop));
+        let lp_bytes = mf34_wide_mul(scratch + mf34_wide_mul(rows, kLogprobStride), 4u64);
+        mf34_wr(mut out, 0u64, lp_bytes);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // attach_slots(kv_stage_slots, kv_host_vmm, sessions).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf34: attach_slots input too short"); return 1u64; }
+        let kv_stage_slots = mf34_rd(inp, 8u64).to_i64();
+        let kv_host_vmm = mf34_rd(inp, 16u64) != 0u64;
+        let sessions = mf34_rd(inp, 24u64);
+        // slots = kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1 ? 1 : 0).
+        let slots = if kv_stage_slots >= 0i64 { kv_stage_slots.to_u64() } else { if kv_host_vmm && sessions > 1u64 { 1u64 } else { 0u64 } };
+        mf34_wr(mut out, 0u64, slots);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // shared_init_alias(main, kv_alias_prompt, n_slots).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf34: shared_init_alias input too short"); return 1u64; }
+        let main = mf34_rd(inp, 8u64) != 0u64;
+        let kv_alias_prompt = mf34_rd(inp, 16u64) != 0u64;
+        let n_slots = mf34_rd(inp, 24u64);
+        // alias = main && kv_alias_prompt; alloc_slots = alias ? 0 : n_slots.
+        let alias = if main && kv_alias_prompt { 1u64 } else { 0u64 };
+        let alloc_slots = if alias != 0u64 { 0u64 } else { n_slots };
+        mf34_wr(mut out, 0u64, alias);
+        mf34_wr(mut out, 8u64, alloc_slots);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // session_init_pipe_ev(cards, device_neq, sessions).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf34: session_init_pipe_ev input too short"); return 1u64; }
+        let cards = mf34_rd(inp, 8u64);
+        let device_neq = mf34_rd(inp, 16u64) != 0u64;
+        let sessions = mf34_rd(inp, 24u64);
+        // pipe_ev = cards == 2 && device_of(0) != device_of(1) && sessions > 1.
+        let pipe_ev = if cards == 2u64 && device_neq && sessions > 1u64 { 1u64 } else { 0u64 };
+        mf34_wr(mut out, 0u64, pipe_ev);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf34: unknown mode");
+    return 1u64;
+}

@@ -1,0 +1,111 @@
+// M299: the BLOOD-IFIED MUSE GLIMMER VIDEO ROUTING (bbm299v). The video routing logic that was C++
+// (src/models/museglimmer/vision/preprocess.cpp):
+//   - window_order(gh, gw, window, order, windows): the spatial windowing - the gh x gw grid split
+//     into `window`-sized windows (nh x nw, the reference pads a whole extra window), each window's
+//     patch order y*gw+x (row-major within the window, clipped to gh/gw) + the per-window patch count.
+//   - sample_frames(total, src_fps, fps, max_frames, temporal): the temporal frame sampling - the
+//     torch.linspace-style frame indices (n = min(total*fps/src_fps, max_frames, total) rounded up to
+//     a multiple of `temporal`; the first half from the start / the second half from the end).
+// The C++ keeps the order/windows/idx vectors + the raw pixel buffers + the resample (lanczos) + the
+// Rgb struct. The real consumers: the Muse Glimmer session_prompt.cpp (sample_frames) + the Muse
+// Glimmer encoder.cpp (window_order). The per-call state is thread_local (M299): concurrent Muse
+// Glimmer sessions never cross frame indices / window orders.
+namespace bbm299v
+
+extern service M299VAbi {
+    fn m299v_gh() -> i64 = "m299v_gh";
+    fn m299v_gw() -> i64 = "m299v_gw";
+    fn m299v_window() -> i64 = "m299v_window";
+    fn m299v_order_push(idx: i64) = "m299v_order_push";
+    fn m299v_windows_push(count: i64) = "m299v_windows_push";
+    fn m299v_order_n() -> i64 = "m299v_order_n";
+    fn m299v_windows_n() -> i64 = "m299v_windows_n";
+    fn m299v_total() -> i64 = "m299v_total";
+    fn m299v_src_fps() -> f64 = "m299v_src_fps";
+    fn m299v_fps() -> f64 = "m299v_fps";
+    fn m299v_max_frames() -> i64 = "m299v_max_frames";
+    fn m299v_temporal() -> i64 = "m299v_temporal";
+    fn m299v_idx_push(v: i64) = "m299v_idx_push";
+    fn m299v_idx_n() -> i64 = "m299v_idx_n";
+    fn m299v_arg(i: i64) -> i64 = "m299v_arg";
+    fn m299v_set_rc(rc: i64) = "m299v_set_rc";
+}
+
+pub fn main() -> u8 {
+    provide { bbm299v.M299VAbi } {
+    let cmd = M299VAbi.m299v_arg(0i64);
+
+    // ---- cmd 0: window_order(gh, gw, window, order, windows) ----
+    if cmd == 0i64 {
+        let gh = M299VAbi.m299v_gh();
+        let gw = M299VAbi.m299v_gw();
+        let window = M299VAbi.m299v_window();
+        // nh = (gh + window - gh % window) / window, nw = (gw + window - gw % window) / window
+        let nh = (gh + window - gh % window) / window;
+        let nw = (gw + window - gw % window) / window;
+        let wy = 0i64;
+        while wy < nh {
+            let wx = 0i64;
+            while wx < nw {
+                let count = 0i64;
+                let wy1 = (wy + 1) * window;
+                let y_max = if wy1 < gh { wy1 } else { gh };
+                let wx1 = (wx + 1) * window;
+                let x_max = if wx1 < gw { wx1 } else { gw };
+                let y = wy * window;
+                while y < y_max {
+                    let x = wx * window;
+                    while x < x_max {
+                        M299VAbi.m299v_order_push(y * gw + x);
+                        count = count + 1;
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                if count > 0i64 { M299VAbi.m299v_windows_push(count); }
+                wx = wx + 1;
+            }
+            wy = wy + 1;
+        }
+        M299VAbi.m299v_set_rc(0i64);
+        return 0u8;
+    }
+
+    // ---- cmd 1: sample_frames(total, src_fps, fps, max_frames, temporal) ----
+    if cmd == 1i64 {
+        let total = M299VAbi.m299v_total();
+        let src_fps = M299VAbi.m299v_src_fps();
+        let fps = M299VAbi.m299v_fps();
+        let max_frames = M299VAbi.m299v_max_frames();
+        let temporal = M299VAbi.m299v_temporal();
+        if src_fps <= 0.0f64 { src_fps = 24.0f64; }
+        // n = min((int64)(total * fps / src_fps), max_frames, total)
+        let raw = total.to_f64() * fps / src_fps;
+        let n = raw.to_i64();
+        if n > max_frames { n = max_frames; }
+        if n > total { n = total; }
+        // n = max(temporal, n / temporal * temporal)
+        let rounded = n / temporal * temporal;
+        if rounded > temporal { n = rounded; } else { n = temporal; }
+        // n = min(n, total)
+        if n > total { n = total; }
+        if n <= 0i64 { M299VAbi.m299v_set_rc(0i64); return 0u8; }
+        // torch.linspace(0, total - 1, n): the first half from the start, the second half from the end
+        let start = 0.0f64;
+        let end = (total - 1).to_f64();
+        let step = if n > 1i64 { (end - start) / (n - 1).to_f64() } else { 0.0f64 };
+        let half = n / 2;
+        let i = 0i64;
+        while i < n {
+            let v = if i < half { start + step * i.to_f64() } else { end - step * (n - 1 - i).to_f64() };
+            M299VAbi.m299v_idx_push(v.to_i64());
+            i = i + 1;
+        }
+        M299VAbi.m299v_set_rc(0i64);
+        return 0u8;
+    }
+
+    M299VAbi.m299v_set_rc(99i64);
+    return 0u8;
+    }
+}

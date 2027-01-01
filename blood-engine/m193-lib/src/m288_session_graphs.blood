@@ -1,0 +1,154 @@
+namespace bbm5a
+
+// M288 (part 2): the Qwen4 decode session_graphs host scheduling in pure Blood. Blood plans the host
+// scheduling decisions from the explicit current state; C keeps the CUDA graph capture / instantiation /
+// launch / events / streams / device buffers (the cudaGraphExec_t arrays, cudaStreamBeginCapture,
+// cudaGraphLaunch, cudaEventRecord / cudaEventElapsedTime, the residual save/restore).
+//   0 capture_plan  - the layer range normalisation (layer_lo / layer_hi clamped to [0, n_layers]), the
+//                     per-layer QSA detection + the QSA-state selection (the QSA layer's running index vs
+//                     the primary), the qsa_index trajectory, gr.n, the pre / post split at the router and
+//                     the split capture's allocation (preA / preB / preP[5]).
+//   1 replay_plan   - the replay guard validation (captured / n == n_layers / post graphs / split capture)
+//                     + the per-layer graph selection (execs / posts / preA / preB / preP[k-1]) + the
+//                     prefix graph selection (k == 5 -> execs, else preP[k-1]) + the k range + the events
+//                     per layer.
+//   2 free_plan     - which graph arrays to free (execs / posts / preA / preB / preP[5]) + the reset.
+
+const M288_SG_CAP: u64 = 128u64
+
+fn m288_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m288_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m288_session_graphs")
+pub fn m288_session_graphs(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m288: input too short"); return 1u64; }
+    let mode = m288_rd(inp, 0u64);
+    let i = 0u64;
+
+    if mode == 0u64 {   // capture_plan: the layer range + per-layer QSA detection + the QSA-state selection.
+        if inp.len() < 56u64 { m193_write_str(mut err, "m288: capture input too short"); return 1u64; }
+        let n_layers = m288_rd(inp, 8u64);
+        let layer_lo = m288_rd(inp, 16u64).to_i64();
+        let layer_hi = m288_rd(inp, 24u64).to_i64();
+        let split = m288_rd(inp, 32u64) != 0u64;
+        let qsa_ord0 = m288_rd(inp, 40u64);
+        let qsa_primary = m288_rd(inp, 48u64);
+        let qsa_at = 56u64;   // per-layer QSA detection (is_qsa_layer), l < layer_hi - layer_lo.
+        // the layer range normalisation.
+        if layer_hi < 0i64 || layer_hi > n_layers.to_i64() { layer_hi = n_layers.to_i64(); }
+        if layer_lo < 0i64 { layer_lo = 0i64; }
+        let n = if layer_hi > layer_lo { (layer_hi - layer_lo).to_u64() } else { 0u64 };
+        if n > M288_SG_CAP { m193_write_str(mut err, "m288: too many layers"); return 1u64; }
+        // the per-layer QSA detection + the QSA-state selection (the QSA layer's running index vs the
+        // primary) + the qsa_index trajectory.
+        let qsa_index = qsa_ord0;
+        let qsa_count = 0u64;
+        i = 0u64;
+        while i < n {
+            // qsa is indexed by the ABSOLUTE layer (layer_lo + i); C passes qsa[layer] for layer in
+            // [0, n_layers), so the normalised range [layer_lo, layer_hi) reads the right layers.
+            let qsa = m288_rd(inp, qsa_at + (layer_lo.to_u64() + i) * 8u64) != 0u64;
+            // the QSA state this layer reads: the QSA layer's running index, else the primary.
+            let qst_sel = if qsa { qsa_index } else { qsa_primary };
+            m288_wr(mut out, 40u64 + i * 8u64, qst_sel);
+            if qsa { qsa_index += 1u64; qsa_count += 1u64; }
+            i += 1;
+        }
+        m288_wr(mut out, 0u64, layer_lo.to_u64());
+        m288_wr(mut out, 8u64, layer_hi.to_u64());
+        m288_wr(mut out, 16u64, n);
+        m288_wr(mut out, 24u64, if split { 1u64 } else { 0u64 });
+        m288_wr(mut out, 32u64, qsa_index);   // the qsa_index after the last layer.
+        // the split capture's allocation: preA / preB when split, preP[5] when split.
+        m288_wr(mut out, 1064u64, if split { 1u64 } else { 0u64 });   // alloc_preA_preB.
+        m288_wr(mut out, 1072u64, if split { 5u64 } else { 0u64 });   // alloc_preP_count.
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // replay_plan: the replay guard + the per-layer graph selection + the prefix selection.
+        if inp.len() < 88u64 { m193_write_str(mut err, "m288: replay input too short"); return 1u64; }
+        let variant = m288_rd(inp, 8u64);   // 0 replay, 1 replay_full, 2 stages, 3 stage_sweep, 4 stage_prefixes.
+        let captured = m288_rd(inp, 16u64) != 0u64;
+        let n = m288_rd(inp, 24u64);
+        let n_layers = m288_rd(inp, 32u64);
+        let posts_null = m288_rd(inp, 40u64) != 0u64;
+        let split_captured = m288_rd(inp, 48u64) != 0u64;
+        let preA_null = m288_rd(inp, 56u64) != 0u64;
+        let preB_null = m288_rd(inp, 64u64) != 0u64;
+        let preP0_null = m288_rd(inp, 72u64) != 0u64;
+        let k = m288_rd(inp, 80u64);
+        // the guard validation per variant.
+        let guard_fail = 0u64;   // 0 ok, 1 not captured, 2 n != n_layers, 3 no post graphs, 4 no split.
+        if !captured { guard_fail = 1u64; }
+        else if n != n_layers { guard_fail = 2u64; }
+        else if variant == 1u64 && posts_null { guard_fail = 3u64; }
+        else if (variant == 2u64 || variant == 3u64 || variant == 4u64) && !split_captured { guard_fail = 4u64; }
+        else if variant == 2u64 && (preA_null || preB_null) { guard_fail = 4u64; }
+        else if (variant == 3u64 || variant == 4u64) && preP0_null { guard_fail = 4u64; }
+        // the k range (stage_sweep: k must be 1..5).
+        let k_valid = if variant == 3u64 { if k >= 1u64 && k <= 5u64 { 1u64 } else { 0u64 } } else { 1u64 };
+        // the events per layer (stages: 4; prefixes: 6; sweep: 2; replay / full: 0).
+        let events_per_layer = if variant == 2u64 { 4u64 } else if variant == 4u64 { 6u64 } else if variant == 3u64 { 2u64 } else { 0u64 };
+        // the prefix graph selection (stage_prefixes: k == 5 -> execs, else preP[k-1]).
+        let prefix_uses_execs = if variant == 4u64 && k == 5u64 { 1u64 } else { 0u64 };
+        m288_wr(mut out, 0u64, if guard_fail == 0u64 && k_valid != 0u64 { 1u64 } else { 0u64 });
+        m288_wr(mut out, 8u64, guard_fail);
+        m288_wr(mut out, 16u64, events_per_layer);
+        m288_wr(mut out, 24u64, k_valid);
+        m288_wr(mut out, 32u64, prefix_uses_execs);
+        // the per-layer graph selection: 0 execs, 1 posts, 2 preA, 3 preB, 4 preP[k-1].
+        let graph_sel = if variant == 0u64 { 0u64 }
+                        else if variant == 1u64 { 0u64 }   // pre[l] then post[l] (execs then posts).
+                        else if variant == 2u64 { 2u64 }   // stages: preA[l] then preB[l] then posts[l].
+                        else if variant == 3u64 { 4u64 }   // sweep: preP[k-1][l].
+                        else { 4u64 };                     // prefixes: preP[k-1][l] (k<5) or execs[l] (k==5).
+        let nc = if n < M288_SG_CAP { n } else { M288_SG_CAP };
+        i = 0u64;
+        while i < nc { m288_wr(mut out, 40u64 + i * 8u64, graph_sel); i += 1; }
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // free_plan: which graph arrays to free + the reset.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m288: free input too short"); return 1u64; }
+        let has_execs = m288_rd(inp, 8u64) != 0u64;
+        let has_posts = m288_rd(inp, 16u64) != 0u64;
+        let has_preA = m288_rd(inp, 24u64) != 0u64;
+        let has_preB = m288_rd(inp, 32u64) != 0u64;
+        let preP_null_mask = m288_rd(inp, 40u64);   // bit k set -> preP[k] is null (not freed).
+        m288_wr(mut out, 0u64, if has_execs { 1u64 } else { 0u64 });
+        m288_wr(mut out, 8u64, if has_posts { 1u64 } else { 0u64 });
+        m288_wr(mut out, 16u64, if has_preA { 1u64 } else { 0u64 });
+        m288_wr(mut out, 24u64, if has_preB { 1u64 } else { 0u64 });
+        // the preP free mask: free preP[k] when its bit is NOT set (present).
+        let preP_free = 0u64;
+        let kk = 0u64;
+        while kk < 5u64 {
+            let present = (preP_null_mask >> kk) & 1u64;
+            if present == 0u64 { preP_free = preP_free | (1u64 << kk); }
+            kk += 1;
+        }
+        m288_wr(mut out, 32u64, preP_free);
+        // the reset: n = 0, captured = false, split_captured = false.
+        m288_wr(mut out, 40u64, 0u64);   // reset_n.
+        m288_wr(mut out, 48u64, 0u64);   // reset_captured.
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m288: unknown mode");
+    return 1u64;
+}

@@ -1,0 +1,202 @@
+namespace bbm5a
+
+// MF24: the Mistral5 actual continuation / prefill / decode / session_mtp host control in pure Blood (mistral5
+// session_decode.cpp decode_window, session_forward.cpp stage / forward, session_prompt.cpp prefill_step, session_mtp.cpp
+// mtp_history are the consumers). Blood is the decision-maker for the Mistral5 session's actual continuation /
+// prefill / decode / session_mtp host control -- the decode window's validate (the empty window / the stale / the
+// window runs past the context), the decode window's chunks (the w_.R granule, the last chunk's rows), the decode
+// window's head (the want = row_tokens || (last && (next_token || logits)), the head = !want ? 0 : row_tokens ? n : 1),
+// the forward's staging keys (the io bytes = (adapted ? 3 : 2) * w.R * 4, the stage stride = kStage), the forward's
+// graph key (the single_window_graph_key: the adapted / all_on_card / vhead bits + the keys << 16 | head << 8 | rows),
+// the prefill step's tail (rows <= chunk_from -> tail, rows_used = min(kRows, rows)) and the MTP history's chunks (the
+// w_.R granule, the last chunk's rows). C keeps the GPU kernel / launch and the OS IO (the cudaMemcpyAsync /
+// cudaEventRecord / cudaStreamSynchronize / the forward / the stage / the graph / the body / the draw / the host_sync /
+// the device_copy / the PdlScope / the embed_rows / the mtp_concat / the rms_norm_rows / the sdsa_keys / the
+// replicate_streams / the single_window_graph_key / the begin_window / the launch_peers). This is the Mistral5 actual
+// continuation / prefill / decode / session_mtp host control (the mistral5 session, BEYOND MF12's pass_plan.hpp 6
+// functions); MF12 did the Mistral5 per-model execution host (pass_plan.hpp), MF1 did the Mistral5 pack geometry +
+// slot lifecycle, this is the Mistral5 session's own actual continuation / prefill / decode / session_mtp host control
+// (the decode window, the forward's staging / graph key, the prefill step's tail, the MTP history's chunks). The
+// Mistral5 pack is local (Mistral-5-Nano-Preview-MXFP4.basalt); the pack is read-only metadata (not loaded), the
+// formulas are geometry-driven. Preserve mixed stock/CUDA device path. No GPU0/1, production services,
+// Source provenance comment omitted.
+//   decode_window_validate  - session_decode.cpp:30-67: n_tokens < 1 -> error_code 1 Error "mistral5: an empty
+//                           window"; stale && pos > 0 -> error_code 2 stale(); pos + n_tokens > context -> error_code
+//                           3 Refused "mistral5: the window runs past the context"; else ok.
+//   decode_window_chunks    - session_decode.cpp:30-67: w_.R; n_chunks = (n_tokens + w_R - 1) / w_R;
+//                           last_chunk_rows = n_tokens - (n_chunks - 1) * w_R.
+//   decode_window_head      - session_decode.cpp:30-67: want = row_tokens || (last && (next_token || logits)); head =
+//                           !want ? 0 : row_tokens ? n_tokens : 1.
+//   forward_stage_keys      - session_forward.cpp:28-40: io_bytes = (adapted ? 3 : 2) * w.R * 4 (the stage's io bytes,
+//                           the tokens + positions + the adapter id); stage_stride = kStage (the stage slots).
+//   forward_key             - session_forward.cpp:53-67: key = (adapted << 63) | (all_on_card << 62) | (vhead << 61)
+//                           | (keys << 16) | (head << 8) | rows (the forward's single_window_graph_key).
+//   prefill_step_tail       - session_prompt.cpp:38-61: tail = rows <= chunk_from; rows_used = min(kRows, rows) (the
+//                           prefill step's tail: a window-sized tail uses the window kernels).
+//   mtp_history_chunks      - session_mtp.cpp:27-43: w_.R; n_chunks = (rows + w_R - 1) / w_R; last_chunk_rows = rows
+//                           - (n_chunks - 1) * w_R (the MTP block's caches over the conversation's rows, each
+//                           position's entry reads the next token's embedding and the model's final state there).
+// Constants: kStage, kRows, w_.R, E, chunk_from. Sizes use mf24_wide_mul (shift-add, exact mod 2^64, proven in MF3)
+// since (adapted ? 3 : 2) * w.R * 4 / n_chunks * w_R / pos + n_tokens / rows * E cross 2^31 / 2^32 (long-context +
+// multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf24_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf24_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf24_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). (adapted ? 3 : 2) * w.R * 4 /
+// n_chunks * w_R / pos + n_tokens / rows * E cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+fn mf24_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf24_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@export("mf24_mistral5_decode_forward_prompt_mtp")
+pub fn mf24_mistral5_decode_forward_prompt_mtp(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf24: input too short"); return 1u64; }
+    let mode = mf24_rd(inp, 0u64);
+
+    if mode == 0u64 {   // decode_window_validate(n_tokens, pos, stale, context, cells_valid).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf24: decode_window_validate input too short"); return 1u64; }
+        let n_tokens = mf24_rd(inp, 8u64).to_i64();
+        let pos = mf24_rd(inp, 16u64).to_i64();
+        let stale = mf24_rd(inp, 24u64) != 0u64;
+        let context = mf24_rd(inp, 32u64).to_i64();
+        let cells_valid = mf24_rd(inp, 40u64).to_i64();
+        // n_tokens < 1 -> error_code 1 Error "mistral5: an empty window"; stale && pos > 0 -> error_code 2 stale();
+        // pos + n_tokens > context -> error_code 3 Refused "mistral5: the window runs past the context"; else ok.
+        if n_tokens < 1i64 {
+            mf24_wr(mut out, 0u64, 0u64); mf24_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if stale && pos > 0i64 {
+            mf24_wr(mut out, 0u64, 0u64); mf24_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if pos + n_tokens > context {
+            mf24_wr(mut out, 0u64, 0u64); mf24_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        mf24_wr(mut out, 0u64, 1u64); mf24_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // decode_window_chunks(n_tokens, w_R).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf24: decode_window_chunks input too short"); return 1u64; }
+        let n_tokens = mf24_rd(inp, 8u64).to_i64();
+        let w_R = mf24_rd(inp, 16u64).to_i64();
+        // w_.R; n_chunks = (n_tokens + w_R - 1) / w_R; last_chunk_rows = n_tokens - (n_chunks - 1) * w_R.
+        if n_tokens <= 0i64 || w_R <= 0i64 {
+            mf24_wr(mut out, 0u64, 0u64); mf24_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        let n_chunks = (n_tokens + w_R - 1i64) / w_R;
+        let last_chunk_rows = n_tokens - (n_chunks - 1i64) * w_R;
+        mf24_wr(mut out, 0u64, n_chunks.to_u64());
+        mf24_wr(mut out, 8u64, last_chunk_rows.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // decode_window_head(n_tokens, row_tokens, last, next_token, logits).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf24: decode_window_head input too short"); return 1u64; }
+        let n_tokens = mf24_rd(inp, 8u64).to_i64();
+        let row_tokens = mf24_rd(inp, 16u64) != 0u64;
+        let last = mf24_rd(inp, 24u64) != 0u64;
+        let next_token = mf24_rd(inp, 32u64) != 0u64;
+        let logits = mf24_rd(inp, 40u64) != 0u64;
+        // want = row_tokens || (last && (next_token || logits)); head = !want ? 0 : row_tokens ? n_tokens : 1.
+        let want = row_tokens || (last && (next_token || logits));
+        let head = if !want { 0i64 } else if row_tokens { n_tokens } else { 1i64 };
+        mf24_wr(mut out, 0u64, if want { 1u64 } else { 0u64 });   // want
+        mf24_wr(mut out, 8u64, head.to_u64());   // head
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // forward_stage_keys(rows, R, adapted, kStage).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf24: forward_stage_keys input too short"); return 1u64; }
+        let rows = mf24_rd(inp, 8u64);
+        let R = mf24_rd(inp, 16u64);
+        let adapted = mf24_rd(inp, 24u64) != 0u64;
+        let kStage = mf24_rd(inp, 32u64);
+        // io_bytes = (adapted ? 3 : 2) * w.R * 4 (the stage's io bytes, the tokens + positions + the adapter id);
+        // stage_stride = kStage (the stage slots).
+        let mult = if adapted { 3u64 } else { 2u64 };
+        let io_bytes = mf24_wide_mul(mult, mf24_wide_mul(R, 4u64));
+        mf24_wr(mut out, 0u64, io_bytes);
+        mf24_wr(mut out, 8u64, kStage);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // forward_key(keys, all_on_card, head, rows, vhead, adapted).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf24: forward_key input too short"); return 1u64; }
+        let keys = mf24_rd(inp, 8u64);
+        let all_on_card = mf24_rd(inp, 16u64) != 0u64;
+        let head = mf24_rd(inp, 24u64);
+        let rows = mf24_rd(inp, 32u64);
+        let vhead = mf24_rd(inp, 40u64) != 0u64;
+        let adapted = mf24_rd(inp, 48u64) != 0u64;
+        // key = (adapted << 63) | (all_on_card << 62) | (vhead << 61) | (keys << 16) | (head << 8) | rows (the
+        // forward's single_window_graph_key, session_forward.cpp:66).
+        let key = (if adapted { 1u64 } else { 0u64 }) << 63u64
+                | (if all_on_card { 1u64 } else { 0u64 }) << 62u64
+                | (if vhead { 1u64 } else { 0u64 }) << 61u64
+                | (keys << 16u64) | (head << 8u64) | rows;
+        mf24_wr(mut out, 0u64, key);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // prefill_step_tail(rows, kRows, chunk_from).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf24: prefill_step_tail input too short"); return 1u64; }
+        let rows = mf24_rd(inp, 8u64).to_i64();
+        let kRows = mf24_rd(inp, 16u64).to_i64();
+        let chunk_from = mf24_rd(inp, 24u64).to_i64();
+        // tail = rows <= chunk_from (the prefill step's tail: a window-sized tail uses the window kernels);
+        // rows_used = min(kRows, rows).
+        let tail = rows <= chunk_from;
+        let rows_used = mf24_min_u(kRows.to_u64(), rows.to_u64()).to_i64();
+        mf24_wr(mut out, 0u64, if tail { 1u64 } else { 0u64 });   // tail
+        mf24_wr(mut out, 8u64, rows_used.to_u64());   // rows_used
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // mtp_history_chunks(rows, w_R).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf24: mtp_history_chunks input too short"); return 1u64; }
+        let rows = mf24_rd(inp, 8u64).to_i64();
+        let w_R = mf24_rd(inp, 16u64).to_i64();
+        // w_.R; n_chunks = (rows + w_R - 1) / w_R; last_chunk_rows = rows - (n_chunks - 1) * w_R (the MTP block's
+        // caches over the conversation's rows, each position's entry reads the next token's embedding and the model's
+        // final state there).
+        if rows <= 0i64 || w_R <= 0i64 {
+            mf24_wr(mut out, 0u64, 0u64); mf24_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        let n_chunks = (rows + w_R - 1i64) / w_R;
+        let last_chunk_rows = rows - (n_chunks - 1i64) * w_R;
+        mf24_wr(mut out, 0u64, n_chunks.to_u64());
+        mf24_wr(mut out, 8u64, last_chunk_rows.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf24: unknown mode");
+    return 1u64;
+}

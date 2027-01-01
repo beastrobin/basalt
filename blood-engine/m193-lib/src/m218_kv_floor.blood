@@ -1,0 +1,245 @@
+namespace bbm5a
+
+// M218: the KV cache floor capacity / allocation policy in pure Blood - the --kv-pool value parse
+// (on / full / a token count with a k or M suffix), the KV a floor holds (kv_floor_size: whole
+// conversations of the context and the rest in one, never more than full), the first-conversation
+// adjustment (KvFloorPlan::bytes), the largest floor that fits a room (KvFloorPlan::fit, a binary
+// search), the room a floor may take (kv_floor_room: the pool budget or the card's free memory less
+// what the start still places, whichever is less) and the refusal (kv_floor_refusal: the first card
+// a floor does not fit, with the numbers and the largest count that fits every card). The conv(p)
+// page mapping is the model family's (a dense formula, a Gemma / DeepSeek / Ernie lambda); the
+// caller evaluates it into a conv[0..context] table (and a first table) and Blood does the policy.
+// C keeps the actual KV pool / VMM allocation; this is the host capacity policy only.
+//
+// Input `in` (little-endian), `in[0]` = mode:
+//   mode 0 (parse):  [8] v_len, [16] v bytes.            out: [0] floor (i64), [8] ok.
+//   mode 1 (bytes):  [8] slots, [16] context, [24] has_first, [32] floor (i64),
+//                    [40] conv table ((context+1) u64), then the first table ((context+1) u64 if has_first).
+//                                                                  out: [0] bytes (u64).
+//   mode 2 (fit):    [8] slots, [16] context, [24] has_first, [32] room, [40] conv table, first table.
+//                                                                  out: [0] fit (i64).
+//   mode 3 (room):   [8] budget, [16] free, [24] after.  out: [0] room (u64).
+//   mode 4 (refusal):[8] floor (i64), [16] n_cards, [24] cards; each card:
+//                    [label_len u64][label bytes][slots i64][context i64][has_first u64][room u64]
+//                    [conv table (context+1) u64][first table (context+1) u64 if has_first].
+//                    out: [0] refusal_len, [8] fits (i64), [16] refusal bytes.
+
+const M218_FULL: i64 = -1
+const M218_FLOOR_MAX: u64 = 1125899906842624u64   // 1 << 50
+
+fn m218_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m218_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// kv_floor_size: the KV a floor holds. floor==0 / slots<1 / context<1 -> 0; full or floor >= slots*context
+// -> every slot at the whole context; else whole conversations of the context and the rest in one.
+fn m218_floor_size(floor: i64, slots: i64, context: i64, conv: [u8], conv_base: u64) -> u64 {
+    if floor == 0i64 || slots < 1i64 || context < 1i64 { return 0u64; }
+    let conv_ctx = m218_rd(conv, conv_base + context.to_u64() * 8u64);
+    if floor == M218_FULL || floor >= slots * context { return slots.to_u64() * conv_ctx; }
+    let whole = floor / context;
+    let rest = floor % context;
+    let b = whole.to_u64() * conv_ctx;
+    if rest > 0i64 { b = b + m218_rd(conv, conv_base + rest.to_u64() * 8u64); }
+    b
+}
+
+// KvFloorPlan::bytes: the floor size with the first conversation's adjustment (its slot maps differently).
+fn m218_bytes(floor: i64, slots: i64, context: i64, has_first: bool, conv: [u8], conv_base: u64,
+              first_base: u64) -> u64 {
+    let b = m218_floor_size(floor, slots, context, conv, conv_base);
+    if !has_first || b == 0u64 { return b; }
+    let p = if floor == M218_FULL || floor >= context { context } else { floor };
+    return b - m218_rd(conv, conv_base + p.to_u64() * 8u64)
+        + m218_rd(conv, first_base + p.to_u64() * 8u64);
+}
+
+@export("m218_kv_floor")
+pub fn m218_kv_floor(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m218: input too short"); return 1u64; }
+    let mode = m218_rd(inp, 0u64);
+
+    if mode == 0u64 {   // parse_kv_floor: "on" -> 0, "full" -> -1, else a count (digits, optional k / M).
+        if inp.len() < 16u64 { m193_write_str(mut err, "m218: parse input too short"); return 1u64; }
+        let v_len = m218_rd(inp, 8u64);
+        if inp.len() < 16u64 + v_len { m193_write_str(mut err, "m218: parse value truncated"); return 1u64; }
+        let v = inp[16u64..16u64 + v_len];
+        if v_len == 2u64 && v[0] == 111u8 && v[1] == 110u8 { m218_wr(mut out, 0u64, 0u64); m218_wr(mut out, 8u64, 1u64); return 0u64; }
+        if v_len == 4u64 && v[0] == 102u8 && v[1] == 117u8 && v[2] == 108u8 && v[3] == 108u8 {
+            m218_wr(mut out, 0u64, M218_FULL.to_u64()); m218_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if v_len == 0u64 { m193_write_str(mut err, "on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)"); return 0u64; }
+        let mult = 1u64;
+        let last = v[v_len - 1u64];
+        let digits = v;
+        if last == 107u8 || last == 75u8 || last == 77u8 {   // k K M
+            mult = if last == 77u8 { 1000000u64 } else { 1000u64 };
+            digits = v[0..v_len - 1u64];
+        }
+        let ok = digits.len() > 0u64 && digits.len() <= 12u64;
+        let di = 0u64;
+        while di < digits.len() {
+            if digits[di] < 48u8 || digits[di] > 57u8 { ok = false; }
+            di += 1;
+        }
+        if !ok { m193_write_str(mut err, "on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)"); return 0u64; }
+        let n = 0u64;
+        let di = 0u64;
+        while di < digits.len() {
+            n = n * 10u64 + (digits[di] - 48u8).to_u64();
+            di += 1;
+        }
+        n = n * mult;
+        if n == 0u64 || n >= M218_FLOOR_MAX { m193_write_str(mut err, "on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)"); return 0u64; }
+        m218_wr(mut out, 0u64, n);
+        m218_wr(mut out, 8u64, 1u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 || mode == 2u64 {   // bytes / fit
+        if inp.len() < 48u64 { m193_write_str(mut err, "m218: plan input too short"); return 1u64; }
+        let slots = m218_rd(inp, 8u64).to_i64();
+        let context = m218_rd(inp, 16u64).to_i64();
+        let has_first = m218_rd(inp, 24u64) != 0u64;
+        let conv_base = 40u64;
+        let n_conv = context.to_u64() + 1u64;
+        let first_base = conv_base + n_conv * 8u64;
+        if mode == 1u64 {
+            let floor = m218_rd(inp, 32u64).to_i64();
+            let b = m218_bytes(floor, slots, context, has_first, inp, conv_base, first_base);
+            m218_wr(mut out, 0u64, b);
+            return 0u64;
+        }
+        // fit(room): the largest floor whose bytes fit the room (a binary search over [0, slots*context]).
+        let room = m218_rd(inp, 32u64);
+        let lo = 0i64;
+        let hi = slots * context;
+        while lo < hi {
+            let mid = lo + (hi - lo + 1i64) / 2i64;
+            if m218_bytes(mid, slots, context, has_first, inp, conv_base, first_base) <= room { lo = mid } else { hi = mid - 1i64 }
+        }
+        m218_wr(mut out, 0u64, lo.to_u64());
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // kv_floor_room: min(budget, free > after ? free - after : 0)
+        if inp.len() < 32u64 { m193_write_str(mut err, "m218: room input too short"); return 1u64; }
+        let budget = m218_rd(inp, 8u64);
+        let free = m218_rd(inp, 16u64);
+        let after = m218_rd(inp, 24u64);
+        let r = if free > after { free - after } else { 0u64 };
+        m218_wr(mut out, 0u64, if budget < r { budget } else { r });
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // kv_floor_refusal
+        if inp.len() < 24u64 { m193_write_str(mut err, "m218: refusal input too short"); return 1u64; }
+        let floor = m218_rd(inp, 8u64).to_i64();
+        let n_cards = m218_rd(inp, 16u64);
+        if floor == 0i64 { m218_wr(mut out, 0u64, 0u64); m218_wr(mut out, 8u64, 0i64.to_u64()); return 0u64; }
+        let p = 24u64;
+        let short_found = false;
+        let short_label: Vec<u8> = Vec.new();
+        let short_slots = 0i64;
+        let short_context = 0i64;
+        let short_has_first = false;
+        let short_room = 0u64;
+        let short_conv_base = 0u64;
+        let short_first_base = 0u64;
+        let short_bytes = 0u64;
+        let fits = -1i64;
+        let ci = 0u64;
+        while ci < n_cards {
+            let label_len = m218_rd(inp, p); p += 8u64;
+            let label: Vec<u8> = inp[p..p + label_len].to_vec(); p += label_len;
+            let slots = m218_rd(inp, p).to_i64(); p += 8u64;
+            let context = m218_rd(inp, p).to_i64(); p += 8u64;
+            let has_first = m218_rd(inp, p) != 0u64; p += 8u64;
+            let room = m218_rd(inp, p); p += 8u64;
+            let conv_base = p;
+            let n_conv = context.to_u64() + 1u64;
+            p += n_conv * 8u64;
+            let first_base = if has_first { p } else { 0u64 };
+            if has_first { p += n_conv * 8u64; }
+            let b = m218_bytes(floor, slots, context, has_first, inp, conv_base, first_base);
+            let lo = 0i64;
+            let hi = slots * context;
+            while lo < hi {
+                let mid = lo + (hi - lo + 1i64) / 2i64;
+                if m218_bytes(mid, slots, context, has_first, inp, conv_base, first_base) <= room { lo = mid } else { hi = mid - 1i64 }
+            }
+            fits = if fits < 0i64 { lo } else { if lo < fits { lo } else { fits } };
+            if !short_found && b > room {
+                short_found = true;
+                short_label = label;
+                short_slots = slots;
+                short_context = context;
+                short_has_first = has_first;
+                short_room = room;
+                short_conv_base = conv_base;
+                short_first_base = first_base;
+                short_bytes = b;
+            }
+            ci += 1;
+        }
+        if !short_found { m218_wr(mut out, 0u64, 0u64); m218_wr(mut out, 8u64, fits.to_u64()); return 0u64; }
+        // "<label>: --kv-pool <asked> needs <M> MiB of KV, <room M> MiB available; <limit>"
+        let nb = short_bytes >> 20;
+        let rm = short_room >> 20;
+        let msg: Vec<u8> = Vec.new();
+        let li = 0u64;
+        while li < short_label.len() { msg.push(short_label[li]); li += 1; }
+        if short_label.len() > 0u64 { msg.push(58u8); msg.push(32u8); }   // ": "
+        let pre = std.bytes.of_str("--kv-pool ");
+        let pi = 0u64;
+        while pi < pre.len() { msg.push(pre[pi]); pi += 1; }
+        // asked: "full (NsxC)" when the floor is full (no space around the x), else the count.
+        if floor == M218_FULL {
+            let a = std.bytes.of_str("full ($short_slots");
+            let ai = 0u64;
+            while ai < a.len() { msg.push(a[ai]); ai += 1; }
+            msg.push(120u8);   // 'x'
+            let c = std.bytes.of_str("$short_context)");
+            let ci = 0u64;
+            while ci < c.len() { msg.push(c[ci]); ci += 1; }
+        } else {
+            let f = std.bytes.of_str("$floor");
+            let fi = 0u64;
+            while fi < f.len() { msg.push(f[fi]); fi += 1; }
+        }
+        let mid = std.bytes.of_str(" needs $nb MiB of KV, $rm MiB available; ");
+        let mi2 = 0u64;
+        while mi2 < mid.len() { msg.push(mid[mi2]); mi2 += 1; }
+        if fits > 0i64 {
+            let l = std.bytes.of_str("limit is --kv-pool $fits");
+            let li3 = 0u64;
+            while li3 < l.len() { msg.push(l[li3]); li3 += 1; }
+        } else {
+            let l = std.bytes.of_str("no floor fits, use --kv-pool on");
+            let li3 = 0u64;
+            while li3 < l.len() { msg.push(l[li3]); li3 += 1; }
+        }
+        m218_wr(mut out, 0u64, msg.len());
+        m218_wr(mut out, 8u64, fits.to_u64());
+        let mi = 0u64;
+        while mi < msg.len() { out[16u64 + mi] = msg[mi]; mi += 1; }
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m218: unknown mode");
+    return 1u64;
+}

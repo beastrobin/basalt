@@ -1,0 +1,174 @@
+namespace bbm5a
+
+// M283: the Qwen4exp PLE/engram stripe host planning in pure Blood (prefill/ple.cpp). Blood plans the
+// host decisions from the explicit current state; C keeps the CUDA events / memcpy / async launches, the
+// tp2 rank handshake (mutex / cv), the ngram_rows hashing, the PleReader gather_rows / warm_rows IO and
+// the GEMM / post-op kernels.
+//   0 gather_plan - the split-gather decision (an unpinned mmap table splits across threads to hide the
+//                   synchronous page faults; a RAM-staged / locked table or a non-mmap one gathers in one
+//                   part) + the part boundaries (part w covers [T*w/nt, T*(w+1)/nt)).
+//   1 land_plan   - the ple_land state transition: the side-copy decision (a pinned buffer only), the
+//                   next chunk's gather (c0+T < n, the other double-buffer slot), the buffer toggle and
+//                   the warm restart (the warm tokens' row slices, kSlice tokens per request).
+//   2 rows_plan   - the batched PLE rows' sub-batch carve plan: the per-token scratch bytes, the
+//                   sub-batch size (the idle scratch region over the per-token bytes), the sub-batch
+//                   boundaries + the counts.
+
+const M283_SLICE_CAP: u64 = 64u64
+
+fn m283_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m283_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m283_ple_stripe")
+pub fn m283_ple_stripe(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m283: input too short"); return 1u64; }
+    let mode = m283_rd(inp, 0u64);
+    let i = 0u64;
+    let w = 0u64;
+
+    if mode == 0u64 {   // gather_plan: the split decision + the part boundaries.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m283: gather input too short"); return 1u64; }
+        let T = m283_rd(inp, 8u64);
+        let is_mmap = m283_rd(inp, 16u64) != 0u64;
+        let locked = m283_rd(inp, 24u64) != 0u64;
+        let ram_staged = m283_rd(inp, 32u64) != 0u64;
+        let k_per_thread = m283_rd(inp, 40u64);
+        // an unpinned mmap table splits across threads; the others gather in one part.
+        let split = if is_mmap && !locked && !ram_staged { 1u64 } else { 0u64 };
+        let nt = 1u64;
+        if split != 0u64 && k_per_thread > 0u64 {
+            nt = T / k_per_thread;
+            if nt < 1u64 { nt = 1u64; }
+            if nt > 8u64 { nt = 8u64; }
+        }
+        m283_wr(mut out, 0u64, nt);
+        m283_wr(mut out, 8u64, split);
+        // bound[w] = T*w/nt for w <= nt (the part boundaries; part w covers [bound[w], bound[w+1])).
+        w = 0u64;
+        while w <= nt && w <= 8u64 {
+            m283_wr(mut out, 16u64 + w * 8u64, T * w / nt);
+            w += 1;
+        }
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // land_plan: the ple_land state transition.
+        if inp.len() < 112u64 { m193_write_str(mut err, "m283: land input too short"); return 1u64; }
+        let ple_pending = m283_rd(inp, 8u64) != 0u64;
+        let ple_next_ok = m283_rd(inp, 16u64) != 0u64;
+        let side_in = m283_rd(inp, 24u64) != 0u64;
+        let ple_go_null = m283_rd(inp, 32u64) != 0u64;
+        let ple_pageable_empty = m283_rd(inp, 40u64) != 0u64;
+        let c0 = m283_rd(inp, 48u64);
+        let T = m283_rd(inp, 56u64);
+        let n = m283_rd(inp, 64u64);
+        let buf = m283_rd(inp, 72u64);
+        let warm_pending = m283_rd(inp, 80u64) != 0u64;
+        let warm_pos0_eq = m283_rd(inp, 88u64) != 0u64;
+        let warm_tok_len = m283_rd(inp, 96u64);
+        let k_slice = m283_rd(inp, 104u64);
+        // nothing pending: a no-op success (the stock's early return).
+        if !ple_pending {
+            m283_wr(mut out, 0u64, 0u64);   // state ok.
+            m283_wr(mut out, 8u64, if side_in { 1u64 } else { 0u64 });
+            m283_wr(mut out, 16u64, 0u64);   // no next gather.
+            m283_wr(mut out, 24u64, buf);
+            m283_wr(mut out, 32u64, buf);    // no toggle.
+            m283_wr(mut out, 40u64, 0u64);   // no warm restart.
+            m283_wr(mut out, 48u64, 0u64);   // no warm slices.
+            return 0u64;
+        }
+        // the gather future failed: an explicit rejection (the stock's error path).
+        if !ple_next_ok {
+            m283_wr(mut out, 0u64, 18446744073709551615u64);   // state -1 (fail).
+            m283_wr(mut out, 8u64, if side_in { 1u64 } else { 0u64 });
+            m283_wr(mut out, 16u64, 0u64);
+            m283_wr(mut out, 24u64, buf);
+            m283_wr(mut out, 32u64, buf);
+            m283_wr(mut out, 40u64, 0u64);
+            m283_wr(mut out, 48u64, 0u64);
+            return 0u64;
+        }
+        // a side copy only on a pinned buffer (a pageable copy stages through the host).
+        let side = if side_in && !ple_go_null && ple_pageable_empty { 1u64 } else { 0u64 };
+        // the next chunk's gather started into the other double-buffer slot.
+        let next_gather = if c0 + T < n { 1u64 } else { 0u64 };
+        let gather_buf = buf ^ 1u64;
+        let buf_new = buf ^ 1u64;
+        // the warm restart: the warm tokens' row slices, kSlice tokens per request (from token 2).
+        let warm_restart = if warm_pending && warm_pos0_eq { 1u64 } else { 0u64 };
+        let slices = 0u64;
+        if warm_restart != 0u64 && k_slice > 0u64 && warm_tok_len > 2u64 {
+            slices = (warm_tok_len - 2u64 + k_slice - 1u64) / k_slice;
+            if slices > M283_SLICE_CAP { slices = M283_SLICE_CAP; }
+        }
+        m283_wr(mut out, 0u64, 0u64);   // state ok.
+        m283_wr(mut out, 8u64, side);
+        m283_wr(mut out, 16u64, next_gather);
+        m283_wr(mut out, 24u64, gather_buf);
+        m283_wr(mut out, 32u64, buf_new);
+        m283_wr(mut out, 40u64, warm_restart);
+        m283_wr(mut out, 48u64, slices);
+        // slice w covers warm tokens [2 + w*k_slice, min(2 + (w+1)*k_slice, warm_tok_len)).
+        w = 0u64;
+        while w < slices {
+            let a = 2u64 + w * k_slice;
+            let b = a + k_slice;
+            if b > warm_tok_len { b = warm_tok_len; }
+            m283_wr(mut out, 56u64 + w * 16u64, a);
+            m283_wr(mut out, 56u64 + w * 16u64 + 8u64, b);
+            w += 1;
+        }
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // rows_plan: the batched PLE rows' sub-batch carve plan.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m283: rows input too short"); return 1u64; }
+        let T = m283_rd(inp, 8u64);
+        let region_bytes = m283_rd(inp, 16u64);
+        let HD = m283_rd(inp, 24u64);
+        let N = m283_rd(inp, 32u64);
+        // the per-token scratch bytes: the key / query / value / gate projections + the bf16 rows + slack.
+        let per_token = (3u64 * HD + N + 4u64) * 4u64 + N * 2u64 + 4096u64;
+        // the sub-batch size: the idle scratch region over the per-token bytes (a degenerate region
+        // gathers the whole chunk at once rather than looping on zero).
+        let SB = T;
+        if per_token > 0u64 && region_bytes / per_token < T { SB = region_bytes / per_token; }
+        if SB == 0u64 { SB = T; }
+        let subs = 0u64;
+        if SB > 0u64 && T > 0u64 { subs = (T + SB - 1u64) / SB; }
+        if subs > M283_SLICE_CAP { subs = M283_SLICE_CAP; }
+        m283_wr(mut out, 0u64, per_token);
+        m283_wr(mut out, 8u64, SB);
+        m283_wr(mut out, 16u64, subs);
+        // sub s covers tokens [s*SB, min((s+1)*SB, T)); nb = the sub-batch's token count.
+        w = 0u64;
+        while w < subs {
+            let s0 = w * SB;
+            let nb = SB;
+            if s0 + nb > T { nb = T - s0; }
+            m283_wr(mut out, 24u64 + w * 8u64, s0);
+            m283_wr(mut out, 24u64 + 64u64 * 8u64 + w * 8u64, nb);
+            w += 1;
+        }
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m283: unknown mode");
+    return 1u64;
+}

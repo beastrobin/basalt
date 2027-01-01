@@ -5,6 +5,7 @@
 
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/m298_blood_tier_plan.hpp"
 #include <cstdio>
 
 namespace basalt::model {
@@ -72,6 +73,43 @@ TierFit plan_tier(const TierAsk& a) {
         f.one_each_ram += b;
     }
     if (f.one_each == 0) return f;
+#ifdef BLOOD_M298_TIER_PLAN
+    // M298: Blood plans the tier orchestration (the copies / homes / RAM / file split, the base and start
+    // slots per layer and their bytes) from the TierAsk + the platform RAM reading C computes; Blood
+    // inlines the core::policy primitives (slots_beside / homes_beside / grow_slots / kv_floor_credit /
+    // plan_homes, M245 / M236) and the RAM primitives (ram_tier_room / file_cache_keep). C keeps the
+    // platform RAM reading (ram_usable / ram_tier_room / plan_reserve), the device memory, the file reads
+    // and the CUDA handles.
+    const bool m298_on = basalt::core::m298::blood_tier_plan_enabled();
+    if (m298_on) {
+        platform::HostMemory avail_hm;
+        avail_hm.host_available = avail_hm.host_pinnable = a.host_available;
+        avail_hm.cgroup_available = a.cgroup_available;
+        avail_hm.cgroup_limit = a.cgroup_limit;
+        avail_hm.available = avail_hm.pinnable = std::min(a.host_available, a.cgroup_available);
+        const uint64_t m298_plan_extra = core::plan_reserve(a.ram_reserve) - a.ram_reserve;
+        const uint64_t m298_usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
+        platform::HostMemory phys_hm = avail_hm;   // the same room without the commit bound, for the file cache's keep
+        if (a.host_physical > a.host_available) phys_hm.host_available = phys_hm.host_pinnable = a.host_physical;
+        phys_hm.available = phys_hm.pinnable = std::min(phys_hm.host_available, a.cgroup_available);
+        const uint64_t m298_usable_phys = platform::ram_usable(phys_hm, a.ram_reserve, true);
+        platform::HostMemory total_hm;
+        total_hm.host_available = total_hm.host_pinnable = a.host_total;
+        total_hm.cgroup_available = a.cgroup_limit;
+        total_hm.cgroup_limit = a.cgroup_limit;
+        total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
+        const uint64_t m298_whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + m298_plan_extra);
+        const auto m298_bp = basalt::core::m298::blood_plan_tier(a, m298_usable, m298_usable_phys, m298_whole,
+                                                                  m298_plan_extra);
+        if (m298_bp.ok) {
+            TierFit mf;
+            mf.room = m298_bp.room; mf.main = m298_bp.main; mf.peer = m298_bp.peer; mf.ram = m298_bp.ram;
+            mf.file = m298_bp.file; mf.base = m298_bp.base; mf.start = m298_bp.start;
+            mf.one_each = m298_bp.one_each; mf.one_each_ram = m298_bp.one_each_ram;
+            return mf;
+        }
+    }
+#endif
     // ExpertTier::open: the copies and the homes the card holds beside each arrangement's reserve, a held KV floor counted
     // free up to the caches' room
     const auto credit = [&](uint64_t beside) { return core::policy::kv_floor_credit(a.kv_floor, a.kv_floor_one_conv, a.caches, beside, a.modules); };
@@ -154,6 +192,27 @@ TierFit plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string
         t.peer_slots = d.homes;
     }
     TierFit f = plan_tier(t);
+#ifdef BLOOD_M298_TIER_PLAN
+    // M298: Blood does the per-card accounting (the experts resident at start and at the whole context,
+    // the bytes, the experts the host computes, the tier's refusal) on top of the tier plan.
+    const bool m298_card_on = basalt::core::m298::blood_tier_plan_enabled();
+    if (m298_card_on) {
+        const bool m298_why_empty = p.why.empty();
+        const auto m298_bc = basalt::core::m298::blood_plan_tier_card(c, t.n_expert, n_layers, t.top_k, t.caches,
+                                                                       f, m298_why_empty);
+        if (m298_bc.ok) {
+            if (m298_bc.refuse_card) p.why = refusal;
+            if (m298_bc.fit_empty) f = {};
+            c.experts = m298_bc.experts;
+            c.expert_bytes = m298_bc.expert_bytes;
+            c.experts_full = m298_bc.experts_full;
+            p.host.experts += m298_bc.host_experts_add;
+            p.host.expert_bytes += m298_bc.host_expert_bytes_add;
+            p.cards[at] = c;
+            return f;
+        }
+    }
+#endif
     if (p.why.empty() && f.main == 0 && f.base < t.top_k) p.why = refusal;
     if (!p.why.empty()) f = {};
     c.experts = f.start * n_layers;

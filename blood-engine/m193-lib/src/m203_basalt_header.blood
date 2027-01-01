@@ -1,0 +1,200 @@
+namespace bbm5a
+
+// M203: the .basalt FileHeader + section table + part entries parsed and validated in pure Blood,
+// reusing the M175/M180 app pack reader's BASALTMF gate + section walk (m175_inspect), extended to
+// the stock multipart layout (part / extra_parts / pack_id / PartEntry / section part index / part
+// headers). Consumed by the stock ModelFile::open under BLOOD_M203_BLOOD_PACK=1; C keeps only the
+// Windows file handles / pread (reading the 65536-byte heads) and hands the bytes here.
+//
+// Layout (model_format.hpp): FileHeader 64B { magic[8], version u32@8, n_sections u32@12,
+// file_bytes u64@16, part u8@24, extra_parts u8@25, reserved[6]@26, pack_id[32]@32 }; SectionEntry
+// 128B { name[64], offset u64@64, bytes u64@72, sha256[32]@80, part u8@112, reserved[15]@113 };
+// PartEntry 40B { bytes u64@0, pack_id[32]@8 }. kSectionAlign=2MiB, kHeaderBytes=64KiB.
+//
+// Input `head` is part 1's 65536-byte header; `part_heads` is the concatenated 65536-byte heads of
+// parts 2..n_parts (empty for a one-file pack); `actual` is part 1's file size; `n_parts_in` is
+// extra_parts+1 from the header (C peeks it to size the part heads).
+//
+// Flat `out`:
+//   [0] file_bytes, [8] n_parts, [16] extra_parts, [24] n_sections (u64),
+//   [32..64) pack_id[32],
+//   [64..64+8*n_parts) part_bytes[n_parts] (u64; [0]=file_bytes, [i]=PartEntry[i-1].bytes),
+//   [64+8*n_parts..) sections: n_sections x 88 bytes (name[64] NUL-padded, offset u64, bytes u64,
+//   part u64).
+
+const M203_HEADER: u64 = 65536u64
+const M203_ALIGN: u64 = 2097152u64       // kSectionAlign (2 MiB)
+const M203_KHEADER: u64 = 65536u64       // kHeaderBytes (section offset floor)
+const M203_MAX_SECTIONS: u64 = 511u64
+const M203_MAX_PARTS: u64 = 99u64
+const M203_FH_SZ: u64 = 64u64
+const M203_SEC_SZ: u64 = 128u64
+const M203_PART_SZ: u64 = 40u64
+const M203_SEC_OUT: u64 = 88u64
+
+fn m203_u64_at(raw: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(raw, at).to_u64() | (std.bytes.load_u32_le(raw, at + 4u64).to_u64() << 32u64)
+}
+
+fn m203_u8_at(raw: [u8], at: u64) -> u64 { raw[at].to_u64() }
+
+fn m203_str8(raw: [u8]) -> str {
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "" }
+}
+
+@export("m203_basalt_header")
+pub fn m203_basalt_header(head: [u8], actual: u64, part_heads: [u8], n_parts_in: i64, mut out: [u8],
+                          mut err: [u8]) -> u64 {
+    if head.len() < M203_HEADER { m193_write_str(mut err, "not a .basalt model file (too short)"); return 1u64; }
+    // ---- FileHeader (part 1)
+    if m203_str8(head[0u64..8u64]) != "BASALTMF" {
+        m193_write_str(mut err, "not a .basalt model file (bad magic)");
+        return 1u64;
+    }
+    let version = std.bytes.load_u32_le(head, 8u64);
+    if version != 2u32 && version != 3u32 {
+        m193_write_str(mut err, ".basalt version not 2 or 3");
+        return 1u64;
+    }
+    let n_sections = std.bytes.load_u32_le(head, 12u64).to_u64();
+    let file_bytes = m203_u64_at(head, 16u64);
+    let part = m203_u8_at(head, 24u64);
+    let extra_parts = m203_u8_at(head, 25u64);
+    let ri = 26u64;
+    while ri < 32u64 {
+        if head[ri] != 0u8 { m193_write_str(mut err, "reserved header bytes not zero"); return 1u64; }
+        ri += 1;
+    }
+    if part != 0u64 { m193_write_str(mut err, "not part 1"); return 1u64; }
+    if version == 2u32 && extra_parts != 0u64 { m193_write_str(mut err, "version 2 has no parts"); return 1u64; }
+    let n_parts = extra_parts + 1u64;
+    if n_parts > M203_MAX_PARTS { m193_write_str(mut err, "too many parts"); return 1u64; }
+    if n_parts_in.to_u64() != n_parts { m193_write_str(mut err, "n_parts mismatch"); return 1u64; }
+    if n_sections == 0u64 { m193_write_str(mut err, "the dense index has no header or no rows"); return 1u64; }
+    if n_sections > M203_MAX_SECTIONS { m193_write_str(mut err, "the section table is too long"); return 1u64; }
+    if M203_FH_SZ + n_sections * M203_SEC_SZ + extra_parts * M203_PART_SZ > M203_HEADER {
+        m193_write_str(mut err, "the section table is too long");
+        return 1u64;
+    }
+    if actual < file_bytes { m193_write_str(mut err, "truncated"); return 1u64; }
+    // pack_id[32]@32..64; a one-file pack's pack_id is zero (m175).
+    let pack_id: Vec<u8> = Vec.with_capacity(32u64);
+    let pi = 32u64;
+    while pi < 64u64 { pack_id.push(head[pi]); pi += 1; }
+    if extra_parts == 0u64 {
+        let z = 32u64;
+        while z < 64u64 {
+            if head[z] != 0u8 { m193_write_str(mut err, "one-file pack has a pack_id"); return 1u64; }
+            z += 1;
+        }
+    }
+    // ---- part_bytes: [0]=file_bytes (part 1); [i]=PartEntry[i-1].bytes (part i+1).
+    let part_bytes: Vec<u64> = Vec.with_capacity(n_parts);
+    part_bytes.push(file_bytes);
+    let part_entry_off = M203_FH_SZ + n_sections * M203_SEC_SZ;
+    let ei = 0u64;
+    while ei < extra_parts {
+        let pe = part_entry_off + ei * M203_PART_SZ;
+        let k = 0u64;
+        while k < 32u64 {
+            if head[pe + 8u64 + k] != pack_id[k] { m193_write_str(mut err, "part entry pack_id mismatch"); return 1u64; }
+            k += 1;
+        }
+        part_bytes.push(m203_u64_at(head, pe));
+        ei += 1;
+    }
+    // ---- section table (m175 walk: name NUL+padding, range, duplicate/overlap), stock part index.
+    let sec_names: Vec<str> = Vec.with_capacity(n_sections);
+    let sec_offs: Vec<u64> = Vec.with_capacity(n_sections);
+    let sec_bytes: Vec<u64> = Vec.with_capacity(n_sections);
+    let sec_parts: Vec<u64> = Vec.with_capacity(n_sections);
+    let si = 0u64;
+    while si < n_sections {
+        let start = M203_FH_SZ + si * M203_SEC_SZ;
+        let name_end = start;
+        while name_end < start + 64u64 && head[name_end] != 0u8 { name_end += 1u64; }
+        if name_end == start { m193_write_str(mut err, "section_name"); return 1u64; }
+        if name_end == start + 64u64 { m193_write_str(mut err, "section_name too long"); return 1u64; }
+        let jp = name_end;
+        while jp < start + 64u64 {
+            if head[jp] != 0u8 { m193_write_str(mut err, "section_name_padding"); return 1u64; }
+            jp += 1;
+        }
+        let name = std.text.from_utf8_slice(head[start..name_end]) catch { std.Malformed { .. } => "" };
+        let offset = m203_u64_at(head, start + 64u64);
+        let bytes = m203_u64_at(head, start + 72u64);
+        let s_part = m203_u8_at(head, start + 112u64);
+        let jr = start + 113u64;
+        while jr < start + 128u64 {
+            if head[jr] != 0u8 { m193_write_str(mut err, "section reserved not zero"); return 1u64; }
+            jr += 1;
+        }
+        if s_part >= n_parts { m193_write_str(mut err, "section names a part the pack does not have"); return 1u64; }
+        let fb = part_bytes[s_part];
+        if offset % M203_ALIGN != 0u64 || offset < M203_KHEADER || offset > fb || bytes > fb - offset || bytes == 0u64 {
+            m193_write_str(mut err, "section lies outside the file or is misaligned");
+            return 1u64;
+        }
+        let di = 0u64;
+        while di < sec_names.len() {
+            if sec_names[di] == name {
+                m193_write_str(mut err, "duplicate_or_overlapping_section");
+                return 1u64;
+            }
+            // overlap is per part: sections in different parts live in different files, so the same
+            // offset in two parts is fine; only sections sharing a part must not overlap.
+            if sec_parts[di] == s_part && offset < sec_offs[di] + sec_bytes[di] && sec_offs[di] < offset + bytes {
+                m193_write_str(mut err, "duplicate_or_overlapping_section");
+                return 1u64;
+            }
+            di += 1;
+        }
+        sec_names.push(name);
+        sec_offs.push(offset);
+        sec_bytes.push(bytes);
+        sec_parts.push(s_part);
+        si += 1;
+    }
+    // ---- part headers (parts 2..n_parts), from part_heads.
+    let pidx = 1u64;
+    while pidx < n_parts {
+        let base = (pidx - 1u64) * M203_HEADER;
+        if base + M203_HEADER > part_heads.len() { m193_write_str(mut err, "a part head is missing"); return 1u64; }
+        if m203_str8(part_heads[base..base + 8u64]) != "BASALTMF" { m193_write_str(mut err, "not this pack"); return 1u64; }
+        let x_version = std.bytes.load_u32_le(part_heads, base + 8u64);
+        let x_file_bytes = m203_u64_at(part_heads, base + 16u64);
+        let x_part = m203_u8_at(part_heads, base + 24u64);
+        let x_extra = m203_u8_at(part_heads, base + 25u64);
+        if x_version != 3u32 || x_part != pidx || x_extra != extra_parts { m193_write_str(mut err, "not this pack"); return 1u64; }
+        let k = 0u64;
+        while k < 32u64 {
+            if part_heads[base + 32u64 + k] != pack_id[k] { m193_write_str(mut err, "part pack_id mismatch"); return 1u64; }
+            k += 1;
+        }
+        if x_file_bytes != part_bytes[pidx] { m193_write_str(mut err, "part file_bytes mismatch"); return 1u64; }
+        pidx += 1;
+    }
+    // ---- flat out.
+    m193_store_u64(mut out, 0u64, file_bytes);
+    m193_store_u64(mut out, 8u64, n_parts);
+    m193_store_u64(mut out, 16u64, extra_parts);
+    m193_store_u64(mut out, 24u64, n_sections);
+    let qi = 0u64;
+    while qi < 32u64 { out[32u64 + qi] = pack_id[qi]; qi += 1; }
+    let bi = 0u64;
+    while bi < n_parts {
+        m193_store_u64(mut out, 64u64 + bi * 8u64, part_bytes[bi]);
+        bi += 1;
+    }
+    let sec_base = 64u64 + n_parts * 8u64;
+    let so = 0u64;
+    while so < n_sections {
+        let rb = sec_base + so * M203_SEC_OUT;
+        m200_write_name(mut out, rb, 64u64, sec_names[so]);
+        m193_store_u64(mut out, rb + 64u64, sec_offs[so]);
+        m193_store_u64(mut out, rb + 72u64, sec_bytes[so]);
+        m193_store_u64(mut out, rb + 80u64, sec_parts[so]);
+        so += 1;
+    }
+    0u64
+}

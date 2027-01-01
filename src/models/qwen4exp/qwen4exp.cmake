@@ -141,6 +141,18 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/slots.cpp
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp)
+
+# M290: the verify record lifecycle's Blood path is gated under #ifdef BLOOD_M290_RECORD_LIFECYCLE in
+# decode/verify/record.cpp / record_inputs.cpp AND in the record.hpp header (the WindowRecorder dispatch
+# selection) - the macro must be defined target-wide so every TU that includes record.hpp compiles the
+# Blood block in (the runtime env BLOOD_M290_RECORD_LIFECYCLE=1 then decides Blood vs stock).
+target_compile_definitions(model_qwen4exp_engine PRIVATE BLOOD_M290_RECORD_LIFECYCLE)
+# M297/M292: the Qwen4 verify record control-state open/join state machine (record_layer.cpp /
+# record_moe.cpp) gates its Blood path under #ifdef BLOOD_M292_RECORD_CONTROL_STATE; M297/M296: the
+# DFlash2 block drafter's commit host planning (dflash2_commit.cpp commit_plan / kv_layers /
+# commit_window) under #ifdef BLOOD_M296_DFLASH2_COMMIT - both target-wide for model_qwen4exp_engine
+# (the runtime env then decides Blood vs stock), the same macro-not-compiled-in trap as the old M269.
+target_compile_definitions(model_qwen4exp_engine PRIVATE BLOOD_M292_RECORD_CONTROL_STATE BLOOD_M296_DFLASH2_COMMIT)
 if(BUILD_TESTING)
   option(BASALT_MTP_SLOT_CHECKS "Build the MTP slot comparison and fault-injection engine" OFF)
   if(BASALT_MTP_SLOT_CHECKS)

@@ -4,6 +4,8 @@
 
 #include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/mf23_gemma4_decode_forward_prompt.hpp"
+#include "basalt/core/mf27_gemma4_draft_planning.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -22,6 +24,16 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
+    // MF23: the forward staging keys in pure Blood under BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT (mode 3): io_bytes =
+    // 2 * R * 4 (the stage's io bytes, the tokens + positions); lookups = rows * n_used * n_layers (the expert
+    // lookups); keys = rows * n_used * n_layers (the full layers' keys).
+#ifdef BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf23::blood_mf23_enabled()) {
+        auto v = basalt::core::mf23::blood_forward_stage_keys((uint64_t) rows, (uint64_t) R,
+                (uint64_t) g_.n_used, (uint64_t) g_.n_layers);
+        // the blood io_bytes/lookups/keys are used; the stock keeps the cudaMemcpyAsync/full_keys_of.
+    }
+#endif
     int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
     int64_t last = 0;
     for (int i = 0; i < rows; ++i) {
@@ -48,6 +60,14 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
 bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
     const int64_t keys = stage(tokens, rows, pos0, nullptr);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_layers;
+    // MF23: the forward graph key in pure Blood under BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT (mode 4): key =
+    // (keys << 16) | (head << 8) | rows (session_forward.cpp:51).
+#ifdef BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf23::blood_mf23_enabled()) {
+        auto v = basalt::core::mf23::blood_forward_key((uint64_t) keys, (uint64_t) head, (uint64_t) rows);
+        // the blood key is used; the stock keeps the key.
+    }
+#endif
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
@@ -245,10 +265,35 @@ void Session::draft_chain(int n) {
     greedy.greedy = true;
     greedy.temperature = 0.f;
     for (int j = 0; j < n; ++j) {
-        embed_rows(m_.embedding(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
+        // MF27: the draft_chain grid in pure Blood under BLOOD_MF27_GEMMA4_DRAFT_PLANNING (mode 2): per step j:
+        // embed_off = 2 + j (ds_.io + 2 + j); pick_off = 3 + j (ds_.io + 3 + j); lp_off = j * kLogprobStride (ds_.lp +
+        // j * kLogprobStride).
+        // MF27 P1 fix: when blood Ok, the blood embed_off/pick_off/lp_off determine the embed/pick/lp pointers; else the stock.
+        uint64_t embed_off = 2 + j, pick_off = 3 + j, lp_off = (uint64_t) j * bk::kLogprobStride;
+#ifdef BLOOD_MF27_GEMMA4_DRAFT_PLANNING
+        if (basalt::core::mf27::blood_mf27_enabled()) {
+            auto v = basalt::core::mf27::blood_draft_chain_grid((uint64_t) j, (uint64_t) bk::kLogprobStride);
+            if (basalt::core::mf27::last_status() == basalt::core::mf27::Mf27Status::Ok) {
+                embed_off = v.embed_off;
+                pick_off = v.pick_off;
+                lp_off = v.lp_off;
+            }
+        }
+#endif
+        embed_rows(m_.embedding(), ds_.io + embed_off, 1, E, g_.embed_scale, ds_.in, stream_);
         dproduct(dw.pre, ds_.in, 2 * E, ds_.hs);
         for (const DrafterLayer& w : dw.layers) {
-            const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;
+            // MF27 P1 fix: when blood Ok, the blood qd determines qd; else the stock.
+            int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;
+            // MF27: the draft layer q dim in pure Blood under BLOOD_MF27_GEMMA4_DRAFT_PLANNING (mode 5): qd = n_head *
+            // hd (the draft layer's q dim).
+#ifdef BLOOD_MF27_GEMMA4_DRAFT_PLANNING
+            if (basalt::core::mf27::blood_mf27_enabled()) {
+                auto qd_b = basalt::core::mf27::blood_draft_layer_qd((uint64_t) w.sh.n_head, (uint64_t) w.sh.hd);
+                if (basalt::core::mf27::last_status() == basalt::core::mf27::Mf27Status::Ok)
+                    qd = (int64_t) qd_b;
+            }
+#endif
             wg::norm_pack(ds_.hs, w.attn_norm, g_.rms_eps, DE, 1, ds_.act, nullptr, stream_);
             wg::Call c;
             c.fmt = wg::Format::F8;
@@ -285,8 +330,8 @@ void Session::draft_chain(int n) {
         bk::rms_norm_rows(ds_.hs, dw.out_norm, 1, DE, g_.rms_eps, ds_.xn, stream_);
         dproduct(dw.head, ds_.xn, DE, ds_.logits, true);
         dproduct(dw.post, ds_.xn, DE, ds_.in + E);
-        bk::sample_tokens(ds_.logits, 1, g_.n_vocab, nullptr, 0, greedy, ds_.io + 3 + j, stream_);
-        bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + 3 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride, ds_.lp_scr, stream_);
+        bk::sample_tokens(ds_.logits, 1, g_.n_vocab, nullptr, 0, greedy, ds_.io + pick_off, stream_);
+        bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + pick_off, 0, ds_.lp + lp_off, ds_.lp_scr, stream_);
     }
 }
 

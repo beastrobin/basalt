@@ -14,6 +14,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/m285_blood_mtp_draft.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
@@ -62,18 +63,48 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
                   (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         return false;
     // the cells the drafter's window can still reach
-    const int64_t r0 = std::max<int64_t>(0, first_needed - cell0);
+    int64_t r0 = std::max<int64_t>(0, first_needed - cell0);
     if (r0 >= n) return true;
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
     // the drafter's Q8_0 matrices through Q8_1 x Q8_0 MMQ - its own pass's integer dot products (mmvq), so its K/V
     // stay close to what the drafter computes itself
-    const bool q8 = mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);
-    const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
+    bool q8 = mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);
+    uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
     if (kv.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
         B = std::min<int64_t>(B, ((kv.n_slots - 1) * basalt::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+#ifdef BLOOD_M285_MTP_DRAFT
+    const bool m285_on = basalt::core::m285::blood_mtp_draft_enabled();
+    uint64_t m285_wrote_lo = (uint64_t) (cell0 + r0), m285_wrote_hi = (uint64_t) (cell0 + n);
+    if (m285_on) {
+        // M285: Blood plans the draft KV store's host decisions (the reachable-cells window, the Q8_0 MMQ
+        // decision, the per-row scratch bytes, the batch size B). C keeps the carve, the kernels, the
+        // kv_append and mtp.wrote.
+        const auto dp = basalt::core::m285::blood_draft_kv_plan(
+            (uint64_t) n, m.g == nullptr, m.region == nullptr, (uint64_t) kv.kv_mode, kv.kv_hybrid,
+            mtp.device() != m.device, (uint64_t) first_needed, (uint64_t) cell0, (uint64_t) Nn, (uint64_t) HCN,
+            (uint64_t) LR, (uint64_t) HC, (uint64_t) KV, (uint64_t) g.hc, mmq::built(), mmq::fits(kQ8_0, Nn),
+            mmq::fits(kQ8_0, KV), m.region_bytes, (uint64_t) kv.n_slots,
+            (uint64_t) basalt::kernels::qsa_real_shapes().page_size, (uint64_t) mmq::q8_bytes(g.hc, Nn));
+        if (dp.ok) {
+            if (dp.state == -1) return false;   // Blood refuses (the batch does not fit).
+            if (dp.state == 0) {
+                r0 = (int64_t) dp.r0;
+                q8 = dp.q8 != 0;
+                per_row = dp.per_row;
+                B = (int64_t) dp.B;
+                m285_wrote_lo = dp.wrote_lo;
+                m285_wrote_hi = dp.wrote_hi;
+            }
+            // dp.state == 1: nothing to write (the stock already returned true above).
+        }
+        // else: the stock values above stand (safe fallback).
+    }
+#else
+    const uint64_t m285_wrote_lo = (uint64_t) (cell0 + r0), m285_wrote_hi = (uint64_t) (cell0 + n);
+#endif
     if (B < 64) return false;
     uint8_t* q = m.region;
     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
@@ -205,7 +236,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    mtp.wrote(cell0 + r0, cell0 + n);
+    mtp.wrote((int64_t) m285_wrote_lo, (int64_t) m285_wrote_hi);
     mtp.ms_prefill += ms_since(t0);
     return true;
 }

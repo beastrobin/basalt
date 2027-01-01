@@ -3,6 +3,8 @@
 #pragma once
 
 #include "models/deepseek41/context_policy.hpp"
+#include "basalt/core/m253_blood_prefill_plan.hpp"
+#include "basalt/core/mf28_deepseek41_prefill_scheduling.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -11,14 +13,34 @@
 
 namespace basalt::models::deepseek41::prefillp {
 
+// M253: the pure Blood prefill plan bridge (basalt::core::m253), aliased for the opt-in dispatches.
+namespace m253 = basalt::core::m253;
+
+
 // Engram emits five vectors per token before attention needs its one-vector scratch.
 // Preserve whole dense sub-chunks so slicing does not change the matrix products.
 constexpr int kSharedRows = 1024;
-constexpr int engram_stripe(int cap) {
+inline int engram_stripe(int cap) {
+    // MF28: the engram stripe in pure Blood under BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING (mode 0): min(cap, max(1,
+    // cap / (5 * kSharedRows)) * kSharedRows) (the Engram scratch rows' stripe width; kSharedRows = 1024).
+#ifdef BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING
+    if (basalt::core::mf28::blood_mf28_enabled()) {
+        auto stripe = basalt::core::mf28::blood_engram_stripe((uint64_t) cap);
+        if (basalt::core::mf28::last_status() == basalt::core::mf28::Mf28Status::Ok)
+            return (int) stripe;
+    }
+#endif
     return std::min(cap, std::max(1, cap / (5 * kSharedRows)) * kSharedRows);
 }
 
-constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_stripe(cap)); }
+inline int engram_scratch_rows(int cap) {
+#ifdef _WIN32
+    // M253: the deepseek41 prefill plan is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_engram_scratch(cap);
+#endif
+    return std::max(cap, 5 * engram_stripe(cap));
+}
 
 constexpr int kMaxChunk = 16384;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
@@ -46,11 +68,23 @@ constexpr int kShortChunk = 1024;                  // ... in chunks of this many
 /// Whether a cached short-prompt workspace of capacity `cached_cap` satisfies a new short prompt of `tokens`
 /// without reallocating (short prompts cap their reusable chunk at `kShortChunk` even for prompts up to `kShortPrompt`).
 inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_short_prefill_reusable(short_prompt, cached_cap, tokens);
+#endif
     return short_prompt && cached_cap > 0 && tokens > 0 && cached_cap >= std::min(tokens, kShortChunk);
 }
 
 /// Whether an AttnBatch sized for `max_tokens` belongs in the model's reusable short-prompt cache.
-inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_tokens <= kShortChunk; }
+inline bool attn_batch_cacheable(int max_tokens) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_attn_batch_cacheable(max_tokens);
+#endif
+    return max_tokens > 0 && max_tokens <= kShortChunk;
+}
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
@@ -58,16 +92,47 @@ constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
 inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_far_below(stop, n_layers, skip_layer, window);
+#endif
     return stop - (int64_t) (n_layers - skip_layer) * (window - 1) - window;
 }
 /// Rows from here on hold what a full read would at every layer's window, for any token from here on: the state is saved or
 /// resumed only at a read's stop, and one window back from it at most.
-inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
-inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
-inline bool may_decode(int64_t pos, int64_t whole) { return pos == 0 || pos >= whole; }
+inline int64_t whole_from(int64_t stop, int window) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_whole_from(stop, window);
+#endif
+    return stop > window ? stop - window : 0;
+}
+inline bool may_save(int64_t pos, int64_t whole) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_may_save(pos, whole);
+#endif
+    return pos >= whole;
+}
+inline bool may_decode(int64_t pos, int64_t whole) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_may_decode(pos, whole);
+#endif
+    return pos == 0 || pos >= whole;
+}
 /// `held`: the positions read. A read given up before its stop goes on from there only as far as that stop or past it:
 /// before `whole`, a forward read keeps the first read's window margin.
 inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, int window) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_may_resume(pos, held, stop, whole, window);
+#endif
     return may_decode(pos, whole) || (pos >= held && whole_from(stop, window) >= whole);
 }
 
@@ -76,6 +141,13 @@ inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, i
 struct FileSpan { uint64_t offset, bytes, skip; };
 
 inline FileSpan file_span(uint64_t section, uint64_t length, uint64_t offset, uint64_t bytes, uint64_t align) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled()) {
+        auto fs = m253::blood_file_span(section, length, offset, bytes, align);
+        return FileSpan{fs.offset, fs.bytes, fs.skip};
+    }
+#endif
     const uint64_t skip = offset % align, start = offset - skip;
     const uint64_t whole = (skip + bytes + align - 1) / align * align;
     if (start >= section && whole <= length && start - section <= length - whole) return {start, whole, skip};
@@ -83,6 +155,11 @@ inline FileSpan file_span(uint64_t section, uint64_t length, uint64_t offset, ui
 }
 
 inline uint64_t file_stride(uint64_t largest, uint64_t align) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_file_stride(largest, align);
+#endif
     return ((largest + align - 1) / align + 1) * align;
 }
 
@@ -92,12 +169,24 @@ struct FileStage {
 };
 
 inline FileStage file_stage(size_t pieces, size_t slot, size_t align) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled()) {
+        auto fs = m253::blood_file_stage(pieces, slot, align);
+        return FileStage{fs.stride, fs.places};
+    }
+#endif
     const size_t stride = file_stride(slot, align);
     return {stride, pieces * slot / stride};
 }
 
 // Host pieces use the unpadded stride. Leave enough whole pieces for every aligned read in each bank.
 inline int file_pieces(uint64_t slot, uint64_t align) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_file_pieces(slot, align);
+#endif
     if (!slot || !align || slot < align || slot > UINT64_MAX / (4 * kFileBanks * kFileBatch)) return kRingPieces;
     const uint64_t need = file_stride(slot, align) * kFileBanks * kFileBatch;
     return (int) ((need + slot - 1) / slot);
@@ -106,12 +195,22 @@ inline int file_pieces(uint64_t slot, uint64_t align) {
 // All-STQ packs read file-backed experts in aligned banks when the tier has no peer card. The cards of a layer split
 // share the banks: each one's copies out of them end with its last layer of a chunk, before the other card's reads start.
 inline bool stq_file_reader_allowed(int cards, bool peer, bool all_stq) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_stq_file_reader_allowed(cards, peer, all_stq);
+#endif
     return cards >= 1 && !peer && all_stq;
 }
 
 // Split mode (cards > 1) retains MMQ on every stage card; single-card and peer-tier main cards
 // may dispatch uniform non-STQ layers to moe_iq when the kernel supports their format and geometry.
 inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_iq_prefill_allowed(cards, is_exl3, per_expert);
+#endif
     return cards == 1 && !is_exl3 && !per_expert;
 }
 
@@ -119,6 +218,18 @@ inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
 // The previous chunk's first launches are in expert ID order. Fill unused places from the startup ranking.
 template<class Rank, class Issue>
 void prime_iq_experts(int rows, size_t places, const std::vector<int>& recent, int experts, Rank rank, Issue issue) {
+#ifdef _WIN32
+    // M256: the expert priming order is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled()) {
+        std::vector<int> rank_arr(experts);
+        for (int r = 0; r < experts; ++r) rank_arr[r] = rank(r);
+        std::vector<uint8_t> issue_mask(experts);
+        for (int e = 0; e < experts; ++e) issue_mask[e] = issue(e) ? 1 : 0;
+        auto ordered = m253::blood_prime_iq_experts(rows, places, recent, experts, rank_arr, issue_mask);
+        (void) ordered;   // the issuing happened via issue(e); ordered is the Blood decision.
+        return;
+    }
+#endif
     if (rows < kShortPrompt) return;
     const size_t limit = std::min(places, (size_t) rows * kStageExperts / kHomeChunk);
     size_t count = 0;
@@ -196,9 +307,26 @@ struct Dims {
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
 };
 
+/// Converts the stock Dims to the bridge's flat PrefillDims (M253).
+inline m253::PrefillDims m253_dims(const Dims& d) {
+    m253::PrefillDims pd;
+    pd.n_embd = d.n_embd; pd.n_used = d.n_used; pd.n_expert = d.n_expert; pd.n_ff_exp = d.n_ff_exp;
+    pd.hc_coef = d.hc_coef; pd.hc_splits = d.hc_splits; pd.engram_cols = d.engram_cols;
+    pd.expert_blob_bytes = d.expert_blob_bytes; pd.engram_row_bytes = d.engram_row_bytes;
+    pd.attn_fixed_bytes = d.attn_fixed_bytes; pd.attn_token_bytes = d.attn_token_bytes;
+    pd.stq_dq_bytes = d.stq_dq_bytes; pd.native_experts = d.native_experts;
+    return pd;
+}
+
+
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
+#ifdef _WIN32
+    // M253: the deepseek41 prefill plan is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_per_token_bytes(m253_dims(d));
+#endif
     const uint64_t n = (uint64_t) d.n_embd;
     // 7*n = x (4n) + attn/moe (1n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
     // STQ/EXL3 layers take x as FP16 (2*n), MMQ ones as q8_1 (n*36/32); a pack with both kinds holds both buffers.
@@ -210,6 +338,11 @@ inline uint64_t per_token_bytes(const Dims& d) {
 
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
+#ifdef _WIN32
+    // M253: the deepseek41 prefill plan is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_stage_rows(n_used, chunk, experts);
+#endif
     // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
     // including a single expert receiving every token. Split larger groups
     // at expert boundaries rather than halving the entire prompt chunk.
@@ -220,6 +353,11 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
+#ifdef _WIN32
+    // M253: the deepseek41 prefill plan is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_fixed_bytes(m253_dims(d), chunk);
+#endif
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // An all-STQ/EXL3 pack stages one expert per ring slot, MMQ products kStageExperts.
@@ -229,11 +367,23 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
            d.stq_dq_bytes;
 }
 
-inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
+inline uint64_t workspace_bytes(const Dims& d, int chunk) {
+#ifdef _WIN32
+    // M253: the deepseek41 prefill plan is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_workspace_bytes(m253_dims(d), chunk);
+#endif
+    return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk;
+}
 
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products. A pack with STQ/EXL3 layers does
 /// not run the MMQ read-ahead ring, so it takes none.
 inline uint64_t ahead_bytes(const Dims& d) {
+#ifdef _WIN32
+    // M253: the deepseek41 prefill plan is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_ahead_bytes(m253_dims(d));
+#endif
     return d.stq_dq_bytes > 0 ? 0 : kAheadSlots * d.expert_blob_bytes * kStageExperts;
 }
 
@@ -244,12 +394,32 @@ struct Fit {
 
 /// What a chunk of `chunk` tokens takes on the device for a prompt of `tokens`: its workspaces and, in a long one, the staged groups.
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
+#ifdef _WIN32
+    // M253: the deepseek41 prefill plan is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_chunk_bytes(m253_dims(d), chunk, tokens);
+#endif
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
+#ifdef _WIN32
+    // M253: the chunk sizing is the pure Blood decision under opt-in; the refusal string stays stock.
+    if (m253::blood_prefill_plan_enabled()) {
+        const auto pd = m253_dims(d);
+        int chunk = 0, ec = 0;
+        m253::blood_plan_chunk(pd, free_bytes, margin, tokens, max_chunk, min_chunk, chunk, ec);
+        Fit f;
+        f.chunk = chunk;
+        if (ec == 1)
+            f.error = "not enough free device memory to read this prompt: " + std::to_string(free_bytes >> 20) +
+                      " MiB free, the prompt workspaces need " + std::to_string((m253::blood_chunk_bytes(pd, min_chunk, tokens) + margin) >> 20) +
+                      " MiB at the smallest chunk (a smaller --max-context or a smaller expert tier leaves more)";
+        return f;
+    }
+#endif
     Fit f;
     for (int c = max_chunk; c >= min_chunk; c /= 2) {
         if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt
@@ -267,6 +437,11 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
 /// Positions the caches keep when a new sequence starts with `backed` positions mapped: all of them when giving the
 /// rest back would free little, else `kKeepPositions`.
 inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, CacheFormat f) {
+#ifdef _WIN32
+    // M253: the deepseek41 prefill plan is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_keep_positions(backed, ratios, (int) f);
+#endif
     if (backed <= kKeepPositions) return backed;
     return ctxp::cache_bytes(backed, ratios, f) - ctxp::cache_bytes(kKeepPositions, ratios, f) >= kTrimBytes ? kKeepPositions : backed;
 }
@@ -274,6 +449,13 @@ inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, Ca
 /// Indices into `layers` of the Engram layers a chunk running layers 0..n_run-1 applies, in layer order.
 /// Picture rows (`picture_rows == true`) skip Engram completely, so none are staged or timed.
 inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, int n_run, bool picture_rows) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled()) {
+        std::vector<size_t> bo = m253::blood_engram_layer_order(layers, n_run, picture_rows);
+        return std::vector<size_t>(bo.begin(), bo.end());
+    }
+#endif
     std::vector<size_t> order;
     if (picture_rows) return order;
     for (size_t k = 0; k < layers.size(); ++k)
@@ -286,6 +468,11 @@ inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, in
 /// plan for `max(total_tokens, n_tokens)` so trailing remainders stay on the short-prompt path instead of lending
 /// and reclaiming the VRAM tier again; fall back to `reopen_plan` only on intermediate chunks with no `total_tokens`.
 inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bool more) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_plan_chunk_tokens(reopen_plan, total_tokens, n_tokens, more);
+#endif
     if (total_tokens > 0) return std::max(total_tokens, n_tokens);
     return (more && reopen_plan > 0) ? std::max(reopen_plan, n_tokens) : n_tokens;
 }
@@ -308,10 +495,24 @@ struct StqPeerSplit {
 /// fused ones out); `ram_items` is sorted ascending by `rows` when `!peer_reduce` (or descending by `rows` with
 /// `from_ram` items first when `peer_reduce`, maximizing compute per transferred blob). `main_work` and `main_bytes`
 /// cover experts already committed to main (VRAM-resident, file-backed, or fused experts kept on main).
+inline std::vector<m253::StqPeerItemM> m253_stq_items(const std::vector<StqPeerItem>& v) {
+    std::vector<m253::StqPeerItemM> m(v.size());
+    for (size_t i = 0; i < v.size(); ++i) { m[i].rows = v[i].rows; m[i].bytes = v[i].bytes; m[i].from_ram = v[i].from_ram; }
+    return m;
+}
 inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0, double rows1, int n_tokens,
                                         int n_embd, int fused_rows, bool peer_f16_ok, double main_work,
                                         double main_bytes, const std::vector<StqPeerItem>& peer_items,
                                         const std::vector<StqPeerItem>& ram_items, bool peer_reduce = false) {
+#ifdef _WIN32
+    // M255: the deepseek41 prefill peer / CPU split is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled()) {
+        auto sp = m253::blood_plan_stq_peer_split(link0, rows0, link1, rows1, n_tokens, n_embd, fused_rows,
+                                                  peer_f16_ok, main_work, main_bytes, m253_stq_items(peer_items),
+                                                  m253_stq_items(ram_items), peer_reduce);
+        return StqPeerSplit{sp.peer_f16_ok, sp.pull_from_peer, sp.give_from_ram};
+    }
+#endif
     StqPeerSplit out;
     out.peer_f16_ok = peer_f16_ok;
     if (link0 <= 0.0 || link1 <= 0.0 || rows0 <= 0.0 || rows1 <= 0.0) return out;
@@ -436,8 +637,20 @@ struct StqPeerConfig {
 /// Exact peer-device buffer footprint of StqPeerPrefill for one `chunk_rows` candidate (clamped to `max_rows`).
 /// When `with_acc` is true, adds the optional peer-side weighted-sum reduction buffers (`d_acc_`, `d_w_`, `d_pair_`).
 /// When `fp16_x` is true, allocates `d_x_` in FP16 (half size) and omits the FP32-only fused-kernel scratch/plan.
+inline m253::StqPeerDimsM m253_stq_dims(const StqPeerDims& d) {
+    m253::StqPeerDimsM m;
+    m.n_embd = d.n_embd; m.n_ff = d.n_ff; m.max_tokens = d.max_tokens; m.max_rows = d.max_rows;
+    m.max_blob_bytes = d.max_blob_bytes; m.fused_scratch_bytes = d.fused_scratch_bytes;
+    m.fused_plan_bytes = d.fused_plan_bytes;
+    return m;
+}
 inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, bool with_acc = false,
                                    bool fp16_x = false) {
+#ifdef _WIN32
+    // M255: the deepseek41 prefill peer / CPU split is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_stq_peer_footprint(m253_stq_dims(d), chunk_rows, with_acc, fp16_x);
+#endif
     if (d.n_embd <= 0 || d.n_ff <= 0 || d.max_tokens <= 0 || d.max_rows <= 0) return 0;
     const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, d.max_rows));
     const uint64_t n = (uint64_t) d.n_embd, ff = (uint64_t) d.n_ff;
@@ -469,6 +682,13 @@ inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, boo
 /// `allow_fp16_x` is true and tight peer VRAM leaves less than the FP32 footprint (e.g. post-plan driver overhead).
 inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, bool enable_reduce,
                                           bool allow_fp16_x) {
+#ifdef _WIN32
+    // M255: the deepseek41 prefill peer / CPU split is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled()) {
+        auto c = m253::blood_stq_peer_pick_config(m253_stq_dims(d), avail, enable_reduce, allow_fp16_x);
+        return StqPeerConfig{c.chunk_rows, c.with_acc, c.fp16_x};
+    }
+#endif
     StqPeerConfig cfg;
     for (const bool try_acc : {true, false}) {
         if (try_acc && (!enable_reduce || (d.n_embd & 3) != 0)) continue;
@@ -491,6 +711,11 @@ inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, 
 /// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so StqPeerPrefill::open() fits at least its smallest
 /// chunk candidate (`kStqPeerMinChunkRows`) plus runtime slack after peer slot and scratch allocations.
 inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
+#ifdef _WIN32
+    // M255: the deepseek41 prefill peer / CPU split is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_stq_peer_reserve_bytes(m253_stq_dims(d));
+#endif
     const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
     return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
 }
@@ -498,6 +723,11 @@ inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
 // The layer split count alone cannot rule out a peer, even when this layer has no peer share.
 // Zero configured workers selects the startup default. Calibration also checks the live pool size.
 inline bool adaptive_cpu_allowed(int cards, bool peer, bool has_stq, bool reproducible, int workers) {
+#ifdef _WIN32
+    // M256: the deepseek41 prefill file / read-state planning is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_adaptive_cpu_allowed(cards, peer, has_stq, reproducible, workers);
+#endif
     return cards == 1 && !peer && !has_stq && !reproducible && workers != 1;
 }
 
@@ -524,9 +754,26 @@ struct CpuPrefillRates {
 /// `small_rows` pairs are still offloaded after whole-layer PCIe bytes fall behind total GPU compute (because
 /// `routed()` streams in 2-buffer launch groups that can stall locally on cold RAM experts), bounded so CPU work and
 /// return H2D stay within half of `t_gpu`. Pure and deterministic for fixed rates and routing.
+inline m253::CpuPrefillRatesM m253_cpu_rates(const CpuPrefillRates& r) {
+    m253::CpuPrefillRatesM m;
+    m.link0 = r.link0; m.rows0 = r.rows0; m.batch_base_s = r.batch_base_s; m.batch_row_s = r.batch_row_s;
+    m.quant_tok_s = r.quant_tok_s; m.max_t = r.max_t;
+    return m;
+}
+inline std::vector<m253::CpuExpertRowsM> m253_cpu_rows(const std::vector<CpuExpertRows>& v) {
+    std::vector<m253::CpuExpertRowsM> m(v.size());
+    for (size_t i = 0; i < v.size(); ++i) { m[i].pairs = v[i].pairs; m[i].new_inputs = v[i].new_inputs; }
+    return m;
+}
 inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExpertRows>& ram_rows, int64_t main_rows,
                             double main_bytes, double blob, double x_row_bytes, double out_row_bytes,
                             int max_cpu_rows, bool keep_one_gpu = false, int small_rows = 0) {
+#ifdef _WIN32
+    // M255: the deepseek41 prefill peer / CPU split is the pure Blood decision under opt-in.
+    if (m253::blood_prefill_plan_enabled())
+        return m253::blood_cpu_prefill_take(m253_cpu_rates(r), m253_cpu_rows(ram_rows), main_rows, main_bytes, blob,
+                                            x_row_bytes, out_row_bytes, max_cpu_rows, keep_one_gpu, small_rows);
+#endif
     if (r.link0 <= 0.0 || r.rows0 <= 0.0 || (r.batch_base_s <= 0.0 && r.batch_row_s <= 0.0) || r.max_t <= 0 ||
         max_cpu_rows <= 0 || ram_rows.empty())
         return 0;

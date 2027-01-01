@@ -1,6 +1,7 @@
 // src/core/conversation_store_load.cpp - reading a conversation back from the store: checked files, K/V reads left in their files, load.
 #include "basalt/core/conversation_store.hpp"
 #include "conversation_store_format.hpp"
+#include "conversation_restore_plan.hpp"
 
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
@@ -237,7 +238,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         const int64_t n_ids = (int64_t) src.live.ids.size();
         std::vector<int64_t> lens;
         for (const auto& c : src.checkpoints) lens.push_back((int64_t) c.ids.size());
-        const Cut cut = plan_cut(lens, P);
+        const Cut cut = restore_cut(lens, P);
         if (P != n_ids && cut.live < 0) { error = "conversation store: no state at the match"; return false; }
         const ConversationCheckpoint& state = cut.live < 0 ? src.live : src.checkpoints[(size_t) cut.live];
         auto copy_state = [&](const ConversationCheckpoint& from, ConversationCheckpoint& to) {
@@ -267,19 +268,19 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             k.format = kv.format; k.heads = kv.heads; k.head_dim = kv.head_dim; k.page_size = kv.page_size;
             k.idx_dim = kv.idx_dim;
             k.held_from = kv.held_from;
-            if (kv.page_size > 0 && P > std::numeric_limits<int64_t>::max() - (kv.page_size - 1)) {
+            if (!restore_extents(P, kv.page_size, ib, kv.pooled_rows > 0, k.cells, k.pooled_rows)) {
                 error = "conversation store: K/V cell count overflows";
                 return false;
             }
-            k.cells = kv.page_size > 0 ? (P + kv.page_size - 1) / kv.page_size * kv.page_size : 0;
-            k.pooled_rows = kv.pooled_rows > 0 ? P / ib + 1 : 0;
             const ConversationBuffer* from[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
             ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
             sizes.emplace_back();
             for (int b = 0; b < 5; ++b) {
-                const uint64_t n = kv_part_bytes((uint32_t) (kK + b), from[b]->size(), kv.cells, kv.pooled_rows,
-                                                 k.cells, k.pooled_rows);
-                if (n > from[b]->size()) { error = "conversation store: K/V shorter than the match"; return false; }
+                uint64_t n = 0;
+                if (!restore_queue_bytes((uint32_t) (kK + b), from[b]->size(), kv.cells, kv.pooled_rows,
+                                         k.cells, k.pooled_rows, n)) {
+                    error = "conversation store: K/V shorter than the match"; return false;
+                }
                 sizes.back()[(size_t) b] = n;
                 if (kv_read) continue;
                 to[b]->resize_for_overwrite(n);
@@ -319,7 +320,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     if (!open_file(name, kConversationFile, head.key)) return fail(error, SIZE_MAX);
     const Header h = opened[0].h;
     if (std::memcmp(&h, &head, sizeof h) != 0) return fail("changed on disk", SIZE_MAX);
-    const Cut cut = plan_cut(checks, P);
+    const Cut cut = restore_cut(checks, P);
     if (P != h.n_ids && cut.live < 0) return fail("no state at the match", SIZE_MAX);
     std::copy(std::begin(h.geometry), std::end(h.geometry), img.geometry.begin());
     img.layer_lo = h.layer_lo;
@@ -389,13 +390,10 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     // the K/V: each layer's shapes and rates, then its bytes from the blocks below the tail and from the tail
     const int64_t ib = std::max<int64_t>(1, row_cells_);
     const int64_t B = h.block_cells;
-    if (h.n_blocks > 0) {
-        if (B <= 0) return fail("blocks of no size", SIZE_MAX);
-        if (B % ib != 0 || (int64_t) blocks.size() != h.n_blocks) return fail("inconsistent blocks", SIZE_MAX);
-        if (h.n_blocks > std::numeric_limits<int64_t>::max() / B) return fail("inconsistent blocks", SIZE_MAX);
-    }
-    const int64_t tail_from = h.n_blocks > 0 ? h.n_blocks * B : 0;
-    if (tail_from > h.n_ids || (size_t) h.n_ids != all_ids.size()) return fail("inconsistent blocks", SIZE_MAX);
+    if (h.n_blocks > 0 && B <= 0) return fail("blocks of no size", SIZE_MAX);
+    int64_t tail_from = 0;
+    if (!restore_block_tail(h.n_blocks, B, ib, blocks.size(), h.n_ids, all_ids.size(), tail_from))
+        return fail("inconsistent blocks", SIZE_MAX);
     img.kv.resize((size_t) h.n_kv);
     std::vector<int64_t> kv_cells((size_t) h.n_kv, -1), kv_rows((size_t) h.n_kv, -1);
     std::vector<Rate> rates((size_t) h.n_kv);
@@ -409,12 +407,10 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             kv_cells[s.index] = s.meta[1];
             kv_rows[s.index] = s.meta[5];
             if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0 || s.meta[7] < 0 ||
-                P > std::numeric_limits<int64_t>::max() - (k.page_size - 1)) {
+                !restore_extents(P, k.page_size, ib, s.meta[5] > 0, k.cells, k.pooled_rows)) {
                 return fail("bad K/V extents", SIZE_MAX);
             }
             k.held_from = s.meta[7] - 1;
-            k.cells = (P + k.page_size - 1) / k.page_size * k.page_size;
-            k.pooled_rows = s.meta[5] > 0 ? P / ib + 1 : 0;
             if (k.cells > s.meta[1] || k.pooled_rows > s.meta[5]) return fail("K/V shorter than the match", SIZE_MAX);
         } else if (s.kind == kKvRate) {
             if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
@@ -451,16 +447,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     auto take = [&](size_t file, const Section& s, int64_t i, int kind, int64_t from_unit, int64_t to_unit) -> bool {
         const Rate& r = rates[(size_t) i];
         const uint64_t unit = kind < 4 ? r.cell[kind] : r.row;
-        if (to_unit <= from_unit || unit == 0) return true;
-        uint64_t need = 0, base = 0;
-        if (!mul_u64((uint64_t) (to_unit - from_unit), unit, need) ||
-            !mul_u64((uint64_t) from_unit, unit, base) || need > s.bytes) {
-            return false;
-        }
+        uint64_t need = 0, base = 0, next_covered = 0;
         const uint64_t total = want_bytes[(size_t) i][(size_t) kind];
-        if (base > total || need > total - base) return false;
-        uint64_t next_covered = 0;
-        if (!add_u64(covered_bytes[(size_t) i][(size_t) kind], need, next_covered) || next_covered > total) return false;
+        if (!restore_range(from_unit, to_unit, unit, s.bytes, total,
+                           covered_bytes[(size_t) i][(size_t) kind], base, need, next_covered)) return false;
+        if (need == 0) return true;
         covered_bytes[(size_t) i][(size_t) kind] = next_covered;
         ConversationBuffer* d = dsts[(size_t) i][(size_t) kind];
         if (kv_read) {

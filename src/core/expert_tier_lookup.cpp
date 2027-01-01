@@ -1,6 +1,7 @@
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/m233_blood_tier.hpp"
 #include "basalt/core/ram_classes.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -178,10 +179,24 @@ void ExpertTier::settle(bool drain_restore) {
 }
 
 void ExpertTier::begin_token(int n_tokens) {
-    if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
-        for (uint16_t& u : uses_) u >>= 1;
+#ifdef _WIN32
+    // M233: the use half-life, the look half-life and the look crossing are the pure Blood decisions
+    // under opt-in; C keeps the actual uses_ / looks_ state.
+    const bool blood = m233::blood_tier_policy_enabled();
+    const bool use_hl = blood ? m233::blood_use_half_life(token_, (uint64_t) n_tokens)
+                              : core::policy::use_half_life(token_, (uint64_t) n_tokens);
+    const int half_life = blood ? m233::blood_look_half_life(s_.victim_half_life, homes_.file, homes_.ram, frozen())
+                                : core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
+    const bool look_cross = blood ? m233::blood_crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life)
+                                  : core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life);
+#else
+    const bool use_hl = core::policy::use_half_life(token_, (uint64_t) n_tokens);
     const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
-    if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
+    const bool look_cross = core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life);
+#endif
+    if (!uses_.empty() && use_hl)
+        for (uint16_t& u : uses_) u >>= 1;
+    if (!looks_.empty() && look_cross)
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
@@ -231,7 +246,14 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!profile_looks_.empty()) ++profile_looks_[idx];
-        if (!looks_.empty()) core::policy::count_look(looks_[idx]);
+        if (!looks_.empty()) {
+#ifdef _WIN32
+            // M233: the lookup count (capped at kLookCap) is the pure Blood decision under opt-in.
+            if (m233::blood_tier_policy_enabled()) looks_[idx] = (uint16_t) m233::blood_count_look(looks_[idx]);
+            else
+#endif
+                core::policy::count_look(looks_[idx]);
+        }
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
         if (s >= 0) {
@@ -247,10 +269,32 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
-            lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
-                                            : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
-            const bool file = visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
-                                           : core::policy::file_lookup(pinned(layer, e), lk.reading[i]);
+#ifdef _WIN32
+            // M233: the promotion admission (count_use, or repeat_miss within kPromoteWindow) is the pure
+            // Blood decision under opt-in; C keeps the actual uses_ / last_miss_ state.
+            if (m233::blood_tier_policy_enabled()) {
+                if (s_.admit_uses > 0) {
+                    const auto cu = m233::blood_count_use(uses_[idx], s_.admit_uses);
+                    uses_[idx] = (uint16_t) cu.new_uses;
+                    lk.again[i] = cu.admitted;
+                } else {
+                    lk.again[i] = m233::blood_repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
+                }
+            } else
+#endif
+                lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
+                                                : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
+            const bool file = visit_reads_
+#ifdef _WIN32
+                                  ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
+                                  : (m233::blood_tier_policy_enabled()
+                                         ? m233::blood_file_lookup(pinned(layer, e), lk.reading[i])
+                                         : core::policy::file_lookup(pinned(layer, e), lk.reading[i]))
+#else
+                                  ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
+                                  : core::policy::file_lookup(pinned(layer, e), lk.reading[i])
+#endif
+                                  ;
             ++(file ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
@@ -517,7 +561,14 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const uint16_t* looks = ram_looks(base);
+#ifdef _WIN32
+    // M233: the recent-look span is the pure Blood decision under opt-in.
+    const uint64_t recent_span = m233::blood_tier_policy_enabled()
+                                     ? m233::blood_recent_look_span(n_layers_)
+                                     : core::policy::recent_look_span(n_layers_);
+#else
     const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+#endif
     // With size classes: a place that holds the blob, from a failed read, from the free ones past the spare the homes
     // leave to, from a fitting victim, or the spare itself. -1: the CPU reads the blob from the mapped file.
     const auto class_place = [&](int e) -> int32_t {
@@ -534,10 +585,37 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
         if (s < 0 && free.size() > 1) s = take(free);
         if (s >= 0) return s;
-        const int v = looks
-            ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
-                                                       tick_, recent_span, need, cap_of)
-            : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
+        int v;
+        if (looks) {
+#ifdef _WIN32
+            // M233: the fitting-victim pick (fewest lookups, longest ago, tightest place; the routing ids
+            // are the busy / non-evictable ones) is the pure Blood decision under opt-in; C keeps the
+            // actual ram_idx_ / used / looks state and the place capacities.
+            if (m233::blood_tier_policy_enabled()) {
+                std::vector<int32_t> idx_v((size_t) n_expert_);
+                std::vector<uint64_t> stamp_v((size_t) n_expert_), looks_v((size_t) n_expert_),
+                    evict_v((size_t) n_expert_, 1);
+                for (int e = 0; e < n_expert_; ++e) {
+                    idx_v[(size_t) e] = ram_idx_[base + e];
+                    stamp_v[(size_t) e] = used[base + e];
+                    looks_v[(size_t) e] = looks[e];
+                }
+                for (int i = 0; i < k; ++i)
+                    if (ids[i] >= 0 && ids[i] < n_expert_) evict_v[(size_t) ids[i]] = 0;
+                int32_t max_place = 0;
+                for (int e = 0; e < n_expert_; ++e)
+                    if (idx_v[(size_t) e] > max_place) max_place = idx_v[(size_t) e];
+                std::vector<uint64_t> caps_table((size_t) max_place + 1, 0);
+                for (int32_t p = 0; p <= max_place; ++p) caps_table[(size_t) p] = place_cap(layer, p);
+                v = m233::blood_pick_fitting_victim_by_use(idx_v, stamp_v, looks_v, (uint64_t) tick_, recent_span,
+                                                           need, caps_table, evict_v);
+            } else
+#endif
+                v = core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
+                                                             tick_, recent_span, need, cap_of);
+        } else {
+            v = core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
+        }
         return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
     };
     read_layer_ = layer;
@@ -562,9 +640,43 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = looks
-                ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
-                : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+            int v;
+            if (looks) {
+#ifdef _WIN32
+                // M233: the uniform victim pick by use (pick_victim_by_use == the fitting-victim pick with
+                // no capacity constraint) is the pure Blood decision under opt-in.
+                if (m233::blood_tier_policy_enabled()) {
+                    std::vector<int32_t> idx_v((size_t) n_expert_);
+                    std::vector<uint64_t> stamp_v((size_t) n_expert_), looks_v((size_t) n_expert_),
+                        evict_v((size_t) n_expert_, 1), caps0((size_t) n_expert_, 0);
+                    for (int e = 0; e < n_expert_; ++e) {
+                        idx_v[(size_t) e] = ram_idx_[base + e];
+                        stamp_v[(size_t) e] = used[base + e];
+                        looks_v[(size_t) e] = looks[e];
+                    }
+                    for (int i = 0; i < k; ++i)
+                        if (ids[i] >= 0 && ids[i] < n_expert_) evict_v[(size_t) ids[i]] = 0;
+                    v = m233::blood_pick_fitting_victim_by_use(idx_v, stamp_v, looks_v, (uint64_t) tick_,
+                                                               recent_span, 0, caps0, evict_v);
+                } else
+#endif
+                    v = core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_,
+                                                         recent_span);
+            } else {
+#ifdef _WIN32
+                // M233: the plain LRU victim pick is the pure Blood decision under opt-in.
+                if (m233::blood_tier_policy_enabled()) {
+                    std::vector<int32_t> idx_v((size_t) n_expert_);
+                    std::vector<uint64_t> stamp_v((size_t) n_expert_);
+                    for (int e = 0; e < n_expert_; ++e) {
+                        idx_v[(size_t) e] = ram_idx_[base + e];
+                        stamp_v[(size_t) e] = used[base + e];
+                    }
+                    v = m233::blood_pick_victim(idx_v, stamp_v, std::vector<int32_t>(ids, ids + k));
+                } else
+#endif
+                    v = core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+            }
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;
@@ -587,8 +699,16 @@ bool ExpertTier::visit(int layer, const int32_t* ids, int k, bool* reading, std:
     ++visits_;
     for (int i = 0; i < k; ++i) visited_[base + (size_t) ids[i]] = visits_;
     if (!read_misses(layer, ids, k, reading, err)) return false;
-    for (int i = 0; i < k; ++i)
-        if (core::policy::file_lookup(pinned(layer, ids[i]), reading[i])) from_file_[base + (size_t) ids[i]] = 1;
+    for (int i = 0; i < k; ++i) {
+        const bool fl =
+#ifdef _WIN32
+            // M233: the file-lookup count is the pure Blood decision under opt-in.
+            m233::blood_tier_policy_enabled() ? m233::blood_file_lookup(pinned(layer, ids[i]), reading[i])
+                                              :
+#endif
+            core::policy::file_lookup(pinned(layer, ids[i]), reading[i]);
+        if (fl) from_file_[base + (size_t) ids[i]] = 1;
+    }
     return true;
 }
 

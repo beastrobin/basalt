@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/core/m267_blood_qwen4_decode_kv.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
@@ -74,6 +75,18 @@ struct KvPlan {
     int64_t pages = 0, slots = 0, pooled_rows = 0;
 };
 KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        auto bp = basalt::core::m267::blood_kv_plan((uint64_t) max_cells, (uint64_t) ring_cells, s.page_size,
+                                                     s.idx_block, g_kv_resident, (uint64_t) qsa_kv_resident_min());
+        KvPlan r;
+        r.mode = (int) bp.mode;
+        r.pages = bp.pages;
+        r.slots = bp.slots;
+        r.pooled_rows = bp.pooled_rows;
+        return r;
+    }
+#endif
     KvPlan p;
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
@@ -90,11 +103,25 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
 }
 // Whole and streamed states can page pooled keys and RoPE. The drafter's ring stays fixed.
 bool kv_elastic_layout(const QsaShapes& s, const KvPlan& p) {
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        return basalt::core::m267::blood_kv_elastic_layout(s.idx_block, s.page_size, p.mode) != 0;
+    }
+#endif
     return (p.mode == 0 || p.mode == 1) && s.idx_block > 0 && s.page_size % s.idx_block == 0;
 }
 bool kv_elastic_state(const QsaShapes& s, const KvPlan& p) { return g_kv_elastic > 0 && kv_elastic_layout(s, p); }
 /// An elastic state's K/V pool arrays, the row bytes of each a page, in the format its flags say.
 std::vector<uint64_t> kv_page_bytes(const QsaShapes& s, const KvPlan& p, bool hybrid, bool k8v5, bool q4, bool int8) {
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        auto bp = basalt::core::m267::blood_kv_page_bytes(s.n_head_kv, s.page_size, s.head_dim, hybrid, k8v5, q4,
+                                                           int8, p.mode);
+        std::vector<uint64_t> v;
+        for (uint64_t i = 0; i < bp.count; ++i) v.push_back(bp.b[i]);
+        return v;
+    }
+#endif
     if (p.mode != 0) return {};   // streamed K/V uses fixed slots outside the arena
     const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
     const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
@@ -127,6 +154,12 @@ int32_t* identity_page_table(int64_t pages, int64_t mul) {
     return t;
 }
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid, bool int8) {
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        return basalt::core::m267::blood_kv_pool_bytes(s.n_head_kv, s.page_size, s.head_dim, (uint64_t) pages,
+                                                        k8v5, hybrid, int8, g_kv_q4);
+    }
+#endif
     if (k8v5) {   // K8V5: the rotated Q8_0 K blocks plus the rotated Q5_1 V blocks (kv_k8v5.hpp)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
         return rows * basalt::kernels::kv_k8v5_bytes_per_head((int) s.head_dim) + 64;
@@ -153,6 +186,11 @@ int64_t qsa_kv_resident_min_for_rows(int rows) {
     // every block a window's resolves can name, as cells (kv_stream.hpp); main's 20,480 stays the floor, so a
     // width-8 run sizes exactly as it did before the window widened.
     const QsaShapes s = basalt::kernels::qsa_real_shapes();
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        return (int64_t) basalt::core::m267::blood_kv_resident_min(s.idx_top_k, s.idx_block, s.page_size, rows);
+    }
+#endif
     const int64_t need = basalt::kernels::kv_stream_window_blocks(s, rows) * s.page_size;
     return need > 20480 ? need : 20480;
 }
@@ -162,6 +200,16 @@ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
                             bool draft, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        const uint64_t gbits = (g_kv_hybrid ? 1u : 0u) | (g_kv_k8v5 ? 2u : 0u) | (g_kv_q4 ? 4u : 0u)
+                               | (g_kv_int8 ? 8u : 0u);
+        return basalt::core::m267::blood_kv_floor_bytes((uint64_t) max_cells, ring_cells, states, owns_rope, gran,
+                                                         cells, draft, s.n_head_kv, s.page_size, s.idx_block,
+                                                         s.idx_dim, s.n_rot, s.head_dim, g_kv_resident,
+                                                         (uint64_t) qsa_kv_resident_min(), gbits);
+    }
+#endif
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     if (states <= 0 || !kv_elastic_layout(s, p)) return 0;
     // the format as qsa_state_init sets it: the main layers' (ring_cells 0), or the drafter's (MtpDrafter::load: INT8 for
@@ -199,6 +247,16 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     if (p.mode == 0) return 0;
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        const int fmt = g_kv_k8v5 ? basalt::kernels::kKvK8V5
+                        : g_kv_q4 ? basalt::kernels::kKvQ4
+                                  : g_kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
+        const bool disk = !g_kv_disk_dir.empty() && p.mode == 1 && ring_cells == 0;
+        return basalt::core::m267::blood_state_host_bytes(p.pages, p.mode, ring_cells, disk,
+                                                           basalt::kernels::kv_block_bytes(s, fmt));
+    }
+#endif
     // the state's format as qsa_state_init sets it (a hybrid K8V4 state never streams)
     const int fmt = g_kv_k8v5 ? basalt::kernels::kKvK8V5
                   : g_kv_q4   ? basalt::kernels::kKvQ4
@@ -221,6 +279,15 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool elastic_kv) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        return basalt::core::m267::blood_state_bytes(p.pages, p.slots, p.pooled_rows, p.mode, with_rope,
+                                                      (uint64_t) max_cells, elastic_kv, g_kv_external, g_kv_k8v5,
+                                                      g_kv_hybrid, g_kv_int8, g_kv_q4, ring_cells, s.n_head_kv,
+                                                      s.page_size, s.head_dim, s.idx_block, s.idx_dim, s.n_rot,
+                                                      s.n_head);
+    }
+#endif
     uint64_t n = 0;
     const bool elastic = elastic_kv && kv_elastic_layout(s, p);   // elastic: pooled keys & rope (and mode 0 K/V pools) live in arenas
     const bool elastic_pools = elastic && p.mode == 0;
@@ -291,7 +358,90 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         std::vector<int> tenant(n_kv, -1);   // the array's group (index into group->page_bytes), when grouped
         std::vector<int64_t> tenant_at(n_kv, 0);
         QsaKvGroup* grp = kv_pb.empty() ? nullptr : g_kv_group;
-        if (grp != nullptr && !grp->refused && grp->layers > 0 && ring_cells <= 0) {
+        // M270: the cross-state stateful tenant-slot planning + the grouped-range arena sizing is pure Blood
+        // (m267 mode 16). Blood takes the group's CURRENT state (taken / page_bytes / mul / pooled /
+        // pooled_taken) + this state's kv page bytes, and returns the new taken (C commits it atomically),
+        // the per-array tenant + slot, grouped / fits / pooled, and the arena stride / tails for the VMM
+        // open. C keeps the KvArena VMM reserve/map + the rope compute.
+        uint64_t kv_pb_arr[4] = {0, 0, 0, 0};
+        for (size_t i = 0; i < n_kv && i < 4; ++i) kv_pb_arr[i] = kv_pb[i];
+        uint64_t taken_arr[4] = {0, 0, 0, 0}, gpb_arr[4] = {0, 0, 0, 0};
+        uint64_t gnsizes_in = 0, gmul_in = 0, gpooled_taken_in = 0;
+        int64_t gpooled_in = -1;
+        if (grp != nullptr) {
+            for (size_t i = 0; i < grp->taken.size() && i < 4; ++i) taken_arr[i] = (uint64_t) grp->taken[i];
+            for (size_t i = 0; i < grp->page_bytes.size() && i < 4; ++i) gpb_arr[i] = grp->page_bytes[i];
+            gnsizes_in = (uint64_t) grp->page_bytes.size();
+            gmul_in = (uint64_t) grp->mul;
+            gpooled_in = (int64_t) grp->pooled;
+            gpooled_taken_in = (uint64_t) grp->pooled_taken;
+        }
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+        const bool m267_t_env = basalt::core::m267::blood_qwen4_decode_kv_enabled() && basalt::core::m267::dll_ok();
+        const auto m267_ts = m267_t_env
+                                 ? basalt::core::m267::blood_tenant_slot(
+                                       (uint64_t) n_kv, kv_pb_arr, taken_arr, gpb_arr, gnsizes_in, gmul_in,
+                                       gpooled_in, gpooled_taken_in, s.page_size, s.idx_block, s.idx_dim, s.n_rot,
+                                       grp != nullptr ? (int64_t) grp->layers : 0, ring_cells, (uint64_t) max_cells)
+                                 : basalt::core::m267::TenantSlotM{};
+        // M281: t_on = the blood path is actually taken (env + dll + a REAL blood plan, status Ok). A blood
+        // infra failure (BloodErr/Truncated/Exc/DllFail) is NOT a valid plan -> t_on false -> the stock tenant.
+        const bool m267_t_on = m267_t_env
+                                 && basalt::core::m267::m267_last_status() == basalt::core::m267::M267Status::Ok;
+#else
+        const basalt::core::m267::TenantSlotM m267_ts{};
+        constexpr bool m267_t_on = false;
+#endif
+        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+        // the group is usable when it has layers and this is not a drafter ring.
+        const bool grp_usable = grp != nullptr && !grp->refused && grp->layers > 0 && ring_cells <= 0;
+        // M326 (the pooled-tenant ordering fix): the DEFERRED pooled_taken commit - Blood's POST-increment
+        // pooled count, committed to grp->pooled_taken only after the :495 exhaustion check passes, so a
+        // true-exhaustion rejection does not partially mutate the group state.
+        int64_t blood_pooled_post = -1;
+        if (m267_t_on && grp_usable) {
+            if (m267_ts.fits == 0) {
+                if (grp->arena == nullptr) {
+                    // M278 fix D: the FIRST state's sizes do not interleave evenly -> refuse grouping and
+                    // degrade to a non-grouped arena for this state (stock parity: refused=true, no early
+                    // return, grouped=false, the state keeps its own range).
+                    grp->refused = true;
+                } else {
+                    // an EXISTING state's group range is exhausted -> hard fail (stock parity).
+                    basalt::log::error("basalt", "elastic KV: a state's pool arrays do not fit the session's shared range");
+                    return 0;
+                }
+            }
+            if (grp->arena == nullptr && m267_ts.gnsizes > 0) {
+                // the first state opens the group's range: Blood sized it (arena_stride / arena_tail).
+                std::vector<uint64_t> stride(m267_ts.gnsizes), tails(m267_ts.gnsizes, 0);
+                for (uint64_t i = 0; i < m267_ts.gnsizes; ++i) { stride[i] = m267_ts.arena_stride[i]; tails[i] = m267_ts.arena_tail[i]; }
+                KvArena* ga = new KvArena();
+                if (!ga->open(stride, pages, s.page_size, err, tails)) {
+                    basalt::log::error("basalt", "elastic KV: %s", err.c_str());
+                    delete ga;
+                    return 0;
+                }
+                ga->set_extent_cells(g_kv_elastic);
+                grp->arena = ga;
+                grp->mul = (int64_t) m267_ts.gmul;
+                grp->page_bytes.assign(m267_ts.gnsizes, 0);
+                for (uint64_t i = 0; i < m267_ts.gnsizes && i < 4; ++i) grp->page_bytes[i] = m267_ts.gpb[i];
+                grp->pooled = (int) m267_ts.gpooled;
+                grp->pooled_taken = (int) m267_ts.gpooled_taken;
+            }
+            for (size_t i = 0; i < n_kv; ++i) { tenant[i] = (int) m267_ts.tenant[i]; tenant_at[i] = (int64_t) m267_ts.tenant_at[i]; }
+            grp->taken.assign(m267_ts.gnsizes, 0);
+            for (uint64_t i = 0; i < m267_ts.gnsizes && i < 4; ++i) grp->taken[i] = (int64_t) m267_ts.taken[i];
+            // M326: DEFER the pooled_taken commit (the post-increment count) until the :495 exhaustion check
+            // passes. blood_pooled_post = the post count; grp->pooled_taken is committed after the check, so
+            // a true-exhaustion rejection leaves the group state un-mutated.
+            blood_pooled_post = (int64_t) m267_ts.gpooled_taken;
+        } else if (grp_usable) {
+            // M281: the STOCK tenant assignment - runs when the blood path is NOT taken (macro ON + env OFF,
+            // dll fail, blood infra failure) OR macro OFF. This restores the stock parity: macro ON + env OFF
+            // must equal stock. The old #else-only stock block left macro ON + env OFF with tenant=-1,
+            // grp->arena unopened, grouped=false - a parity break vs stock's opened arena + assigned tenant.
             if (grp->arena == nullptr) {
                 std::vector<uint64_t> sizes;
                 std::vector<int64_t> per;
@@ -308,7 +458,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     std::vector<uint64_t> stride;
                     for (uint64_t b : sizes) stride.push_back(b * (uint64_t) (grp->layers * per[0]));
                     std::vector<uint64_t> tails(stride.size(), 0);
-                    // the layers' pooled indexer keys, a row of each layer every page (two spare rows of each past the last)
                     const bool pooled_rows = s.page_size == s.idx_block;
                     if (pooled_rows) {
                         const uint64_t prow = (uint64_t) s.idx_dim * 4 * (uint64_t) grp->layers;
@@ -347,18 +496,42 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 grp->taken = now;
             }
         }
-        const bool grouped = grp != nullptr && !grp->refused && grp->arena != nullptr && tenant[0] >= 0;
-        // the indexer's pooled keys (one row per idx_block cells, two spare rows past the last block): a tenant of the
-        // group's interleaved range, or this state's own; then, for the state that owns the rope table, its cos and sin rows
-        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
-        const bool pooled_grouped = grouped && grp->pooled >= 0;
-        if (pooled_grouped && grp->pooled_taken >= grp->layers) {
+        const bool grouped = m267_t_on ? (m267_ts.grouped != 0)
+                                       : (grp != nullptr && !grp->refused && grp->arena != nullptr && tenant[0] >= 0);
+        const bool pooled_grouped = m267_t_on ? (m267_ts.pooled_grouped != 0) : (grouped && grp != nullptr && grp->pooled >= 0);
+        // M326 (the pooled-tenant ordering fix): stock checks the PRE-increment pooled_taken here (:495) and
+        // increments at :501, so the LAST valid tenant (pooled_taken == layers-1) passes (layers-1 >= layers is
+        // false) and the next call (pooled_taken == layers) is the true exhaustion. The BLOOD path
+        // (m267_qwen4_decode_kv.blood:1090-91) returns pooled_tenant = the PRIOR gpooled_taken (= gpooled_taken_in,
+        // the count before this call) and increments gpooled_taken; the consumer used to write the POST-increment
+        // count to grp->pooled_taken (:432) BEFORE this check, so the last valid tenant (post == layers) was
+        // wrongly rejected (layers >= layers). Fix: validate the BLOOD path with the PRE-state (gpooled_taken_in
+        // >= layers = true exhaustion), and commit the deferred grp->pooled_taken (the post count) only after
+        // this check passes - no partial mutation of the group state on a true-exhaustion rejection.
+        const int64_t blood_pre_pooled = (int64_t) gpooled_taken_in;
+        const bool pooled_exhausted = m267_t_on
+            ? (pooled_grouped && blood_pre_pooled >= (grp != nullptr ? (int64_t) grp->layers : 0))
+            : (pooled_grouped && grp != nullptr && grp->pooled_taken >= grp->layers);
+        if (pooled_exhausted) {
             basalt::log::error("basalt", "elastic KV: a state's pooled keys do not fit the session's shared range");
             return 0;
         }
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+        // commit the deferred pooled_taken (the post-increment count) now that the exhaustion check passed.
+        if (m267_t_on && blood_pooled_post >= 0 && grp != nullptr) grp->pooled_taken = (int) blood_pooled_post;
+#endif
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+        const int64_t pooled_tenant = m267_t_on ? (int64_t) m267_ts.pooled_tenant
+                                               : (pooled_grouped ? grp->pooled_taken++ : -1);
+#else
         const int64_t pooled_tenant = pooled_grouped ? grp->pooled_taken++ : -1;
+#endif
         if (grouped) page_bytes.clear();   // the pool arrays are the group's; this state's own ranges are the rest
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+        const size_t n_own = m267_t_on ? (size_t) m267_ts.n_own : (grouped ? 0 : n_kv);
+#else
         const size_t n_own = grouped ? 0 : n_kv;
+#endif
         std::vector<uint64_t> tails(page_bytes.size(), 0);
         if (!pooled_grouped) {
             page_bytes.push_back((uint64_t) (s.page_size / s.idx_block) * row);
@@ -407,7 +580,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_arena = a;
         if (pooled_grouped) {
             st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+            st.idx_pooled_stride = m267_t_on ? (int64_t) m267_ts.idx_pooled_stride : s.idx_dim * grp->layers;
+#else
             st.idx_pooled_stride = s.idx_dim * grp->layers;
+#endif
             st.idx_pooled_arena = grp->arena;
         } else {
             st.idx_pooled = (float*) a->array(n_own);
@@ -636,11 +813,36 @@ void qsa_state_release(QsaState& st) {
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    const bool m267_z_env = basalt::core::m267::blood_qwen4_decode_kv_enabled() && basalt::core::m267::dll_ok();   // M278: dll health gate
+    const auto m267_zp = m267_z_env
+                             ? basalt::core::m267::blood_state_zero_plan(
+                                   st.kv_mode, (uint64_t) st.n_slots,
+                                   st.kv_group != nullptr ? (int64_t) st.kv_group->cells() : 0,
+                                   st.kv_arena != nullptr ? (int64_t) st.kv_arena->cells() : 0, s.n_head_kv,
+                                   s.page_size, s.head_dim, s.idx_block, s.idx_dim, (uint64_t) st.page_mul,
+                                   st.kv_group != nullptr, st.idx_pooled_rows,
+                                   st.idx_pooled_arena != nullptr ? (int64_t) st.idx_pooled_arena->cells() : -1,
+                                   (st.kv_hybrid ? 1u : 0u) | (st.kv_k8v5 ? 2u : 0u) | (st.kv_q4 ? 4u : 0u) |
+                                       (st.kv_int8 ? 8u : 0u))
+                             : basalt::core::m267::StateZeroPlanM{};
+    // M281: z_on = a REAL blood plan (status Ok). A blood infra failure (BloodErr/Truncated/Exc/DllFail)
+    // is NOT a valid zero plan -> stock pages/rows (not pages=0 stale KV).
+    const bool m267_z_on = m267_z_env
+                            && basalt::core::m267::m267_last_status() == basalt::core::m267::M267Status::Ok;
     // elastic: only the backed pages in mode 0; mode 1's VRAM K/V pool always holds st.n_slots pages
+    const int64_t pages = m267_z_on ? (int64_t) m267_zp.pages
+                                     : (st.kv_mode != 0 ? st.n_slots
+                                                        : st.kv_group != nullptr ? st.kv_group->cells() / s.page_size
+                                                        : st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size
+                                                                                 : st.n_slots);
+    const size_t rows = m267_z_on ? (size_t) m267_zp.rows : (size_t) pages * s.n_head_kv * s.page_size;
+#else
     const int64_t pages = st.kv_mode != 0 ? st.n_slots
-                        : st.kv_group != nullptr ? st.kv_group->cells() / s.page_size
-                        : st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : st.n_slots;
+        : st.kv_group != nullptr ? st.kv_group->cells() / s.page_size
+        : st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : st.n_slots;
     const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
+#endif
     // an array of `row` bytes a row: contiguous, or a tenant of the session's range (one page's bytes every page_mul pages')
     const auto clear = [&](void* at, size_t row) {
         if (pages <= 0) return;
@@ -677,9 +879,15 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     // elastic: the pooled rows of the backed pages and the spare rows past them (mapping more zeroes the rest)
     const KvArena* pooled_in = st.idx_pooled_arena;   // exact arena owning idx_pooled (kv_group even for 1-layer stages)
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    const int64_t pooled_rows = m267_z_on ? (int64_t) m267_zp.pooled_rows
+        : (pooled_in != nullptr ? (pooled_in->cells() > 0 ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : 0)
+                                : st.idx_pooled_rows);
+#else
     const int64_t pooled_rows =
         pooled_in != nullptr ? (pooled_in->cells() > 0 ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : 0)
                              : st.idx_pooled_rows;
+#endif
     if (pooled_rows > 0)
         cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
 }
@@ -691,6 +899,38 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
     const int64_t pages = (max_cells + s.page_size - 1) / s.page_size;
     Cursor c{base};
     st = QsaState{};
+    // M281: pl_ok = a REAL blood prompt layout (status Ok). A blood infra failure is NOT a valid zero plan
+    // -> the stock prompt layout (not st.n_slots=0).
+    bool pl_ok = false;
+    basalt::core::m267::PromptLayoutM pl{};
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled() && basalt::core::m267::dll_ok()) {
+        pl = basalt::core::m267::blood_prompt_layout((uint64_t) max_cells, s.page_size, s.n_head_kv,
+                                                     s.head_dim, s.idx_block, s.idx_dim, g_kv_int8,
+                                                     g_kv_q4, g_kv_fp4, g_kv_hybrid, g_kv_k8v5);
+        pl_ok = basalt::core::m267::m267_last_status() == basalt::core::m267::M267Status::Ok;
+    }
+#endif
+    if (pl_ok) {
+        st.kv_int8 = pl.kv_int8 != 0;
+        st.kv_q4 = pl.kv_q4 != 0;
+        st.kv_fp4 = pl.kv_fp4 != 0;
+        st.kv_hybrid = pl.kv_hybrid != 0;
+        st.kv_k8v5 = pl.kv_k8v5 != 0;
+        st.kv_rot = pl.kv_rot != 0;
+        st.kv_mode = (int) pl.kv_mode;
+        st.n_slots = (int64_t) pl.n_slots;
+    } else {
+        st.kv_int8 = g_kv_int8 && !g_kv_q4;
+        st.kv_q4 = g_kv_q4;
+        st.kv_fp4 = g_kv_q4 && g_kv_fp4;
+        if (g_kv_hybrid) { st.kv_hybrid = true; st.kv_int8 = false; st.kv_q4 = false; }
+        if (g_kv_k8v5) { st.kv_k8v5 = true; st.kv_int8 = false; st.kv_q4 = false; }
+        st.kv_rot = st.kv_q4 || st.kv_k8v5;
+        st.kv_mode = 0;
+        st.n_slots = pages;
+    }
+#if 0
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
     st.kv_q4 = g_kv_q4;
     st.kv_fp4 = g_kv_q4 && g_kv_fp4;
@@ -707,6 +947,7 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
     st.kv_rot = st.kv_q4 || st.kv_k8v5;
     st.kv_mode = 0;
     st.n_slots = pages;
+#endif
     const uint64_t rows = (uint64_t) pages * s.n_head_kv * s.page_size;
     const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     const uint64_t k80_row = basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
@@ -748,6 +989,14 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
 }  // namespace
 
 uint64_t qsa_prompt_state_bytes(const ModelGeometry& g, int64_t max_cells) {
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        const QsaShapes s = qsa_shapes(g);
+        return basalt::core::m267::blood_prompt_state_bytes((uint64_t) max_cells, s.page_size, s.n_head_kv,
+                                                             s.head_dim, s.idx_block, s.idx_dim, g_kv_hybrid,
+                                                             g_kv_k8v5, g_kv_q4, g_kv_int8 && !g_kv_q4);
+    }
+#endif
     QsaState st;
     return align_up16(qsa_prompt_layout(g, max_cells, reinterpret_cast<uint8_t*>(uint64_t{1} << 20), st)) + 256;
 }
@@ -803,26 +1052,65 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     else
         arrs = {{dh ? dst.host.k_pool : dst.k_pool, sh ? src.host.k_pool : src.k_pool, code * 2},
                 {dh ? dst.host.v_pool : dst.v_pool, sh ? src.host.v_pool : src.v_pool, code * 2}};
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    const bool m267_on = basalt::core::m267::blood_qwen4_decode_kv_enabled();
+    const auto m267_cp = m267_on
+                             ? basalt::core::m267::blood_copy_cells_plan(
+                                   cell0, cell1, s.page_size, s.idx_block, dst.max_cells, src.max_cells, dst.kv_mode,
+                                   src.kv_mode, dst_mul, src_mul, dst.idx_pooled_rows, src.idx_pooled_rows)
+                             : basalt::core::m267::CopyPlanM{};
+    const int64_t p0 = m267_on ? (int64_t) m267_cp.p0 : cell0 / s.page_size;
+    const int64_t p1 = m267_on ? (int64_t) m267_cp.p1 : (cell1 + s.page_size - 1) / s.page_size;
+#else
     const int64_t p0 = cell0 / s.page_size, p1 = (cell1 + s.page_size - 1) / s.page_size;
+#endif
     bool ok = true;
-    for (const Arr& a : arrs) {
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    const auto m267_cd = m267_on
+                             ? basalt::core::m267::blood_copy_desc(
+                                   cell0, cell1, s.page_size, s.idx_block, s.idx_dim, s.n_head_kv, s.head_dim, dst_mul,
+                                   src_mul, (src.kv_hybrid ? 1u : 0u) | (src.kv_k8v5 ? 2u : 0u) |
+                                                 (src.kv_q4 ? 4u : 0u) | (src.kv_int8 ? 8u : 0u),
+                                   (uint64_t) dst.idx_pooled_stride, (uint64_t) src.idx_pooled_stride,
+                                   static_cast<bool>(copy_2d), dst.idx_pooled_rows, src.idx_pooled_rows)
+                             : basalt::core::m267::CopyDescM{};
+#endif
+    for (size_t ai = 0; ai < arrs.size(); ++ai) {
+        const Arr& a = arrs[ai];
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+        const uint64_t a_page = m267_on ? m267_cd.arr_page[ai] : a.page;
+        const size_t dst_pitch = m267_on ? (size_t) m267_cd.arr_dstp[ai] : (size_t) (a.page * dst_mul);
+        const size_t src_pitch = m267_on ? (size_t) m267_cd.arr_srcp[ai] : (size_t) (a.page * src_mul);
+        const uint64_t cpath = m267_on ? m267_cd.arr_path[ai]
+                                       : (dst_mul == 1 && src_mul == 1 ? 0u : (copy_2d ? 1u : 2u));
+#else
+        const uint64_t a_page = a.page;
         const size_t dst_pitch = (size_t) (a.page * dst_mul);
         const size_t src_pitch = (size_t) (a.page * src_mul);
+        const uint64_t cpath = (dst_mul == 1 && src_mul == 1) ? 0u : (copy_2d ? 1u : 2u);
+#endif
         uint8_t* dp = (uint8_t*) a.d + (size_t) p0 * dst_pitch;
         const uint8_t* sp = (const uint8_t*) a.s + (size_t) p0 * src_pitch;
-        if (dst_mul == 1 && src_mul == 1) {
-            ok = ok && copy(dp, sp, (uint64_t) (p1 - p0) * a.page);
-        } else if (copy_2d) {
-            ok = ok && copy_2d(dp, dst_pitch, sp, src_pitch, (size_t) a.page, (size_t) (p1 - p0));
+        if (cpath == 0) {
+            ok = ok && copy(dp, sp, (uint64_t) (p1 - p0) * a_page);
+        } else if (cpath == 1) {
+            ok = ok && copy_2d(dp, dst_pitch, sp, src_pitch, (size_t) a_page, (size_t) (p1 - p0));
         } else {
             for (int64_t p = 0; ok && p < p1 - p0; ++p)
-                ok = copy(dp + (size_t) p * dst_pitch, sp + (size_t) p * src_pitch, a.page);
+                ok = copy(dp + (size_t) p * dst_pitch, sp + (size_t) p * src_pitch, a_page);
         }
     }
     // the pooled keys of the blocks the cells reach and the spare row after them, the tail, the spare, the block position
     const uint64_t row = (uint64_t) s.idx_dim * 4;
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    const int64_t r0 = m267_on ? (int64_t) m267_cp.r0 : cell0 / s.idx_block;
+    const int64_t r1 = m267_on
+                           ? (int64_t) m267_cp.r1
+                           : std::min<int64_t>({cell1 / s.idx_block + 2, dst.idx_pooled_rows, src.idx_pooled_rows});
+#else
     const int64_t r0 = cell0 / s.idx_block;
     const int64_t r1 = std::min<int64_t>({cell1 / s.idx_block + 2, dst.idx_pooled_rows, src.idx_pooled_rows});
+#endif
     if (r1 > r0) {
         float* dp = dst.idx_pooled + (size_t) r0 * dst.idx_pooled_stride;
         const float* sp = src.idx_pooled + (size_t) r0 * src.idx_pooled_stride;
@@ -863,7 +1151,15 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                                        qsa_shapes(g), stream);
 }
 
-uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = basalt::kernels::qsa_selection_capacity(s);    const int64_t max_blocks = max_cells / s.idx_block + 2;    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;
+uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = basalt::kernels::qsa_selection_capacity(s);    const int64_t max_blocks = max_cells / s.idx_block + 2;
+#ifdef BLOOD_M267_QWEN4_DECODE_KV
+    if (basalt::core::m267::blood_qwen4_decode_kv_enabled()) {
+        return basalt::core::m267::blood_buffers_bytes(g.n_embd, g.n_head, g.head_dim, g.n_head_kv, g.idx_key_dim,
+                                                        g.idx_q_heads, (uint64_t) max_blocks, (uint64_t) cap,
+                                                        basalt::kernels::qsa_decode_attn_scratch_floats(cap, s) * 4 + 16);
+    }
+#endif
+    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;
 // block_q8_0
 n += (uint64_t) g.n_embd * 2;    n += (uint64_t) g.n_head * 2 * g.head_dim * 4;    n += (uint64_t) g.n_head * g.head_dim * 4;    n += (uint64_t) g.n_head_kv * g.head_dim * 4 * 2;    n += (uint64_t) g.idx_key_dim * 4;    n += (uint64_t) g.idx_q_heads * g.idx_key_dim * 4;    n += (uint64_t) max_blocks * 4;    n += (uint64_t) cap * 4;    n += (uint64_t) cap * g.n_head_kv * g.head_dim * 2 * 2;    n += (uint64_t) g.n_head * g.head_dim * 4;
 // attn

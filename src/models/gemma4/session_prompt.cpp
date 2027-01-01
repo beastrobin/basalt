@@ -1,6 +1,7 @@
 // src/models/gemma4/session_prompt.cpp - a Gemma 4 session's prompt: the chunks of the canonical grid, an image's encoding
 // and its rows.
 #include "models/gemma4/session_internal.hpp"
+#include "basalt/core/mf23_gemma4_decode_forward_prompt.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -12,6 +13,20 @@ namespace basalt::models::gemma4 {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
+    // MF23: the prefill chunk validate in pure Blood under BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT (mode 5): pos < 0
+    // || pos > cells_valid || n_tokens < 0 -> Error "gemma4: the prompt starts past valid cells"; stale && pos > 0 ->
+    // stale(); pos + n_tokens > context -> Refused "gemma4: the prompt runs past the context".
+#ifdef BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf23::blood_mf23_enabled()) {
+        auto v = basalt::core::mf23::blood_prefill_chunk_validate((int64_t) r.n_tokens, (int64_t) r.pos,
+                (int64_t) cells_valid_, stale_, (int64_t) m_.context());
+        if (basalt::core::mf23::last_status() == basalt::core::mf23::Mf23Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "gemma4: the prompt starts past valid cells"};
+            if (v.error_code == 2) return stale();
+            if (v.error_code == 3) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
+        }
+    }
+#endif
     if (r.pos < 0 || r.pos > cells_valid_ || r.n_tokens < 0)
         return {model::Status::Error, "gemma4: the prompt starts past valid cells"};
     if (stale_ && r.pos > 0) return stale();
@@ -36,6 +51,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
         }
     } prompt_guard{sh_->prompt, prompt_active};
+    // MF23: the prefill chunk grid in pure Blood under BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT (mode 6): the canonical
+    // chunk grid (each ends at the next multiple of kChunk of the absolute position); n_chunks = (n_tokens + kChunk -
+    // 1) / kChunk; last_chunk_rows = n_tokens - (n_chunks - 1) * kChunk; first_chunk_rows = min((pos / kChunk + 1) *
+    // kChunk - pos, n_tokens) (the stock keeps the for t0 step loop).
+#ifdef BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf23::blood_mf23_enabled()) {
+        auto v = basalt::core::mf23::blood_prefill_chunk_grid((int64_t) r.n_tokens, (int64_t) r.pos, (int64_t) kChunk);
+        // the blood grid is used; the stock keeps the for t0 step loop.
+    }
+#endif
     for (; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;

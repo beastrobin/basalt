@@ -1,0 +1,257 @@
+namespace bbm5a
+// M141: the Blood parse of a basalt v2 config file for the native single-base CPU mock route.
+// The schema is docs/configuration/basalt_config.schema.json (version 2). The functional subset
+// this route implements: server.host (loopback only), server.port, server.mock-engine,
+// engine.max-context, engine.max-running, and models[] holding exactly one entry (model path +
+// optional alias + optional per-entry max-context/max-running, which win over engine). Everything
+// else is explicitly refused here - named in the reason, never silently dropped.
+
+struct NcConfig { pack: str, alias: str, port: u64, host: str, context: u64, max_running: u64, real: bool, opt_in: bool, gpu_uuid: str, gpu_pci: str, gpu_index: str }
+
+// The value under `name`, or Null when absent.
+fn nc_get(values: buf<std.json.Value>, keys: buf<str>, name: str) -> std.json.Value {
+    let i = 0u64;
+    while i < std.buf.len(keys) {
+        if keys[i] == name { return values[i].clone(); }
+        i += 1u64;
+    }
+    std.json.Value.Null
+}
+
+fn nc_parse_config(text: str) -> (i32, NcConfig, str, Vec<str>) {
+    let empty = NcConfig { pack: "", alias: "", port: 0u64, host: "127.0.0.1", context: 0u64, max_running: 1u64, real: false, opt_in: false, gpu_uuid: "", gpu_pci: "", gpu_index: "" };
+    let notes: Vec<str> = Vec.new();
+    let root_v = std.json.Value.parse(text) ?? std.json.Value.Null;
+    if !root_v.is_object() { return (1, empty, "config is not valid JSON / must be a JSON object", notes); }
+    let .Object { keys, values } = root_v else { return (1, empty, "config must be a JSON object", notes); };
+    // version (optional; missing means 2 - the schema's default)
+    let ver = nc_get(values, keys, "version");
+    if !ver.is_null() {
+        if ver is .Number {
+            let vn = ver.as_u64() ?? 0u64;
+            if vn > 2u64 { let msg = "this is a v$vn config; the native route reads v2"; return (1, empty, msg, notes); }
+            if vn < 2u64 { let msg = "v$vn config: the native route requires the v2 format"; return (1, empty, msg, notes); }
+        } else { return (1, empty, "\"version\" must be a whole number", notes); }
+    }
+    // top-level keys
+    let i = 0u64;
+    while i < std.buf.len(keys) {
+        let k = keys[i];
+        if k != "version" && k != "server" && k != "engine" && k != "models" {
+            let msg = "unexpected key '$k'";
+            return (1, empty, msg, notes);
+        }
+        i += 1u64;
+    }
+    // server
+    let port = 0u64;
+    let host = "127.0.0.1";
+    let real = false;
+    let opt_in = false;
+    let gpu_uuid = "";
+    let gpu_pci = "";
+    let gpu_index = "";
+    let sv = nc_get(values, keys, "server");
+    if !sv.is_null() {
+        if !sv.is_object() { return (1, empty, "server must be an object", notes); }
+        let .Object { keys: sk, values: svv } = sv else { return (1, empty, "server must be an object", notes); };
+        let i = 0u64;
+        while i < std.buf.len(sk) {
+            let k = sk[i];
+            if k != "host" && k != "port" && k != "mock-engine" && k != "real-opt-in" && k != "gpu-uuid" && k != "gpu-pci" && k != "gpu-index" {
+                let msg = "server.$k is unsupported on the native route (neither applied nor silently dropped)";
+                return (1, empty, msg, notes);
+            }
+            i += 1u64;
+        }
+        let hv = nc_get(svv, sk, "host");
+        if !hv.is_null() {
+            let h = hv.as_str() ?? "";
+            if h.len() == 0u64 { return (1, empty, "server.host must be a string", notes); }
+            if h != "127.0.0.1" && h != "localhost" {
+                let msg = "host '$h' unsupported: the native bridge binds 127.0.0.1 only";
+                return (1, empty, msg, notes);
+            }
+            host = h;
+        }
+        let pv = nc_get(svv, sk, "port");
+        if !pv.is_null() {
+            let p = if pv is .Number {
+                pv.as_u64() ?? 0u64
+            } else {
+                let s = pv.as_str() ?? "";
+                if s.len() == 0u64 { return (1, empty, "server.port must be a number or a numeric string", notes); }
+                let v = 0u64;
+                let j = 0u64;
+                let bad = false;
+                while j < s.len() {
+                    let c = s.byte(j);
+                    if c < 48u8 || c > 57u8 { bad = true; break; }
+                    v = v * 10u64 + (c - 48u8).to_u64();
+                    j += 1u64;
+                }
+                if bad { return (1, empty, "server.port must be a number or a numeric string", notes); }
+                v
+            };
+            if p < 1u64 || p > 65535u64 { return (1, empty, "server.port out of range 1..65535", notes); }
+            port = p;
+        }
+        let mv = nc_get(svv, sk, "mock-engine");
+        let mock_off = false;
+        if !mv.is_null() {
+            if mv is .Bool {
+                mock_off = !(mv.as_bool() ?? true);
+            } else { return (1, empty, "server.mock-engine must be a boolean", notes); }
+        }
+        // M143: the real candidate. mock-engine false alone is NOT enough - the explicit
+        // server.real-opt-in: true, the GPU1 pin (the m89_bridge read_pin format rules), and an
+        // explicit port are all required; the config itself never touches the GPU.
+        let rov = nc_get(svv, sk, "real-opt-in");
+        let opt_in = false;
+        if !rov.is_null() {
+            if rov is .Bool { opt_in = rov.as_bool() ?? false; }
+            else { return (1, empty, "server.real-opt-in must be a boolean", notes); }
+        }
+        if mock_off {
+            if !opt_in {
+                return (1, empty, "real mode (mock-engine false) requires the explicit server.real-opt-in: true", notes);
+            }
+            let uv = nc_get(svv, sk, "gpu-uuid");
+            if uv.is_null() { return (1, empty, "real mode requires server.gpu-uuid (the pinned GPU-... UUID of the card)", notes); }
+            let u = uv.as_str() ?? "";
+            if u.len() != 40u64 || !u.starts_with("GPU-") {
+                return (1, empty, "server.gpu-uuid must be the 40-character GPU-... UUID", notes);
+            }
+            let pv2 = nc_get(svv, sk, "gpu-pci");
+            if pv2.is_null() { return (1, empty, "real mode requires server.gpu-pci (the 16-character PCI bus id)", notes); }
+            let pci = pv2.as_str() ?? "";
+            if pci.len() != 16u64 {
+                return (1, empty, "server.gpu-pci must be the 16-character PCI bus id", notes);
+            }
+            let iv = nc_get(svv, sk, "gpu-index");
+            if iv.is_null() { return (1, empty, "real mode requires server.gpu-index", notes); }
+            let idx_s = iv.as_str() ?? "";
+            if idx_s.len() == 0u64 || idx_s.len() > 4u64 {
+                return (1, empty, "server.gpu-index must be 1-4 digits", notes);
+            }
+            let digits_ok = true;
+            for j2 in 0u64..idx_s.len() {
+                let c2 = idx_s.byte(j2);
+                if c2 < 48u8 || c2 > 57u8 { digits_ok = false; break; }
+            }
+            if !digits_ok { return (1, empty, "server.gpu-index must be 1-4 digits", notes); }
+            if port == 0u64 {
+                return (1, empty, "real mode requires an explicit server.port", notes);
+            }
+            real = true;
+            opt_in = true;
+            gpu_uuid = u;
+            gpu_pci = pci;
+            gpu_index = idx_s;
+        } else {
+            if opt_in {
+                notes.push("real-opt-in has no effect while mock-engine is not false (the route stays mock)");
+            }
+        }
+    }
+    // engine
+    let context = 0u64;
+    let max_running = 1u64;
+    let ev = nc_get(values, keys, "engine");
+    if !ev.is_null() {
+        if !ev.is_object() { return (1, empty, "engine must be an object", notes); }
+        let .Object { keys: ek, values: evv } = ev else { return (1, empty, "engine must be an object", notes); };
+        let i = 0u64;
+        while i < std.buf.len(ek) {
+            let k = ek[i];
+            if k != "max-context" && k != "max-running" {
+                let msg = "engine.$k is unsupported on the native CPU mock route (neither applied nor silently dropped)";
+                return (1, empty, msg, notes);
+            }
+            i += 1u64;
+        }
+        let cv = nc_get(evv, ek, "max-context");
+        if !cv.is_null() {
+            if cv is .Number {
+                let c = cv.as_u64() ?? 0u64;
+                if c == 0u64 { return (1, empty, "engine.max-context must be >= 1", notes); }
+                context = c;
+            } else { return (1, empty, "engine.max-context must be an integer", notes); }
+        }
+        let rv = nc_get(evv, ek, "max-running");
+        if !rv.is_null() {
+            if rv is .Number {
+                let r = rv.as_u64() ?? 0u64;
+                if r == 0u64 { return (1, empty, "engine.max-running must be >= 1", notes); }
+                if r > 1u64 {
+                    let msg = "max-running $r unsupported: the native serial route runs one request at a time";
+                    return (1, empty, msg, notes);
+                }
+                max_running = r;
+            } else { return (1, empty, "engine.max-running must be an integer", notes); }
+        }
+    }
+    // models: exactly one entry (the single-base route)
+    let mvs = nc_get(values, keys, "models");
+    if mvs.is_null() { return (1, empty, "models is required", notes); }
+    if !mvs.is_array() { return (1, empty, "models must be an array", notes); }
+    if mvs.len() == 0u64 { return (1, empty, "models must hold at least one entry", notes); }
+    if mvs.len() > 1u64 {
+        return (1, empty, "multi-model loading is unsupported: the native route is single-base (exactly one models entry)", notes);
+    }
+    let entry = mvs.at_view(0) ?? std.json.Value.Null;
+    if !entry.is_object() { return (1, empty, "models[0] must be an object", notes); }
+    let .Object { keys: mk, values: mvv } = entry else { return (1, empty, "models[0] must be an object", notes); };
+    let i = 0u64;
+    while i < std.buf.len(mk) {
+        let k = mk[i];
+        if k != "model" && k != "alias" && k != "adapter" && k != "base" && k != "max-context" && k != "max-running" {
+            let msg = "models[0].$k is unsupported on the native route (neither applied nor silently dropped)";
+            return (1, empty, msg, notes);
+        }
+        i += 1u64;
+    }
+    let bv = nc_get(mvv, mk, "base");
+    if !bv.is_null() { return (1, empty, "models[0].base (an adapter entry) is unsupported on the native route", notes); }
+    let av = nc_get(mvv, mk, "adapter");
+    if !av.is_null() { return (1, empty, "models[0].adapter is unsupported on the native route", notes); }
+    let pmv = nc_get(mvv, mk, "model");
+    if pmv.is_null() { return (1, empty, "models[0].model is required (the .basalt pack)", notes); }
+    let pstr = pmv.as_str() ?? "";
+    if pstr.len() == 0u64 { return (1, empty, "models[0].model must be a non-empty path", notes); }
+    let pack = pstr;
+    let alias = "";
+    let alv = nc_get(mvv, mk, "alias");
+    if !alv.is_null() {
+        let a = alv.as_str() ?? "";
+        if a.len() == 0u64 || a.len() > 256u64 { return (1, empty, "models[0].alias must be a string of 1..256 characters", notes); }
+        alias = a;
+    }
+    // per-entry max-context wins over engine; per-entry max-running too
+    let emc = nc_get(mvv, mk, "max-context");
+    if !emc.is_null() {
+        if emc is .Number {
+            let c = emc.as_u64() ?? 0u64;
+            if c == 0u64 { return (1, empty, "models[0].max-context must be >= 1", notes); }
+            context = c;
+        } else { return (1, empty, "models[0].max-context must be an integer", notes); }
+    }
+    let emr = nc_get(mvv, mk, "max-running");
+    if !emr.is_null() {
+        if emr is .Number {
+            let r = emr.as_u64() ?? 0u64;
+            if r == 0u64 { return (1, empty, "models[0].max-running must be >= 1", notes); }
+            if r > 1u64 {
+                let msg = "models[0].max-running $r unsupported: the native serial route runs one request at a time";
+                return (1, empty, msg, notes);
+            }
+            max_running = r;
+        } else { return (1, empty, "models[0].max-running must be an integer", notes); }
+    }
+    // the M126 clamp on the effective chat context (the validated ceiling)
+    if context > 66661u64 {
+        context = 66661u64;
+        notes.push("max-context clamped to the validated 66661 ceiling");
+    }
+    return (0, NcConfig { pack, alias, port, host, context, max_running, real, opt_in, gpu_uuid, gpu_pci, gpu_index }, "", notes);
+}

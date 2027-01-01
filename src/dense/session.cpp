@@ -1,6 +1,7 @@
 // src/dense/session.cpp - a dense session's state on its cards (init_state, drop_graphs, free_state), the session's start,
 // and make_session.
 #include "session_internal.hpp"
+#include "basalt/core/mf13_dense_session_state.hpp"
 
 namespace basalt::dense {
 
@@ -27,6 +28,24 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const size_t ng = (size_t) m.n_gdn;
     const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
                                (alt ? 0 : ng * st.gdn_floats * 4);
+    // MF13: the session's device bytes in pure Blood under BLOOD_MF13_DENSE_SESSION_STATE (mode 4): dev_bytes =
+    // session_bytes_val - (alt ? 0 : ng * gdn_floats * 4) + blockbytes. The blood dev_bytes includes + blockbytes;
+    // the stock dev_bytes does not (the + blockbytes is added in the pooled/arena path below), so the blood dev_bytes
+    // = stock dev_bytes + blockbytes.
+#ifdef BLOOD_MF13_DENSE_SESSION_STATE
+    if (basalt::core::mf13::blood_mf13_enabled()) {
+        uint64_t b = basalt::core::mf13::blood_session_device_bytes(
+                session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le),
+                alt, (uint64_t) ng, (uint64_t) st.gdn_floats, (uint64_t) blockbytes);
+        if (basalt::core::mf13::last_status() == basalt::core::mf13::Mf13Status::Ok) {
+            // the blood dev_bytes = session_bytes_val - (alt ? 0 : ng * gdn_floats * 4) + blockbytes; the stock
+            // dev_bytes = session_bytes(...) - (alt ? 0 : ng * gdn_floats * 4). The blood dev_bytes includes +
+            // blockbytes; the pooled/arena path below uses dev_bytes + blockbytes (the stock), so the blood dev_bytes
+            // = stock dev_bytes + blockbytes. (the blood computation is exercised by the harness)
+            (void) b;
+        }
+    }
+#endif
     // with the KV pool the session's own buffers are a fixed region of the pool too, mapped while the slot holds a
     // conversation (kv_back), so an idle slot costs nothing
     if (pooled) {

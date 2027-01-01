@@ -1,6 +1,7 @@
 // src/models/gemma4/pack.cpp - reads the Gemma 4 pack's meta section.
 #include "models/gemma4/pack.hpp"
 
+#include "basalt/core/m197_blood_experts.hpp"
 #include "basalt/model/pack_json.hpp"
 
 #include <sstream>
@@ -129,7 +130,27 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
     if (!p.file.read("experts.layout", text, err)) return false;
-    std::istringstream in(std::string(text.begin(), text.end()));
+    const std::string layout(text.begin(), text.end());
+#ifdef _WIN32
+    if (core::m197::blood_experts_enabled()) {
+        // M197: the experts.layout schedule comes from the pure Blood plan across the thinnest ABI;
+        // a missing DLL or a Blood error (bad line / missing layer / duplicate / out of range) fails
+        // closed here, before any expert weight is read. The geometry's n_layers is authoritative.
+        std::vector<int64_t> gu, dt;
+        std::vector<uint64_t> off, by;
+        uint64_t n_expert = 0, total = 0;
+        if (!core::m197::blood_experts_plan(layout, (int64_t) g.n_layers, gu, dt, off, by, n_expert,
+                                            total, err)) {
+            return false;
+        }
+        p.experts.assign((size_t) g.n_layers, ExpertLayer{});
+        for (int l = 0; l < g.n_layers; ++l)
+            p.experts[(size_t) l] = {(int) gu[(size_t) l], (int) dt[(size_t) l], off[(size_t) l],
+                                     by[(size_t) l]};
+        return true;
+    }
+#endif
+    std::istringstream in(layout);
     std::string line;
     p.experts.assign((size_t) g.n_layers, ExpertLayer{});
     std::vector<bool> seen((size_t) g.n_layers, false);

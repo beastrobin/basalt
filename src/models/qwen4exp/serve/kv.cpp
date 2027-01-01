@@ -662,7 +662,25 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 std::to_string(left_now >> 20) + " MiB left above the reserve and the window graphs' room)";
             return false;
         };
+        if (shrink_pass == 0) {
+            // M330: log the ACTUAL effective reserve + segmented cache + room/needed/free BEFORE the pressure
+            // decision, so the M248 skip_no_room_pressure diag shows the real numbers. The M326 normal run had
+            // the reserve silently overwritten to the model default (the bridge never set o.vram_reserve_given,
+            // so resolve_vram_reserve(given=false,...) dropped BLOOD_BB88_VRAM_RESERVE_MIB=88000 -> reserve 700,
+            // room ample, add <= room -> skip_no_room_pressure=3, the kv.cpp:693 shrink floor never reached).
+            size_t m330_free = 0, m330_tb = 0;
+            (void) basalt::core::gpu_mem_info(&m330_free, &m330_tb);
+            basalt::log::info("basalt serve",
+                "m248 pressure decision: effective reserve=%d MiB (reserve_b=%lld MiB incl headroom), segmented=%d,"
+                " room=%lld MiB, needed(add)=%lld MiB, free=%lld MiB -> %s",
+                o.vram_reserve_mib, (long long) (reserve_b >> 20), (int) xc.segmented(),
+                (long long) (room >> 20), (long long) (add >> 20), (long long) (m330_free >> 20),
+                (add <= std::max<int64_t>(0, room) && !driver_oom)
+                    ? "add <= room: NO pressure (skip_no_room_pressure, the :693 shrink floor NOT reached)"
+                    : "add > room: PRESSURE (the :693 shrink floor reachable)");
+        }
         if (add <= std::max<int64_t>(0, room) && !driver_oom) {
+            basalt::core::m248::m248_note_skip_no_room_pressure();   // M323: the KV fits the room, no elastic shrink pass
             if (basalt::core::session_kv_map(s, cells, e)) {
                 kv_mapped_at = std::chrono::steady_clock::now();
                 break;
@@ -680,7 +698,9 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
             driver_oom = true;
             room = std::min<int64_t>(room, 0);
         }
+        if (!xc.segmented()) basalt::core::m248::m248_note_skip_not_segmented();   // M323: resident cache, no shrink floor
         if (!shrink || !xc.segmented() || shrink_pass >= 16) return fail_room();
+        basalt::core::m248::m248_note_kv_fit_side_entry();   // M323: the kv.cpp:693 shrink-floor scheduler entry reached (the m170cb-reachable site, via the Engine KV regrow slots.cpp:334)
         // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
         if (!drained) {
             if (!kv_drain(e)) return false;
@@ -690,7 +710,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         auto keep_for = [&](int64_t a) {
             return std::max<int64_t>(0, (xc.mapped_bytes() - (a - room)) / gran * gran);
         };
-        const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
+        const int64_t floor = admission_floor_slots_blood(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);   // M293: the Blood admission floor under BLOOD_M248_KV_ADMISSION=1 (the stock inline otherwise)
         auto leaves_floor = [&](int64_t c) {
             const int64_t a = fresh(c);
             return in_room(a) && !driver_oom ? true : xc.slots_after_shrink(keep_for(a)) >= floor;

@@ -1,0 +1,153 @@
+namespace bbm5a
+
+// MF8: the GLM5Next session memory / cache planning in pure Blood (glm5next cache.cpp + cache.hpp + session.cpp
+// are the consumers). Blood is the decision-maker for the three caches a glm5-next session keeps per sequence
+// (KDA linear-attn recurrent state + causal-conv windows, MLA sparse latent, DSA indexer pooled keys + the
+// incomplete pool's pending keys/gates), the cache dims from the geometry, the fp32 cache bytes for `context`
+// tokens across `n_seq` sequences, the pools a context-token sequence fills, and the checkpoint / parked
+// conversation state (the state not indexed by position: the KDA recurrent state + conv windows + the indexer's
+// pending window); C keeps the device memory, the CUDA streams and the model state. This is the GLM5Next
+// session/memory/control module (the cache sizing + the state restoration), not covered by M265 (DeepSeek v4)
+// Source provenance comment omitted.
+// verified on CPU with a synthetic geometry / fixture only -- GPU unverified. The decisions:
+//   cache_dims_elems        - cache.cpp:6-36 cache_dims: state_per_layer = n_head * head_dim * head_dim;
+//                             conv_per_layer = 3 * (conv > 0 ? conv - 1 : 0) * n_head * head_dim; kda_state_elems =
+//                             n_kda * state_per_layer; kda_conv_elems = n_kda * conv_per_layer; mla_latent_elems =
+//                             n_mla * kv_lora; draft_latent_elems = nextn > 0 ? nextn * kv_lora : 0; idx_pooled_elems
+//                             = n_idx * idx_dim; idx_pending_elems = n_idx * idx_dim * 2 * (kpool > 1 ? kpool - 1 : 0).
+//   cache_bytes             - cache.cpp:38-44 cache_bytes: n_seq <= 0 -> 0; per_seq = kda_state_elems +
+//                             kda_conv_elems + idx_pending_elems + context * (mla_latent_elems + draft_latent_elems) +
+//                             n_pools * idx_pooled_elems; return n_seq * per_seq * 4 (fp32).
+//   n_pools                 - cache.hpp:45 CacheDims::n_pools: kpool > 0 ? context / kpool : 0.
+//   state_restoration_bytes - the checkpoint / parked conversation state (the state not indexed by position: the KDA
+//                             recurrent state + conv windows + the indexer's pending window): n_seq * (kda_state_elems
+//                             + kda_conv_elems + idx_pending_elems) * 4.
+// Constants mirror glm5next cache.hpp (kIndexerPendingRows 2), cache.cpp (sizeof(float) 4). Sizes use mf8_wide_mul
+// (shift-add, exact mod 2^64, proven in MF3) since n_head * head_dim * head_dim / n_kda * state_per_layer / context
+// * (mla_latent_elems + draft_latent_elems) * n_seq * 4 cross 2^31 / 2^32 (long-context 512K + multi-sequence
+// multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF8_K_INDEXER_PENDING_ROWS: u64 = 2u64   // cache.hpp kIndexerPendingRows (the LayerNormed key + the compressor gate)
+const MF8_FP32_BYTES: u64 = 4u64               // sizeof(float)
+
+fn mf8_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf8_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf8_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n_head * head_dim * head_dim /
+// n_kda * state_per_layer / context * (mla_latent_elems + draft_latent_elems) * n_seq * 4 cross 2^31 / 2^32
+// (long-context 512K + multi-sequence multi-GiB).
+fn mf8_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+@export("mf8_glm5next_session")
+pub fn mf8_glm5next_session(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf8: input too short"); return 1u64; }
+    let mode = mf8_rd(inp, 0u64);
+
+    if mode == 0u64 {   // cache_dims_elems(n_kda, n_mla, n_idx, n_head, head_dim, conv, kv_lora, idx_dim, kpool, nextn).
+        if inp.len() < 88u64 { m193_write_str(mut err, "mf8: cache_dims_elems input too short"); return 1u64; }
+        let n_kda = mf8_rd(inp, 8u64);
+        let n_mla = mf8_rd(inp, 16u64);
+        let n_idx = mf8_rd(inp, 24u64);
+        let n_head = mf8_rd(inp, 32u64);
+        let head_dim = mf8_rd(inp, 40u64);
+        let conv = mf8_rd(inp, 48u64);
+        let kv_lora = mf8_rd(inp, 56u64);
+        let idx_dim = mf8_rd(inp, 64u64);
+        let kpool = mf8_rd(inp, 72u64);
+        let nextn = mf8_rd(inp, 80u64);
+        // state_per_layer = n_head * head_dim * head_dim; conv_per_layer = 3 * (conv > 0 ? conv - 1 : 0) * n_head * head_dim.
+        let state_per_layer = mf8_wide_mul(mf8_wide_mul(n_head, head_dim), head_dim);
+        let cw = if conv > 0u64 { conv - 1u64 } else { 0u64 };
+        let conv_per_layer = mf8_wide_mul(mf8_wide_mul(3u64 * cw, n_head), head_dim);
+        let kda_state_elems = mf8_wide_mul(n_kda, state_per_layer);
+        let kda_conv_elems = mf8_wide_mul(n_kda, conv_per_layer);
+        let mla_latent_elems = mf8_wide_mul(n_mla, kv_lora);
+        let draft_latent_elems = if nextn > 0u64 { mf8_wide_mul(nextn, kv_lora) } else { 0u64 };
+        let idx_pooled_elems = mf8_wide_mul(n_idx, idx_dim);
+        let pending = if kpool > 1u64 { kpool - 1u64 } else { 0u64 };
+        let idx_pending_elems = mf8_wide_mul(mf8_wide_mul(mf8_wide_mul(n_idx, idx_dim), MF8_K_INDEXER_PENDING_ROWS), pending);
+        mf8_wr(mut out, 0u64, kda_state_elems);
+        mf8_wr(mut out, 8u64, kda_conv_elems);
+        mf8_wr(mut out, 16u64, mla_latent_elems);
+        mf8_wr(mut out, 24u64, draft_latent_elems);
+        mf8_wr(mut out, 32u64, idx_pooled_elems);
+        mf8_wr(mut out, 40u64, idx_pending_elems);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // cache_bytes(kda_state_elems, kda_conv_elems, idx_pending_elems, mla_latent_elems, draft_latent_elems, idx_pooled_elems, n_pools, context, n_seq).
+        if inp.len() < 80u64 { m193_write_str(mut err, "mf8: cache_bytes input too short"); return 1u64; }
+        let kda_state_elems = mf8_rd(inp, 8u64);
+        let kda_conv_elems = mf8_rd(inp, 16u64);
+        let idx_pending_elems = mf8_rd(inp, 24u64);
+        let mla_latent_elems = mf8_rd(inp, 32u64);
+        let draft_latent_elems = mf8_rd(inp, 40u64);
+        let idx_pooled_elems = mf8_rd(inp, 48u64);
+        let n_pools = mf8_rd(inp, 56u64);
+        let context = mf8_rd(inp, 64u64);
+        let n_seq = mf8_rd(inp, 72u64);
+        let bytes = 0u64;
+        if n_seq > 0u64 {
+            // per_seq = kda_state_elems + kda_conv_elems + idx_pending_elems + context * (mla_latent_elems + draft_latent_elems)
+            //           + n_pools * idx_pooled_elems; cache_bytes = n_seq * per_seq * 4 (fp32).
+            let per_seq = kda_state_elems + kda_conv_elems + idx_pending_elems +
+                          mf8_wide_mul(context, mla_latent_elems + draft_latent_elems) +
+                          mf8_wide_mul(n_pools, idx_pooled_elems);
+            bytes = mf8_wide_mul(mf8_wide_mul(n_seq, per_seq), MF8_FP32_BYTES);
+        }
+        mf8_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // n_pools(context, kpool) = kpool > 0 ? context / kpool : 0.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf8: n_pools input too short"); return 1u64; }
+        let context = mf8_rd(inp, 8u64);
+        let kpool = mf8_rd(inp, 16u64);
+        let pools = if kpool > 0u64 { context / kpool } else { 0u64 };
+        mf8_wr(mut out, 0u64, pools);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // state_restoration_bytes(kda_state_elems, kda_conv_elems, idx_pending_elems, n_seq): the checkpoint / parked
+        // conversation state (the state not indexed by position: the KDA recurrent state + conv windows + the indexer's
+        // pending window) = n_seq * (kda_state_elems + kda_conv_elems + idx_pending_elems) * 4.
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf8: state_restoration_bytes input too short"); return 1u64; }
+        let kda_state_elems = mf8_rd(inp, 8u64);
+        let kda_conv_elems = mf8_rd(inp, 16u64);
+        let idx_pending_elems = mf8_rd(inp, 24u64);
+        let n_seq = mf8_rd(inp, 32u64);
+        let bytes = mf8_wide_mul(mf8_wide_mul(n_seq, kda_state_elems + kda_conv_elems + idx_pending_elems), MF8_FP32_BYTES);
+        mf8_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf8: unknown mode");
+    return 1u64;
+}

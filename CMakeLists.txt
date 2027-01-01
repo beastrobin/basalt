@@ -28,6 +28,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
+option(BLOOD_NATIVE_CANDIDATE "Register checked native host bridges and fresh M139 target" OFF)
+set(BLOOD_NATIVE_SIDECAR_DIR "${CMAKE_BINARY_DIR}/blood-sidecars" CACHE PATH
+    "Fresh build-local m287_mmproj and m299_video DLL/import libraries")
+if(BLOOD_NATIVE_CANDIDATE AND (NOT DEFINED BASALT_PYTHON_ENV OR BASALT_PYTHON_ENV))
+  message(FATAL_ERROR "BLOOD_NATIVE_CANDIDATE requires -DBASALT_PYTHON_ENV=OFF")
+endif()
+
 # Covers the project's own C++ and CUDA sources only; off by default so a newer compiler's new warning cannot break a user build.
 option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
@@ -177,11 +184,15 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/artifact_tools.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/programs.cmake)
+
 if(BUILD_TESTING)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_runs_kernels.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_host.cmake)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_prefill_libs.cmake)
+if(BLOOD_NATIVE_CANDIDATE)
+  include(${CMAKE_CURRENT_LIST_DIR}/cmake/blood_native_candidate.cmake)
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)
 # Sources compiled together, and the standard library as one precompiled header: after every target.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/batches.cmake)

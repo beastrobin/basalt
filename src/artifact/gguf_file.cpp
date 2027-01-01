@@ -1,5 +1,6 @@
 // src/artifact/gguf_file.cpp - the GGUF v3 reader: type names, block geometry, the header's values, the tensor directory.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "sol_gguf_parse.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/artifact/gguf_split.hpp"
 
@@ -326,7 +327,7 @@ std::string Cursor::str() {
     return s;
 }
 
-void skip_value(Cursor& c, MetaType t, int depth) {
+static void stock_skip_value(Cursor& c, MetaType t, int depth) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     switch (t) {
     case MetaType::U8:
@@ -355,7 +356,7 @@ void skip_value(Cursor& c, MetaType t, int depth) {
         const MetaType elem = (MetaType) c.read<uint32_t>();
         const uint64_t count = c.read<uint64_t>();
         if (count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
-        for (uint64_t i = 0; i < count; ++i) skip_value(c, elem, depth + 1);
+        for (uint64_t i = 0; i < count; ++i) stock_skip_value(c, elem, depth + 1);
         break;
     }
     default:
@@ -363,7 +364,7 @@ void skip_value(Cursor& c, MetaType t, int depth) {
     }
 }
 
-MetaValue read_value(Cursor& c, MetaType t, int depth) {
+static MetaValue stock_read_value(Cursor& c, MetaType t, int depth) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     MetaValue v;
     v.type = t;
@@ -413,8 +414,8 @@ MetaValue read_value(Cursor& c, MetaType t, int depth) {
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
         v.items.reserve((size_t)std::min<uint64_t>(v.count, 64));
         for (uint64_t i = 0; i < v.count; ++i) {
-            if (i < 64) v.items.push_back(read_value(c, v.elem, depth + 1)); // keep a sample; the count is what matters
-            else skip_value(c, v.elem, depth + 1);
+            if (i < 64) v.items.push_back(stock_read_value(c, v.elem, depth + 1)); // keep a sample; the count is what matters
+            else stock_skip_value(c, v.elem, depth + 1);
         }
         break;
     }
@@ -422,6 +423,108 @@ MetaValue read_value(Cursor& c, MetaType t, int depth) {
         throw std::runtime_error("GGUF: unknown metadata value type");
     }
     return v;
+}
+
+#ifdef BLOOD_SOL_GGUF_PARSE
+namespace {
+bool unpack_meta(std::span<const uint64_t> records, uint64_t count, size_t& i, MetaType expected, int depth,
+                 std::span<const uint8_t> data, uint64_t consumed, MetaValue& v) {
+    if (depth > 2 || i >= count) return false;
+    const size_t at = 2 + 6 * i++;
+    const uint64_t ty = records[at], raw = records[at+1], start = records[at+2],
+                   len = records[at+3], elem = records[at+4], children = records[at+5];
+    if (ty != (uint64_t) expected || ty > (uint64_t) MetaType::F64 ||
+        (ty != (uint64_t) MetaType::ARRAY && children != 0)) return false;
+    v.type = expected;
+    switch (expected) {
+    case MetaType::U8: if (raw > UINT8_MAX) return false; v.u = raw; break;
+    case MetaType::U16: if (raw > UINT16_MAX) return false; v.u = raw; break;
+    case MetaType::U32: if (raw > UINT32_MAX) return false; v.u = raw; break;
+    case MetaType::I8: if (raw > UINT8_MAX) return false; v.u = (uint64_t) (int64_t) std::bit_cast<int8_t>((uint8_t) raw); break;
+    case MetaType::I16: if (raw > UINT16_MAX) return false; v.u = (uint64_t) (int64_t) std::bit_cast<int16_t>((uint16_t) raw); break;
+    case MetaType::I32: if (raw > UINT32_MAX) return false; v.u = (uint64_t) (int64_t) std::bit_cast<int32_t>((uint32_t) raw); break;
+    case MetaType::U64:
+    case MetaType::I64: v.u = raw; break;
+    case MetaType::BOOL: if (raw > UINT8_MAX) return false; v.u = raw != 0; break;
+    case MetaType::F32: if (raw > UINT32_MAX) return false; v.f = std::bit_cast<float>((uint32_t) raw); break;
+    case MetaType::F64: v.f = std::bit_cast<double>(raw); break;
+    case MetaType::STRING:
+        if (start > consumed || len > consumed-start || consumed > data.size()) return false;
+        v.s.assign(reinterpret_cast<const char*>(data.data()+start),(size_t) len);
+        break;
+    case MetaType::ARRAY:
+        if (len > (1u << 24) || elem > UINT32_MAX || children != std::min<uint64_t>(len,64) || children > count-i) return false;
+        v.count = len;
+        v.elem = (MetaType) elem;
+        v.items.reserve((size_t) children);
+        for (size_t j=0; j<children; ++j) {
+            MetaValue child;
+            if (!unpack_meta(records,count,i,v.elem,depth+1,data,consumed,child)) return false;
+            v.items.push_back(std::move(child));
+        }
+        break;
+    default: return false;
+    }
+    return true;
+}
+
+bool blood_meta(Cursor& c, MetaType t, int depth, MetaValue& v) {
+    if (!sol_gguf::enabled()) return false;
+    const std::array<uint64_t,3> in{sol_gguf::Value,(uint64_t) t,(uint64_t) depth};
+    std::array<uint64_t,8> small{};
+    std::vector<uint64_t> large;
+    std::span<uint64_t> out{small};
+    if (t == MetaType::ARRAY) { large.resize(2+1024*6); out=large; }
+    const auto bytes = c.remaining();
+    if (sol_gguf::run(in,out,bytes) != sol_gguf::Status::Ok || out[0] > bytes.size() || out[0] == 0 ||
+        out[1] == 0 || out[1] > (out.size()-2)/6) return false;
+    size_t i = 0;
+    MetaValue made;
+    if (!unpack_meta(out,out[1],i,t,depth,bytes,out[0],made) || i != out[1]) return false;
+    c.skip(out[0]);
+    v = std::move(made);
+    sol_gguf::consumed(sol_gguf::Value);
+    return true;
+}
+
+bool blood_tensor(Cursor& c, TensorInfo& t) {
+    if (!sol_gguf::enabled()) return false;
+    const auto data = c.remaining();
+    const std::array<uint64_t,1> in{sol_gguf::Tensor};
+    std::array<uint64_t,10> out{};
+    if (sol_gguf::run(in,out,data) != sol_gguf::Status::Ok || out[0] > data.size() || out[1] != 8 ||
+        out[1] > out[0] || out[2] > out[0]-out[1] || out[3] < 1 || out[3] > 4 || out[8] > UINT32_MAX ||
+        out[0]-(out[1]+out[2]) != 4+8*out[3]+12) return false;
+    t.name.assign(reinterpret_cast<const char*>(data.data()+out[1]),(size_t) out[2]);
+    t.shape.assign(out.begin()+4,out.begin()+4+(size_t) out[3]);
+    t.type=(uint32_t) out[8]; t.offset=out[9];
+    c.skip(out[0]);
+    return true;
+}
+}
+#endif
+
+void skip_value(Cursor& c, MetaType t, int depth) {
+#ifdef BLOOD_SOL_GGUF_PARSE
+    if (sol_gguf::enabled()) {
+        const std::array<uint64_t,3> in{sol_gguf::Skip,(uint64_t) t,(uint64_t) depth};
+        std::array<uint64_t,2> out{};
+        if (sol_gguf::run(in,out,c.remaining()) == sol_gguf::Status::Ok &&
+            out[0] > 0 && out[0] <= c.remaining().size() && out[1] == 0) {
+            c.skip(out[0]);
+            sol_gguf::consumed(sol_gguf::Skip);
+            return;
+        }
+    }
+#endif
+    stock_skip_value(c,t,depth);
+}
+MetaValue read_value(Cursor& c, MetaType t, int depth) {
+#ifdef BLOOD_SOL_GGUF_PARSE
+    MetaValue v;
+    if (blood_meta(c,t,depth,v)) return v;
+#endif
+    return stock_read_value(c,t,depth);
 }
 
 namespace {
@@ -518,15 +621,32 @@ void GgufFile::close() {
 
 void GgufFile::parse() {
     Cursor c(base_, size_);
-    const uint32_t magic = c.read<uint32_t>();
-    if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
-    version_ = c.read<uint32_t>();
-    if (version_ != 3)
-        throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
-    const uint64_t n_tensors = c.read<uint64_t>();
-    const uint64_t n_kv = c.read<uint64_t>();
-    if (n_kv > (size_ - c.pos()) / 13)
-        throw std::runtime_error("GGUF: unexpected end of file in metadata");
+    uint64_t n_tensors = 0, n_kv = 0;
+    bool prefix = false;
+#ifdef BLOOD_SOL_GGUF_PARSE
+    if (sol_gguf::enabled()) {
+        const std::array<uint64_t,1> in{sol_gguf::Prefix};
+        std::array<uint64_t,4> out{};
+        if (sol_gguf::run(in,out,c.remaining()) == sol_gguf::Status::Ok &&
+            out[0]==3 && out[3]==24 && size_>=24 && out[2]<=(size_-24)/13) {
+            version_=(uint32_t) out[0]; n_tensors=out[1]; n_kv=out[2];
+            c.skip(out[3]);
+            prefix=true;
+            sol_gguf::consumed(sol_gguf::Prefix);
+        }
+    }
+#endif
+    if (!prefix) {
+        const uint32_t magic = c.read<uint32_t>();
+        if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
+        version_ = c.read<uint32_t>();
+        if (version_ != 3)
+            throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
+        n_tensors = c.read<uint64_t>();
+        n_kv = c.read<uint64_t>();
+        if (n_kv > (size_ - c.pos()) / 13)
+            throw std::runtime_error("GGUF: unexpected end of file in metadata");
+    }
 
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key = c.str();
@@ -541,6 +661,15 @@ void GgufFile::parse() {
     std::set<std::string> names;
     for (uint64_t i = 0; i < n_tensors; ++i) {
         TensorInfo t;
+#ifdef BLOOD_SOL_GGUF_PARSE
+        if (blood_tensor(c,t)) {
+            if (!names.insert(t.name).second)
+                throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "' in " + path_);
+            tensors_.push_back(std::move(t));
+            sol_gguf::consumed(sol_gguf::Tensor);
+            continue;
+        }
+#endif
         t.name = c.str();
         if (!names.insert(t.name).second)
             throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "' in " + path_);
@@ -561,6 +690,18 @@ void GgufFile::parse() {
     }
     alignment_ = align;
     const uint64_t pos = c.pos();
+#ifdef BLOOD_SOL_GGUF_PARSE
+    if (sol_gguf::enabled()) {
+        const std::array<uint64_t,4> in{sol_gguf::Align,pos,size_,align};
+        std::array<uint64_t,1> out{};
+        if (sol_gguf::run(in,out) == sol_gguf::Status::Ok && out[0]>=pos && out[0]<=size_ &&
+            align!=0 && out[0]%align==0 && out[0]-pos<align) {
+            data_start_=out[0];
+            sol_gguf::consumed(sol_gguf::Align);
+            return;
+        }
+    }
+#endif
     const uint64_t rem = pos % align;
     if (rem != 0 && align - rem > size_ - pos)
         throw std::runtime_error("GGUF: data section starts past EOF");
@@ -571,6 +712,17 @@ void GgufFile::parse() {
 uint64_t tensor_payload_bytes(const TensorInfo& t) {
     int be = 0, bb = 0;
     if (t.shape.empty() || !block_geometry(t, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+#ifdef BLOOD_SOL_GGUF_PARSE
+    if (sol_gguf::enabled() && t.shape.size() <= 64) {
+        std::array<uint64_t,68> in{sol_gguf::Payload,t.shape.size(),(uint64_t) be,(uint64_t) bb};
+        std::copy(t.shape.begin(),t.shape.end(),in.begin()+4);
+        std::array<uint64_t,1> out{};
+        if (sol_gguf::run({in.data(),4+t.shape.size()},out) == sol_gguf::Status::Ok && out[0] != 0 && out[0]%(uint64_t) bb==0) {
+            sol_gguf::consumed(sol_gguf::Payload);
+            return out[0];
+        }
+    }
+#endif
     uint64_t elements = 1;
     for (uint64_t d : t.shape) {
         if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
@@ -605,6 +757,7 @@ const TensorInfo* GgufModel::find(const std::string& name, size_t* shard) const 
 }
 
 bool GgufModel::in_bounds(const TensorInfo& t, size_t s) const {
+    if (s >= shards_.size()) return false;
     const GgufFile& g = *shards_[s];
     const uint64_t bytes = tensor_payload_bytes(t);
     const uint64_t payload = g.file_size() - g.data_start();

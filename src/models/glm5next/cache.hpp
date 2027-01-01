@@ -18,6 +18,7 @@
 #pragma once
 
 #include "models/glm5next/pack.hpp"
+#include "basalt/core/mf8_glm5next_session.hpp"
 
 #include <cstdint>
 
@@ -42,7 +43,16 @@ struct CacheDims {
     uint64_t idx_pending_elems = 0;  // the incomplete pool's keys and gates, all indexer layers, one sequence
 
     /// The pools a `context`-token sequence can fill. A trailing partial pool is not scored, so it is not reserved.
-    uint64_t n_pools(uint64_t context) const { return kpool > 0 ? context / (uint64_t) kpool : 0; }
+    uint64_t n_pools(uint64_t context) const {
+        // MF8: the pools in pure Blood under BLOOD_MF8_GLM5NEXT_SESSION (mode 2).
+#ifdef BLOOD_MF8_GLM5NEXT_SESSION
+        if (basalt::core::mf8::blood_mf8_enabled()) {
+            uint64_t p = basalt::core::mf8::blood_n_pools(context, kpool);
+            if (basalt::core::mf8::last_status() == basalt::core::mf8::Mf8Status::Ok) return p;
+        }
+#endif
+        return kpool > 0 ? context / (uint64_t) kpool : 0;
+    }
 };
 
 /// Sizes from the model geometry. The indexer cache exists on the sparse (MLA) layers, so n_idx = n_mla.

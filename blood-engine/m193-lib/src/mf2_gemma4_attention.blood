@@ -1,0 +1,161 @@
+namespace bbm5a
+
+// MF2: the Gemma 4 attention-window + layer-shape + VRAM-room + attention-plane planning in pure Blood
+// (gemma4 pack.hpp / vram_room.hpp / kernels.hpp are free of CUDA so a CPU test can drive them). Blood is
+// the decision-maker for the per-layer attention shape (Geometry::shape: n_kv / hd / rot / window / one),
+// the VRAM reserve / KV-admission sizing (compute_vram_room: avail / plan_free) and the prompt attention
+// plane bytes (key_plane_bytes); C keeps the irreplaceable device memory, the CUDA streams and the model
+// state. The decisions:
+//   layer_shape      - Geometry::shape(l): n_kv = swa ? n_kv_swa : n_kv_full, hd = swa ? hd_swa : hd_full,
+//                      rot = swa ? hd/2 : (int)(partial_rotary * hd / 2), window = swa ? window : 0,
+//                      one = !swa && k_eq_v (pack.hpp:39-50).
+//   vram_room        - compute_vram_room: avail = avail_after_spare > vision_room ? avail_after_spare -
+//                      vision_room : 0, plan_free = avail_after_spare > 0 ? avail_after_spare + card_spare
+//                      : raw_free (vram_room.hpp).
+//   key_plane_bytes  - key_plane_bytes: rows * n_head * kPassCarry(8) * sizeof(float)(4) + keys * n_kv * hd
+//                      * 2 * sizeof(uint16_t)(2) = rows*n_head*32 + keys*n_kv*hd*4 (kernels.hpp:158).
+// Constants mirror gemma4 kernels.hpp (kPassCarry 8), pack.hpp Geometry (n_kv_swa/full, hd_swa/full, window,
+// k_eq_v, partial_rotary) and vram_room.hpp. partial_rotary is an f64 (the C++ float promoted exactly).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8] (f64 at in[72] for layer_shape).
+
+const MF2_K_PASS_CARRY: i64 = 8i64          // kernels.hpp kPassCarry (softmax max + four partial sums)
+const MF2_K_FLOAT_BYTES: i64 = 4i64         // sizeof(float)
+const MF2_K_U16_BYTES: i64 = 2i64           // sizeof(uint16_t)
+
+fn mf2_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf2_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn mf2_f64(bits: u64) -> f64 { f64.from_bits(bits) }
+
+// mf2_wide_mul(a, b) = a * b mod 2^64 via shift-add (the Blood's native u64 `*` truncates intermediates
+// > 2^31 -- an i32 intermediate -- so a plain `a * b` is wrong once a product crosses 2^31 / 2^32 / 2^63).
+// Shift-add accumulates a << i for each set bit i of b; the u64 add wraps mod 2^64, giving exact mod-2^64
+// parity with the C++ u64 product. (If the Blood's u64 `<<` / `+` also truncated, mode 4 / mode 5 below
+// show it and mode 2 falls back to typed unsupported (rc = 2) instead of claiming success.)
+fn mf2_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+@export("mf2_gemma4_attention")
+pub fn mf2_gemma4_attention(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf2: input too short"); return 1u64; }
+    let mode = mf2_rd(inp, 0u64);
+
+    if mode == 0u64 {   // layer_shape(is_swa, n_head, n_kv_swa, n_kv_full, hd_swa, hd_full, window, k_eq_v, partial_rotary).
+        if inp.len() < 80u64 { m193_write_str(mut err, "mf2: layer_shape input too short"); return 1u64; }
+        let is_swa = mf2_rd(inp, 8u64) != 0u64;
+        let n_head = mf2_rd(inp, 16u64).to_i64();
+        let n_kv_swa = mf2_rd(inp, 24u64).to_i64();
+        let n_kv_full = mf2_rd(inp, 32u64).to_i64();
+        let hd_swa = mf2_rd(inp, 40u64).to_i64();
+        let hd_full = mf2_rd(inp, 48u64).to_i64();
+        let window = mf2_rd(inp, 56u64).to_i64();
+        let k_eq_v = mf2_rd(inp, 64u64) != 0u64;
+        let pr = mf2_f64(mf2_rd(inp, 72u64));
+        let n_kv = if is_swa { n_kv_swa } else { n_kv_full };
+        let hd = if is_swa { hd_swa } else { hd_full };
+        let rot = if is_swa { hd / 2i64 } else { (pr * hd.to_f64() / 2.0f64).to_i64() };
+        let window_out = if is_swa { window } else { 0i64 };
+        let one = !is_swa && k_eq_v;
+        mf2_wr(mut out, 0u64, n_kv.to_u64());
+        mf2_wr(mut out, 8u64, hd.to_u64());
+        mf2_wr(mut out, 16u64, rot.to_u64());
+        mf2_wr(mut out, 24u64, window_out.to_u64());
+        mf2_wr(mut out, 32u64, if one { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // vram_room(avail_after_spare, raw_free, card_spare, vision_room).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf2: vram_room input too short"); return 1u64; }
+        let avail_after_spare = mf2_rd(inp, 8u64);
+        let raw_free = mf2_rd(inp, 16u64);
+        let card_spare = mf2_rd(inp, 24u64);
+        let vision_room = mf2_rd(inp, 32u64);
+        let avail = if avail_after_spare > vision_room { avail_after_spare - vision_room } else { 0u64 };
+        let plan_free = if avail_after_spare > 0u64 { avail_after_spare + card_spare } else { raw_free };
+        mf2_wr(mut out, 0u64, avail);
+        mf2_wr(mut out, 8u64, plan_free);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // key_plane_bytes(n_head, n_kv, hd, rows, keys), via wide mul (mod 2^64, no i32 truncation).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf2: key_plane_bytes input too short"); return 1u64; }
+        let n_head = mf2_rd(inp, 8u64).to_i64();
+        let n_kv = mf2_rd(inp, 16u64).to_i64();
+        let hd = mf2_rd(inp, 24u64).to_i64();
+        let rows = mf2_rd(inp, 32u64).to_i64();
+        let keys = mf2_rd(inp, 40u64).to_i64();
+        // key_plane_bytes = rows*n_head*32 + keys*n_kv*hd*4, each term a wide product (mod 2^64).
+        let t1 = mf2_wide_mul(mf2_wide_mul(rows.to_u64(), n_head.to_u64()), 32u64);
+        let t2 = mf2_wide_mul(mf2_wide_mul(mf2_wide_mul(keys.to_u64(), n_kv.to_u64()), hd.to_u64()), 4u64);
+        mf2_wr(mut out, 0u64, t1 + t2);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // wide_mul(a, b) = a * b mod 2^64 via shift-add (the exact product the native `*` truncates).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf2: wide_mul input too short"); return 1u64; }
+        let a = mf2_rd(inp, 8u64);
+        let b = mf2_rd(inp, 16u64);
+        mf2_wr(mut out, 0u64, mf2_wide_mul(a, b));
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // shift_test(a, i) = a << i (the Blood's native u64 shift; mode 2's shift-add depends on it).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf2: shift_test input too short"); return 1u64; }
+        let a = mf2_rd(inp, 8u64);
+        let i = mf2_rd(inp, 16u64);
+        mf2_wr(mut out, 0u64, a << i);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // add_test(a, b) = a + b (the Blood's native u64 add; mode 2's shift-add accumulation depends on it).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf2: add_test input too short"); return 1u64; }
+        let a = mf2_rd(inp, 8u64);
+        let b = mf2_rd(inp, 16u64);
+        mf2_wr(mut out, 0u64, a + b);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // mul_direct(a, b) = a * b (the Blood's NATIVE u64 multiply, which truncates intermediates > 2^31).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf2: mul_direct input too short"); return 1u64; }
+        let a = mf2_rd(inp, 8u64);
+        let b = mf2_rd(inp, 16u64);
+        mf2_wr(mut out, 0u64, a * b);
+        return 0u64;
+    }
+
+    if mode == 7u64 {   // typed_unsupported: rc = 2, the typed fallback for a decision the Blood cannot make exactly
+        // (e.g. a wide product it cannot prove). The bridge maps rc = 2 to Mf2Status::Unsupported -> stock
+        // fallback, and unlike Ok it is NOT counted as success by call_count. (mf2_wide_mul IS proven exact mod
+        // 2^64, so mode 2 uses it and returns Ok; mode 7 exercises the typed-unsupported path itself.)
+        m193_write_str(mut err, "mf2: typed unsupported");
+        return 2u64;
+    }
+
+    m193_write_str(mut err, "mf2: unknown mode");
+    return 1u64;
+}

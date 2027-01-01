@@ -2,6 +2,14 @@
 #include "context.hpp"
 #include "basalt/program/expert_spill.hpp"
 
+namespace basalt::models::qwen4exp::bb88_hook {
+/// M88/M115 (stage-local, restored): the Blood bridge's serve hook. Null: the stock serve::run.
+/// bb88_open_real (the bridge DLL) assigns &bb88_serve_hook over this definition; the patched
+/// dispatch below calls it instead of serve::run when set. Defined here (model_qwen4exp.lib) so
+/// the stock `basalt` CLI - which links this lib but not the bridge DLL - resolves the symbol too.
+int (*serve_dispatch)(basalt::models::qwen4exp::serve::Context&) = nullptr;
+}
+
 namespace basalt::models::qwen4exp::generate {
 
 int dispatch(Context& context) {
@@ -240,6 +248,8 @@ int dispatch(Context& context) {
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
         };
+        if (basalt::models::qwen4exp::bb88_hook::serve_dispatch != nullptr)
+            return basalt::models::qwen4exp::bb88_hook::serve_dispatch(serving);
         return basalt::models::qwen4exp::serve::run(serving);
     }
 

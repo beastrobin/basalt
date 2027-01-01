@@ -1,0 +1,159 @@
+namespace bbm5a
+
+// MF6: the DeepSeek-V4.1 GPU-mode split / layer-cache planning in pure Blood (model_split_plan.cpp + layer_ops.hpp
+// are the consumers). Blood is the decision-maker for the per-layer device cache bytes (the window ring + the
+// compressed caches at positions, long-context wide arithmetic), the per-layer split bytes (tensor + cache), the
+// index source (the latest index-source layer at or below il), the split fixed bytes (the prompt floor + the
+// workspace + the head/card0 side), the per-MoE expert weight ((room_total - base_total) * 3 / 4 / n_moe, multi-card
+// wide arithmetic) and the dspark drafter split bytes; C keeps the device memory, the CUDA streams and the model
+// state. This is the DeepSeek v4 multi-card / long-context host planning, not covered by M265 (the model-side
+// batch integration / prefill) and not the tier rules. The decisions:
+//   layer_cache_bytes  - model_split_plan.cpp:51-61: kWindowSlots * win_row_bytes(f) + (ratio != 0 && owns_cache)
+//                        rows * (latent_row_bytes(f) + index_row_bytes(f)) + 2 * ratio * kLatent * 4 +
+//                        compress_workspace_bytes(), where rows = ctxp::cache_rows(positions, ratio).
+//   split_layer_bytes  - model_split_plan.cpp:72-76: tensor_layer_bytes + layer_cache_bytes (the per-layer split bytes).
+//   index_source       - layer_ops.hpp:36-41: the latest index source at or below il from {2,8,14,20,24,28,32,36},
+//                        -1 before the first.
+//   split_fixed        - model_split_plan.cpp:105: {kSplitPromptFloor + ws_bytes + card0_side, kSplitPromptFloor +
+//                        ws_bytes + head_side}.
+//   per_moe_weight     - model_split_plan.cpp:126: (room_total - base_total) * 3 / 4 / n_moe (if room_total >
+//                        base_total && n_moe > 0, else 0).
+//   dspark_split_bytes - model_split_plan.cpp:92-94: dsp_head = dsp + kDrafterScratch; dsp_card0 = dsp_head +
+//                        output_weight_bytes.
+// Constants mirror deepseek41 attn_index.hpp (kLatent 512, kWindowSlots 136), model.hpp (kDrafterScratch 1<<30),
+// model_split_plan.cpp (kSplitPromptFloor 1<<30). Sizes use mf6_wide_mul (shift-add, exact mod 2^64, proven in MF3)
+// since rows * (latent_row_bytes + index_row_bytes) / (room_total - base_total) * 3 / kWindowSlots * win_row_bytes
+// cross 2^31 / 2^32 (long-context 512K + multi-card multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF6_K_LATENT: i64 = 512i64            // attn_index.hpp kLatent (KV latent width)
+const MF6_K_WINDOW_SLOTS: i64 = 136i64      // attn_index.hpp kWindowSlots (ring capacity)
+const MF6_K_DRAFTER_SCRATCH: u64 = 1u64 << 30   // model.hpp kDrafterScratch (1 GiB)
+const MF6_K_SPLIT_PROMPT_FLOOR: u64 = 1u64 << 30 // model_split_plan.cpp kSplitPromptFloor (1 GiB)
+
+fn mf6_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf6_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf6_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). rows * (latent_row_bytes +
+// index_row_bytes) / (room_total - base_total) * 3 / kWindowSlots * win_row_bytes cross 2^31 / 2^32 (long-context
+// 512K + multi-card multi-GiB).
+fn mf6_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+@export("mf6_deepseek41_split")
+pub fn mf6_deepseek41_split(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf6: input too short"); return 1u64; }
+    let mode = mf6_rd(inp, 0u64);
+
+    if mode == 0u64 {   // layer_cache_bytes(k_window_slots, win_row_bytes, ratio, owns_cache, rows, latent_row_bytes, index_row_bytes, k_latent, compress_workspace_bytes).
+        if inp.len() < 80u64 { m193_write_str(mut err, "mf6: layer_cache_bytes input too short"); return 1u64; }
+        let k_window_slots = mf6_rd(inp, 8u64);
+        let win_row_bytes = mf6_rd(inp, 16u64);
+        let ratio = mf6_rd(inp, 24u64);
+        let owns_cache = mf6_rd(inp, 32u64) != 0u64;
+        let rows = mf6_rd(inp, 40u64);
+        let latent_row_bytes = mf6_rd(inp, 48u64);
+        let index_row_bytes = mf6_rd(inp, 56u64);
+        let k_latent = mf6_rd(inp, 64u64);
+        let compress_workspace_bytes = mf6_rd(inp, 72u64);
+        // bytes = k_window_slots * win_row_bytes (the window ring).
+        let bytes = mf6_wide_mul(k_window_slots, win_row_bytes);
+        if ratio != 0u64 && owns_cache {
+            // + rows * (latent_row_bytes + index_row_bytes) (the caches) + 2 * ratio * k_latent * 4 (the compressor's
+            // partial-group state) + compress_workspace_bytes (its workspace).
+            bytes += mf6_wide_mul(rows, latent_row_bytes + index_row_bytes);
+            bytes += mf6_wide_mul(mf6_wide_mul(2u64 * ratio, k_latent), 4u64);
+            bytes += compress_workspace_bytes;
+        }
+        mf6_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // split_layer_bytes(tensor_layer_bytes, layer_cache_bytes) = tensor_layer_bytes + layer_cache_bytes.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf6: split_layer_bytes input too short"); return 1u64; }
+        let tensor_layer_bytes = mf6_rd(inp, 8u64);
+        let layer_cache_bytes = mf6_rd(inp, 16u64);
+        mf6_wr(mut out, 0u64, tensor_layer_bytes + layer_cache_bytes);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // index_source(il): the latest index source at or below il from {2,8,14,20,24,28,32,36}, -1 before.
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf6: index_source input too short"); return 1u64; }
+        let il = mf6_rd(inp, 8u64).to_i64();
+        let s = -1i64;
+        let cs: [i64; 8] = [2i64, 8i64, 14i64, 20i64, 24i64, 28i64, 32i64, 36i64];
+        let i = 0u64;
+        while i < 8u64 {
+            if cs[i] <= il { s = cs[i]; }
+            i += 1;
+        }
+        mf6_wr(mut out, 0u64, s.to_u64());
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // split_fixed(k_split_prompt_floor, ws_bytes, card0_side, head_side) -> {fixed0, fixed1}.
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf6: split_fixed input too short"); return 1u64; }
+        let k_split_prompt_floor = mf6_rd(inp, 8u64);
+        let ws_bytes = mf6_rd(inp, 16u64);
+        let card0_side = mf6_rd(inp, 24u64);
+        let head_side = mf6_rd(inp, 32u64);
+        mf6_wr(mut out, 0u64, k_split_prompt_floor + ws_bytes + card0_side);   // fixed0
+        mf6_wr(mut out, 8u64, k_split_prompt_floor + ws_bytes + head_side);    // fixed1
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // per_moe_weight(room_total, base_total, n_moe) = (room_total - base_total) * 3 / 4 / n_moe.
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf6: per_moe_weight input too short"); return 1u64; }
+        let room_total = mf6_rd(inp, 8u64);
+        let base_total = mf6_rd(inp, 16u64);
+        let n_moe = mf6_rd(inp, 24u64);
+        let per_moe = 0u64;
+        if room_total > base_total && n_moe > 0u64 {
+            // (room_total - base_total) * 3 / 4 / n_moe (the leftover expert VRAM weighted by MoE share; wide mul
+            // since (room_total - base_total) * 3 crosses 2^32+ for multi-GiB cards).
+            per_moe = mf6_wide_mul(room_total - base_total, 3u64) / 4u64 / n_moe;
+        }
+        mf6_wr(mut out, 0u64, per_moe);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // dspark_split_bytes(dsp, k_drafter_scratch, output_weight_bytes) -> {dsp_head, dsp_card0}.
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf6: dspark_split_bytes input too short"); return 1u64; }
+        let dsp = mf6_rd(inp, 8u64);
+        let k_drafter_scratch = mf6_rd(inp, 16u64);
+        let output_weight_bytes = mf6_rd(inp, 24u64);
+        let dsp_head = dsp + k_drafter_scratch;             // on the head card the drafter reads its output matrix in place.
+        let dsp_card0 = dsp_head + output_weight_bytes;     // on card 0 it carries a copy.
+        mf6_wr(mut out, 0u64, dsp_head);
+        mf6_wr(mut out, 8u64, dsp_card0);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf6: unknown mode");
+    return 1u64;
+}

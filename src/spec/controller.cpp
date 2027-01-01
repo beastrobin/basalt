@@ -2,11 +2,13 @@
 #include "basalt/spec/controller.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include "sol_common_spec.hpp"
 
 namespace basalt::spec {
 
 double CostModel::step_ms(int k, bool mtp) const {
-    const int n = std::clamp(k + 1, 1, K_MAX + 1);
+    const int n = std::clamp(k, 0, K_MAX) + 1;
     const double dense = dense_ms * dense_ratio[n - 1];
     // CPU misses: distinct experts grow as U(n); each extra token routed to a missed expert adds a fraction of a
     // read. Tokens per distinct expert = n / U(n)-ratio (U in units of one token's 10 experts).
@@ -34,6 +36,26 @@ double Controller::expected(const double* p, int k, bool same) {
 }
 
 Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready) const {
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (sol::enabled()) {
+        std::array<uint64_t, 31> a{sol::Controller, (uint64_t) std::clamp(lookup_available, 0, K_MAX),
+                                    (uint64_t) mtp_ready, sol::bits(lookup_q_[bucket(lookup_match)]), sol::bits(min_gain_)};
+        for (int k = 0; k <= K_MAX; ++k) {
+            if (k < K_MAX) a[5 + k] = sol::bits(mtp_p_[k]);
+            a[13 + k] = sol::bits(cost_.step_ms(k, false));
+            a[22 + k] = sol::bits(cost_.step_ms(k, true));
+        }
+        std::array<uint64_t, 4> o{};
+        if (sol::run(a, o) == sol::Status::Ok && o[0] <= 2 && o[1] <= K_MAX &&
+            (o[0] == 0 ? o[1] == 0 : o[1] > 0) &&
+            (o[0] != 1 || o[1] <= a[1]) && (o[0] != 2 || mtp_ready) &&
+            sol::number(o[2]) >= 1.0 && sol::number(o[2]) <= o[1] + 1.0 &&
+            std::isfinite(sol::number(o[3])) && sol::number(o[3]) > 0.0) {
+            sol::consumed(sol::Controller);
+            return {static_cast<Source>(o[0]), (int) o[1], sol::number(o[2]), sol::number(o[3])};
+        }
+    }
+#endif
     Choice best;
     best.tokens_per_ms = 1.0 / cost_.step_ms(0, false);
     const double baseline = best.tokens_per_ms;
@@ -55,7 +77,7 @@ Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready
 }
 
 void Controller::observe(const Choice& c, int accepted, int lookup_match) {
-    if (c.source == Source::None || c.k <= 0) return;
+    if ((c.source != Source::Mtp && c.source != Source::Lookup) || c.k <= 0 || c.k > K_MAX) return;
     accepted = std::clamp(accepted, 0, c.k);
     // Positions 0..accepted-1 were accepted given their prefix; position `accepted` (if drafted) was rejected.
     const int seen = std::min(c.k, accepted + 1);

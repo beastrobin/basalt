@@ -1,6 +1,7 @@
 // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
 #include "models/deepseek41/session_internal.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/mf38_deepseek41_session_step_host_lifecycle.hpp"  // MF38: the DeepSeek41 session step host scheduling / metadata lifecycle in pure Blood
 
 namespace basalt::models::deepseek41 {
 
@@ -86,7 +87,21 @@ bool Session::take_row0(int32_t token, int64_t pos) {
     const int np = m_.pack().engram.hash.n_gram - 1;
     int32_t prev[8] = {0};
     engram_prev(pos, prev);
-    if (row0_ && token == row0_token_ && pos == row0_pos_ && std::equal(prev, prev + np, row0_prev_)) {
+    // MF38: the take_row0 reuse validate in pure Blood under BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE (mode 0):
+    // row0_ && token == row0_token_ && pos == row0_pos_ && prev_match -> 1 (reuse); else 0. When blood Ok, the blood reuse
+    // validate is used (pure Blood output actually consumed); else stock. prev_match is the std::equal(prev, prev+np,
+    // row0_prev_) result the caller passes.
+    const bool prev_match = std::equal(prev, prev + np, row0_prev_);
+    bool reuse = row0_ && token == row0_token_ && pos == row0_pos_ && prev_match;
+#ifdef BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE
+    if (basalt::core::mf38::blood_mf38_enabled()) {
+        auto rv = basalt::core::mf38::blood_take_row0_reuse_validate((uint64_t) row0_, (uint64_t) token,
+                (uint64_t) row0_token_, (uint64_t) pos, (uint64_t) row0_pos_, (uint64_t) prev_match);
+        if (basalt::core::mf38::last_status() == basalt::core::mf38::Mf38Status::Ok)
+            reuse = rv != 0;
+    }
+#endif
+    if (reuse) {
         row0_ = false;
         return true;
     }
@@ -234,9 +249,29 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
 // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
 bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                         const std::function<bool()>& stop, std::string& err) {
-    const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
-                         (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
-    const int wmax = can_win ? kMaxWindow : 1;
+    // MF38: the step_prompt_tokens can_win + wmax in pure Blood under BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE
+    // (mode 1 can_win, mode 2 wmax): can_win = dump_empty && op0 && op0_graph_capable && (!split_ || (op_head_ &&
+    // op_head_graph_capable)); wmax = can_win ? kMaxWindow : 1. When blood Ok, the blood can_win + wmax are used (pure
+    // Blood output actually consumed); else stock.
+    bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
+                   (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
+#ifdef BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE
+    if (basalt::core::mf38::blood_mf38_enabled()) {
+        auto cw = basalt::core::mf38::blood_step_prompt_tokens_can_win((uint64_t) !dump_dir_.empty(), (uint64_t) (op_[0] != nullptr),
+                (uint64_t) (op_[0] && op_[0]->graph_capable()), (uint64_t) split_, (uint64_t) (op_[(size_t) head_] != nullptr),
+                (uint64_t) (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
+        if (basalt::core::mf38::last_status() == basalt::core::mf38::Mf38Status::Ok)
+            can_win = cw != 0;
+    }
+#endif
+    int wmax = can_win ? kMaxWindow : 1;
+#ifdef BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE
+    if (basalt::core::mf38::blood_mf38_enabled()) {
+        auto wm = basalt::core::mf38::blood_step_prompt_tokens_wmax((uint64_t) can_win, (uint64_t) kMaxWindow);
+        if (basalt::core::mf38::last_status() == basalt::core::mf38::Mf38Status::Ok)
+            wmax = (int) wm;
+    }
+#endif
     for (int i = 0; i < n;) {
         const int w = std::min(wmax, n - i);
         if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
@@ -249,7 +284,17 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
 
 bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
     err_.clear();
-    kv_valid_ = std::min(kv_valid_, pos);
+    // MF38: the step kv_valid in pure Blood under BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE (mode 3): min(kv_valid_,
+    // pos). When blood Ok, the blood kv_valid is used (pure Blood output actually consumed); else stock.
+    int64_t kv = std::min<int64_t>(kv_valid_, pos);
+#ifdef BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE
+    if (basalt::core::mf38::blood_mf38_enabled()) {
+        auto kvb = basalt::core::mf38::blood_step_kv_valid((uint64_t) kv_valid_, (uint64_t) pos);
+        if (basalt::core::mf38::last_status() == basalt::core::mf38::Mf38Status::Ok)
+            kv = (int64_t) kvb;
+    }
+#endif
+    kv_valid_ = kv;
     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
     if (ok) kv_valid_ = (int64_t) hist_.size();
     if (ok && drafter_) {
@@ -276,7 +321,22 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
 // than `pos` drops out of the n-gram history.
 void Session::sync_rewind(int64_t pos) {
     last_drawn_.drawn = false;
-    if (pos == 0) {
+    // MF38: the sync_rewind reset + resize in pure Blood under BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE (mode 4
+    // reset, mode 5 resize): pos == 0 -> 1 (reset); else 0. pos > 0 && hist_size > pos -> 1 (resize); else 0. When blood
+    // Ok, the blood reset + resize are used (pure Blood output actually consumed); else stock.
+    bool do_reset = pos == 0;
+    bool do_resize = pos > 0 && (int64_t) hist_.size() > pos;
+#ifdef BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE
+    if (basalt::core::mf38::blood_mf38_enabled()) {
+        auto rs = basalt::core::mf38::blood_sync_rewind_reset((uint64_t) pos);
+        if (basalt::core::mf38::last_status() == basalt::core::mf38::Mf38Status::Ok)
+            do_reset = rs != 0;
+        auto rz = basalt::core::mf38::blood_sync_rewind_resize((uint64_t) pos, (uint64_t) hist_.size());
+        if (basalt::core::mf38::last_status() == basalt::core::mf38::Mf38Status::Ok)
+            do_resize = rz != 0;
+    }
+#endif
+    if (do_reset) {
         whole_from_ = 0;
         kv_valid_ = 0;
         has_sampling_ = false;
@@ -289,7 +349,7 @@ void Session::sync_rewind(int64_t pos) {
         if (pos == 0) op_[(size_t) c]->trim_positions();
     }
     if (pos == 0 && drafter_) drafter_->reset(dwin_);
-    if (pos > 0 && (int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    if (do_resize) hist_.resize((size_t) pos);
 }
 
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
@@ -312,7 +372,18 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     // Issue the first Engram layer's SSD reads immediately at window entry (before stage_token and embedding upload)
     // so they overlap both window setup and layer 0; defer later Engram layers until after the first Engram layer's
     // head launches so they never contend with it on the SSD queue.
-    const int from = take_row0(tokens[0], pos) ? 1 : 0;
+    // MF38: the step_impl from in pure Blood under BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE (mode 6): take_row0_result
+    // ? 1 : 0 (the step_impl's from = take_row0(...) ? 1 : 0). When blood Ok, the blood from is used (pure Blood output
+    // actually consumed); else stock.
+    const int tr0 = take_row0(tokens[0], pos) ? 1 : 0;
+    int from = tr0;
+#ifdef BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE
+    if (basalt::core::mf38::blood_mf38_enabled()) {
+        auto fm = basalt::core::mf38::blood_step_impl_from((uint64_t) tr0);
+        if (basalt::core::mf38::last_status() == basalt::core::mf38::Mf38Status::Ok)
+            from = (int) fm;
+    }
+#endif
     const EngramInfo& en = m_.pack().engram;
     const int n_cols = en.hash.n_cols();
     if (!en.layers.empty() && from < T) {

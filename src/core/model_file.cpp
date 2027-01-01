@@ -3,6 +3,8 @@
 #include "basalt/core/model_file.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/m203_blood_pack.hpp"
+#include "basalt/core/m204_blood_json.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -295,6 +297,15 @@ struct JsonParser {
 
 bool parse_json(const char* text, size_t n, Json& out, std::string& err,
                 const std::function<bool(const std::string&)>& keep) {
+#ifdef _WIN32
+    if (m204::blood_json_enabled()) {
+        // M204: the model-meta JSON parse comes from the pure Blood m204 parser (std.json); C only
+        // marshals the flat type tree back into a stock Json and applies the keep filter to the
+        // top-level members. A missing DLL fails closed; default (BLOOD_M204_BLOOD_JSON unset)
+        // keeps the stock C++ JsonParser unchanged.
+        return m204::blood_parse_json(text, n, out, err, keep);
+    }
+#endif
     JsonParser ps{text, text + n, text, {}, keep};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
@@ -344,6 +355,63 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     if (actual < kHeaderBytes) { err = path + ": not a .basalt model file (too short)"; return false; }
     std::vector<uint8_t> head;
     if (!read_head(*first, head)) { err = "cannot read the header of " + path; return false; }
+#ifdef _WIN32
+    if (m203::blood_pack_enabled()) {
+        // M203: the FileHeader + section table + part entries + part-header validation come from the
+        // pure Blood plan (reusing the M175/M180 BASALTMF gate + section walk); C keeps only the file
+        // handles / pread (opening the parts and reading their 65536-byte heads). A missing DLL or a
+        // Blood error fails closed. Default (BLOOD_M203_BLOOD_PACK unset) keeps the stock C++ parse.
+        FileHeader h0;
+        std::memcpy(&h0, head.data(), sizeof h0);
+        const uint32_t nparts = (uint32_t) h0.extra_parts + 1;
+        if (nparts > 1 && !allow_parts) { err = name + ": this model reads one file, not parts"; return false; }
+        std::vector<uint8_t> part_heads;
+        std::vector<std::string> pp;
+        std::vector<std::shared_ptr<const platform::OpenedFile>> pf;
+        pp.push_back(path);
+        pf.push_back(std::move(first));
+        if (nparts > 1) {
+            const size_t suffix = sizeof kFirstSuffix - 1;
+            if (name.size() < suffix || name.compare(name.size() - suffix, suffix, kFirstSuffix) != 0) {
+                err = name + ": not named -01";
+                return false;
+            }
+            for (uint32_t i = 1; i < nparts; ++i) {
+                const std::string p = part_path_of(path, i);
+                auto part = platform::OpenedFile::open(p);
+                if (!part) { err = base_name(p) + ": missing"; return false; }
+                std::vector<uint8_t> ph;
+                if (!read_head(*part, ph)) { err = base_name(p) + ": not this pack"; return false; }
+                part_heads.insert(part_heads.end(), ph.begin(), ph.end());
+                pp.push_back(p);
+                pf.push_back(std::move(part));
+            }
+        }
+        m203::PackPlan plan;
+        if (!m203::blood_pack_plan(head, actual, part_heads, (int64_t) nparts, plan, err)) return false;
+        file_bytes_ = plan.file_bytes;
+        pack_bytes_ = 0;
+        for (uint64_t b : plan.part_bytes) pack_bytes_ += b;
+        part_paths_ = std::move(pp);
+        part_files_ = std::move(pf);
+        sections_.clear();
+        sections_.reserve(plan.sections.size());
+        for (const auto& s : plan.sections) {
+            if (s.part >= plan.n_parts) {
+                err = path + ": section '" + s.name + "' names a part the pack does not have";
+                return false;
+            }
+            Section sec;
+            sec.name = s.name;
+            sec.offset = s.offset;
+            sec.bytes = s.bytes;
+            sec.path = part_paths_[(size_t) s.part];
+            sec.part = (uint8_t) s.part;
+            sections_.push_back(std::move(sec));
+        }
+        return true;
+    }
+#endif
     FileHeader h;
     std::memcpy(&h, head.data(), sizeof h);
     if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0) {

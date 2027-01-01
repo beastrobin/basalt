@@ -3,6 +3,11 @@
 
 # LoRA adapters and control vectors read from their files (host only)
 add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
+option(BLOOD_SOL_ADAPTER_PLAN "Build the opt-in Blood adapter metadata plan" OFF)
+if(BLOOD_SOL_ADAPTER_PLAN)
+  target_sources(adapter_files PRIVATE src/adapter/sol_adapter_plan.cpp)
+  target_compile_definitions(adapter_files PRIVATE BLOOD_SOL_ADAPTER_PLAN)
+endif()
 target_link_libraries(adapter_files PUBLIC artifact json platform warnings)
 # and held on the cards beside the weights
 add_library(adapter_bank STATIC src/adapter/bank.cpp src/adapter/apply.cpp)
@@ -14,6 +19,16 @@ target_link_libraries(adapter_bank PUBLIC adapter_files kernels core ${_gpu_runt
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
 add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/session_check.cpp src/model/session_continuation.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/batch_driver.cpp src/model/batch_window.cpp src/model/adapter.cpp)
+option(BLOOD_SOL_HOST_PLAN "Build the opt-in Blood stage/window host planning module" OFF)
+if(BLOOD_SOL_HOST_PLAN)
+  target_sources(model PRIVATE src/model/sol_host_plan.cpp)
+  target_compile_definitions(model PRIVATE BLOOD_SOL_HOST_PLAN)
+endif()
+option(BLOOD_SOL_MODEL_CONFIG "Build the opt-in Blood model startup flag policy" OFF)
+if(BLOOD_SOL_MODEL_CONFIG)
+  target_sources(model PRIVATE src/model/sol_model_config.cpp)
+  target_compile_definitions(model PRIVATE BLOOD_SOL_MODEL_CONFIG)
+endif()
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(model PUBLIC artifact core core_host trace warnings ${_gpu_runtime_target})
@@ -76,6 +91,63 @@ if(BUILD_TESTING AND BASALT_MTP_SLOT_CHECKS)
   set_source_files_properties(src/models/qwen4exp/serve/serve.cpp src/models/qwen4exp/serve/verify.cpp
     src/models/qwen4exp/decode/verify/batch_sessions.cpp PROPERTIES COMPILE_DEFINITIONS BASALT_MTP_SLOT_CHECKS)
 endif()
+# M293: the M248 request KV admission Blood path (serve/admission.hpp's admission_floor_slots_blood /
+# prompt_preempt_needed_blood / preempt_shortfall_blood dispatch helpers + the kv.cpp / prompt_read.cpp /
+# slots.cpp call sites) is gated under #ifdef BLOOD_M248_KV_ADMISSION; admission.hpp is a HEADER included
+# by kv.cpp / prompt_read.cpp / slots.cpp / slot_cells.cpp, so the macro is defined target-wide for
+# model_qwen4exp (every TU that includes admission.hpp compiles the Blood dispatch in; the runtime env
+# BLOOD_M248_KV_ADMISSION=1 then decides Blood vs stock).
+target_compile_definitions(model_qwen4exp PRIVATE BLOOD_M248_KV_ADMISSION)
+# M319: the qwen4exp prompt path loan chunk sizing (loans.cpp request_chunk) under BLOOD_M319_LOAN_CHUNK_HOST
+target_compile_definitions(model_qwen4exp PRIVATE BLOOD_M319_LOAN_CHUNK_HOST)
+# Astra P1 (M320): the batch.cpp window assembly + result adjudication (slot_windows/s0/s1) under BLOOD_ASTRA_SLOT_WINDOW
+target_compile_definitions(model_qwen4exp PRIVATE BLOOD_ASTRA_SLOT_WINDOW)
+# Astra P2 (M321): the session_cells.cpp host planning (cells_capture_bytes / copies_cells / can_copy_cells_from / idle_copy_limit / copy_idle_end / streams_cells / cells_source / restore_cells_read)
+target_compile_definitions(model_qwen4exp PRIVATE BLOOD_ASTRA_SESSION_CELLS)
+# Astra P0 (M325): the Engine::round_begin phased host scheduling (the round phase plan / the adaptive re-plan after
+# re-capturing ba_join / xq_advance / the pipeline admission reason 1 -> 2 -> 3 -> 7 -> 4/5/6) under BLOOD_ASTRA_ROUND_BEGIN
+target_compile_definitions(model_qwen4exp PRIVATE BLOOD_ASTRA_ROUND_BEGIN)
+# M264/M267/M268: the Blood decode/prefill host-planning code paths are compiled in under these
+# macros; the runtime env (BLOOD_M264_QWEN4_STAGE_PLAN / BLOOD_M267_QWEN4_DECODE_KV) then decides
+# Blood vs stock per run, exactly as the m258/m261 runtime-only consumers. decode/layer.cpp's
+# qsa_state_zero declares m267_z_on/m267_zp under #ifdef BLOOD_M267_QWEN4_DECODE_KV but uses them
+# unconditionally (:745/:750), so the macro must be defined for it to compile; decode/layout.cpp's
+# shape-validator (:120) and prefill/layout.cpp (:153+) / staging.cpp (:94/:130) gate their Blood
+# paths the same way.
+set_source_files_properties(src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/layout.cpp
+  PROPERTIES COMPILE_DEFINITIONS "BLOOD_M267_QWEN4_DECODE_KV")
+set_source_files_properties(src/models/qwen4exp/prefill/layout.cpp src/models/qwen4exp/prefill/staging.cpp
+  PROPERTIES COMPILE_DEFINITIONS "BLOOD_M264_QWEN4_STAGE_PLAN")
+# M272: the prefill chunk-level host scheduling / state transition (ahead.cpp copy-ahead plan +
+# handoff.cpp finish-state transition) gate their Blood path under #ifdef BLOOD_M272_PREFILL_AHEAD_HANDOFF;
+# the macro must be defined for the Blood block to compile in (the runtime env then decides Blood vs stock).
+set_source_files_properties(src/models/qwen4exp/prefill/ahead.cpp src/models/qwen4exp/prefill/handoff.cpp
+  PROPERTIES COMPILE_DEFINITIONS "BLOOD_M272_PREFILL_AHEAD_HANDOFF")
+# M275: the prefill Run-level host lifecycle / state transition (lifecycle.cpp init/release/reset/set_session) gate their Blood path under #ifdef BLOOD_M275_PREFILL_LIFECYCLE; the macro must be defined for the Blood block to compile in (the runtime env then decides Blood vs stock) - the same macro-not-compiled-in trap as the old M269 m264 phantom counter.
+set_source_files_properties(src/models/qwen4exp/prefill/lifecycle.cpp
+  PROPERTIES COMPILE_DEFINITIONS "BLOOD_M275_PREFILL_LIFECYCLE")
+# M282/M284: the Qwen4exp decode expert-dispatch host launch planning (expert_dispatch.cpp expert_pool_dispatch_multi) gates its Blood path under #ifdef BLOOD_M282_EXPERT_DISPATCH; the macro must be defined for the Blood block to compile in (the runtime env then decides Blood vs stock) - the same macro-not-compiled-in trap as the old M269.
+set_source_files_properties(src/models/qwen4exp/decode/expert_dispatch.cpp
+  PROPERTIES COMPILE_DEFINITIONS "BLOOD_M282_EXPERT_DISPATCH")
+# M288 (part 2): the Qwen4 decode session_graphs host scheduling (session_graphs.cpp session_capture /
+# session_replay_full / session_graphs_free) gates its Blood path under #ifdef BLOOD_M288_SESSION_GRAPHS;
+# the macro must be defined for the Blood block to compile in (the runtime env then decides Blood vs stock)
+# - the same macro-not-compiled-in trap as the old M269.
+set_source_files_properties(src/models/qwen4exp/decode/session_graphs.cpp
+  PROPERTIES COMPILE_DEFINITIONS "BLOOD_M288_SESSION_GRAPHS")
+# M283/M286: the Qwen4exp PLE/engram stripe host planning (prefill/ple.cpp ple_gather split /
+# ple_land state transition / ple_rows sub-batch carve) gate their Blood path under #ifdef
+# BLOOD_M283_PLE_STRIPE; the macro must be defined for the Blood block to compile in (the runtime
+# env then decides Blood vs stock) - the same macro-not-compiled-in trap as the old M269.
+set_source_files_properties(src/models/qwen4exp/prefill/ple.cpp
+  PROPERTIES COMPILE_DEFINITIONS "BLOOD_M283_PLE_STRIPE")
+# M285/M289: the Qwen4 MTP draft subsystem host planning (decode/mtp/slots.cpp slots_ok /
+# round_put / chains_plan + prefill/draft_kv.cpp draft_kv_plan) gate their Blood path under
+# #ifdef BLOOD_M285_MTP_DRAFT; the macro must be defined for the Blood block to compile in (the
+# runtime env then decides Blood vs stock) - the same macro-not-compiled-in trap as the old M269.
+set_source_files_properties(src/models/qwen4exp/decode/mtp/slots.cpp
+                            src/models/qwen4exp/prefill/draft_kv.cpp
+  PROPERTIES COMPILE_DEFINITIONS "BLOOD_M285_MTP_DRAFT")
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session session_core grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
@@ -298,6 +370,10 @@ add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4
   src/models/hy4flash/stq_gemm_lt.cpp src/models/hy4flash/stq_peer_prefill.cpp src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 peer_share session_core kernels core vision_cuda cublas_library ${_gpu_runtime_target})
+# M297/MF7: the Hy4-flash session state machine / KV pool planning (session_state.cpp) gates its
+# Blood path under #ifdef BLOOD_MF7_HY4FLASH_SESSION; target-wide (the runtime env then decides
+# Blood vs stock).
+target_compile_definitions(model_hy4flash PRIVATE BLOOD_MF7_HY4FLASH_SESSION)
 # the DFly2 drafter (src/models/hy4flash/dfly*)
 add_library(hy4flash_dfly_kernels STATIC src/models/hy4flash/dfly_kernels.cu)
 target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -356,6 +432,25 @@ add_library(model_gemma4 STATIC src/models/gemma4/adapter.cpp src/models/gemma4/
   src/models/gemma4/prompt.cpp src/models/gemma4/session.cpp src/models/gemma4/session_decode.cpp src/models/gemma4/session_forward.cpp
   src/models/gemma4/session_prompt.cpp src/models/gemma4/session_state.cpp src/models/gemma4/vision.cpp src/models/gemma4/vision_encoder.cpp
   src/models/gemma4/experts.cpp)
+# MF2/M289: the Gemma 4 attention-window + layer-shape + VRAM-room + attention-plane Blood path
+# (gemma4/pack.hpp Geometry::shape / kernels.hpp key_plane_bytes / vram_room.hpp compute_vram_room)
+# gate under #ifdef BLOOD_MF2_GEMMA4_ATTENTION; the macro must be defined for the Blood block to
+# compile in (the runtime env then decides Blood vs stock) - the same macro-not-compiled-in trap
+# as the old M269. pack.hpp/kernels.hpp/vram_room.hpp are inline headers included by the model_gemma4
+# sources, so the macro is a target-wide definition.
+target_compile_definitions(model_gemma4 PRIVATE BLOOD_MF2_GEMMA4_ATTENTION)
+# M317/MF23: the Gemma4 true continuation / prefill / decode host control (session_decode.cpp + session_forward.cpp + session_prompt.cpp)
+target_compile_definitions(model_gemma4 PRIVATE BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT)
+# M293/MF4: the Gemma 4 / Muse session lifecycle state machine (session_lifecycle.hpp / session_internal.hpp
+# headers + session_decode.cpp / session_state.cpp) gates its Blood path under #ifdef
+# BLOOD_MF4_SESSION_LIFECYCLE; the headers are included by the model_gemma4 session TUs, so the macro is
+# defined target-wide (the runtime env then decides Blood vs stock) - the same macro-not-compiled-in trap.
+target_compile_definitions(model_gemma4 PRIVATE BLOOD_MF4_SESSION_LIFECYCLE)
+# MF27: the Gemma4 draft planning (session_decode.cpp draft_begin / draft_end + session_forward.cpp draft_chain).
+target_compile_definitions(model_gemma4 PRIVATE BLOOD_MF27_GEMMA4_DRAFT_PLANNING)
+# MF32: the Gemma4 remaining session host state (session_state.cpp running_bytes / cells_plan validate +
+# session.cpp Session::init logit_tap_bytes / pool_cells validate / seg_cap / attach_bytes).
+target_compile_definitions(model_gemma4 PRIVATE BLOOD_MF32_GEMMA4_SESSION_STATE)
 target_include_directories(model_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_gemma4 PUBLIC model engine_session gemma4_kernels expert_tier tiers session_core kernels kernels_cpu window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 core
   vision_cuda ${_gpu_runtime_target})
@@ -531,6 +626,19 @@ add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_cpu.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_moe.cu src/models/deepseek41/dspark_markov.cu)
+# M293/MF5+MF6: the DeepSeek-V4.1 loader pack geometry (pack.hpp ExpertLayer / EngramInfo / is_router_weight)
+# and the GPU-mode split / layer-cache planning (layer_ops.hpp index_source + model_split_plan.cpp) gate their
+# Blood paths under #ifdef BLOOD_MF5_DEEPSEEK41_PACK / BLOOD_MF6_DEEPSEEK41_SPLIT; pack.hpp / layer_ops.hpp are
+# headers included by the model_deepseek41 TUs, so the macros are defined target-wide (the runtime env then
+# decides Blood vs stock) - the same macro-not-compiled-in trap.
+target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF5_DEEPSEEK41_PACK BLOOD_MF6_DEEPSEEK41_SPLIT)
+# M316/MF21: the DeepSeek V4.1 session lifecycle host control (session_decode.cpp + session_prompt.cpp)
+target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE)
+# MF28: the DeepSeek v4 prefill host scheduling (prefill_plan.hpp engram_stripe + prefill.cpp cut scheduling /
+# stage_raw_bytes + prefill_ffn.cpp iq_layer / max_rows / all_vram_iq gate).
+# MF29: the DeepSeek v4 dspark drafter nonCUDA host state/control (dspark.cpp + dspark_load.cpp kept_experts).
+target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING)
+target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_deepseek41 PUBLIC adapter_bank model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq prefill_iq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
@@ -544,6 +652,15 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
+# M312/MF13: the Qwen3.8 dense session device-bytes / decode-window validation in pure Blood
+# (src/dense/session.cpp mode 4 + session_decode.cpp mode 3) gate under #ifdef
+# BLOOD_MF13_DENSE_SESSION_STATE; target-wide for the dense target (the runtime env
+# BLOOD_MF13_DENSE_SESSION_STATE=1 then decides Blood vs stock).
+target_compile_definitions(dense PRIVATE BLOOD_MF13_DENSE_SESSION_STATE)
+# M313/MF19: the Qwen3.5/3.8 dense true continuation / prefill / decode host control
+# (src/dense/session_decode.cpp + session_prompt.cpp) gate under #ifdef
+# BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT; target-wide for the dense target.
+target_compile_definitions(dense PRIVATE BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT)
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/block_meta.cpp src/models/qwen35/loaded.cpp src/models/qwen35/memory_plan.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
@@ -611,6 +728,65 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/kernels/expert_sum.cu)
 target_include_directories(model_glm5next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_glm5next PUBLIC model tokenizer core kernels expert_tier ${_gpu_runtime_target} warnings)
+# M297/MF8: the GLM5Next session memory / cache planning (cache.cpp / session.cpp / the cache.hpp
+# header) gates its Blood path under #ifdef BLOOD_MF8_GLM5NEXT_SESSION; target-wide so every TU
+# that includes cache.hpp compiles the Blood block in (the runtime env then decides Blood vs stock).
+target_compile_definitions(model_glm5next PRIVATE BLOOD_MF8_GLM5NEXT_SESSION)
+# M316/MF20: the GLM-5.2-Next cache planning / decision host control (cache_buf.cpp + prefill_plan.hpp)
+target_compile_definitions(model_glm5next PRIVATE BLOOD_MF20_GLM5NEXT_CACHE_DECISION)
+# M318/MF25: the GLM5Next forward.cpp host layer (geometry validate / layer visit / cache / adapter / draft / state shape)
+target_compile_definitions(model_glm5next PRIVATE BLOOD_MF25_GLM5NEXT_FORWARD_HOST)
+# MF33: the GLM5Next session.cpp / session.hpp host lifecycle (max_window / draft_begin guard / draft_end n /
+# running_state pos validate / running_restored pos validate / cells_bytes / can_copy_cells_from validate).
+target_compile_definitions(model_glm5next PRIVATE BLOOD_MF33_GLM5NEXT_SESSION_LIFECYCLE)
+# M300/M298: the expert tier placement orchestration (src/model/memory_plan.cpp plan_tier / plan_tier_card)
+# gates its Blood path under #ifdef BLOOD_M298_TIER_PLAN; target-wide for the model target (the runtime env
+# BLOOD_M298_TIER_PLAN=1 then decides Blood vs stock).
+target_compile_definitions(model PRIVATE BLOOD_M298_TIER_PLAN)
+# M305: the M301 gpu-mode peer deal (deal_peers Blocks / Experts, src/model/peer_hooks.cpp) gates its Blood
+# path under #ifdef BLOOD_M301_PEER_DEAL; target-wide for the model target (the runtime env
+# BLOOD_M301_PEER_DEAL=1 then decides Blood vs the stock deal). The M304 gpu-mode split placement
+# (split_cut + nearest_fit, src/model/multi_gpu.cpp) gates under #ifdef BLOOD_M304_SPLIT_CUT likewise.
+target_compile_definitions(model PRIVATE BLOOD_M301_PEER_DEAL BLOOD_M304_SPLIT_CUT)
+# M300/MF9: the ERNIE-5.5 session cache / context planning (context_policy.hpp is a HEADER) gates its Blood
+# path under #ifdef BLOOD_MF9_ERNIE55_SESSION; target-wide for model_ernie55 (every TU that includes the header).
+target_compile_definitions(model_ernie55 PRIVATE BLOOD_MF9_ERNIE55_SESSION)
+# M300/MF10: the Inkling-2 session / layer-split / cache planning (caches.hpp is a HEADER + memory_plan.cpp)
+# gates its Blood path under #ifdef BLOOD_MF10_INKLING2_SESSION; target-wide for model_inkling2.
+target_compile_definitions(model_inkling2 PRIVATE BLOOD_MF10_INKLING2_SESSION)
+# M302/MF11: the Qwen3.5 / Qwen3.8 dense runtime loader memory plan / sizing (loaded.cpp + memory_plan.cpp)
+# gate their Blood path under #ifdef BLOOD_MF11_QWEN35_SESSION; target-wide for model_qwen35 (the runtime env
+# BLOOD_MF11_QWEN35_SESSION=1 then decides Blood vs stock).
+target_compile_definitions(model_qwen35 PRIVATE BLOOD_MF11_QWEN35_SESSION)
+# M302/MF12: the Mistral 5 per-model execution host (the pass plan + session state / continuation / cache
+# lifecycle, pass_plan.hpp is a HEADER) gates its Blood path under #ifdef BLOOD_MF12_MISTRAL5_EXECUTION_HOST;
+# target-wide for model_mistral5 (every TU that includes the header).
+target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF12_MISTRAL5_EXECUTION_HOST)
+# M318/MF24: the Mistral5 continuation / prefill / decode / session_mtp host control (session_decode/forward/prompt/mtp.cpp)
+target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP)
+# MF26: the Mistral5 session_mtp.cpp draft chain host sequencing (draft_batch fallback route / draft_most_keys /
+# draft_io_fill / draft_rows_grid / draft_ready clamp / draft_begin keys + graph key / draft_end read).
+target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF26_MISTRAL5_DRAFT_CHAIN)
+# MF31: the Mistral5 prompt host planning (prompt.cpp begin's chunk rows / tail rows / reserve_bytes / pass_rows
+# + prompt_file_ring.cpp banks_in / open validate; host prompt planning, NOT OS file IO / device ops).
+target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF31_MISTRAL5_PROMPT_PLANNING)
+# M312/MF14-17: the Muse Glimmer / ERNIE-5.5 / Inkling-2 session-state + Inkling-2 decode-forward
+# hosts. Each consumer gates under its #ifdef (target-wide) + the runtime env decides Blood vs stock.
+target_compile_definitions(model_museglimmer PRIVATE BLOOD_MF14_MUSEGLIMMER_SESSION_STATE)
+# M316/MF22: the MuseGlimmer true text continuation / prefill / decode host control (session_decode/forward/prompt.cpp)
+target_compile_definitions(model_museglimmer PRIVATE BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT)
+# MF30: the MuseGlimmer split host routing + split decision (split.cpp CardCut::card_of / split_spec_of +
+# split.hpp split / split_stage / split_auto_cut + split_run.hpp launch_split).
+target_compile_definitions(model_museglimmer PRIVATE BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING)
+# MF34: the MuseGlimmer session.cpp / session_state.cpp remaining host control (lay_shared QG / reuse / B /
+# lay_own lp bytes / attach slots / Shared::init alias / Session::init pipe_ev).
+target_compile_definitions(model_museglimmer PRIVATE BLOOD_MF34_MUSEGLIMMER_SESSION_HOST_CONTROL)
+target_compile_definitions(model_ernie55 PRIVATE BLOOD_MF15_ERNIE55_SESSION_STATE)
+# M313/MF18: the ERNIE-5.5-Flash true continuation / prefill / decode host control
+# (src/models/ernie55/session_decode.cpp + session_forward.cpp + session_prompt.cpp) gate under
+# #ifdef BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT; target-wide for model_ernie55.
+target_compile_definitions(model_ernie55 PRIVATE BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT)
+target_compile_definitions(model_inkling2 PRIVATE BLOOD_MF16_INKLING2_SESSION_STATE BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT)
 if(BUILD_TESTING)
   # the recurrent KDA step against a CPU oracle at the model's head geometry (GPU)
   add_executable(kda_parity tests/models/glm5next/kernels/kda_parity.cpp)

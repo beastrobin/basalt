@@ -13,6 +13,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "models/inkling2/model.hpp"
+#include "basalt/core/mf42_inkling2_cpu_experts_adapter_lifecycle.hpp"  // MF42: the Inkling2 host lifecycle scheduling / adapter / metadata operations in pure Blood
 
 #include <algorithm>
 #include <array>
@@ -141,14 +142,36 @@ struct CpuExperts::Impl {
         std::string err;
         if (peer) {
             constexpr int kPeerCap = cpu::MAXT * 16;
-            const int max_peer_rows = k > 0 ? std::max(1, kPeerCap / k) : 1;
+            // MF42: the CpuExperts::run max_peer_rows in pure Blood under BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+            // (mode 4): k > 0 ? max(1, kPeerCap / k) : 1. When blood Ok, the blood max_peer_rows is used (pure Blood output
+            // actually consumed); else stock.
+            int max_peer_rows = k > 0 ? std::max(1, kPeerCap / k) : 1;
+#ifdef BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+            if (basalt::core::mf42::blood_mf42_enabled()) {
+                auto v = basalt::core::mf42::blood_cpu_experts_max_peer_rows((int64_t) k, (uint64_t) kPeerCap);
+                if (basalt::core::mf42::last_status() == basalt::core::mf42::Mf42Status::Ok)
+                    max_peer_rows = (int) v;
+            }
+#endif
             for (int r0 = 0; r0 < rows; r0 += max_peer_rows) {
                 const int nr = std::min(max_peer_rows, rows - r0);
                 const int p0 = r0 * k, pe = (r0 + nr) * k;
                 int chunk_peer = 0;
                 for (int p = p0; p < pe; ++p) {
                     const int e = ids[p];
-                    kind[(size_t) p] = e >= 0 && e < n_expert && model->peer_serves(layer, e) ? 2 : 0;
+                    // MF42: the CpuExperts::run peer kind in pure Blood under BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_
+                    // LIFECYCLE (mode 5): e >= 0 && e < n_expert && peer_serves -> 2 (the second card); else 0. When blood
+                    // Ok, the blood peer kind is used (pure Blood output actually consumed); else stock.
+                    int pk = e >= 0 && e < n_expert && model->peer_serves(layer, e) ? 2 : 0;
+#ifdef BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+                    if (basalt::core::mf42::blood_mf42_enabled()) {
+                        auto v = basalt::core::mf42::blood_cpu_experts_peer_kind((int64_t) e, (int64_t) n_expert,
+                                (uint64_t) (e >= 0 && e < n_expert && model->peer_serves(layer, e) ? 1 : 0));
+                        if (basalt::core::mf42::last_status() == basalt::core::mf42::Mf42Status::Ok)
+                            pk = (int) v;
+                    }
+#endif
+                    kind[(size_t) p] = pk;
                     chunk_peer += kind[(size_t) p] == 2;
                 }
                 if (!chunk_peer) continue;
@@ -204,7 +227,18 @@ struct CpuExperts::Impl {
         // publication waits for the acknowledgement, so none is missed or overwritten while it is read.
         auto take_rows = [&] {
             const uint32_t n = raised.load(std::memory_order_acquire);
-            if (!n || n == taken) return false;
+            // MF42: the CpuExperts::serve take_rows in pure Blood under BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+            // (mode 6): !raised || raised == taken -> 0 (false, no new rows); else 1 (true, new rows). When blood Ok, the
+            // blood take_rows is used (pure Blood output actually consumed); else stock.
+            bool has_new = !n || n == taken ? false : true;
+#ifdef BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+            if (basalt::core::mf42::blood_mf42_enabled()) {
+                auto v = basalt::core::mf42::blood_cpu_experts_take_rows((uint64_t) n, (uint64_t) taken);
+                if (basalt::core::mf42::last_status() == basalt::core::mf42::Mf42Status::Ok)
+                    has_new = v != 0;
+            }
+#endif
+            if (!has_new) return false;
             const uint32_t w = shape.load(std::memory_order_relaxed);
             quantize((int) (w >> 8 & 0xffu), (int) (w >> 16));
             taken = n;
@@ -261,7 +295,19 @@ CpuExperts::~CpuExperts() = default;
 std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string& err) {
     if (!m.spill().any()) return nullptr;
     const Geometry& g = m.geo();
-    if (g.n_embd != kWidth || g.n_layers > 64 || g.n_used * kBatchRows > kMaxPairs) {
+    // MF42: the CpuExperts::make geometry validate in pure Blood under BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+    // (mode 1): n_embd != kWidth || n_layers > 64 || n_used * kBatchRows > kMaxPairs -> 1 (fail); else 0 (pass). When blood
+    // Ok, the blood validate is used (pure Blood output actually consumed); else stock.
+    bool geom_fail = g.n_embd != kWidth || g.n_layers > 64 || (uint64_t) g.n_used * kBatchRows > kMaxPairs;
+#ifdef BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+    if (basalt::core::mf42::blood_mf42_enabled()) {
+        auto v = basalt::core::mf42::blood_cpu_experts_geometry_validate((uint64_t) g.n_embd, (uint64_t) kWidth,
+                (uint64_t) g.n_layers, (uint64_t) g.n_used, (uint64_t) kBatchRows, (uint64_t) kMaxPairs);
+        if (basalt::core::mf42::last_status() == basalt::core::mf42::Mf42Status::Ok)
+            geom_fail = v != 0;
+    }
+#endif
+    if (geom_fail) {
         err = "the CPU experts do not fit this geometry";
         return nullptr;
     }
@@ -278,8 +324,23 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
             err = "layer " + std::to_string(l) + ": Q2_0 gate/up experts have no softcapped CPU rows";
             return nullptr;
         }
-        if (f.bytes > w.blob_bytes) {
-            err = "an expert's CPU form is larger than its blob";
+        // MF42: the CpuExperts::make expert format validate in pure Blood under BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_
+        // LIFECYCLE (mode 2): q2_native || f_bytes > blob_bytes -> 1 (fail); else 0 (pass). When blood Ok, the blood validate
+        // is used (pure Blood output actually consumed); else stock.
+        bool fmt_fail = cpu::q2_native_kernels(w.gu_type) || f.bytes > w.blob_bytes;
+#ifdef BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+        if (basalt::core::mf42::blood_mf42_enabled()) {
+            auto v = basalt::core::mf42::blood_cpu_experts_expert_format_validate((uint64_t) cpu::q2_native_kernels(w.gu_type),
+                    (uint64_t) f.bytes, (uint64_t) w.blob_bytes);
+            if (basalt::core::mf42::last_status() == basalt::core::mf42::Mf42Status::Ok)
+                fmt_fail = v != 0;
+        }
+#endif
+        if (fmt_fail) {
+            if (cpu::q2_native_kernels(w.gu_type))
+                err = "layer " + std::to_string(l) + ": Q2_0 gate/up experts have no softcapped CPU rows";
+            else
+                err = "an expert's CPU form is larger than its blob";
             return nullptr;
         }
         f.gate_softcap = g.gate_softcap;
@@ -359,7 +420,19 @@ bool CpuExperts::enter() { return impl_->gate.enter(); }
 bool CpuExperts::leave(cudaError_t synced, bool joined) {
     // the bell's abort word too: a merge the abort released was let go through that word
     const bool released = std::atomic_ref<uint32_t>(impl_->bell->abort).load(std::memory_order_acquire) != 0;
-    return impl_->gate.leave(synced, joined) && !released;
+    const bool gate_leave = impl_->gate.leave(synced, joined);
+    // MF42: the CpuExperts::leave in pure Blood under BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE (mode 3): gate_leave
+    // && !released -> 1 (ok); else 0. When blood Ok, the blood leave is used (pure Blood output actually consumed); else
+    // stock.
+    bool ok = gate_leave && !released;
+#ifdef BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+    if (basalt::core::mf42::blood_mf42_enabled()) {
+        auto v = basalt::core::mf42::blood_cpu_experts_leave((uint64_t) gate_leave, (uint64_t) released);
+        if (basalt::core::mf42::last_status() == basalt::core::mf42::Mf42Status::Ok)
+            ok = v != 0;
+    }
+#endif
+    return ok;
 }
 bool CpuExperts::stopped() { return impl_->gate.closed(); }
 

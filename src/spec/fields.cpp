@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <string>
+#include "sol_common_spec.hpp"
 
 namespace basalt::spec {
 namespace {
@@ -113,7 +114,7 @@ bool continue_rows(View source, const Row (&ex)[3], View partial, std::string& t
 int SuffixDrafter::propose_fields(size_t generated, int cap, int32_t* out,
                                   const std::function<View(int32_t)>& bytes,
                                   const std::function<bool(View, std::vector<int32_t>&)>& encode) const {
-    if (cap < 7 || generated < 24 || generated > hist_.size()) return 0;
+    if (!out || cap < 7 || generated < 24 || generated > hist_.size()) return 0;
     const size_t prompt = hist_.size() - generated;
     if (prompt < 20) return 0;
     const int n = (int) std::min<size_t>(generated, 192);
@@ -129,22 +130,50 @@ int SuffixDrafter::propose_fields(size_t generated, int cap, int32_t* out,
     if (lines < 4 && records < 4) return 0;
     std::string out_text;
     for (int i = kept; i >= 0; --i) out_text.append(bytes(end[-1 - i]));
-    Row ex[3];
-    View partial;
-    if (!(lines >= 4 && recent(out_text, "\n", ex, partial)) &&
-        !(records >= 4 && recent(out_text, "},", ex, partial))) return 0;
     std::string source;
-    for (size_t i = prompt - std::min<size_t>(prompt, 4096); i < prompt; ++i) {
-        const View t = bytes(hist_[i]);
-        if (t.empty()) source.append("\n\n");   // a control token breaks the input run
-        else source.append(t);
-        if (source.size() > 32768) return 0;
-    }
+    bool built = false;
+    const auto build_source = [&] {
+        if (!built) {
+            built = true;
+            for (size_t i = prompt - std::min<size_t>(prompt, 4096); i < prompt; ++i) {
+                const View t = bytes(hist_[i]);
+                if (t.empty()) source.append("\n\n");   // a control token breaks the input run
+                else source.append(t);
+                if (source.size() > 32768) return false;
+            }
+        }
+        return source.size() <= 32768;
+    };
     std::string tail;
-    if (!continue_rows(source, ex, partial, tail)) return 0;
+    View suffix;
+    bool from_blood = false;
+#ifdef BLOOD_SOL_COMMON_SPEC
+    std::array<uint64_t, 1 + sol::kFieldOutputLimit / sizeof(uint64_t)> field_result{};
+    if (sol::enabled() && out_text.size() <= sol::kFieldInputLimit) {
+        if (!build_source()) return 0;
+        const std::array<uint64_t, 2> a{sol::Fields, (uint64_t) ((lines >= 4 ? 1 : 0) | (records >= 4 ? 2 : 0))};
+        if (sol::dispatch(a, std::as_bytes(std::span{source.data(), source.size()}),
+                          std::as_bytes(std::span{out_text.data(), out_text.size()}),
+                          std::as_writable_bytes(std::span{field_result})) == sol::Status::Ok &&
+            field_result[0] <= 512) {
+            sol::consumed(sol::Fields);
+            if (field_result[0] == 0) return 0;
+            from_blood = true;
+            suffix = View(reinterpret_cast<const char*>(field_result.data() + 1), (size_t) field_result[0]);
+        }
+    }
+#endif
+    if (!from_blood) {
+        Row ex[3];
+        View partial;
+        if (!(lines >= 4 && recent(out_text, "\n", ex, partial)) &&
+            !(records >= 4 && recent(out_text, "},", ex, partial))) return 0;
+        if (!build_source() || !continue_rows(source, ex, partial, tail)) return 0;
+        suffix = View(tail).substr(0, 512);
+    }
     std::vector<int32_t> ids;
-    if (!encode(View(tail).substr(0, 512), ids)) return 0;
-    const int avail = std::min(cap, (int) ids.size());
+    if (!encode(suffix, ids)) return 0;
+    const int avail = (int) std::min((size_t) cap, ids.size());
     const int k = avail >= 31 ? 31 : avail >= 15 ? 15 : avail >= 11 ? 11 : avail >= 7 ? 7 : 0;
     for (int i = 0; i < k; ++i)
         if (ids[i] < 0 || bytes(ids[i]).empty()) return 0;

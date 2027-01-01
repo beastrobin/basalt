@@ -1,0 +1,307 @@
+namespace bbm5a
+
+// M233: the expert cache's host replacement / admission policy in pure Blood - the tier_policy LRU /
+// use-based victim picking, promotion scoring, repeat-miss admission, RAM half-life and file-cache
+// refill (the rules of which pinned expert a new lookup evicts, which earns a VRAM slot, and how the
+// tier refills from the pack). Blood is the decision-maker; C keeps the irreplaceable ExpertTier
+// state (ram_idx_ / stamp_ / used_ / looks_ / tick_ / visited_ / visits_ / ram_in_flight), the device
+// memory, the file reads and the CUDA handles. Constants: kPromoteUses 12, kUseHalfLife 128,
+// kLookCap 15, kPromoteWindow 64, kPeerMoveAge 1280.
+//
+// Input `in` (little-endian), `in[0]` = mode.
+//   mode 0 (pick_victim): [8] n_expert, [16] n_busy, [24] idx[n] (i64, -1 unpinned), stamp[n] (u64),
+//        busy[n_busy] (i64). out [0] best (i64, -1 none): the LRU pinned expert not busy, ties to the
+//        lowest id.
+//   mode 1 (pick_fitting_victim_by_use): [8] n_expert, [16] now, [24] recent_span, [32] need_bytes,
+//        [40] n_caps_table, [48] idx[n], stamp[n], looks[n] (u64), caps_table[n_caps_table],
+//        evictable[n] (u64 0/1). out [0] best (i64, -1 none): the expert with the fewest lookups
+//        (look_score), the longest ago among equals (stamp), the tightest place among equals (cap).
+//   mode 2 (look_score): [8] looks, [16] stamp, [24] now, [32] recent_span. out [0] score (looks+2 on a
+//        recent hit, else looks).
+//   mode 3 (yields_before): [8] looks_a, [16] stamp_a, [24] looks_b, [32] stamp_b. out [0] bool: a
+//        gives way before b when it has fewer lookups, else the longer-ago stamp.
+//   mode 4 (repeat_miss): [8] last, [16] token, [24] window. out [0] bool: the previous miss within
+//        the window.
+//   mode 5 (count_use): [8] uses, [16] threshold. out [0] admitted (bool), [8] new_uses (0 when it
+//        reached the threshold, else uses+1).
+//   mode 6 (count_look): [8] looks. out [0] new_looks (capped at kLookCap 15).
+//   mode 7 (look_half_life): [8] victim_half_life, [16] file, [24] ram, [32] frozen. out [0] half_life
+//        (victim_half_life when set, else kUseHalfLife 128 when a file cache and a RAM tier both hold
+//        experts and not frozen, else 0).
+//   mode 8 (refill_cache): [8] ram_given, [16] several_cards, [24] spilled, [32] room. out [0]
+//        FileCache (0 Use, 1 Bypass, 2 BypassOnLinux).
+//   mode 9 (file_lookup): [8] in_ram_place, [16] reading. out [0] bool.
+//   mode 10 (recent_look_span): [8] n_layers. out [0] span (8 * n_layers).
+//   mode 11 (mark_prompt_hits): [8] n_rows, [16] top_k, [24] now, [32] rows[n] (i64). out [0]
+//        new_stamp (now + picks / top_k), [8] picks.
+//   mode 12 (use_half_life): [8] token, [16] n. out [0] bool: the tokens cross a kUseHalfLife (128)
+//        boundary.
+
+const M233_LOOK_CAP: u64 = 15u64
+const M233_USE_HALF_LIFE: u64 = 128u64
+
+fn m233_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m233_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// look_score: a recent hit (stamp within recent_span of now) is worth two extra lookups.
+fn m233_look_score(looks: u64, stamp: u64, now: u64, recent_span: u64) -> u64 {
+    if stamp != 0u64 && recent_span != 0u64 && now - stamp <= recent_span {
+        return looks + 2u64;
+    }
+    looks
+}
+
+// yields_before: a gives way before b when it has fewer lookups, else the longer-ago stamp.
+fn m233_yields_before(looks_a: u64, stamp_a: u64, looks_b: u64, stamp_b: u64) -> u64 {
+    if looks_a != looks_b {
+        return if looks_a < looks_b { 1u64 } else { 0u64 };
+    }
+    if stamp_a < stamp_b { 1u64 } else { 0u64 }
+}
+
+@export("m233_tier_policy")
+pub fn m233_tier_policy(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m233: input too short"); return 1u64; }
+    let mode = m233_rd(inp, 0u64);
+
+    if mode == 0u64 {   // pick_victim: the LRU pinned expert not busy, ties to the lowest id.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m233: pick_victim input too short"); return 1u64; }
+        let n = m233_rd(inp, 8u64);
+        let n_busy = m233_rd(inp, 16u64);
+        let idx_base = 24u64;
+        let stamp_base = idx_base + n * 8u64;
+        let busy_base = stamp_base + n * 8u64;
+        if inp.len() < busy_base + n_busy * 8u64 { m193_write_str(mut err, "m233: pick_victim arrays truncated"); return 1u64; }
+        let best = -1i64;
+        let ei = 0u64;
+        while ei < n {
+            let idx = m233_rd(inp, idx_base + ei * 8u64).to_i64();
+            if idx < 0i64 { ei += 1u64; continue; }
+            let stamp_e = m233_rd(inp, stamp_base + ei * 8u64);
+            // busy?
+            let skip = false;
+            let bi = 0u64;
+            while bi < n_busy {
+                if m233_rd(inp, busy_base + bi * 8u64).to_i64() == ei.to_i64() { skip = true; }
+                bi += 1u64;
+            }
+            if skip { ei += 1u64; continue; }
+            if best < 0i64 {
+                best = ei.to_i64();
+            } else {
+                let best_stamp = m233_rd(inp, stamp_base + best.to_u64() * 8u64);
+                if stamp_e < best_stamp { best = ei.to_i64(); }
+            }
+            ei += 1u64;
+        }
+        m233_wr(mut out, 0u64, best.to_u64());
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // pick_fitting_victim_by_use: fewest lookups, longest ago among equals, tightest place.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m233: fitting_victim input too short"); return 1u64; }
+        let n = m233_rd(inp, 8u64);
+        let now = m233_rd(inp, 16u64);
+        let recent_span = m233_rd(inp, 24u64);
+        let need_bytes = m233_rd(inp, 32u64);
+        let n_caps_table = m233_rd(inp, 40u64);
+        let idx_base = 48u64;
+        let stamp_base = idx_base + n * 8u64;
+        let looks_base = stamp_base + n * 8u64;
+        let caps_base = looks_base + n * 8u64;
+        let evict_base = caps_base + n_caps_table * 8u64;
+        if inp.len() < evict_base + n * 8u64 { m193_write_str(mut err, "m233: fitting_victim arrays truncated"); return 1u64; }
+        let best = -1i64;
+        let best_score = 0u64;
+        let best_cap = 0u64;
+        let best_stamp = 0u64;
+        let ei = 0u64;
+        while ei < n {
+            let idx = m233_rd(inp, idx_base + ei * 8u64).to_i64();
+            if idx < 0i64 { ei += 1u64; continue; }
+            let cap = if idx.to_u64() < n_caps_table { m233_rd(inp, caps_base + idx.to_u64() * 8u64) } else { 0u64 };
+            if cap < need_bytes { ei += 1u64; continue; }
+            let stamp_e = m233_rd(inp, stamp_base + ei * 8u64);
+            let looks_e = m233_rd(inp, looks_base + ei * 8u64);
+            let score = m233_look_score(looks_e, stamp_e, now, recent_span);
+            if best >= 0i64 {
+                let tied = score == best_score && stamp_e == best_stamp;
+                if tied {
+                    if cap >= best_cap { ei += 1u64; continue; }   // keep best (tighter place)
+                } else {
+                    if m233_yields_before(score, stamp_e, best_score, best_stamp) == 0u64 { ei += 1u64; continue; }
+                }
+            }
+            // evictable?
+            let evictable = m233_rd(inp, evict_base + ei * 8u64) != 0u64;
+            if !evictable { ei += 1u64; continue; }
+            best = ei.to_i64();
+            best_score = score;
+            best_cap = cap;
+            best_stamp = stamp_e;
+            ei += 1u64;
+        }
+        m233_wr(mut out, 0u64, best.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // look_score
+        if inp.len() < 40u64 { m193_write_str(mut err, "m233: look_score input too short"); return 1u64; }
+        let looks = m233_rd(inp, 8u64);
+        let stamp = m233_rd(inp, 16u64);
+        let now = m233_rd(inp, 24u64);
+        let recent_span = m233_rd(inp, 32u64);
+        m233_wr(mut out, 0u64, m233_look_score(looks, stamp, now, recent_span));
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // yields_before
+        if inp.len() < 40u64 { m193_write_str(mut err, "m233: yields_before input too short"); return 1u64; }
+        let looks_a = m233_rd(inp, 8u64);
+        let stamp_a = m233_rd(inp, 16u64);
+        let looks_b = m233_rd(inp, 24u64);
+        let stamp_b = m233_rd(inp, 32u64);
+        m233_wr(mut out, 0u64, m233_yields_before(looks_a, stamp_a, looks_b, stamp_b));
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // repeat_miss
+        if inp.len() < 32u64 { m193_write_str(mut err, "m233: repeat_miss input too short"); return 1u64; }
+        let last = m233_rd(inp, 8u64);
+        let token = m233_rd(inp, 16u64);
+        let window = m233_rd(inp, 24u64);
+        let rm = if last != 0u64 && token + 1u64 - last <= window { 1u64 } else { 0u64 };
+        m233_wr(mut out, 0u64, rm);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // count_use
+        if inp.len() < 24u64 { m193_write_str(mut err, "m233: count_use input too short"); return 1u64; }
+        let uses = m233_rd(inp, 8u64);
+        let threshold = m233_rd(inp, 16u64);
+        let new_uses = uses + 1u64;
+        if new_uses < threshold {
+            m233_wr(mut out, 0u64, 0u64);
+            m233_wr(mut out, 8u64, new_uses);
+        } else {
+            m233_wr(mut out, 0u64, 1u64);
+            m233_wr(mut out, 8u64, 0u64);
+        }
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // count_look (capped at kLookCap)
+        if inp.len() < 16u64 { m193_write_str(mut err, "m233: count_look input too short"); return 1u64; }
+        let looks = m233_rd(inp, 8u64);
+        let nl = if looks < M233_LOOK_CAP { looks + 1u64 } else { looks };
+        m233_wr(mut out, 0u64, nl);
+        return 0u64;
+    }
+
+    if mode == 7u64 {   // look_half_life
+        if inp.len() < 40u64 { m193_write_str(mut err, "m233: look_half_life input too short"); return 1u64; }
+        let victim_half_life = m233_rd(inp, 8u64);
+        let file = m233_rd(inp, 16u64);
+        let ram = m233_rd(inp, 24u64);
+        let frozen = m233_rd(inp, 32u64) != 0u64;
+        let hl = if victim_half_life > 0u64 {
+            victim_half_life
+        } else if file > 0u64 && ram > 0u64 && !frozen {
+            M233_USE_HALF_LIFE
+        } else {
+            0u64
+        };
+        m233_wr(mut out, 0u64, hl);
+        return 0u64;
+    }
+
+    if mode == 8u64 {   // refill_cache: 0 Use, 1 Bypass, 2 BypassOnLinux.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m233: refill_cache input too short"); return 1u64; }
+        let ram_given = m233_rd(inp, 8u64) != 0u64;
+        let several_cards = m233_rd(inp, 16u64) != 0u64;
+        let spilled = m233_rd(inp, 24u64);
+        let room = m233_rd(inp, 32u64);
+        let fc = if ram_given && spilled <= room {
+            2u64   // Use
+        } else if several_cards && !ram_given {
+            0u64   // Bypass
+        } else {
+            1u64   // BypassOnLinux
+        };
+        m233_wr(mut out, 0u64, fc);
+        return 0u64;
+    }
+
+    if mode == 9u64 {   // file_lookup
+        if inp.len() < 24u64 { m193_write_str(mut err, "m233: file_lookup input too short"); return 1u64; }
+        let in_ram_place = m233_rd(inp, 8u64) != 0u64;
+        let reading = m233_rd(inp, 16u64) != 0u64;
+        let fl = if !in_ram_place || reading { 1u64 } else { 0u64 };
+        m233_wr(mut out, 0u64, fl);
+        return 0u64;
+    }
+
+    if mode == 10u64 {   // recent_look_span
+        if inp.len() < 16u64 { m193_write_str(mut err, "m233: recent_look_span input too short"); return 1u64; }
+        let n_layers = m233_rd(inp, 8u64);
+        m233_wr(mut out, 0u64, 8u64 * n_layers);
+        return 0u64;
+    }
+
+    if mode == 11u64 {   // mark_prompt_hits
+        if inp.len() < 32u64 { m193_write_str(mut err, "m233: mark_prompt_hits input too short"); return 1u64; }
+        let n_rows = m233_rd(inp, 8u64);
+        let top_k = m233_rd(inp, 16u64);
+        let now = m233_rd(inp, 24u64);
+        let rows_base = 32u64;
+        if inp.len() < rows_base + n_rows * 8u64 { m193_write_str(mut err, "m233: mark_prompt_hits rows truncated"); return 1u64; }
+        let picks = 0u64;
+        let ri = 0u64;
+        while ri < n_rows {
+            let row = m233_rd(inp, rows_base + ri * 8u64);
+            if row > 0u64 { picks += row; }
+            ri += 1u64;
+        }
+        let new_stamp = if top_k > 0u64 { now + picks / top_k } else { now };
+        m233_wr(mut out, 0u64, new_stamp);
+        m233_wr(mut out, 8u64, picks);
+        return 0u64;
+    }
+
+    if mode == 12u64 {   // use_half_life: the tokens cross a kUseHalfLife (128) boundary.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m233: use_half_life input too short"); return 1u64; }
+        let token = m233_rd(inp, 8u64);
+        let n = m233_rd(inp, 16u64);
+        let crossed = if M233_USE_HALF_LIFE > 0u64 && token / M233_USE_HALF_LIFE != (token + n) / M233_USE_HALF_LIFE { 1u64 } else { 0u64 };
+        m233_wr(mut out, 0u64, crossed);
+        return 0u64;
+    }
+
+    if mode == 13u64 {   // crosses: the tokens from `token` to `token + n` cross a multiple of `period`.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m233: crosses input too short"); return 1u64; }
+        let token = m233_rd(inp, 8u64);
+        let n = m233_rd(inp, 16u64);
+        let period = m233_rd(inp, 24u64);
+        let cr = if period > 0u64 && token / period != (token + n) / period { 1u64 } else { 0u64 };
+        m233_wr(mut out, 0u64, cr);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m233: unknown mode");
+    return 1u64;
+}

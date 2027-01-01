@@ -1,0 +1,178 @@
+namespace bbm5a
+
+// MF36: the Mistral5 session.cpp host lifecycle decisions in pure Blood (the mistral5 session -- session.cpp q8_bytes /
+// proj_width / lp_floats / cell_bytes / slot_bytes / lay_own_h_last / lay_own_logits). Blood is the decision-maker for the
+// Mistral5 session.cpp host lifecycle (the session's forward scratch, its own state, its fixed region, its per-position
+// cells, its batch bytes; BEYOND MF12's execution_host pass_plan, MF24's session_decode / session_forward / session_prompt /
+// session_mtp, MF26's session_mtp draft chain (draft_rows / draft_batch / draft_chain / draft_ready / draft_begin /
+// draft_end), MF31's prompt planning (prompt.cpp chunk / tail / reserve / pass rows + prompt_file_ring.cpp banks_in / open
+// validate)). The host lifecycle decisions (the q8_bytes, the proj_width, the lp_floats, the cell_bytes, the slot_bytes,
+// the lay_own_h_last, the lay_own_logits). The stock consumer is src/models/mistral5/session.cpp (q8_bytes, proj_width,
+// lp_floats, cell_bytes, slot_bytes, lay_own, lay_batch_drafts). Blood decides the session host lifecycle; C keeps the
+// actual device launches / OS IO (the cudaMalloc / cudaFree / cudaStreamCreate / cudaEventCreate / the bump allocator / the
+// ExpertBufs / the NativeExpertLayout / the prompt path / the batch scratch / the row tables). This is the Mistral5 session
+// host lifecycle (the mistral5 session, BEYOND MF12 / MF24 / MF26 / MF31). Pure Blood actual decision consumption (the
+// blood result is used when Ok; else stock). Varied stub, independent stock differential incl error / fallback / overflow,
+// actual macro-on compile, small separate commit. CPU-only, no GPU / model load / production / BF16 / downloads / push /
+// Source provenance comment omitted.
+//   q8_bytes          - session.cpp:24: rows * (K / 32) * 36 (the q8 bytes: rows rows, K columns, 32 columns per q8 block,
+//                       36 bytes per block (the 32 quantized + the 4 scales)).
+//   proj_width        - session.cpp:26-29: max(gdp.conv_cols() + gdp.out_cols(), n_head * head_dim + 2 * head_dim, 2 *
+//                       n_embd) (the MTP block's concatenated input too).
+//   lp_floats         - session.cpp:206-208: row_logprobs_scratch_floats(rows, n_vocab) + rows * kLogprobStride, where
+//                       row_logprobs_scratch_floats(rows, n_vocab) = rows * row_logprobs_chunks(n_vocab) * (4 + 2 *
+//                       kLogprobMaxTop), row_logprobs_chunks(n_vocab) = (n_vocab + kLogprobChunk - 1) / kLogprobChunk
+//                       (kLogprobChunk = 2048, kLogprobMaxTop = 64, kLogprobStride = 130).
+//   cell_bytes        - session.cpp:229-233: sum of (b + 15) / 16 * 16 over cell_sizes (per sdsa layer {kv_row_bytes,
+//                       kIdxRowBytes}; if mtp {kv_row_bytes(Bf16), kIdxRowBytes}) -- a session's per-position cells, side
+//                       by side in one range of its KV pool, each 16-byte aligned.
+//   slot_bytes        - session.cpp:235-237: fixed_bytes(g, mtp, rows) + (64 << 20) (and its windows' graphs; the 64 MiB
+//                       is the windows' graphs).
+//   lay_own_h_last    - session.cpp:160: (rows + 1) * n_embd (the previous state followed by the window, contiguous for
+//                       MTP history).
+//   lay_own_logits    - session.cpp:159: rows * n_vocab (the session's own state's window logits).
+// Constants: kLogprobStride (130 = 2 + 2 * kLogprobMaxTop), kLogprobMaxTop (64), kLogprobChunk (2048). Sizes use mf36_wide_mul
+// (shift-add, exact mod 2^64, proven in MF3) since rows * (K / 32) * 36 / rows * chunks * 132 / rows * 130 / (rows + 1) *
+// n_embd / rows * n_vocab / n_head * head_dim cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+
+fn mf36_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf36_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf36_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). rows * (K / 32) * 36 / rows * chunks
+// * 132 / rows * 130 / (rows + 1) * n_embd / rows * n_vocab / n_head * head_dim cross 2^31 / 2^32 (long context + multi-slot
+// multi-GiB).
+fn mf36_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf36_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf36_mistral5_session_host_lifecycle")
+pub fn mf36_mistral5_session_host_lifecycle(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf36: input too short"); return 1u64; }
+    let mode = mf36_rd(inp, 0u64);
+
+    if mode == 0u64 {   // q8_bytes(rows, K).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf36: q8_bytes input too short"); return 1u64; }
+        let rows = mf36_rd(inp, 8u64);
+        let K = mf36_rd(inp, 16u64);
+        // rows * (K / 32) * 36 (the q8 bytes: rows rows, K columns, 32 columns per q8 block, 36 bytes per block).
+        let bytes = mf36_wide_mul(mf36_wide_mul(rows, K / 32u64), 36u64);
+        mf36_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // proj_width(conv_cols, out_cols, n_head, head_dim, n_embd).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf36: proj_width input too short"); return 1u64; }
+        let conv_cols = mf36_rd(inp, 8u64).to_i64();
+        let out_cols = mf36_rd(inp, 16u64).to_i64();
+        let n_head = mf36_rd(inp, 24u64).to_i64();
+        let head_dim = mf36_rd(inp, 32u64).to_i64();
+        let n_embd = mf36_rd(inp, 40u64).to_i64();
+        // max(gdp.conv_cols() + gdp.out_cols(), n_head * head_dim + 2 * head_dim, 2 * n_embd) (the MTP block's
+        // concatenated input too).
+        let a = conv_cols + out_cols;
+        let b = n_head * head_dim + 2 * head_dim;
+        let c = 2 * n_embd;
+        let width = mf36_max_i(mf36_max_i(a, b), c);
+        mf36_wr(mut out, 0u64, width.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // lp_floats(rows, n_vocab).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf36: lp_floats input too short"); return 1u64; }
+        let rows = mf36_rd(inp, 8u64);
+        let n_vocab = mf36_rd(inp, 16u64);
+        // row_logprobs_scratch_floats(rows, n_vocab) + rows * kLogprobStride, where row_logprobs_scratch_floats(rows,
+        // n_vocab) = rows * row_logprobs_chunks(n_vocab) * (4 + 2 * kLogprobMaxTop), row_logprobs_chunks(n_vocab) =
+        // (n_vocab + kLogprobChunk - 1) / kLogprobChunk (kLogprobChunk = 2048, kLogprobMaxTop = 64, kLogprobStride = 130).
+        let kLogprobChunk = 2048u64;
+        let kLogprobMaxTop = 64u64;
+        let kLogprobStride = 130u64;   // 2 + 2 * 64.
+        let chunks = (n_vocab + kLogprobChunk - 1u64) / kLogprobChunk;
+        let scratch = mf36_wide_mul(mf36_wide_mul(rows, chunks), 4u64 + mf36_wide_mul(2u64, kLogprobMaxTop));
+        let lp = scratch + mf36_wide_mul(rows, kLogprobStride);
+        mf36_wr(mut out, 0u64, lp);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // cell_bytes(sdsa_layers, kv_row_bytes, kIdxRowBytes, mtp, kv_row_bytes_bf16).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf36: cell_bytes input too short"); return 1u64; }
+        let sdsa_layers = mf36_rd(inp, 8u64);
+        let kv_row_bytes = mf36_rd(inp, 16u64);
+        let kIdxRowBytes = mf36_rd(inp, 24u64);
+        let mtp = mf36_rd(inp, 32u64) != 0u64;
+        let kv_row_bytes_bf16 = mf36_rd(inp, 40u64);
+        // sum of (b + 15) / 16 * 16 over cell_sizes (per sdsa layer {kv_row_bytes, kIdxRowBytes}; if mtp {kv_row_bytes
+        // (Bf16), kIdxRowBytes}) -- a session's per-position cells, side by side in one range of its KV pool, each
+        // 16-byte aligned.
+        let sum = 0u64;
+        let i = 0u64;
+        while i < sdsa_layers {
+            sum += (kv_row_bytes + 15u64) / 16u64 * 16u64;
+            sum += (kIdxRowBytes + 15u64) / 16u64 * 16u64;
+            i += 1u64;
+        }
+        if mtp {
+            sum += (kv_row_bytes_bf16 + 15u64) / 16u64 * 16u64;
+            sum += (kIdxRowBytes + 15u64) / 16u64 * 16u64;
+        }
+        mf36_wr(mut out, 0u64, sum);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // slot_bytes(fixed_bytes_val).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf36: slot_bytes input too short"); return 1u64; }
+        let fixed_bytes_val = mf36_rd(inp, 8u64);
+        // fixed_bytes(g, mtp, rows) + (64 << 20) (and its windows' graphs; the 64 MiB is the windows' graphs).
+        let bytes = fixed_bytes_val + (64u64 << 20);
+        mf36_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // lay_own_h_last(rows, n_embd).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf36: lay_own_h_last input too short"); return 1u64; }
+        let rows = mf36_rd(inp, 8u64);
+        let n_embd = mf36_rd(inp, 16u64);
+        // (rows + 1) * n_embd (the previous state followed by the window, contiguous for MTP history).
+        let floats = mf36_wide_mul(rows + 1u64, n_embd);
+        mf36_wr(mut out, 0u64, floats);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // lay_own_logits(rows, n_vocab).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf36: lay_own_logits input too short"); return 1u64; }
+        let rows = mf36_rd(inp, 8u64);
+        let n_vocab = mf36_rd(inp, 16u64);
+        // rows * n_vocab (the session's own state's window logits).
+        let floats = mf36_wide_mul(rows, n_vocab);
+        mf36_wr(mut out, 0u64, floats);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf36: unknown mode");
+    return 1u64;
+}

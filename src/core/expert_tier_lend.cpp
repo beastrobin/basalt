@@ -5,6 +5,9 @@
 #include "basalt/core/deferred_restore.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
+#if defined(BLOOD_M310_TIER_RECLAIM) && BLOOD_M310_TIER_RECLAIM
+#include "basalt/core/m310_blood_tier_reclaim.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -570,11 +573,18 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
     // (token_ > 0), modules and graphs are already resident, so 128 MiB of scratch headroom above free_floor_ suffices.
     const bool v8_tier = any_per_expert();
     const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
-    const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
+    uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
+    uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
+#if defined(BLOOD_M310_TIER_RECLAIM) && BLOOD_M310_TIER_RECLAIM
+    // Scalar room policy only; there is no device-memory query at this phase.
+    const auto room_policy = m310::room_or_stock(m310::enabled(), modules_, reserve_, homes_.main,
+            free_floor_, v8_tier, token_ > 0);
+    reclaim_room = room_policy.room;
+    keep = room_policy.keep;
+#endif
     const bool base_partial = !live_.empty() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_mapped_bytes();
     const bool ext_partial = ext_partial_lend() && lent_per_layer_ == 0 && ext_.mapped_bytes() < ext_.full_mapped_bytes();
     if (base_partial || ext_partial) {   // a bounded lend: map the unmapped tail(s) again
-        const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
         if (base_partial) {
             uint64_t free_b = 0, total_b = 0;
             std::string why;
@@ -583,8 +593,15 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
                 return false;
             }
             const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_mapped_bytes() - mapped;
-            const bool all = free_b >= free_floor_ + (uint64_t) lent;
-            const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
+            bool all = free_b >= free_floor_ + (uint64_t) lent;
+            int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
+#if defined(BLOOD_M310_TIER_RECLAIM) && BLOOD_M310_TIER_RECLAIM
+            // Recompute from the actual free bytes and mapped prefix at this boundary.
+            const auto regrow = m310::regrow_or_stock(m310::enabled(), free_b, free_floor_, keep,
+                                                      mapped, cache_.full_mapped_bytes());
+            all = regrow.all;
+            room = regrow.room;
+#endif
             std::string e;
             ++backing_epoch_;
             const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
@@ -604,8 +621,16 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
             }
             const int64_t mapped = ext_.mapped_bytes(), lent = ext_.full_mapped_bytes() - mapped;
             const int64_t prev_slots = ext_.slots();
-            const bool all = free_b >= free_floor_ + (uint64_t) lent;
-            const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
+            bool all = free_b >= free_floor_ + (uint64_t) lent;
+            int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
+#if defined(BLOOD_M310_TIER_RECLAIM) && BLOOD_M310_TIER_RECLAIM
+            // The base grow may already have spent the previous free-memory snapshot.
+            // The ext decision must use the fresh query immediately above.
+            const auto regrow = m310::regrow_or_stock(m310::enabled(), free_b, free_floor_, keep,
+                                                      mapped, ext_.full_mapped_bytes());
+            all = regrow.all;
+            room = regrow.room;
+#endif
             std::string e;
             ++backing_epoch_;
             const bool ok = ext_.grow(all ? INT64_MAX : mapped + room, e);
@@ -639,9 +664,17 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         if (core::device_memory(-1, free_b, total_b, why)) {
             const uint64_t scratch_b = (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
             const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + scratch_b;
-            const int64_t could = tiered_copies
-                ? fit_tiered_slots(avail, reclaim_room, free_floor_, planned_per_layer_)
-                : core::policy::reclaim_slots(avail, reclaim_room, free_floor_, one_each_, planned_per_layer_);
+            const auto stock_could = [&]() -> int64_t {
+                return tiered_copies
+                    ? fit_tiered_slots(avail, reclaim_room, free_floor_, planned_per_layer_)
+                    : core::policy::reclaim_slots(avail, reclaim_room, free_floor_, one_each_, planned_per_layer_);
+            };
+#if defined(BLOOD_M310_TIER_RECLAIM) && BLOOD_M310_TIER_RECLAIM
+            const int64_t could = m310::capacity_or_stock(m310::enabled(), tiered_copies, avail, reclaim_room,
+                    free_floor_, one_each_, planned_per_layer_, stock_could);
+#else
+            const int64_t could = stock_could();
+#endif
             if (could > per_layer_) lend_all();
         }
     }
@@ -656,9 +689,19 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const int64_t n = tiered_copies
-        ? fit_tiered_slots(free_b, reclaim_room, free_floor_, want)
-        : core::policy::reclaim_slots(free_b, reclaim_room, free_floor_, one_each_, want);
+    // Any lend_all above may close the old cache and fetch scratch, and set
+    // lent_per_layer_. Both want and free_b are deliberately recaptured above.
+    const auto stock_n = [&]() -> int64_t {
+        return tiered_copies
+            ? fit_tiered_slots(free_b, reclaim_room, free_floor_, want)
+            : core::policy::reclaim_slots(free_b, reclaim_room, free_floor_, one_each_, want);
+    };
+#if defined(BLOOD_M310_TIER_RECLAIM) && BLOOD_M310_TIER_RECLAIM
+    const int64_t n = m310::capacity_or_stock(m310::enabled(), tiered_copies, free_b, reclaim_room,
+                                             free_floor_, one_each_, want, stock_n);
+#else
+    const int64_t n = stock_n();
+#endif
     if (n < 1) {
         if (no_room) *no_room = true;
         err = s_.name + ": the VRAM expert tier cannot take back any of its " + std::to_string(want) + " slots per layer (" +

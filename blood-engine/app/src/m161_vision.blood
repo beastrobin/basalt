@@ -1,0 +1,472 @@
+namespace bbm5a
+
+// M161: the vision pipeline (the M152 chain behind C exports: the M150 decode/preprocess/geometry +
+// the real CpuEncoder on the pack's own mmproj weights). m161_pipeline.dll beside the exe.
+extern service M161Pipeline {
+    fn open(pack: [u8], threads: u64) -> u64 = "bb_m161_open";
+    fn encode(h: u64, img: [u8], len: u64, mut out: [u8], cap: u64, mut got: [u64]) -> i32 = "bb_m161_encode";
+    fn info(h: u64, mut embd: [u64]) -> i32 = "bb_m161_info";
+    fn close(h: u64) -> i32 = "bb_m161_close";
+}
+
+// M161: the vision arm of the Blood app - the real chain end to end:
+//   the request's image parts (strict data: URLs, M147's parse) -> the real pipeline (the M150
+//   decode/preprocess/geometry + the M152 CpuEncoder on the pack's own mmproj weights, via
+//   m161_pipeline.dll) -> the ordered GENI records -> the vision token sequence (the pack's own
+//   <|vision_start|>/<|image_pad|>/<|vision_end|> ids, one pad per row) -> bb88_enqueue_embeds on
+//   the bridge. A body without image parts never reaches here (m89_chat_turn scans first).
+//
+// The qwen4 pack's vision ids (verified from the pack's own tokenizer/vocab.json, M159):
+//   <|vision_start|> 248053, <|vision_end|> 248054, <|image_pad|> 248056. Stage 1: the qwen4exp
+//   arm; other packs' ids differ (noted, not papered over).
+
+const M161_MAX_IMAGE_BYTES: u64 = 8388608
+const M161_MAX_IMAGES_PER_MSG: u64 = 4
+const M161_MAX_PARTS_PER_MSG: u64 = 16
+const M161_MAX_MESSAGES: u64 = 64
+const M161_MAX_DIM: u64 = 16384
+// M165: the fail-closed pixel/row caps - the scan rejects BEFORE the slow CPU encode. A 2048x2048
+// canvas is 4096 rows and the encoder takes minutes on 2 threads; the compression-bomb shape (huge
+// dimensions, tiny file) dies here, not in the pipeline. rows = (w/32)*(h/32) = w*h/1024.
+const M165_MAX_IMAGE_PIXELS: u64 = 1048576    // 1024x1024 per image -> <= 1024 rows
+const M165_MAX_TOTAL_PIXELS: u64 = 2097152    // the request's sum of w*h -> <= ~2048 rows of pads
+const M165_MAX_IMAGES_TOTAL: u64 = 4          // across the whole request
+const M161_VISION_START: u64 = 248053u64
+const M161_VISION_END: u64 = 248054u64
+const M161_IMAGE_PAD: u64 = 248056u64
+
+fn m161_b64_val(c: u8) -> i64 {
+    if c >= 65u8 && c <= 90u8 { (c - 65u8).to_i64() }
+    else if c >= 97u8 && c <= 122u8 { (c - 97u8).to_i64() + 26i64 }
+    else if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i64() + 52i64 }
+    else if c == 43u8 { 62i64 }
+    else if c == 47u8 { 63i64 }
+    else { -1i64 }
+}
+
+// Strict standard base64: len % 4 == 0, the standard alphabet, '=' padding only in the last
+// quartet (at most two, and a single '=' must be in position 3). (M147's decode, verbatim.)
+fn m161_b64_decode(s: str) -> (i32, Vec<u8>) {
+    if s.len() == 0u64 { return (1, Vec.new()); }
+    if s.len() % 4u64 != 0u64 { return (2, Vec.new()); }
+    let nq = s.len() / 4u64;
+    let out = Vec.with_capacity(nq * 3u64);
+    let qi = 0u64;
+    while qi < nq {
+        let c0 = m161_b64_val(s.byte(qi * 4u64));
+        let c1 = m161_b64_val(s.byte(qi * 4u64 + 1u64));
+        if c0 < 0i64 || c1 < 0i64 { return (2, Vec.new()); }
+        let c2b = s.byte(qi * 4u64 + 2u64);
+        let c3b = s.byte(qi * 4u64 + 3u64);
+        if qi == nq - 1u64 && c2b == 61u8 {
+            if c3b != 61u8 { return (3, Vec.new()); }
+            let v = (c0.to_u64() << 18u64) | (c1.to_u64() << 12u64);
+            out.push(((v >> 16u64) & 255u64).to_u8());
+            qi += 1u64;
+            continue;
+        }
+        let c2 = m161_b64_val(c2b);
+        if c2 < 0i64 { return (2, Vec.new()); }
+        if qi == nq - 1u64 && c3b == 61u8 {
+            let v = (c0.to_u64() << 18u64) | (c1.to_u64() << 12u64) | (c2.to_u64() << 6u64);
+            out.push(((v >> 16u64) & 255u64).to_u8());
+            out.push(((v >> 8u64) & 255u64).to_u8());
+            qi += 1u64;
+            continue;
+        }
+        let c3 = m161_b64_val(c3b);
+        if c3 < 0i64 { return (2, Vec.new()); }
+        let v = (c0.to_u64() << 18u64) | (c1.to_u64() << 12u64) | (c2.to_u64() << 6u64) | c3.to_u64();
+        out.push(((v >> 16u64) & 255u64).to_u8());
+        out.push(((v >> 8u64) & 255u64).to_u8());
+        out.push((v & 255u64).to_u8());
+        qi += 1u64;
+    }
+    (0, out)
+}
+
+// PNG: the 8-byte signature, then IHDR; width/height are big-endian u32 at 16/20. (M147's, verbatim.)
+fn m161_png_dims(b: [u8]) -> (i32, u64, u64) {
+    if b.len() < 24u64 { return (1, 0u64, 0u64); }
+    if b[0] != 137u8 || b[1] != 80u8 || b[2] != 78u8 || b[3] != 71u8
+        || b[4] != 13u8 || b[5] != 10u8 || b[6] != 26u8 || b[7] != 10u8 {
+        return (1, 0u64, 0u64);
+    }
+    if b[12] != 73u8 || b[13] != 72u8 || b[14] != 68u8 || b[15] != 82u8 {
+        return (1, 0u64, 0u64);
+    }
+    let w = (b[16].to_u64() << 24u64) | (b[17].to_u64() << 16u64) | (b[18].to_u64() << 8u64) | b[19].to_u64();
+    let h = (b[20].to_u64() << 24u64) | (b[21].to_u64() << 16u64) | (b[22].to_u64() << 8u64) | b[23].to_u64();
+    if w == 0u64 || h == 0u64 || w > M161_MAX_DIM || h > M161_MAX_DIM { return (2, w, h); }
+    (0, w, h)
+}
+
+// JPEG: SOI, then the marker walk; the first SOF (C0-CF, minus C4/C8/CC) carries the dimensions.
+// (M147's, verbatim.)
+fn m161_jpeg_dims(b: [u8]) -> (i32, u64, u64) {
+    if b.len() < 4u64 || b[0] != 255u8 || b[1] != 216u8 { return (1, 0u64, 0u64); }
+    let i = 2u64;
+    while i + 1u64 < b.len() {
+        if b[i] != 255u8 { return (2, 0u64, 0u64); }
+        let t = i;
+        while t + 1u64 < b.len() && b[t] == 255u8 { t += 1u64; }
+        if t + 1u64 >= b.len() { return (2, 0u64, 0u64); }
+        let mk = b[t];
+        if mk == 216u8 || mk == 1u8 || (mk >= 208u8 && mk <= 215u8) { i = t + 1u64; continue; }
+        if mk == 218u8 { return (3, 0u64, 0u64); }
+        if t + 4u64 >= b.len() { return (2, 0u64, 0u64); }
+        let seglen = (b[t + 1u64].to_u64() << 8u64) | b[t + 2u64].to_u64();
+        if mk >= 192u8 && mk <= 207u8 && mk != 196u8 && mk != 200u8 && mk != 204u8 {
+            if t + 8u64 >= b.len() { return (2, 0u64, 0u64); }
+            let h = (b[t + 4u64].to_u64() << 8u64) | b[t + 5u64].to_u64();
+            let w = (b[t + 6u64].to_u64() << 8u64) | b[t + 7u64].to_u64();
+            if w == 0u64 || h == 0u64 || w > M161_MAX_DIM || h > M161_MAX_DIM { return (4, w, h); }
+            return (0, w, h);
+        }
+        i = t + 1u64 + seglen;
+    }
+    (2, 0u64, 0u64)
+}
+
+// A strict data: URL of an allowed mime -> (code, format, raw bytes). (M147's, verbatim.)
+fn m161_parse_data_url(s: str) -> (i32, str, Vec<u8>) {
+    let png_pre = "data:image/png;base64,";
+    let jpeg_pre = "data:image/jpeg;base64,";
+    let jpg_pre = "data:image/jpg;base64,";
+    let fmt = "";
+    let start = 0u64;
+    if s.starts_with(png_pre) { fmt = "png"; start = png_pre.len(); }
+    else if s.starts_with(jpeg_pre) { fmt = "jpeg"; start = jpeg_pre.len(); }
+    else if s.starts_with(jpg_pre) { fmt = "jpg"; start = jpg_pre.len(); }
+    else { return (1, "", Vec.new()); }
+    let payload = s[start..s.len()].clone();
+    let (dc, raw) = m161_b64_decode(payload);
+    if dc != 0 { return (dc + 1, fmt, Vec.new()); }
+    (0, fmt, raw)
+}
+
+// Resolve one image source: (code, format, width, height, raw bytes, reason). (M147's, verbatim.)
+fn m161_resolve_image(url: str) -> (i32, str, u64, u64, Vec<u8>, str) {
+    if url.starts_with("data:") {
+        let (dc, fmt, raw) = m161_parse_data_url(url);
+        if dc == 1 { return (1, "", 0u64, 0u64, Vec.new(), "image source is not a data:image/png|jpeg|jpg;base64, URL"); }
+        if dc != 0 { return (2, fmt, 0u64, 0u64, Vec.new(), "image base64 is malformed"); }
+        if raw.len() == 0u64 { return (2, fmt, 0u64, 0u64, Vec.new(), "image payload is empty"); }
+        if raw.len() > M161_MAX_IMAGE_BYTES {
+            return (3, fmt, 0u64, 0u64, Vec.new(), "image exceeds the 8 MiB decoded limit");
+        }
+        if fmt == "png" {
+            let (pc, w, h) = m161_png_dims(raw.view_of());
+            if pc == 1 { return (4, fmt, 0u64, 0u64, Vec.new(), "image is not a PNG (bad signature or IHDR)"); }
+            if pc == 2 { return (4, fmt, 0u64, 0u64, Vec.new(), "PNG dimensions invalid (zero or over 16384)"); }
+            return (0, fmt, w, h, raw, "");
+        }
+        let (jc, w, h) = m161_jpeg_dims(raw.view_of());
+        if jc == 1 { return (5, fmt, 0u64, 0u64, Vec.new(), "image is not a JPEG (no SOI)"); }
+        if jc == 2 { return (5, fmt, 0u64, 0u64, Vec.new(), "JPEG marker walk failed (truncated or corrupt)"); }
+        if jc == 3 { return (5, fmt, 0u64, 0u64, Vec.new(), "JPEG has no SOF segment before SOS"); }
+        if jc == 4 { return (5, fmt, 0u64, 0u64, Vec.new(), "JPEG dimensions invalid (zero or over 16384)"); }
+        let f2 = if fmt == "jpg" { "jpeg" } else { fmt };
+        return (0, f2, w, h, raw, "");
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return (6, "", 0u64, 0u64, Vec.new(), "external image URLs are not supported yet: use a data:image/png|jpeg;base64, URL");
+    }
+    if url.starts_with("file://") || url.starts_with("/") || url.starts_with("\\")
+        || (url.len() >= 3u64 && url.byte(1) == 58u8) {
+        return (7, "", 0u64, 0u64, Vec.new(), "local image paths are not supported yet: use a data: URL");
+    }
+    (8, "", 0u64, 0u64, Vec.new(), "image source must be a data: URL (http(s), file: and local paths are not supported yet)")
+}
+
+// Scan the request body's messages for image parts: (has_images, code, images, reason).
+// code 0 = ok (has_images says whether any); code 1 = a 400 (bad base64/mime/size/structure).
+// OpenAI image_url parts (the url a bare string or {url}) and the Anthropic-style image block
+// (source {type:base64, media_type, data}); plain-text messages pass through.
+fn m161_scan_images(body: str) -> (bool, i32, Vec<Vec<u8>>, str) {
+    let vbody = std.json.Value.parse(body) ?? std.json.Value.Null;
+    if !vbody.is_object() { return (false, 1, Vec.new(), "the request body is not a JSON object"); }
+    let .Some(messages) = vbody.get_view("messages") else { return (false, 1, Vec.new(), "the request has no messages"); };
+    if !messages.is_array() || messages.len() == 0u64 || messages.len() > M161_MAX_MESSAGES {
+        return (false, 1, Vec.new(), "messages must be a non-empty array (at most 64)");
+    }
+    let images: Vec<Vec<u8>> = Vec.new();
+    let total_pixels = 0u64;
+    let mi = 0u64;
+    while mi < messages.len() {
+        let .Some(m) = messages.at_view(mi) else { return (false, 1, Vec.new(), "a message is not readable"); };
+        if !m.is_object() { return (false, 1, Vec.new(), "a message is not an object"); }
+        let .Some(content) = m.get_view("content") else { return (false, 1, Vec.new(), "a message has no content"); };
+        let txt = content.as_str();
+        if txt is .Some(_) { mi += 1u64; continue; }   // a plain-text message: no images
+        if !content.is_array() { return (false, 1, Vec.new(), "content must be a string or a parts array"); }
+        if content.len() > M161_MAX_PARTS_PER_MSG { return (false, 1, Vec.new(), "a message has more than 16 parts"); }
+        let nimg = 0u64;
+        let pi = 0u64;
+        while pi < content.len() {
+            let .Some(part) = content.at_view(pi) else { return (false, 1, Vec.new(), "a part is not readable"); };
+            if !part.is_object() { return (false, 1, Vec.new(), "a part is not an object"); }
+            let .Some(tyv) = part.get_view("type") else { pi += 1u64; continue; };
+            let ty = tyv.as_str() ?? "";
+            if ty == "image_url" {
+                nimg += 1u64;
+                if nimg > M161_MAX_IMAGES_PER_MSG { return (false, 1, Vec.new(), "a message has more than 4 images"); }
+                let .Some(uv) = part.get_view("image_url") else { return (false, 1, Vec.new(), "an image_url part has no image_url"); };
+                let bare = uv.as_str() ?? "";
+                let url = if bare != "" { bare } else {
+                    let .Some(iuv) = uv.get_view("url") else { return (false, 1, Vec.new(), "an image_url part has no url"); };
+                    iuv.as_str() ?? ""
+                };
+                let (rc, _fmt, w_i, h_i, raw, reason) = m161_resolve_image(url);
+                if rc != 0 { return (false, 1, Vec.new(), reason); }
+                if images.len() >= M165_MAX_IMAGES_TOTAL {
+                    return (false, 1, Vec.new(), "the request holds more than 4 images");
+                }
+                let px = w_i * h_i;
+                if px > M165_MAX_IMAGE_PIXELS {
+                    return (false, 1, Vec.new(), "image exceeds the pixel cap (w*h <= 1048576; a $w_i x $h_i image is $($px / 1024) rows and the CPU encoder takes minutes)");
+                }
+                total_pixels += px;
+                if total_pixels > M165_MAX_TOTAL_PIXELS {
+                    return (false, 1, Vec.new(), "the request's images exceed the total pixel budget (sum of w*h <= 2097152)");
+                }
+                images.push(raw);
+            } else if ty == "image" {
+                nimg += 1u64;
+                if nimg > M161_MAX_IMAGES_PER_MSG { return (false, 1, Vec.new(), "a message has more than 4 images"); }
+                let .Some(sv) = part.get_view("source") else { return (false, 1, Vec.new(), "an image part has no source"); };
+                let .Some(styv) = sv.get_view("type") else { return (false, 1, Vec.new(), "the source has no type"); };
+                if (styv.as_str() ?? "") != "base64" { return (false, 1, Vec.new(), "the source type must be base64"); }
+                let .Some(mtv) = sv.get_view("media_type") else { return (false, 1, Vec.new(), "the source has no media_type"); };
+                let mt = mtv.as_str() ?? "";
+                let .Some(dtv) = sv.get_view("data") else { return (false, 1, Vec.new(), "the source has no data"); };
+                let data = dtv.as_str() ?? "";
+                let mime = if mt == "image/jpeg" || mt == "image/jpg" { "jpeg" } else if mt == "image/png" { "png" } else { return (false, 1, Vec.new(), "the source media_type must be image/png|jpeg|jpg"); };
+                let (dc, raw) = m161_b64_decode(data);
+                if dc != 0 { return (false, 1, Vec.new(), "image base64 is malformed"); }
+                if raw.len() == 0u64 { return (false, 1, Vec.new(), "image payload is empty"); }
+                if raw.len() > M161_MAX_IMAGE_BYTES { return (false, 1, Vec.new(), "image exceeds the 8 MiB decoded limit"); }
+                let (w_i, h_i) = if mime == "png" {
+                    let (pc, w_p, h_p) = m161_png_dims(raw.view_of());
+                    if pc != 0 { return (false, 1, Vec.new(), "image is not a valid PNG"); }
+                    (w_p, h_p)
+                } else {
+                    let (jc, w_j, h_j) = m161_jpeg_dims(raw.view_of());
+                    if jc != 0 { return (false, 1, Vec.new(), "image is not a valid JPEG"); }
+                    (w_j, h_j)
+                };
+                if images.len() >= M165_MAX_IMAGES_TOTAL {
+                    return (false, 1, Vec.new(), "the request holds more than 4 images");
+                }
+                let px = w_i * h_i;
+                if px > M165_MAX_IMAGE_PIXELS {
+                    return (false, 1, Vec.new(), "image exceeds the pixel cap (w*h <= 1048576; a $w_i x $h_i image is $($px / 1024) rows and the CPU encoder takes minutes)");
+                }
+                total_pixels += px;
+                if total_pixels > M165_MAX_TOTAL_PIXELS {
+                    return (false, 1, Vec.new(), "the request's images exceed the total pixel budget (sum of w*h <= 2097152)");
+                }
+                images.push(raw);
+            }
+            pi += 1u64;
+        }
+        mi += 1u64;
+    }
+    (images.len() > 0u64, 0, images, "")
+}
+
+// Encode the images through the real pipeline (the pack's own mmproj weights, CPU): the ordered
+// GENI records (one per image, in prompt order) as one blob + the rows per image. The pipeline
+// handle opens per request (the mmproj map + the encoder init; stage 1 - the optimization is
+// noted, not done).
+fn m161_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32, Vec<u8>, Vec<u64>, u64, str) needs { M161Pipeline, M171Vision, M169Stb, std.sys.Env } {
+    if images.len() == 0u64 { return (0, Vec.new(), Vec.new(), 0u64, ""); }
+    // M171: the opt-in blood preprocess (the M169 chain in pure Blood + the m171 encode_patches
+    // entry); the default (the stock C++ preprocess via m161_vision_encode) stays until the
+    // real-GPU verification.
+    let m171_flag = std.sys.Env.var("BLOOD_M171_BLOOD_PREPROCESS").unwrap_or("");
+    if m171_flag == "1" {
+        return m171_blood_encode_images(pack, images);
+    }
+    let packb = std.bytes.of_str(pack);
+    let h = M161Pipeline.open(packb.view_of()[0u64..pack.len()], 2u64);
+    if h == 0u64 { return (1, Vec.new(), Vec.new(), 0u64, "the vision pipeline would not open the pack (no vision/mmproj section?)"); }
+    let embd_out = Vec.filled<u64>(1, 0u64);
+    let _irc = M161Pipeline.info(h, mut embd_out.items.slice_mut(0u64, 1u64));
+    let embd = embd_out[0];
+    let blob: Vec<u8> = Vec.new();
+    let rows: Vec<u64> = Vec.new();
+    let ii = 0u64;
+    while ii < images.len() {
+        let img = images[ii];
+        let cap = 20u64 + 16384u64 * 2048u64 * 4u64;   // one record's worst case
+        let out = Vec.filled<u8>(cap, 0u8);
+        let got = Vec.filled<u64>(1, 0u64);
+        let erc = M161Pipeline.encode(h, img.view_of()[0u64..img.len()], img.len(), mut out.items.slice_mut(0u64, cap), cap, mut got.items.slice_mut(0u64, 1u64));
+        if erc != 0 {
+            M161Pipeline.close(h);
+            return (2, Vec.new(), Vec.new(), 0u64, "image $ii failed to encode (rc $erc: decode/preprocess/encode)");
+        }
+        let n = got[0];
+        // the record's rows: the int32 hdr[1] at offset 4 (little-endian)
+        let rows_v = out[4].to_u64() | (out[5].to_u64() << 8u64) | (out[6].to_u64() << 16u64) | (out[7].to_u64() << 24u64);
+        let bi = 0u64;
+        while bi < n { blob.push(out[bi]); bi += 1u64; }
+        rows.push(rows_v);
+        ii += 1u64;
+    }
+    M161Pipeline.close(h);
+    (0, blob, rows, embd, "")
+}
+
+// The prompt: the effort turn + the messages with the vision structure at the image positions +
+// the assistant generation tail - mirroring the untouched text lane's segment forms exactly
+// (m85_render_messages / m85_parse_request's non-tool tail). The text segments encode through the
+// real tokenizer; the vision markers ride as the pack's own token ids (one pad per row).
+fn m161_vision_prompt(reg: [M180Slot], tok: u64, vbody: std.json.Value, rows: Vec<u64>, enable_thinking: bool) -> (i32, Vec<u64>, str) needs { TextTok, M135Reg, std.sys.Env } {
+    let prompt: Vec<u64> = Vec.new();
+    let effort_text = if enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
+    let effort_turn: Vec<(str, bool)> = Vec.new();
+    effort_turn.push(("<|im_start|>system\n", true));
+    effort_turn.push((effort_text, false));
+    effort_turn.push(("<|im_end|>\n", true));
+    let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+    if perr != "" { return (1, Vec.new(), perr); }
+    for id in pids { prompt.push(id); }
+    let .Some(messages) = vbody.get_view("messages") else { return (1, Vec.new(), "the request has no messages"); };
+    let img_i = 0u64;
+    let mi = 0u64;
+    while mi < messages.len() {
+        let .Some(m) = messages.at_view(mi) else { return (1, Vec.new(), "a message is not readable"); };
+        let .Some(rolev) = m.get_view("role") else { return (1, Vec.new(), "a message has no role"); };
+        let role = rolev.as_str() ?? "";
+        let .Some(content) = m.get_view("content") else { return (1, Vec.new(), "a message has no content"); };
+        if role == "system" {
+            let segs: Vec<(str, bool)> = Vec.new();
+            segs.push(("<|im_start|>system\n", true));
+            segs.push((content.as_str() ?? "", false));
+            segs.push(("<|im_end|>\n", true));
+            let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+            if e != "" { return (1, Vec.new(), e); }
+            for id in ids { prompt.push(id); }
+        } else if role == "user" {
+            let segs0: Vec<(str, bool)> = Vec.new();
+            segs0.push(("<|im_start|>user\n", true));
+            let (ids0, e0) = m85_try_encode_segments(reg, tok, segs0);
+            if e0 != "" { return (1, Vec.new(), e0); }
+            for id in ids0 { prompt.push(id); }
+            if content.is_array() {
+                let pi = 0u64;
+                while pi < content.len() {
+                    let .Some(part) = content.at_view(pi) else { return (1, Vec.new(), "a part is not readable"); };
+                    let .Some(tyv) = part.get_view("type") else { pi += 1u64; continue; };
+                    let ty = tyv.as_str() ?? "";
+                    if ty == "text" {
+                        let .Some(tv2) = part.get_view("text") else { return (1, Vec.new(), "a text part has no text"); };
+                        let segs: Vec<(str, bool)> = Vec.new();
+                        segs.push((tv2.as_str() ?? "", false));
+                        let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+                        if e != "" { return (1, Vec.new(), e); }
+                        for id in ids { prompt.push(id); }
+                    } else if ty == "image_url" || ty == "image" {
+                        if img_i >= rows.len() { return (1, Vec.new(), "the prompt has more images than the encoded blob"); }
+                        prompt.push(M161_VISION_START);
+                        let ri = 0u64;
+                        while ri < rows[img_i] { prompt.push(M161_IMAGE_PAD); ri += 1u64; }
+                        prompt.push(M161_VISION_END);
+                        img_i += 1u64;
+                    }
+                    pi += 1u64;
+                }
+            } else {
+                let segs: Vec<(str, bool)> = Vec.new();
+                segs.push((content.as_str() ?? "", false));
+                let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+                if e != "" { return (1, Vec.new(), e); }
+                for id in ids { prompt.push(id); }
+            }
+            let segs1: Vec<(str, bool)> = Vec.new();
+            segs1.push(("<|im_end|>\n", true));
+            let (ids1, e1) = m85_try_encode_segments(reg, tok, segs1);
+            if e1 != "" { return (1, Vec.new(), e1); }
+            for id in ids1 { prompt.push(id); }
+        } else if role == "assistant" {
+            let segs: Vec<(str, bool)> = Vec.new();
+            segs.push(("<|im_start|>assistant\n", true));
+            segs.push(("<think>", true));
+            segs.push(("</think>", true));
+            segs.push((content.as_str() ?? "", false));
+            segs.push(("<|im_end|>", true));
+            segs.push(("\n", true));
+            let (ids, e) = m85_try_encode_segments(reg, tok, segs);
+            if e != "" { return (1, Vec.new(), e); }
+            for id in ids { prompt.push(id); }
+        } else {
+            return (1, Vec.new(), "unknown role");
+        }
+        mi += 1u64;
+    }
+    let tail: Vec<(str, bool)> = Vec.new();
+    tail.push(("<|im_start|>assistant\n", true));
+    tail.push(("<think>", true));
+    if !enable_thinking { tail.push(("</think>", true)); }
+    let (tids, terr) = m85_try_encode_segments(reg, tok, tail);
+    if terr != "" { return (1, Vec.new(), terr); }
+    for id in tids { prompt.push(id); }
+    if img_i != rows.len() { return (1, Vec.new(), "the encoded blob has more records than the prompt's images"); }
+    (0, prompt, "")
+}
+
+// The vision turn: the strict parse (the non-tool lane's fields), the real pipeline encode, the
+// vision prompt, then the same generate machinery with the owned blob riding bb88_enqueue_embeds.
+fn m161_vision_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
+                    eos: u64, load_ms: u64, alias: str, images: Vec<Vec<u8>>, move metrics: NmMetrics) -> (u64, bool, NmMetrics)
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, std.sys.Env } fails { Invalid } {
+    let chat_context = m126_chat_context();
+    let vbody = std.json.Value.parse(body) ?? std.json.Value.Null;
+    if !vbody.is_object() { m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT); return (h, true, metrics); }
+    let .Some(model) = vbody.get_view("model") else { m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT); return (h, true, metrics); };
+    if (model.as_str() ?? "") != alias { m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT); return (h, true, metrics); }
+    let stream = false;
+    if vbody.get_view("stream") is .Some(sv) {
+        let .Some(b) = sv.as_bool() else { m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT); return (h, true, metrics); }
+        stream = b;
+    }
+    let max_new = CHAT_DEFAULT_MAX_NEW;
+    if vbody.get_view("max_tokens") is .Some(mv) { max_new = mv.as_u64() ?? 0u64; }
+    if vbody.get_view("max_completion_tokens") is .Some(mv) { max_new = mv.as_u64() ?? 0u64; }
+    let enable_thinking = true;
+    if vbody.get_view("enable_thinking") is .Some(ev) {
+        let .Some(th) = ev.as_bool() else { m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT); return (h, true, metrics); }
+        enable_thinking = th;
+    }
+    if max_new == 0u64 || max_new > M126_CHAT_MAX_NEW {
+        m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT);
+        return (h, true, metrics);
+    }
+    // the real pipeline: the ordered GENI records (the pack's own mmproj weights, CPU)
+    let (ecode, blob, rows, _embd, ereason) = m161_encode_images(path, images);
+    if ecode != 0 { m85_error(client, "500 Internal Server Error", ereason); return (h, true, metrics); }
+    // the prompt with the vision structure at the image positions
+    let (pcode, prompt_ids, preason) = m161_vision_prompt(reg, tok, vbody, rows, enable_thinking);
+    if pcode != 0 { m85_error(client, "400 Bad Request", preason); return (h, true, metrics); }
+    if prompt_ids.len() == 0u64 || prompt_ids.len() + max_new > chat_context {
+        m85_error(client, "400 Bad Request", "prompt plus max_tokens exceeds the M126 chat context ($chat_context)");
+        return (h, true, metrics);
+    }
+    let created = ChatHttp.epoch();
+    // the mainline generate returns (prompt_len, gen_count, finish, metrics, end_ns) - the first
+    // element is NOT the handle; the serve loop's h stays the one passed in.
+    let (_pl, _gc, _fin, gm, _end) = m89_bb88_generate(reg, h, prompt_ids, max_new, tok, client, tag, created, stream, eos, load_ms, false, Vec.new(), alias, blob, metrics.clone()) catch {
+        Invalid { reason } => {
+            if reason == "client_gone" { return (h, true, metrics); }
+            if !stream { m85_error(client, "500 Internal Server Error", "candidate inference failed: $reason"); }
+            let _rel = BB88Bridge.release(h);
+            let (new_h, _new_load) = m89_open_bridge(path, real, chat_context, M126_CHAT_MAX_NEW_CAP) catch {
+                Invalid { reason: _r2 } => { return (0u64, false, metrics); }
+            };
+            return (new_h, true, metrics);
+        }
+    };
+    return (h, true, gm);
+}

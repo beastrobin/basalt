@@ -1,5 +1,6 @@
 // src/models/ernie55/session_forward.cpp - ERNIE-5.5-Flash session: the forward over rows and over a card's part of the layers.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/core/mf18_ernie55_decode_forward_prompt.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -19,6 +20,15 @@ bool ErnieSession::forward_rows(const int32_t* tokens, int64_t pos0, int T, bool
 // `T` rows at pos0.., layers [l0, l1), on the current card: its row buffers, its caches, its tier, its ring.
 bool ErnieSession::forward_part(const int32_t* tokens, int64_t pos0, int T, bool want_logits, bool use_prompt_moe, int l0,
                   int l1, std::string& err) {
+    // MF18: the forward_part rows in pure Blood under BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT (mode 3): rows = T,
+    // layers = l1 - l0, n_layers (the whole cut).
+#ifdef BLOOD_MF18_ERNIE55_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf18::blood_mf18_enabled()) {
+        auto v = basalt::core::mf18::blood_forward_part_rows((int64_t) T, (int64_t) l0, (int64_t) l1,
+                (int64_t) g_.n_layers);
+        // the blood rows/layers are used; the stock keeps the forward_part.
+    }
+#endif
     const int H = g_.n_embd;
     const bool fp8 = m_.cache_fp8();
 

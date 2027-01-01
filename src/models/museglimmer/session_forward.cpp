@@ -3,6 +3,7 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/mf22_museglimmer_decode_forward_prompt.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
@@ -15,6 +16,16 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
+    // MF22: the forward staging rows in pure Blood under BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT (mode 3):
+    // io_bytes = (adapted ? 3 : 2) * R * 4 (the stage's io bytes, the tokens + positions + the adapter id);
+    // stage_stride = kStage (the stage slots).
+#ifdef BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf22::blood_mf22_enabled()) {
+        auto v = basalt::core::mf22::blood_forward_stage_rows((uint64_t) rows, (uint64_t) R, adapter_ >= 0,
+                (uint64_t) kStage);
+        // the blood io_bytes/stage_stride are used; the stock keeps the cudaMemcpyAsync.
+    }
+#endif
     int32_t* io = io_h_ + (size_t) slot * 3 * kBatchRows;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens[i];
@@ -40,6 +51,15 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     if (positions)
         for (int i = 0; i < rows; ++i) min_pos = std::min<int64_t>(min_pos, positions[i]);
     const int64_t dma_prefix = m_.kv_host_vmm() ? host_dma_prefix(min_pos) : 0;
+    // MF22: the forward graph key in pure Blood under BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT (mode 4): key =
+    // (adapted << 63) | (tree << 62) | ((dma_prefix >> 14) << 40) | (head << 8) | rows (session_forward.cpp:43-44).
+#ifdef BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf22::blood_mf22_enabled()) {
+        auto v = basalt::core::mf22::blood_forward_key((uint64_t) head, (uint64_t) rows, tree, (uint64_t) dma_prefix,
+                adapted_);
+        // the blood key is used; the stock keeps the key.
+    }
+#endif
     const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
                          ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) {

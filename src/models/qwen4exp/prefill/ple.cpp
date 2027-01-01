@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/m283_blood_ple_stripe.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -69,9 +70,36 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
                                          m.ple_emb_host[buf] + a * N, pe);
     };
     constexpr int64_t kPerThread = 2048;
+#ifdef BLOOD_M283_PLE_STRIPE
+    const bool m283_on = basalt::core::m283::blood_ple_stripe_enabled();
+    int nt = 1;
+    int64_t m283_bound[9] = {0};
+    if (m283_on) {
+        // M283: Blood plans the split-gather decision (an unpinned mmap table splits across threads to
+        // hide the synchronous page faults) + the part boundaries. C keeps the ngram_rows hashing, the
+        // gather_rows IO, the async part launches and the tp2 rank handshake.
+        const auto gp = basalt::core::m283::blood_gather_plan(
+            (uint64_t) T, ss.ple.table->mode() == basalt::kernels::PleIo::Mmap, ss.ple.table->locked(),
+            ss.ple.table->ram_staged(), (uint64_t) kPerThread);
+        if (gp.ok) {
+            nt = (int) gp.nt;
+            for (int w = 0; w <= (nt < 8 ? nt : 8); ++w) m283_bound[w] = (int64_t) gp.bound[w];
+        }
+    }
+    if (!m283_on || nt <= 0) {
+        // stock (env OFF or the Blood plan unavailable): the safe fallback.
+        const bool split_gather = ss.ple.table->mode() == basalt::kernels::PleIo::Mmap &&
+                                  !ss.ple.table->locked() && !ss.ple.table->ram_staged();
+        nt = split_gather ? (int) std::clamp<int64_t>(T / kPerThread, 1, 8) : 1;
+        for (int w = 0; w <= nt; ++w) m283_bound[w] = T * w / nt;
+    }
+#else
     const bool split_gather = ss.ple.table->mode() == basalt::kernels::PleIo::Mmap &&
                               !ss.ple.table->locked() && !ss.ple.table->ram_staged();
     const int nt = split_gather ? (int) std::clamp<int64_t>(T / kPerThread, 1, 8) : 1;
+    int64_t m283_bound[9] = {0};
+    for (int w = 0; w <= nt; ++w) m283_bound[w] = T * w / nt;
+#endif
     bool ok = true;
     if (nt == 1) {
         ok = part(0, T, e);
@@ -79,8 +107,8 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
         std::vector<std::string> errs((size_t) nt);
         std::vector<std::future<bool>> fut;
         for (int w = 1; w < nt; ++w)
-            fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
-        ok = part(0, T / nt, errs[0]);
+            fut.push_back(std::async(std::launch::async, part, m283_bound[w], m283_bound[w + 1], std::ref(errs[(size_t) w])));
+        ok = part(0, m283_bound[1], errs[0]);
         for (std::future<bool>& f : fut) ok = f.get() && ok;
         if (!ok)
             for (const std::string& x : errs)
@@ -104,12 +132,90 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
     if (!ple_pending) return true;
     ple_pending = false;
     const auto tp = Clock::now();
+#ifdef BLOOD_M283_PLE_STRIPE
+    const bool m283_on = basalt::core::m283::blood_ple_stripe_enabled();
+    bool m283_planned = false;
+    int64_t m283_state = 0;
+    uint64_t m283_next_gather = 0, m283_gather_buf = (uint64_t) (ple_buf ^ 1),
+            m283_buf_new = (uint64_t) (ple_buf ^ 1), m283_warm_restart = 0, m283_warm_slices = 0;
+    uint64_t m283_slice_a[64] = {0}, m283_slice_b[64] = {0};
+    if (m283_on) {
+        // M283: Blood plans the ple_land state transition (the side-copy decision, the next chunk's
+        // gather, the buffer toggle, the warm restart + its row slices). C keeps the CUDA events /
+        // memcpy / async launches, the warm stop/wait and the warm_rows IO.
+        const auto lp = basalt::core::m283::blood_land_plan(
+            true, (bool) ple_next.get(), side, m.ple_go == nullptr, m.ple_pageable[ple_buf].empty(),
+            (uint64_t) c0, (uint64_t) T, (uint64_t) n, (uint64_t) ple_buf, m.warm.pending,
+            m.warm.run_pos0 == pos0, m.warm.tok.size(), 2048);
+        if (lp.ok) {
+            m283_planned = true;
+            m283_state = lp.state;
+            side = lp.side != 0;
+            m283_next_gather = lp.next_gather;
+            m283_gather_buf = lp.gather_buf;
+            m283_buf_new = lp.buf_new;
+            m283_warm_restart = lp.warm_restart;
+            m283_warm_slices = lp.warm_slices;
+            for (uint64_t w = 0; w < lp.warm_slices && w < 64; ++w) {
+                m283_slice_a[w] = lp.slice_a[w];
+                m283_slice_b[w] = lp.slice_b[w];
+            }
+        }
+    }
+    if (m283_on && m283_state == -1) {   // the gather future failed: an explicit rejection.
+        err = ple_next_err;
+        return false;
+    }
+    if (!m283_planned) {
+        // stock (env OFF or the Blood plan unavailable): the safe fallback.
+        if (!ple_next.get()) {
+            err = ple_next_err;
+            return false;
+        }
+        // (a pinned buffer only: a pageable copy stages through the host)
+        side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
+        m283_next_gather = (c0 + T < n) ? 1 : 0;
+        m283_gather_buf = (uint64_t) (ple_buf ^ 1);
+        m283_buf_new = (uint64_t) (ple_buf ^ 1);
+        m283_warm_restart = (m.warm.pending && m.warm.run_pos0 == pos0) ? 1 : 0;
+        m283_warm_slices = 0;
+        if (m283_warm_restart) {
+            const uint64_t len = m.warm.tok.size();
+            m283_warm_slices = len > 2 ? (len - 2 + 2047) / 2048 : 0;
+            if (m283_warm_slices > 64) m283_warm_slices = 64;
+            for (uint64_t w = 0; w < m283_warm_slices; ++w) {
+                m283_slice_a[w] = 2 + w * 2048;
+                uint64_t b = m283_slice_a[w] + 2048;
+                if (b > len) b = len;
+                m283_slice_b[w] = b;
+            }
+        }
+    }
+#else
     if (!ple_next.get()) {
         err = ple_next_err;
         return false;
     }
     // (a pinned buffer only: a pageable copy stages through the host)
     side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
+    uint64_t m283_slice_a[64] = {0}, m283_slice_b[64] = {0};
+    uint64_t m283_next_gather = (c0 + T < n) ? 1 : 0;
+    uint64_t m283_gather_buf = (uint64_t) (ple_buf ^ 1);
+    uint64_t m283_buf_new = (uint64_t) (ple_buf ^ 1);
+    uint64_t m283_warm_restart = (m.warm.pending && m.warm.run_pos0 == pos0) ? 1 : 0;
+    uint64_t m283_warm_slices = 0;
+    if (m283_warm_restart) {
+        const uint64_t len = m.warm.tok.size();
+        m283_warm_slices = len > 2 ? (len - 2 + 2047) / 2048 : 0;
+        if (m283_warm_slices > 64) m283_warm_slices = 64;
+        for (uint64_t w = 0; w < m283_warm_slices; ++w) {
+            m283_slice_a[w] = 2 + w * 2048;
+            uint64_t b = m283_slice_a[w] + 2048;
+            if (b > len) b = len;
+            m283_slice_b[w] = b;
+        }
+    }
+#endif
     cudaStream_t const up = side ? m.copy : m.cs;
     const size_t bytes = (size_t) T * N * sizeof(float);
     const auto check = [&](cudaError_t status, const char* step) {
@@ -122,16 +228,16 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
                  !check(cudaStreamWaitEvent(m.copy, m.ple_go), "wait for start"))) return false;
     if (!check(cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, up), "copy") ||
         !check(cudaEventRecord(m.ple_copied[ple_buf], up), "record completion")) return false;
-    if (c0 + T < n) {
+    if (m283_next_gather) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
-        if (!check(cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]), "wait for previous buffer")) return false;
-        ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = ple_buf ^ 1] {
+        if (!check(cudaEventSynchronize(m.ple_copied[m283_gather_buf]), "wait for previous buffer")) return false;
+        ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = (int) m283_gather_buf] {
             return run.ple_gather(c1, b, run.ple_next_err);
         });
     }
     if (side) ple_wait = m.ple_copied[ple_buf];
-    ple_buf ^= 1;
-    if (m.warm.pending && m.warm.run_pos0 == pos0) {
+    ple_buf = (int) m283_buf_new;
+    if (m283_warm_restart) {
         m.warm.pending = false;
         if (m.warm.fut.valid()) {
             m.warm.stop.store(true, std::memory_order_release);
@@ -141,15 +247,18 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
         const auto consts = m.ss->ple.consts;
         auto* const table = m.ss->ple.table;
         if (table != nullptr) {
-            m.warm.fut = std::async(std::launch::async, [&m = m, consts, table] {
+            m.warm.fut = std::async(std::launch::async, [&m = m, consts, table, slices = m283_warm_slices,
+                                                          sa = m283_slice_a, sb = m283_slice_b] {
                 try {
-                    constexpr size_t kSlice = 2048;   // tokens per request, so the reader is shared with the chunk reads
                     const std::vector<int64_t>& w = m.warm.tok;
                     std::vector<uint32_t> rows;
                     std::string e;
-                    for (size_t a = 2; a < w.size(); a += kSlice) {
+                    // M283: Blood planned the warm tokens' row slices (kSlice tokens per request, from
+                    // token 2); C keeps the stop check, the ngram_rows hashing and the warm_rows IO.
+                    for (uint64_t q = 0; q < slices; ++q) {
                         if (m.warm.stop.load(std::memory_order_acquire)) return;
-                        const size_t b = std::min(a + kSlice, w.size());
+                        const size_t a = (size_t) sa[q];
+                        const size_t b = (size_t) sb[q];
                         rows.resize((b - a) * basalt::kernels::PLE_N_HEADS);
                         for (size_t i = a; i < b; ++i) {
                             const int32_t tok = (int32_t) w[i];
@@ -183,8 +292,28 @@ bool Prefill::Run::Chunk::ple_rows() {
         const auto tp = Clock::now();
         const basalt::kernels::PleWeights& pw = ss.ple.w;
         const int64_t HD = basalt::kernels::ple_hc_dim();
+#ifdef BLOOD_M283_PLE_STRIPE
+        const bool m283_on = basalt::core::m283::blood_ple_stripe_enabled();
+        uint64_t per_token = 0, m283_SB = 0;
+        if (m283_on) {
+            // M283: Blood plans the sub-batch carve plan (the per-token scratch bytes, the sub-batch
+            // size = the idle scratch region over the per-token bytes). C keeps the carve pointers and
+            // the GEMM / post-op kernels.
+            const auto rp = basalt::core::m283::blood_rows_plan((uint64_t) T, m.region_bytes, (uint64_t) HD,
+                                                                (uint64_t) N);
+            if (rp.ok) { per_token = rp.per_token; m283_SB = rp.SB; }
+        }
+        if (!m283_on || m283_SB == 0) {
+            // stock (env OFF or the Blood plan unavailable): the safe fallback.
+            per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
+            m283_SB = (uint64_t) std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+            if (m283_SB == 0) m283_SB = (uint64_t) T;   // a degenerate region: the whole chunk at once.
+        }
+        const int64_t SB = (int64_t) m283_SB;
+#else
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+#endif
         for (int64_t s0 = 0; s0 < T; s0 += SB) {
             const int64_t nb = std::min(SB, T - s0);
             uint8_t* q = m.region;

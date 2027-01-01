@@ -1,0 +1,203 @@
+namespace bbm5a
+
+// MF4: the Gemma 4 / Muse session lifecycle state machine in pure Blood (gemma4 session_state.cpp /
+// session_decode.cpp are the consumers). Blood is the decision-maker for the conversation checkpoint-restore
+// state machine -- the checkpoint validation, the sliding-window ring checkpoint region (the ring wrap: a run to
+// the ring's end, then its start), the restore state reset, the cells copy plan (the slot reuse / positional
+// cache compatibility), the cell bytes / format and the decode-window start validation; C keeps the device
+// memory, the CUDA streams and the model state. This is modularised business logic (the lifecycle state
+// machine), not a small arithmetic shim. The decisions:
+//   checkpoint_validate   - running_state (session_state.cpp:18-24): pos < 0 || pos > context || (save && pos >
+//                           cells_valid) -> 1; save && stale -> 2; save && hist_size - pos > k_chunk -> 3; save
+//                           && pos > hist_size -> 4; else 0.
+//   ring_checkpoint       - running_state ring region (session_state.cpp:37-44): pos < window -> one region
+//                           {0, pos*cs} (the ring maps only the held positions, cells 0..pos-1); else first =
+//                           ((pos-window) % cap + cap) % cap, run = min(window, cap-first), two regions
+//                           {first*cs, run*cs} + {0, (window-run)*cs} (the ring wraps: a run to the end, then
+//                           its start).
+//   restore_reset         - running_restored (session_state.cpp:59-66): pos < 0 || pos > cells_valid -> error;
+//                           else cells_valid = pos, hist_resize = pos, win_rows = 0, ds_pending = 0, stale = false.
+//   cells_copy_plan       - cells_plan (session_state.cpp:69-87): positions < 0 || positions > context ||
+//                           positions > cells_valid -> false; !pooled_empty && positions > pooled_backed -> false;
+//                           positions > cap -> false; else true.
+//   cell_bytes            - cell_bytes (session_state.cpp:118 + kernels.hpp:55 kv_row_bytes): n_kv *
+//                           kv_row_bytes(hd, kv_type); kv_row_bytes = F4(2) ? hd/2 + hd/16 : F8(1) ? hd : hd*2.
+//   cell_format           - cell_format (session_internal.hpp:175): F4(2) -> 5, F8(1) -> 1, F16(0) -> 3.
+//   decode_window_validate - session_decode.cpp:12-13 window start: pos < 0 || pos > cells_valid -> 1; stale &&
+//                           pos > 0 -> 2; else 0.
+// Constants mirror gemma4 model.hpp (kChunk 2048), kernels.hpp (KvType F16 0 / F8 1 / F4 2, kv_row_bytes),
+// session_internal.hpp (cell_format). Sizes use mf4_wide_mul (shift-add, exact mod 2^64) since pos*cs / first*cs
+// / run*cs cross 2^31 at 512K context.
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF4_K_CHUNK: i64 = 2048i64           // model.hpp kChunk (the rings hold while the session has not run more than kChunk rows past pos)
+const MF4_KV_F16: i64 = 0i64
+const MF4_KV_F8: i64 = 1i64
+const MF4_KV_F4: i64 = 2i64
+
+fn mf4_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf4_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf4_wide_mul(a, b) = a * b mod 2^64 via shift-add (the Blood's native u64 `*` chains fine for a single product
+// but a chained multiply + add with a 2^64 intermediate corrupts the sum; shift-add is exact mod 2^64, proven in
+// MF3). pos*cs / first*cs / run*cs cross 2^31 at 512K context, so the ring region sizes use it.
+fn mf4_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf4_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+// kv_row_bytes(hd, kv_type) = F4 ? hd/2 + hd/16 : F8 ? hd : hd*2 (kernels.hpp:55).
+fn mf4_kv_row_bytes(hd: i64, kv_type: i64) -> i64 {
+    if kv_type == MF4_KV_F4 { hd / 2i64 + hd / 16i64 }
+    else if kv_type == MF4_KV_F8 { hd }
+    else { hd * 2i64 }
+}
+
+@export("mf4_session_lifecycle")
+pub fn mf4_session_lifecycle(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf4: input too short"); return 1u64; }
+    let mode = mf4_rd(inp, 0u64);
+
+    if mode == 0u64 {   // checkpoint_validate(pos, context, cells_valid, hist_size, k_chunk, stale, save) -> error code.
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf4: checkpoint_validate input too short"); return 1u64; }
+        let pos = mf4_rd(inp, 8u64).to_i64();
+        let context = mf4_rd(inp, 16u64).to_i64();
+        let cells_valid = mf4_rd(inp, 24u64).to_i64();
+        let hist_size = mf4_rd(inp, 32u64).to_i64();
+        let k_chunk = mf4_rd(inp, 40u64).to_i64();
+        let stale = mf4_rd(inp, 48u64) != 0u64;
+        let save = mf4_rd(inp, 56u64) != 0u64;
+        let e = 0i64;
+        if pos < 0i64 || pos > context || (save && pos > cells_valid) { e = 1i64; }
+        else if save && stale { e = 2i64; }
+        else if save && hist_size - pos > k_chunk { e = 3i64; }
+        else if save && pos > hist_size { e = 4i64; }
+        mf4_wr(mut out, 0u64, e.to_u64());
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // ring_checkpoint(pos, window, cap, cs, held_only) -> first, run, n_regions, off1, size1, off2, size2.
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf4: ring_checkpoint input too short"); return 1u64; }
+        let pos = mf4_rd(inp, 8u64).to_i64();
+        let window = mf4_rd(inp, 16u64).to_i64();
+        let cap = mf4_rd(inp, 24u64).to_i64();
+        let cs = mf4_rd(inp, 32u64).to_i64();
+        let held_only = mf4_rd(inp, 40u64) != 0u64;   // cs != 0: the ring maps only the held positions (pos < window -> one region cells 0..pos-1); cs == 0: always the wrap.
+        if held_only && pos < window {   // the ring maps only the held positions: cells 0 .. pos - 1 (one region).
+            mf4_wr(mut out, 0u64, 0u64);                         // first
+            mf4_wr(mut out, 8u64, pos.to_u64());                  // run
+            mf4_wr(mut out, 16u64, 1u64);                         // n_regions
+            mf4_wr(mut out, 24u64, 0u64);                         // off1
+            mf4_wr(mut out, 32u64, mf4_wide_mul(pos.to_u64(), cs.to_u64()));   // size1 = pos*cs
+            mf4_wr(mut out, 40u64, 0u64);                         // off2
+            mf4_wr(mut out, 48u64, 0u64);                         // size2
+            return 0u64;
+        }
+        let first = ((pos - window) % cap + cap) % cap;
+        let run = mf4_min_i(window, cap - first);
+        mf4_wr(mut out, 0u64, first.to_u64());
+        mf4_wr(mut out, 8u64, run.to_u64());
+        mf4_wr(mut out, 16u64, 2u64);
+        mf4_wr(mut out, 24u64, mf4_wide_mul(first.to_u64(), cs.to_u64()));          // off1 = first*cs
+        mf4_wr(mut out, 32u64, mf4_wide_mul(run.to_u64(), cs.to_u64()));             // size1 = run*cs
+        mf4_wr(mut out, 40u64, 0u64);                                                  // off2
+        mf4_wr(mut out, 48u64, mf4_wide_mul((window - run).to_u64(), cs.to_u64()));    // size2 = (window-run)*cs
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // restore_reset(pos, cells_valid) -> error, cells_valid, hist_resize, win_rows, ds_pending, stale.
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf4: restore_reset input too short"); return 1u64; }
+        let pos = mf4_rd(inp, 8u64).to_i64();
+        let cells_valid = mf4_rd(inp, 16u64).to_i64();
+        if pos < 0i64 || pos > cells_valid {
+            mf4_wr(mut out, 0u64, 1u64);                       // error
+            mf4_wr(mut out, 8u64, cells_valid.to_u64());        // cells_valid unchanged
+            mf4_wr(mut out, 16u64, 0u64);                       // hist_resize
+            mf4_wr(mut out, 24u64, 0u64);                       // win_rows
+            mf4_wr(mut out, 32u64, 0u64);                       // ds_pending
+            mf4_wr(mut out, 40u64, 0u64);                       // stale
+            return 0u64;
+        }
+        mf4_wr(mut out, 0u64, 0u64);                            // error ok
+        mf4_wr(mut out, 8u64, pos.to_u64());                     // cells_valid = pos
+        mf4_wr(mut out, 16u64, pos.to_u64());                    // hist_resize = pos
+        mf4_wr(mut out, 24u64, 0u64);                            // win_rows = 0
+        mf4_wr(mut out, 32u64, 0u64);                            // ds_pending = 0
+        mf4_wr(mut out, 40u64, 0u64);                            // stale = false
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // cells_copy_plan(positions, context, cells_valid, cap, pooled_empty, pooled_backed) -> ok.
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf4: cells_copy_plan input too short"); return 1u64; }
+        let positions = mf4_rd(inp, 8u64).to_i64();
+        let context = mf4_rd(inp, 16u64).to_i64();
+        let cells_valid = mf4_rd(inp, 24u64).to_i64();
+        let cap = mf4_rd(inp, 32u64).to_i64();
+        let pooled_empty = mf4_rd(inp, 40u64) != 0u64;
+        let pooled_backed = mf4_rd(inp, 48u64).to_i64();
+        let ok = 1i64;
+        if positions < 0i64 || positions > context || positions > cells_valid { ok = 0i64; }
+        else if !pooled_empty && positions > pooled_backed { ok = 0i64; }
+        else if positions > cap { ok = 0i64; }
+        mf4_wr(mut out, 0u64, ok.to_u64());
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // cell_bytes(n_kv, hd, kv_type) = n_kv * kv_row_bytes(hd, kv_type).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf4: cell_bytes input too short"); return 1u64; }
+        let n_kv = mf4_rd(inp, 8u64).to_i64();
+        let hd = mf4_rd(inp, 16u64).to_i64();
+        let kv_type = mf4_rd(inp, 24u64).to_i64();
+        let row = mf4_kv_row_bytes(hd, kv_type);
+        mf4_wr(mut out, 0u64, mf4_wide_mul(n_kv.to_u64(), row.to_u64()));
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // cell_format(kv_type): F4 -> 5, F8 -> 1, F16 -> 3.
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf4: cell_format input too short"); return 1u64; }
+        let kv_type = mf4_rd(inp, 8u64).to_i64();
+        let f = if kv_type == MF4_KV_F4 { 5i64 } else if kv_type == MF4_KV_F8 { 1i64 } else { 3i64 };
+        mf4_wr(mut out, 0u64, f.to_u64());
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // decode_window_validate(pos, cells_valid, stale) -> error (session_decode.cpp:12-13).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf4: decode_window_validate input too short"); return 1u64; }
+        let pos = mf4_rd(inp, 8u64).to_i64();
+        let cells_valid = mf4_rd(inp, 16u64).to_i64();
+        let stale = mf4_rd(inp, 24u64) != 0u64;
+        let e = 0i64;
+        if pos < 0i64 || pos > cells_valid { e = 1i64; }
+        else if stale && pos > 0i64 { e = 2i64; }
+        mf4_wr(mut out, 0u64, e.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf4: unknown mode");
+    return 1u64;
+}

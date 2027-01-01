@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "gdn_fold.hpp"
 #include "record.hpp"
+#include "basalt/core/m290_blood_record_lifecycle.hpp"
 #include "expert_plan.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -124,6 +125,39 @@ bool Verifier::WindowRecorder::inputs() {
     // per-layer state indices (GDN and QSA layers are numbered separately)
     gdn_idx.assign((size_t) g.n_layers, -1);
     qsa_idx.assign((size_t) g.n_layers, -1);
+#ifdef BLOOD_M290_RECORD_LIFECYCLE
+    // M290: Blood plans the per-layer state index mapping (a QSA layer -> qsa_idx, else gdn_idx, each
+    // numbered separately) + gdn_first (the stage's first GDN index) + the lazy GDN decision. C keeps
+    // lazy_args (commit_gdn_lazy_args) + lz_open.
+    const bool m290_on = basalt::core::m290::blood_record_lifecycle_enabled();
+    bool m290_lm_ok = false;
+    basalt::core::m290::LayerMappingPlanM m290_lm{};
+    if (m290_on && g.n_layers <= 128) {
+        std::vector<uint64_t> is_qsa((size_t) g.n_layers, 0);
+        for (int64_t l = 0; l < g.n_layers; ++l) is_qsa[(size_t) l] = is_qsa_layer(g, l) ? 1 : 0;
+        m290_lm = basalt::core::m290::blood_layer_mapping_plan(
+            (uint64_t) g.n_layers, (uint64_t) v_.lb_, (uint64_t) v_.le_, v_.lazy_on(), v_.batch_rec_,
+            cs == v_.cs_, dm, is_qsa.data());
+        m290_lm_ok = m290_lm.ok;
+    }
+    if (m290_lm_ok) {
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            gdn_idx[(size_t) l] = m290_lm.gdn_idx[l];
+            qsa_idx[(size_t) l] = m290_lm.qsa_idx[l];
+        }
+        gdn_first = m290_lm.gdn_first;
+        lazy = m290_lm.lazy != 0;
+    } else {
+        int64_t qi = 0, gi = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
+            else gdn_idx[(size_t) l] = gi++;
+        }
+        gdn_first = -1;
+        for (int64_t l = v_.lb_; l < v_.le_ && gdn_first < 0; ++l) gdn_first = gdn_idx[(size_t) l];
+        lazy = v_.lazy_on() && !v_.batch_rec_ && cs == v_.cs_ && dm;
+    }
+#else
     {
         int64_t qi = 0, gi = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -135,6 +169,7 @@ bool Verifier::WindowRecorder::inputs() {
     gdn_first = -1;
     for (int64_t l = v_.lb_; l < v_.le_ && gdn_first < 0; ++l) gdn_first = gdn_idx[(size_t) l];
     lazy = v_.lazy_on() && !v_.batch_rec_ && cs == v_.cs_ && dm;
+#endif
     lazy_args = lazy ? v_.commit_gdn_lazy_args() : GdnCommitLayers{};
     lz_open = false;
     return true;

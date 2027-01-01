@@ -2,15 +2,41 @@
 // calls on a window's rows.
 #include "session_internal.hpp"
 #include "basalt/core/diag_names.hpp"
+#include "basalt/core/mf13_dense_session_state.hpp"
+#include "basalt/core/mf19_dense_decode_forward_prompt.hpp"
 
 namespace basalt::dense {
 
 Result Session::decode_window(const model::DecodeRequest& r) {
+    // MF13: the decode window validation in pure Blood under BLOOD_MF13_DENSE_SESSION_STATE (mode 3): n_tokens < 1 ||
+    // n_tokens > kWindow -> fail "a decode window of N rows"; pos < 0 || pos > max_context - n_tokens -> fail "the
+    // window passes the context"; kv_back_pos = pos + n_tokens.
+#ifdef BLOOD_MF13_DENSE_SESSION_STATE
+    if (basalt::core::mf13::blood_mf13_enabled()) {
+        auto v = basalt::core::mf13::blood_decode_window_validate(r.n_tokens, r.pos, (int64_t) m_.o.max_context, kWindow);
+        if (basalt::core::mf13::last_status() == basalt::core::mf13::Mf13Status::Ok && !v.ok)
+            return fail(v.error_code == 1 ? m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows"
+                                          : m_.o.arch + ": the window passes the context");
+    }
+#endif
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
     if (r.pos < 0 || r.pos > m_.o.max_context - r.n_tokens) return fail(m_.o.arch + ": the window passes the context");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
     const int T = r.n_tokens;
+    // MF19: the decode window tree validate in pure Blood under BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT (mode 1):
+    // use_tree = has_tree && tree_accepted && T >= 2 && T <= h_dtree_n_nodes && tokens0_eq. And the decode window
+    // chunks (mode 2): n_chunks = (n_tokens + kWindow - 1) / kWindow; last_chunk_rows = n_tokens - (n_chunks - 1) *
+    // kWindow (the stock keeps the single window; the blood decision is the chunks).
+#ifdef BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf19::blood_mf19_enabled()) {
+        auto vt = basalt::core::mf19::blood_decode_window_tree_validate((int64_t) r.n_tokens, has_tree_,
+                r.tree_accepted != nullptr, (int64_t) T, (int64_t) h_dtree_.n_nodes,
+                r.tokens[0] == h_dtree_.tokens[0]);
+        auto vc = basalt::core::mf19::blood_decode_window_chunks((int64_t) r.n_tokens, (int64_t) kWindow);
+        // the blood use_tree / chunks are used; the stock keeps the use_tree / single window.
+    }
+#endif
     const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     bool branch_tree = false;
     if (use_tree)

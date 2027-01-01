@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>   // M219: the m193 dense.index plan call counter
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -87,7 +88,132 @@ struct IndexText {
     }
 };
 
+// ---- M193: the pure-Blood dense.index plan across the thinnest ABI (blood_m193.dll). Under
+// BLOOD_M193_BLOOD_PLAN=1 the host planning - the 19-field parse, the skip-set compact re-placement,
+// the pool, the per-layer buckets - comes from the Blood m189 plan; the stock C++ parse below stays
+// the default. The ABI is loaded once (the engine is Windows; the cdylib sits beside it). A Blood
+// failure is fatal HERE, before any CUDA: a bad index fails closed instead of falling back to the
+// stock parse and pretending to have succeeded. The plan rows carry the compacted dst_off and the
+// skipped flags, so the per-row WeightRef build and the CUDA allocate/upload below are unchanged.
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef uint64_t (*M193FnPlan)(const uint8_t*, size_t, uint64_t, int64_t, const uint8_t*, size_t,
+                               uint8_t*, size_t, uint8_t*, size_t);
+typedef int32_t (*M193FnEnter)(void);
+typedef void (*M193FnLeave)(void);
+M193FnPlan g_m193_plan = nullptr;
+M193FnEnter g_m193_enter = nullptr;
+M193FnLeave g_m193_leave = nullptr;
+std::atomic<uint64_t> g_m193_calls{0};   // M219: the Blood dense.index plan invocations (read-only debug).
+
+bool m193_enabled() {
+    const char* e = std::getenv("BLOOD_M193_BLOOD_PLAN");
+    return e != nullptr && std::string(e) == "1";
+}
+
+bool m193_abi(std::string& err) {
+    if (g_m193_plan != nullptr) return true;
+    HMODULE h = LoadLibraryA("blood_m193.dll");
+    if (h == nullptr) { err = "BLOOD_M193_BLOOD_PLAN=1 but blood_m193.dll did not load"; return false; }
+    g_m193_plan = (M193FnPlan)GetProcAddress(h, "m193_plan_dense");
+    g_m193_enter = (M193FnEnter)GetProcAddress(h, "blood_thread_enter");
+    g_m193_leave = (M193FnLeave)GetProcAddress(h, "blood_thread_leave");
+    if (g_m193_plan == nullptr || g_m193_enter == nullptr || g_m193_leave == nullptr) {
+        err = "blood_m193.dll is missing the plan symbols"; return false;
+    }
+    return true;
+}
+
+uint64_t m193_rd(const uint8_t* b, int off) { uint64_t v = 0; memcpy(&v, b + off, 8); return v; }
+int64_t m193_rdi(const uint8_t* b, int off) { int64_t v = 0; memcpy(&v, b + off, 8); return v; }
+
+// Run the Blood plan over the pack's dense index. arena_bytes 0 means "no arena constraint" (the
+// pool_bytes / pool_bytes_by_layer prepare-only path). Fills rows (compacted dst_off), pool, align,
+// skipped and - when per_layer is given - the per-layer buckets and shared.
+bool m193_plan_run(const PackFiles& pack, uint64_t arena_bytes, int64_t n_layers,
+                   const std::set<std::string>* skip, std::vector<IndexRow>& rows, uint64_t& pool,
+                   int& align, std::vector<bool>& skipped, std::vector<uint64_t>* per_layer,
+                   uint64_t& shared, std::string& err) {
+    if (!m193_abi(err)) return false;
+    std::vector<uint8_t> raw;
+    if (!read_range(pack.index, raw, err)) { if (err.empty()) err = "no pack index"; return false; }
+    std::string text(raw.begin(), raw.end());
+    std::string skip_names;
+    if (skip != nullptr) {
+        for (const auto& n : *skip) { skip_names += n; skip_names += "\n"; }
+    }
+    const int max_rows = 16384;
+    std::vector<uint8_t> out(56 + (size_t)(n_layers > 0 ? n_layers : 0) * 8 + (size_t)max_rows * 480, 0);
+    std::vector<uint8_t> errbuf(512, 0);
+    const uint64_t arena_arg = arena_bytes != 0 ? arena_bytes : ~0ULL;
+    g_m193_enter();
+    g_m193_calls.fetch_add(1, std::memory_order_relaxed);   // M219: count the Blood plan invocation.
+    const uint64_t rc = g_m193_plan((const uint8_t*)text.data(), text.size(), arena_arg, n_layers,
+                                    (const uint8_t*)skip_names.data(), skip_names.size(),
+                                    out.data(), out.size(), errbuf.data(), errbuf.size());
+    g_m193_leave();
+    if (rc != 0) { err = std::string((char*)errbuf.data()); if (err.empty()) err = "Blood dense.index plan failed"; return false; }
+    pool = m193_rd(out.data(), 0);
+    align = (int)m193_rd(out.data(), 8);
+    const uint64_t nl = m193_rd(out.data(), 40);
+    const uint64_t n_rows = m193_rd(out.data(), 48);
+    if (n_rows > (uint64_t)max_rows) { err = "the Blood plan returned more rows than the buffer holds"; return false; }
+    const int row_base = 56 + (int)nl * 8;
+    if (per_layer != nullptr) {
+        per_layer->assign((size_t)nl, 0);
+        for (uint64_t i = 0; i < nl; i++) (*per_layer)[i] = m193_rd(out.data(), 56 + (int)i * 8);
+        shared = m193_rd(out.data(), 32);
+    }
+    rows.resize((size_t)n_rows);
+    skipped.assign((size_t)n_rows, false);
+    for (uint64_t i = 0; i < n_rows; i++) {
+        const uint8_t* r = out.data() + row_base + (int)i * 480;
+        IndexRow ir;
+        char name[256];
+        memcpy(name, r, 256);
+        name[255] = 0;
+        ir.name = name;
+        ir.file = (int)m193_rdi(r, 256);
+        ir.kind = (WeightKind)m193_rdi(r, 264);
+        ir.raw16 = m193_rd(r, 272) != 0;
+        ir.src_off = m193_rd(r, 280);
+        ir.src_bytes = m193_rd(r, 288);
+        ir.dst_off = m193_rd(r, 296);
+        ir.dst_bytes = m193_rd(r, 304);
+        ir.ne0 = m193_rdi(r, 312);
+        ir.ne1 = m193_rdi(r, 320);
+        ir.code_bits = (int)m193_rdi(r, 336);
+        ir.code_bias = (int)m193_rdi(r, 344);
+        ir.group_elems = (int)m193_rdi(r, 352);
+        ir.codebook = (int)m193_rdi(r, 360);
+        ir.has_offset = (int)m193_rdi(r, 368);
+        ir.codes_bytes = m193_rd(r, 376);
+        ir.scales_bytes = m193_rd(r, 384);
+        ir.offset_bytes = m193_rd(r, 392);
+        ir.scales_fp16 = (int)m193_rdi(r, 400);
+        ir.act_kind = (int)m193_rdi(r, 408);
+        skipped[i] = m193_rd(r, 416) != 0;
+        rows[i] = ir;
+    }
+    return true;
+}
+#endif  // _WIN32
+
 }  // namespace
+
+namespace m193 {
+// M219: the Blood dense.index plan invocations so far (read-only debug for the real-load A/B - the
+// actual runtime count, not a deterministic expectation). (Unqualified: we are inside basalt::core,
+// so this is basalt::core::m193 - a qualified `basalt::core::m193` here would nest as
+// basalt::core::basalt::core::m193 and mismatch the bb88_bridge forward declaration.)
+uint64_t call_count() { return g_m193_calls.load(std::memory_order_relaxed); }
+}  // namespace m193
 
 PackFiles PackFiles::from(const ModelSources& s) {
     PackFiles p;
@@ -99,6 +225,16 @@ PackFiles PackFiles::from(const ModelSources& s) {
 bool WeightTable::pool_bytes(const PackFiles& pack, uint64_t& out, std::string& err,
                              const std::set<std::string>* skip) {
     const std::string path = pack.index.path;
+#ifdef _WIN32
+    if (m193_enabled()) {
+        std::vector<IndexRow> rows;
+        std::vector<bool> skipped;
+        uint64_t shared = 0;
+        int align_b = 0;
+        if (!m193_plan_run(pack, 0, 0, skip, rows, out, align_b, skipped, nullptr, shared, err)) return false;
+        return true;
+    }
+#endif
     IndexText f;
     if (!f.open(pack.index, err)) { err = "cannot open " + path + (err.empty() ? "" : " (" + err + ")"); return false; }
     char line[1024];
@@ -134,6 +270,16 @@ bool WeightTable::pool_bytes(const PackFiles& pack, uint64_t& out, std::string& 
 bool WeightTable::pool_bytes_by_layer(const PackFiles& pack, int64_t n_layers, std::vector<uint64_t>& per_layer,
                                       uint64_t& shared, std::string& err, const std::set<std::string>* skip) {
     if (n_layers < 0) { err = "negative layer count"; return false; }
+#ifdef _WIN32
+    if (m193_enabled()) {
+        std::vector<IndexRow> rows;
+        std::vector<bool> skipped;
+        uint64_t pool_b = 0;
+        int align_b = 0;
+        if (!m193_plan_run(pack, 0, n_layers, skip, rows, pool_b, align_b, skipped, &per_layer, shared, err)) return false;
+        return true;
+    }
+#endif
     IndexText f;
     if (!f.open(pack.index, err)) { err = "cannot open " + pack.index.path + (err.empty() ? "" : " (" + err + ")"); return false; }
     per_layer.assign((size_t) n_layers, 0);
@@ -192,66 +338,81 @@ bool WeightTable::index_code_bits(const PackFiles& pack, const std::string& name
 
 bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
                        const std::set<std::string>* skip, bool report_progress, LoadPlan* into) {
-    IndexText idx;
-    if (!idx.open(pack.index, err)) { err = "cannot open " + pack.index.path; return false; }
-
+    std::vector<IndexRow> rows;
     uint64_t pool = 0;
     int align = 0;
-    std::vector<IndexRow> rows;
-    char line[1024];
-    while (idx.next(line, sizeof line)) {
-        if (line[0] == '#') {
-            unsigned long long p = 0;
-            int a = 0, t = 0;
-            if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &t) == 3) { pool = p; align = a; }
-            continue;
-        }
-        IndexRow r;
-        char name[256] = {0};
-        int kind = 0;
-        // The format is written when the model file is built and is space-separated with no quoting; a name with a
-        // space in it would break the parse, which is why the parser REFUSES rather than taking what it got.
-        const int n = std::sscanf(line,
-                                  "%255s %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64
-                                  " %d %d %d %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %d %d",
-                                  name, &r.file, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes,
-                                  &r.ne0, &r.ne1, &r.code_bits, &r.code_bias, &r.group_elems, &r.codebook,
-                                  &r.has_offset, &r.codes_bytes, &r.scales_bytes, &r.offset_bytes,
-                                  &r.scales_fp16, &r.act_kind);
-        if (n != 19) {
-            // A malformed index line is a WRONG BYTE OFFSET waiting to happen, and a wrong offset decodes to
-            // a plausible weight.  Refuse loudly instead of loading the rows that happened to parse.
-            err = "dense index: could not parse a row (" + std::to_string(n) + " of 19 fields)";
+    std::vector<bool> skipped;
+#ifdef _WIN32
+    if (m193_enabled()) {
+        // M193: the host planning - the 19-field parse, the skip-set compact re-placement, the pool and
+        // the skipped flags - comes from the pure Blood plan across the thinnest ABI. A Blood failure
+        // is fatal here, before any CUDA: fail closed, no fallback to the stock parse.
+        uint64_t shared = 0;
+        if (!m193_plan_run(pack, arena_bytes, 0, skip, rows, pool, align, skipped, nullptr, shared, err)) {
             return false;
         }
-        r.name = name;
-        // 16-bit floats are stored as they are in the GGUF:
-        // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
-        if (kind == 4 || kind == 5) {
-            r.raw16 = true;
-            kind = kind == 4 ? (int) WeightKind::Bf16InF32 : (int) WeightKind::F16InF32;
-        }
-        r.kind = (WeightKind) kind;
-        rows.push_back(r);
-    }
+        if (rows.empty()) { err = "the dense index has no header or no rows"; return false; }
+    } else
+#endif
+    {
+        IndexText idx;
+        if (!idx.open(pack.index, err)) { err = "cannot open " + pack.index.path; return false; }
 
-    if (pool == 0 || rows.empty()) { err = "the dense index has no header or no rows"; return false; }
-    // A skip set compacts the arena.  Kept rows are re-placed in index order at the index's
-    // alignment; skipped rows keep their metadata and get no bytes.
-    std::vector<bool> skipped(rows.size(), false);
-    if (skip != nullptr) {
-        const uint64_t a = align > 0 ? (uint64_t) align : 256;
-        uint64_t at = 0;
-        for (size_t i = 0; i < rows.size(); ++i) {
-            if (skip->count(rows[i].name)) { skipped[i] = true; continue; }
-            rows[i].dst_off = at;
-            uint64_t aligned = 0;
-            if (!align_up_u64(rows[i].dst_bytes, a, aligned) || !add_u64(at, aligned, at)) {
-                err = rows[i].name + ": compacted arena size overflows";
+        char line[1024];
+        while (idx.next(line, sizeof line)) {
+            if (line[0] == '#') {
+                unsigned long long p = 0;
+                int a = 0, t = 0;
+                if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &t) == 3) { pool = p; align = a; }
+                continue;
+            }
+            IndexRow r;
+            char name[256] = {0};
+            int kind = 0;
+            // The format is written when the model file is built and is space-separated with no quoting; a name with a
+            // space in it would break the parse, which is why the parser REFUSES rather than taking what it got.
+            const int n = std::sscanf(line,
+                                      "%255s %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64
+                                      " %d %d %d %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %d %d",
+                                      name, &r.file, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes,
+                                      &r.ne0, &r.ne1, &r.code_bits, &r.code_bias, &r.group_elems, &r.codebook,
+                                      &r.has_offset, &r.codes_bytes, &r.scales_bytes, &r.offset_bytes,
+                                      &r.scales_fp16, &r.act_kind);
+            if (n != 19) {
+                // A malformed index line is a WRONG BYTE OFFSET waiting to happen, and a wrong offset decodes to
+                // a plausible weight.  Refuse loudly instead of loading the rows that happened to parse.
+                err = "dense index: could not parse a row (" + std::to_string(n) + " of 19 fields)";
                 return false;
             }
+            r.name = name;
+            // 16-bit floats are stored as they are in the GGUF:
+            // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
+            if (kind == 4 || kind == 5) {
+                r.raw16 = true;
+                kind = kind == 4 ? (int) WeightKind::Bf16InF32 : (int) WeightKind::F16InF32;
+            }
+            r.kind = (WeightKind) kind;
+            rows.push_back(r);
         }
-        pool = at;
+
+        if (pool == 0 || rows.empty()) { err = "the dense index has no header or no rows"; return false; }
+        // A skip set compacts the arena.  Kept rows are re-placed in index order at the index's
+        // alignment; skipped rows keep their metadata and get no bytes.
+        skipped.assign(rows.size(), false);
+        if (skip != nullptr) {
+            const uint64_t a = align > 0 ? (uint64_t) align : 256;
+            uint64_t at = 0;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (skip->count(rows[i].name)) { skipped[i] = true; continue; }
+                rows[i].dst_off = at;
+                uint64_t aligned = 0;
+                if (!align_up_u64(rows[i].dst_bytes, a, aligned) || !add_u64(at, aligned, at)) {
+                    err = rows[i].name + ": compacted arena size overflows";
+                    return false;
+                }
+            }
+            pool = at;
+        }
     }
     if (arena_bytes < pool) {
         err = "arena is " + std::to_string(arena_bytes) + " B but the index needs " + std::to_string(pool);

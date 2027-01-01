@@ -1,0 +1,160 @@
+namespace bbm5a
+
+// MF29: the DeepSeek v4 dspark drafter actual nonCUDA host state/control in pure Blood (deepseek41 dspark.cpp
+// DsparkDrafter::create dims / feature_floats / open_window / inject ring + dspark_load.cpp kept_experts keep are the
+// consumers). Blood is the decision-maker for the DeepSeek v4 dspark drafter actual nonCUDA host state/control -- the
+// create dims (n_win = max(windows, 1); batch_cap = clamp(n_win, 1, kDsparkMaxBatchSlots); mws_rows = min(batch_cap *
+// kT, 20)), the feature floats (kN * target_layers.size()), the open window (opened < ring_pos.size() ? opened++ : -1),
+// the inject ring (ring_pos[p % kWindowSlots] = p where p = pos0 + r + j), the inject_device validate (w < 0 || w >=
+// ring_size -> error "dspark inject_device: window out of range"; n_rows < 1 -> return true) and the kept experts keep
+// (keep = why_empty && asked > 0 && asked < kExperts ? asked : kExperts). C keeps the actual device launches / OS IO
+// (the cudaMalloc / cudaMemset / cudaFree / cudaEventRecord / cudaStreamWaitEvent / dspark_block_inputs / hc_mixes /
+// rms_norm_rows / hc_pre_rms_norm / native_quantize_q8_1 / native_mmvq / dspark_kv_rope / q_path / sparse_mqa /
+// attn_out_q8 / hc_post / router / dspark_moe_group / dspark_moe_gate_up_grouped / dspark_moe_down_grouped /
+// native_mxfp8_mmvq_pair / inject_staged / dspark_fill_positions / project / ring_of). This is the DeepSeek v4 dspark
+// drafter actual nonCUDA host state/control (the deepseek41 dspark, BEYOND MF21's session_state / session_decode /
+// session_prompt and MF28's prefill host scheduling); MF21 did the DeepSeek v4 session lifecycle, MF28 did the DeepSeek
+// v4 prefill host scheduling, this is the DeepSeek v4 dspark drafter actual nonCUDA host state/control (the create dims,
+// the feature floats, the open window, the inject ring, the inject_device validate, the kept experts keep). Focus
+// meaningful stock caller logic, validate boundaries, fallback and exact side effects, CPU-only source geometry. Don't
+// duplicate MF5b (loader pack geometry) / MF6 (GPU-mode split) / MF21 (session lifecycle) / MF28 (prefill host
+// scheduling). The DeepSeek v4 pack (DeepSeek-V4.1-Flash-1214-UD-IQ1_M, huge) is read-only metadata (not loaded). No
+// Source provenance comment omitted.
+//   dspark_create_dims          - dspark.cpp:41-44: n_win = max(windows, 1); batch_cap = clamp(n_win, 1,
+//                             kDsparkMaxBatchSlots = 8); mws_rows = min(batch_cap * kT, 20) (kT = kDsparkBlock = 5).
+//   dspark_feature_floats       - dspark.cpp:54: kN * target_layers.size() (kN = 5120).
+//   dspark_open_window          - dspark.cpp:108: opened < ring_pos.size() ? opened : -1 (the next window slot, or -1
+//                             when the ring is full).
+//   dspark_inject_ring          - dspark.cpp:130-133: p = pos0 + r + j; ring_slot = p % kWindowSlots; ring_val = p (the
+//                             inject ring: ring_pos[p % kWindowSlots] = p).
+//   dspark_inject_device_validate - dspark.cpp:145-149: w < 0 || w >= ring_size -> error_code 1 Error "dspark
+//                             inject_device: window out of range"; n_rows < 1 -> ok (return true); else ok.
+//   dspark_kept_experts_keep    - dspark_load.cpp:125: keep = why_empty && asked > 0 && asked < kExperts ? asked :
+//                             kExperts (the experts each stage keeps: the ranking's most routed, every one without a
+//                             ranking that reads; kExperts = 128).
+// Constants: kDsparkMaxBatchSlots (8), kT (kDsparkBlock = 5), kN (5120), kWindowSlots (128), kExperts (kDsparkExperts =
+// 128). Sizes use mf29_wide_mul (shift-add, exact mod 2^64, proven in MF3) since kN * target_layers / batch_cap * kT /
+// pos0 + r + j / p % kWindowSlots cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+
+fn mf29_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf29_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf29_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). kN * target_layers / batch_cap *
+// kT / pos0 + r + j / p % kWindowSlots cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+fn mf29_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf29_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn mf29_max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@export("mf29_deepseek41_dspark_drafter")
+pub fn mf29_deepseek41_dspark_drafter(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf29: input too short"); return 1u64; }
+    let mode = mf29_rd(inp, 0u64);
+
+    if mode == 0u64 {   // dspark_create_dims(windows).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf29: dspark_create_dims input too short"); return 1u64; }
+        let windows = mf29_rd(inp, 8u64).to_i64();
+        // n_win = max(windows, 1); batch_cap = clamp(n_win, 1, kDsparkMaxBatchSlots = 8); mws_rows = min(batch_cap *
+        // kT, 20) (kT = kDsparkBlock = 5).
+        let kDsparkMaxBatchSlots = 8i64;
+        let kT = 5i64;
+        let n_win = if windows < 1i64 { 1i64 } else { windows };
+        let batch_cap = if n_win < 1i64 { 1i64 } else if n_win > kDsparkMaxBatchSlots { kDsparkMaxBatchSlots } else { n_win };
+        let mws_rows = if mf29_wide_mul(batch_cap.to_u64(), kT.to_u64()) < 20u64 { mf29_wide_mul(batch_cap.to_u64(), kT.to_u64()) } else { 20u64 };
+        mf29_wr(mut out, 0u64, n_win.to_u64());
+        mf29_wr(mut out, 8u64, batch_cap.to_u64());
+        mf29_wr(mut out, 16u64, mws_rows);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // dspark_feature_floats(n_target_layers).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf29: dspark_feature_floats input too short"); return 1u64; }
+        let n_target_layers = mf29_rd(inp, 8u64);
+        // kN * target_layers.size() (kN = 5120).
+        let kN = 5120u64;
+        let floats = mf29_wide_mul(kN, n_target_layers);
+        mf29_wr(mut out, 0u64, floats);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // dspark_open_window(opened, ring_size).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf29: dspark_open_window input too short"); return 1u64; }
+        let opened = mf29_rd(inp, 8u64).to_i64();
+        let ring_size = mf29_rd(inp, 16u64).to_i64();
+        // opened < ring_pos.size() ? opened : -1 (the next window slot, or -1 when the ring is full).
+        let window = if opened < ring_size { opened } else { -1i64 };
+        mf29_wr(mut out, 0u64, window.to_u64());
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // dspark_inject_ring(pos0, r, j, kWindowSlots).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf29: dspark_inject_ring input too short"); return 1u64; }
+        let pos0 = mf29_rd(inp, 8u64).to_i64();
+        let r = mf29_rd(inp, 16u64).to_i64();
+        let j = mf29_rd(inp, 24u64).to_i64();
+        let kWindowSlots = mf29_rd(inp, 32u64);
+        // p = pos0 + r + j; ring_slot = p % kWindowSlots; ring_val = p (the inject ring: ring_pos[p % kWindowSlots] = p).
+        let p = pos0 + r + j;
+        let ring_slot = (p.to_u64()) % kWindowSlots;
+        let ring_val = p.to_u64();
+        mf29_wr(mut out, 0u64, p.to_u64());
+        mf29_wr(mut out, 8u64, ring_slot);
+        mf29_wr(mut out, 16u64, ring_val);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // dspark_inject_device_validate(w, ring_size, n_rows).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf29: dspark_inject_device_validate input too short"); return 1u64; }
+        let w = mf29_rd(inp, 8u64).to_i64();
+        let ring_size = mf29_rd(inp, 16u64).to_i64();
+        let n_rows = mf29_rd(inp, 24u64).to_i64();
+        // w < 0 || w >= ring_size -> error_code 1 Error "dspark inject_device: window out of range"; n_rows < 1 -> ok
+        // (return true); else ok.
+        if w < 0i64 || w >= ring_size {
+            mf29_wr(mut out, 0u64, 0u64); mf29_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        mf29_wr(mut out, 0u64, 1u64); mf29_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // dspark_kept_experts_keep(why_empty, asked, kExperts).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf29: dspark_kept_experts_keep input too short"); return 1u64; }
+        let why_empty = mf29_rd(inp, 8u64) != 0u64;
+        let asked = mf29_rd(inp, 16u64).to_i64();
+        let kExperts = mf29_rd(inp, 24u64).to_i64();
+        // keep = why_empty && asked > 0 && asked < kExperts ? asked : kExperts (the experts each stage keeps: the
+        // ranking's most routed, every one without a ranking that reads; kExperts = 128).
+        let keep = if why_empty && asked > 0i64 && asked < kExperts { asked } else { kExperts };
+        mf29_wr(mut out, 0u64, keep.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf29: unknown mode");
+    return 1u64;
+}

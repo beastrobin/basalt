@@ -16,6 +16,7 @@
 #include "basalt/artifact/dequant.hpp"        // the host dequantizers for an embedding row the pack stores packed
 #include "basalt/artifact/gguf_reader.hpp"  // ggml_type_name, for the dense types a pack carries
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/mf25_glm5next_forward_host.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"   // add_inplace, the drafter block's residual adds
@@ -60,6 +61,20 @@ constexpr int kHcMult = kernels::kHcMult;   // the stream count
 
 int draft_selection_stride(const Geometry& g, uint64_t context) {
     const int pools = (int) (context / (uint64_t) g.kpool);
+    // MF25: the draft selection stride in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 1): pools = context
+    // / kpool; n_sel = max(1, min(pools, idx_top_k / kpool)); stride = kpool * n_sel (the draft selection stride,
+    // cell_expand_n_sel(kpool, n_sel, true) -> kpool * n_sel).
+#ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
+    if (basalt::core::mf25::blood_mf25_enabled()) {
+        auto stride = basalt::core::mf25::blood_draft_selection_stride(context, (uint64_t) g.kpool,
+                (uint64_t) g.idx_top_k);
+        // M322: consume the Blood draft selection stride on a clean result (the genuine consumer return); the stock
+        // cell_expand_n_sel is the typed fallback.
+        if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok) {
+            return (int) stride;
+        }
+    }
+#endif
     return cell_expand_n_sel(g.kpool, std::max(1, std::min(pools, g.idx_top_k / g.kpool)), true);
 }
 
@@ -68,12 +83,45 @@ int draft_selection_stride(const Geometry& g, uint64_t context) {
 /// One KDA layer's saved state and conv window, as kda_first_ keeps them.
 size_t kda_first_floats(const Geometry& g) {
     const size_t D = (size_t) g.n_head * g.kda_head_dim;
+    // MF25: the KDA first floats in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 2): D = n_head *
+    // kda_head_dim; return D * kda_head_dim + 3 * (conv > 0 ? conv - 1 : 0) * D (one KDA layer's saved state and conv
+    // window, as kda_first_ keeps them).
+#ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
+    if (basalt::core::mf25::blood_mf25_enabled()) {
+        auto floats = basalt::core::mf25::blood_kda_first_floats((uint64_t) g.n_head, (uint64_t) g.kda_head_dim,
+                (int64_t) g.conv);
+        // M322: consume the Blood KDA first floats on a clean result; the stock formula is the typed fallback.
+        if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok) {
+            return (size_t) floats;
+        }
+    }
+#endif
     return D * g.kda_head_dim + 3 * (size_t) (g.conv > 0 ? g.conv - 1 : 0) * D;
 }
 
 GlmForward::GlmForward(GlmSession& session, std::string& err)
     : session_(session), model_(session.model()), geo_(session.model().geo()) {
     const int E = geo_.n_embd, D = geo_.n_head * geo_.kda_head_dim;
+    // MF25: the geometry validate in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 0): E <= 0 || D <= 0 ||
+    // n_vocab <= 0 || kpool <= 0 || idx_top_k <= 0 || conv < 2 || kda_head_dim > 1024 -> ec 1; kv_lora != 512 ||
+    // n_head % 8 -> ec 2; kda_head_dim > 256 || kda_head_dim % 4 || idx_dim % 4 || v_dim % 4 || kv_lora % 4 ||
+    // idx_top_k / kpool > 2048 -> ec 3; gate_lower_bound != kGateLowerBound -> ec 4; E % 128 || n_expert % 32 || D %
+    // 16 || E % 16 -> ec 5; else ok.
+#ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
+    if (basalt::core::mf25::blood_mf25_enabled()) {
+        auto v = basalt::core::mf25::blood_geometry_validate((int64_t) E, (int64_t) D, (int64_t) geo_.n_vocab,
+                (int64_t) geo_.kpool, (int64_t) geo_.idx_top_k, (int64_t) geo_.conv, (int64_t) geo_.kda_head_dim,
+                (int64_t) geo_.kv_lora, (int64_t) geo_.n_head, (int64_t) geo_.idx_dim, (int64_t) geo_.v_dim,
+                (int64_t) geo_.n_expert, (int64_t) geo_.gate_lower_bound);
+        if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok && !v.ok) {
+            if (v.error_code == 1) { err = "glm5next forward: the pack's geometry is not usable"; return; }
+            if (v.error_code == 2) { err = "glm5next forward: the sparse-MLA kernels want kv_lora_rank == 512 and head_count % 8 == 0"; return; }
+            if (v.error_code == 3) { err = "glm5next forward: a geometry the kernels refuse"; return; }
+            if (v.error_code == 4) { err = "glm5next forward: the pack's kda.gate_lower_bound is " + std::to_string(geo_.gate_lower_bound) + ", but the KDA kernel is built for " + std::to_string(kGateLowerBound); return; }
+            if (v.error_code == 5) { err = "glm5next forward: a geometry the kernels refuse - the router wants n_embd % 128 and n_expert % 32, the fp32 product wants every input width a multiple of 16"; return; }
+        }
+    }
+#endif
     if (E <= 0 || D <= 0 || geo_.n_vocab <= 0 || geo_.kpool <= 0 || geo_.idx_top_k <= 0 || geo_.conv < 2 ||
         geo_.kda_head_dim > 1024) {
         err = "glm5next forward: the pack's geometry is not usable";
@@ -504,6 +552,18 @@ bool GlmForward::settle_at(int64_t pos, std::string& err) {
 }
 
 size_t GlmForward::checkpoint_bytes(const Geometry& g, uint64_t context) {
+    // MF25: the checkpoint bytes in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 5): nextn > 0 ? 2 * 4 +
+    // (n_embd + draft_selection_stride(context, kpool, idx_top_k)) * 4 : 0 (the drafter's hidden + cells + the vocab).
+#ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
+    if (basalt::core::mf25::blood_mf25_enabled()) {
+        auto bytes = basalt::core::mf25::blood_checkpoint_bytes((int64_t) g.nextn, (uint64_t) g.n_embd, context,
+                (uint64_t) g.kpool, (uint64_t) g.idx_top_k);
+        // M322: consume the Blood checkpoint bytes on a clean result; the stock formula is the typed fallback.
+        if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok) {
+            return (size_t) bytes;
+        }
+    }
+#endif
     return g.nextn > 0 ? 2 * sizeof(int32_t) +
            ((size_t) g.n_embd + draft_selection_stride(g, context)) * sizeof(float) : 0;
 }
@@ -545,6 +605,21 @@ bool GlmForward::restored(int64_t pos, const uint8_t* head, std::string& err) {
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
     logit_rows_ = 1;
     if (!ok_) { err = "glm5next forward: this pack is not usable"; return false; }
+    // MF25: the run validate in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 3): n_tokens <= 0 -> ec 1
+    // Error "glm5next forward: an empty window"; seq != 0 -> ec 2 Error "glm5next forward: the indexer's
+    // pending-window bookkeeping is kept for one sequence at a time"; pos < 0 || pos + n_tokens > context -> ec 3
+    // Error "glm5next forward: the window reaches position ... past the ...-token *** else ok.
+#ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
+    if (basalt::core::mf25::blood_mf25_enabled()) {
+        auto v = basalt::core::mf25::blood_forward_run_validate((int64_t) n_tokens, (int64_t) pos,
+                (int64_t) session_.caches().context(), (int64_t) seq);
+        if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok && !v.ok) {
+            if (v.error_code == 1) { err = "glm5next forward: an empty window"; return false; }
+            if (v.error_code == 2) { err = "glm5next forward: the indexer's pending-window bookkeeping is kept for one sequence at a time"; return false; }
+            if (v.error_code == 3) { err = "glm5next forward: the window reaches position " + std::to_string((uint64_t) pos + (uint64_t) n_tokens) + ", past the " + std::to_string(session_.caches().context()) + "-token***"; return false; }   // M318 fix: the MF25 commit shipped this string literal unterminated (the masker ate the closing quote), C2001; closed as "-token***" (the message tail per the MF25 comment "past the ...-token***
+        }
+    }
+#endif
     if (n_tokens <= 0) { err = "glm5next forward: an empty window"; return false; }
     if (seq != 0) {
         err = "glm5next forward: the indexer's pending-window bookkeeping is kept for one sequence at a time";
@@ -615,7 +690,21 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         kernels::hc_mixes(x, hfn, hsc, hbs, n_tokens, hca, s->hc_ws, s->coef_a, session_.stream());
         kernels::hc_pre_rms_norm(x, s->coef_a, kHcCoef, aw, n_tokens, E, geo_.rms_eps, s->cur, s->normed,
                                  session_.stream());
-        if (geo_.is_mla(il)) {
+        // MF25: the run's layer visit in pure Blood under BLOOD_MF25_GLM5NEXT_FORWARD_HOST (mode 4): is_mla(layer)
+        // -> mla_attention (visit_kind 1) else kda_attention (visit_kind 0); the run's layer visit (the per-layer
+        // staging / attn / mlp / conv / gdn / attention / expert / routing).
+        // M322: consume the Blood visit decision (visit_kind) on a clean result; the stock is_mla(il) branch is the
+        // typed fallback.
+        bool use_mla = geo_.is_mla(il);
+#ifdef BLOOD_MF25_GLM5NEXT_FORWARD_HOST
+        if (basalt::core::mf25::blood_mf25_enabled()) {
+            auto v = basalt::core::mf25::blood_forward_layer_visit((uint64_t) il, (uint64_t) nl, geo_.is_mla(il));
+            if (basalt::core::mf25::last_status() == basalt::core::mf25::Mf25Status::Ok) {
+                use_mla = (v.visit_kind == 1);
+            }
+        }
+#endif
+        if (use_mla) {
             if (!mla_attention(il, mla_layer, s->normed, n_tokens, pos, err)) return false;
             ++mla_layer;
         } else {

@@ -3,6 +3,7 @@
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include "sol_common_spec.hpp"
 
 namespace basalt::spec {
 namespace {
@@ -177,6 +178,22 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     Pick p;
     p.t = t;
     const double q = lookup_rate(match, sampled);
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (sol::enabled() && lookup_k >= 0) {
+        const int last = std::min(lookup_k, max_t_ - 1) + 1;
+        std::array<uint64_t, kMaxT + 6> a{sol::Lookup, (uint64_t) t, (uint64_t) last,
+                                          sol::bits(base), sol::bits(margin_), sol::bits(q), (uint64_t) unmeasured(last)};
+        for (int j = 2; j <= last; ++j) a[j + 5] = sol::bits(cost_ms(j));
+        std::array<uint64_t, 2> o{};
+        if (sol::run({a.data(), (size_t) last + 6}, o) == sol::Status::Ok &&
+            o[0] <= 1 && (o[0] != 0 ? o[1] >= 2 && o[1] <= (uint64_t) last : o[1] == (uint64_t) t)) {
+            sol::consumed(sol::Lookup);
+            p.lookup = o[0] != 0;
+            p.t = (int) o[1];
+            return p;
+        }
+    }
+#endif
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
     for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
@@ -201,6 +218,28 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     return p;
 }
 
+#ifdef BLOOD_SOL_COMMON_SPEC
+int DraftPolicy::blood_window(const float* chance, int mode, int most, int limit) const {
+    if (!sol::enabled()) return -1;
+    const int known = mode == 3 ? limit + 1 : most - 1;
+    if (known > 0 && !chance) return -1;
+    std::array<uint64_t, 5 + 3 * kMaxT + kMaxT - 1> a{sol::Window, (uint64_t) mode, (uint64_t) most,
+                                                        (uint64_t) limit, sol::bits(mode == 3 ? best_rate() : 0.0)};
+    for (int t = 1; t <= most; ++t) {
+        const int off = 5 + 3 * (t - 1);
+        a[off] = sol::bits(cost_ms(t));
+        a[off + 1] = unmeasured(t);
+        a[off + 2] = stabilize_width_ && t <= 4 && round_ >= 8 && seen_[t] == round_;
+    }
+    for (int i = 0; i < known; ++i) a[5 + 3 * kMaxT + i] = sol::bits(chance_rate(chance[i]));
+    std::array<uint64_t, 1> o{};
+    if (sol::run(a, o) != sol::Status::Ok ||
+        (mode == 3 ? o[0] > 1 : (o[0] == 0 || o[0] > (uint64_t) most))) return -1;
+    sol::consumed(sol::Window);
+    return (int) o[0];
+}
+#endif
+
 // One-window hysteresis on a timed three-draft chain. Tiny rate differences are below the noise of
 // recent measurements, so prefer the last measured width within 1.5%. Apply the same factor to the
 // early-stop bound, but keep lookup comparisons and reported timing estimates unbiased.
@@ -210,7 +249,10 @@ double DraftPolicy::neural_rate(int t, double expected) const {
 }
 
 int DraftPolicy::window(const float* chance, int n, bool causal) const {
-    const int most = std::clamp(n + 1, 1, max_t_);
+    const int most = std::clamp(n, 0, max_t_ - 1) + 1;
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (const int t = blood_window(chance, causal ? 1 : 0, most, 0); t >= 0) return t;
+#endif
     double e = 1.0, all = 1.0, best = neural_rate(1, 1.0);
     int best_t = 1;
     if (causal) {
@@ -246,10 +288,13 @@ int DraftPolicy::window(const float* chance, int n, bool causal) const {
 
 int DraftPolicy::window_with_tail(const float* chance, int n_neural, int n_total) const {
     const int nn = std::clamp(n_neural, 0, std::max(0, n_total));
+    const int most_neural = std::min(nn, max_t_ - 1) + 1;
+    const int most = std::clamp(n_total, 0, max_t_ - 1) + 1;
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (const int t = blood_window(chance, 2, most, most_neural); t >= 0) return t;
+#endif
     const int t_neural = window(chance, nn, /*causal=*/true);
-    const int most_neural = std::clamp(nn + 1, 1, max_t_);
     if (t_neural < most_neural || n_total <= nn) return t_neural;
-    const int most = std::clamp(n_total + 1, 1, max_t_);
     double e = 1.0, all = 1.0;
     for (int t = 2; t <= most_neural; ++t) {
         all *= chance_rate(chance[t - 2]);
@@ -269,8 +314,11 @@ int DraftPolicy::window_with_tail(const float* chance, int n_neural, int n_total
 // window()'s choice with draft j's chance known and the later ones at best_rate(): the windows without draft j are
 // priced exactly; one with it wins only above them (E grows with every chance), or by the probe one row past t = j + 1
 bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
-    const int most = std::clamp(n + 1, 1, max_t_);
-    if (j < 0 || j + 2 > most) return false;
+    const int most = std::clamp(n, 0, max_t_ - 1) + 1;
+    if (j < 0 || j >= most - 1) return false;
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (const int r = blood_window(chance, 3, most, j); r >= 0) return r != 0;
+#endif
     double e = 1.0, all = 1.0, best = neural_rate(1, 1.0);
     int best_t = 1;
     for (int t = 2; t <= j + 1; ++t) {

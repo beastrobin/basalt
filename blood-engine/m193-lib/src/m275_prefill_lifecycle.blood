@@ -1,0 +1,161 @@
+namespace bbm5a
+
+// M275: the Qwen4exp prefill Run-level host lifecycle / state transition in pure Blood:
+// lifecycle.cpp's init() (the grouped control flow: the geometry + stage-range legality, then which
+// buffers / events / streams to allocate - hand-off, token ids, stager, grouped host, PLE rows, the routing
+// guess, the KV-stream identity table), release() (the cleanup sequence: stop the warm thread, sync the
+// streams, free / destroy every resource that exists), and reset() / set_session() (the lifecycle state
+// transition). Blood plans the decision from the explicit current state; C executes the actual side
+// effects (the cudaMalloc / cudaFreeHost / cudaStream / cudaEvent / stager / gemm / carve) and commits only
+// the legal result. Re-entry (init again) skips the already-allocated buffers; the last stage (next_ null)
+// allocates no hand-off; a dense model streams no stager; a geometry / stage failure rejects with no
+// allocation.
+//   0 init_plan          - init()'s legality (geometry / stage) + which buffers / events to allocate.
+//   1 release_plan       - release()'s cleanup sequence (which resources to free / destroy).
+//   2 lifecycle_transition - construct / init / release / reset / set_session -> the new state + actions.
+
+fn m275_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m275_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m275_prefill_lifecycle")
+pub fn m275_prefill_lifecycle(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m275: input too short"); return 1u64; }
+    let mode = m275_rd(inp, 0u64);
+
+    if mode == 0u64 {   // init_plan: init()'s legality + which buffers / events to allocate.
+        if inp.len() < 208u64 { m193_write_str(mut err, "m275: init_plan input too short"); return 1u64; }
+        let n_embd = m275_rd(inp, 8u64); let hc = m275_rd(inp, 16u64); let hc_lr = m275_rd(inp, 24u64);
+        let dense = m275_rd(inp, 32u64) != 0u64; let n_expert = m275_rd(inp, 40u64); let k = m275_rd(inp, 48u64);
+        let N = m275_rd(inp, 56u64); let HC = m275_rd(inp, 64u64); let LR = m275_rd(inp, 72u64); let K = m275_rd(inp, 80u64);
+        let stage_le_ = m275_rd(inp, 88u64).to_i64(); let stage_lb_ = m275_rd(inp, 96u64).to_i64();
+        let n_layers = m275_rd(inp, 104u64).to_i64(); let next_ = m275_rd(inp, 112u64) != 0u64;
+        let hand0_null = m275_rd(inp, 120u64) != 0u64;
+        let tok_dev_null = m275_rd(inp, 152u64) != 0u64;
+        let stager_null = m275_rd(inp, 160u64) != 0u64;
+        let grp_n = m275_rd(inp, 168u64); let need = m275_rd(inp, 176u64);
+        let ple_cond = m275_rd(inp, 184u64) != 0u64;
+        let guess_host_null = m275_rd(inp, 192u64) != 0u64;
+        let kv_mode1 = m275_rd(inp, 200u64) != 0u64;
+        // the geometry legality: the artifact's geometry must match.
+        let geometry_ok = n_embd == N && hc == HC && hc_lr == LR && (dense || n_expert >= 1u64) && k == K;
+        // the stage range: stage_le_ defaults to n_layers; the range must be valid and consistent with next_.
+        let stage_le_eff = if stage_le_ < 0i64 { n_layers } else { stage_le_ };
+        let stage_ok = !(stage_lb_ < 0i64 || stage_lb_ >= stage_le_eff || stage_le_eff > n_layers ||
+                         (stage_le_eff < n_layers) != next_);
+        let proceed = geometry_ok && stage_ok;
+        // which buffers / events to allocate (re-entry skips the already-allocated ones). needs_handoff is
+        // next_ (a layer split): it gates the hand-off buffer loop + hand_rows; the loop allocates whichever
+        // of hand[0] / hand[1] is missing (re-entry / a grown chunk), and hand_rows is always updated.
+        let needs_handoff = next_;
+        let tok_dev_alloc = tok_dev_null;
+        let stager_init = stager_null && !dense;    // a dense model streams no expert blobs.
+        let grp_realloc = grp_n < need;
+        let ple_rows = ple_cond;                    // a stage that runs layer 1.
+        let guess_alloc = guess_host_null;
+        let kv_ident = kv_mode1;
+        m275_wr(mut out, 0u64, if geometry_ok { 1u64 } else { 0u64 });
+        m275_wr(mut out, 8u64, if stage_ok { 1u64 } else { 0u64 });
+        m275_wr(mut out, 16u64, if proceed { 1u64 } else { 0u64 });
+        m275_wr(mut out, 24u64, if needs_handoff { 1u64 } else { 0u64 });
+        m275_wr(mut out, 32u64, if tok_dev_alloc { 1u64 } else { 0u64 });
+        m275_wr(mut out, 40u64, if stager_init { 1u64 } else { 0u64 });
+        m275_wr(mut out, 48u64, if grp_realloc { 1u64 } else { 0u64 });
+        m275_wr(mut out, 56u64, if ple_rows { 1u64 } else { 0u64 });
+        m275_wr(mut out, 64u64, if guess_alloc { 1u64 } else { 0u64 });
+        m275_wr(mut out, 72u64, if kv_ident { 1u64 } else { 0u64 });
+        m275_wr(mut out, 80u64, stage_le_eff.to_u64());
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // release_plan: release()'s cleanup sequence.
+        if inp.len() < 128u64 { m193_write_str(mut err, "m275: release_plan input too short"); return 1u64; }
+        let warm_pending = m275_rd(inp, 8u64) != 0u64;
+        let hand0 = m275_rd(inp, 16u64) != 0u64; let hand1 = m275_rd(inp, 24u64) != 0u64;
+        let copied_used = m275_rd(inp, 32u64) != 0u64;
+        let ple_emb_host = m275_rd(inp, 40u64) != 0u64;
+        let ple_copied_go = m275_rd(inp, 48u64) != 0u64;
+        let copy = m275_rd(inp, 56u64) != 0u64;
+        let history_copy = m275_rd(inp, 64u64) != 0u64;
+        let stage_events = m275_rd(inp, 72u64) != 0u64;
+        let grp_host = m275_rd(inp, 80u64) != 0u64;
+        let cpu_rows = m275_rd(inp, 88u64) != 0u64;
+        let cpu_s = m275_rd(inp, 96u64) != 0u64;
+        let ahead_ev = m275_rd(inp, 104u64) != 0u64;
+        let guess_host = m275_rd(inp, 112u64) != 0u64;
+        let owned_nonempty = m275_rd(inp, 120u64) != 0u64;
+        // the cleanup: stop the warm thread, sync the streams, free / destroy every resource that exists.
+        // the warm stop is unconditional (stock release() always stops + waits a valid future + clears pending).
+        m275_wr(mut out, 0u64, 1u64);     // stop_warm (unconditional).
+        m275_wr(mut out, 8u64, 1u64);     // wait_fut (unconditional; C waits only a valid future).
+        m275_wr(mut out, 16u64, 1u64);                                       // sync_streams (cs/copy/history/cpu).
+        m275_wr(mut out, 24u64, if hand0 || hand1 { 1u64 } else { 0u64 });   // free_hand.
+        m275_wr(mut out, 32u64, if copied_used { 1u64 } else { 0u64 });      // destroy_ring_events.
+        m275_wr(mut out, 40u64, if ple_emb_host { 1u64 } else { 0u64 });     // free_ple.
+        m275_wr(mut out, 48u64, if ple_copied_go { 1u64 } else { 0u64 });    // destroy_ple_events.
+        m275_wr(mut out, 56u64, if copy { 1u64 } else { 0u64 });             // destroy_copy.
+        m275_wr(mut out, 64u64, if history_copy { 1u64 } else { 0u64 });     // destroy_history.
+        m275_wr(mut out, 72u64, if stage_events { 1u64 } else { 0u64 });     // destroy_stage_events.
+        m275_wr(mut out, 80u64, if grp_host { 1u64 } else { 0u64 });         // free_grp.
+        m275_wr(mut out, 88u64, if cpu_rows { 1u64 } else { 0u64 });         // free_cpu_rows.
+        m275_wr(mut out, 96u64, if cpu_s { 1u64 } else { 0u64 });            // destroy_cpu_s.
+        m275_wr(mut out, 104u64, if ahead_ev { 1u64 } else { 0u64 });        // destroy_ahead_ev.
+        m275_wr(mut out, 112u64, if guess_host { 1u64 } else { 0u64 });      // free_guess.
+        m275_wr(mut out, 120u64, if owned_nonempty { 1u64 } else { 0u64 });  // free_owned.
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // lifecycle_transition: construct / init / release / reset / set_session.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m275: lifecycle input too short"); return 1u64; }
+        let operation = m275_rd(inp, 8u64);   // 0 construct, 1 init, 2 release, 3 reset, 4 set_session.
+        let impl_valid = m275_rd(inp, 16u64) != 0u64;
+        let warm_pending = m275_rd(inp, 24u64) != 0u64;
+        let init_done = m275_rd(inp, 32u64) != 0u64;
+        // the new state + the actions. 0 = constructed, 1 = initialized, 2 = released.
+        let new_state = 0u64;
+        let actions = 0u64;   // bit0 stop_warm, bit1 sync, bit2 free_all, bit3 re_construct, bit4 set_ss, bit5 init_proceed.
+        if operation == 0u64 {
+            // construct: a fresh Impl.
+            new_state = 0u64;
+            actions = 8u64;   // re_construct (impl_ = new Impl).
+        } else if operation == 1u64 {
+            // init: requires a constructed Impl; the legality is mode 0's.
+            new_state = if init_done { 1u64 } else { 0u64 };
+            actions = if impl_valid { 32u64 } else { 0u64 };   // init_proceed.
+        } else if operation == 2u64 {
+            // release: stop the warm thread, sync, free every resource.
+            new_state = 2u64;
+            actions = 7u64;   // stop_warm | sync | free_all.
+            if warm_pending { actions = actions | 1u64; }
+        } else if operation == 3u64 {
+            // reset: release + re-construct (a fresh Impl + stats reset).
+            new_state = 0u64;
+            actions = 15u64;   // stop_warm | sync | free_all | re_construct.
+        } else {
+            // set_session: stop the warm thread, wait, set the session.
+            new_state = 0u64;
+            actions = 17u64;   // stop_warm | set_ss.
+            if warm_pending { actions = actions | 2u64; }   // + sync (wait_fut).
+        }
+        m275_wr(mut out, 0u64, new_state);
+        m275_wr(mut out, 8u64, actions);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m275: unknown mode");
+    return 1u64;
+}

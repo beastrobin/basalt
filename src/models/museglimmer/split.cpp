@@ -25,6 +25,20 @@ namespace basalt::models::museglimmer {
 
 
 int CardCut::card_of(int l) const {
+    // MF30: the layer->card routing in pure Blood under BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING (mode 0): c = 0; while c +
+    // 1 < cards() && l >= first[c + 1] ++c; return c (the card whose [begin, end) contains l). The Blood mode 0 covers
+    // n_cards <= 4 (first0..first3); a wider cut falls back to stock.
+#ifdef BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING
+    if (basalt::core::mf30::blood_mf30_enabled() && cards() <= 4) {
+        // MF30 P0 fix: cards() can be 1-3, so first[1..3] would be OOB (first.size() == cards()). Copy first[0..cards()-1]
+        // to a zero-initialized 4-element array, then pass to Blood. >4 cards falls to stock (:39-41).
+        int64_t f[4] = {0, 0, 0, 0};
+        for (size_t i = 0; i < first.size() && i < 4; ++i) f[i] = (int64_t) first[i];
+        auto card = basalt::core::mf30::blood_card_of((int64_t) l, (int64_t) cards(), f[0], f[1], f[2], f[3]);
+        if (basalt::core::mf30::last_status() == basalt::core::mf30::Mf30Status::Ok)
+            return (int) card;
+    }
+#endif
     int c = 0;
     while (c + 1 < cards() && l >= first[(size_t) c + 1]) ++c;
     return c;
@@ -42,6 +56,20 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
         s.layer[(size_t) l] += 2 * cell * (ring ? (uint64_t) ring_cells(g) : (uint64_t) context);
     }
     for (size_t i = 0; i < cards.cards.size(); ++i) {
+        // MF30: the split spec fixed/room in pure Blood under BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING (mode 4): fixed =
+        // card_fixed + (i == 0 ? main_fixed : 0); keep = i == 0 ? reserve : kSplitMargin; room = free > keep ? free -
+        // keep : 0.
+#ifdef BLOOD_MF30_MUSEGLIMMER_SPLIT_ROUTING
+        if (basalt::core::mf30::blood_mf30_enabled()) {
+            auto v = basalt::core::mf30::blood_split_spec_fixed_room((uint64_t) i, card_fixed, main_fixed, reserve,
+                    cards.cards[i].free, kSplitMargin);
+            if (basalt::core::mf30::last_status() == basalt::core::mf30::Mf30Status::Ok) {
+                s.fixed.push_back(v.fixed);
+                s.room.push_back(v.room);
+                continue;
+            }
+        }
+#endif
         s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0));
         const uint64_t keep = i == 0 ? reserve : kSplitMargin;
         const uint64_t free = cards.cards[i].free;

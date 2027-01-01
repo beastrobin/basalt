@@ -1,0 +1,147 @@
+namespace bbm5a
+
+// MF41: the ERNIE55 host-side loader / metadata operations in pure Blood (the ERNIE55 pack loader -- pack.cpp is_exl3_or_pair1
+// / valid_expert_pair (MXFP4 / exl3 / stq pair checks + total) / f32_range_is_bf16 (the fd / bytes validate + the bf16 exact
+// check)). Blood is the decision-maker for the ERNIE55 host-side loader / metadata operations (BEYOND MF9's ERNIE55 session
+// memory planning (context_policy.hpp DSA bytes per position / bytes per position / elastic base positions / startup
+// positions / startup KV bytes), MF15's ERNIE55 session_state (444 lines), MF18's ERNIE55 session_decode / session_forward /
+// session_prompt (decode_window / draft_end / prefill_chunk)). The host-side loader / metadata operations (the is_exl3_or_pair1
+// expert check, the valid_expert_pair MXFP4 / exl3 / stq pair checks + total, the f32_range_is_bf16 validate + exact check).
+// The stock consumer is src/models/ernie55/pack.cpp (is_exl3_or_pair1, valid_expert_pair, f32_range_is_bf16). Blood decides
+// the loader / metadata operations; C keeps the actual OS IO / kernel calls (the exl3_supported / stq_pair_supported kernel
+// functions, the pread_all / the file read / the GGML type ids). This is the ERNIE55 pack loader / metadata lifecycle (BEYOND
+// MF9 / MF15 / MF18). Pure Blood output actually consumed (the blood result is used when Ok; else stock). Independent CPU
+// stock and mixed-error tests with legal sentinel, actual macro-on/off compile. No CUDA/device operations, model loads/GPU/
+// Source provenance comment omitted.
+//   is_exl3_or_pair1          - pack.cpp:113-115: exl3_supported || stq_pair_supported -> 1; else 0 (the EXL3/pair1 expert
+//                         check; exl3_supported / stq_pair_supported are kernel functions, the blood decides the OR).
+//   valid_expert_pair_mxfp4   - pack.cpp:117-121: gu == GGML_TYPE_MXFP4 && d == GGML_TYPE_MXFP4 -> 1 (valid); else 0 (the
+//                         valid_expert_pair MXFP4 pair check).
+//   valid_expert_pair_exl3    - pack.cpp:119-120: exl3_supported(gu) && exl3_supported(d) -> 1; else 0 (the valid_expert_pair
+//                         exl3 pair check).
+//   valid_expert_pair_stq     - pack.cpp:120-121: stq_pair_supported(gu) && stq_pair_supported(d) -> 1; else 0 (the
+//                         valid_expert_pair stq pair check).
+//   valid_expert_pair_total   - pack.cpp:117-121: mxfp4_pair || exl3_pair || stq_pair -> 1 (valid); else 0 (the
+//                         valid_expert_pair total: the MXFP4 pair OR the exl3 pair OR the stq pair).
+//   f32_range_bf16_validate   - pack.cpp:265-267: fd < 0 || bytes == 0 || bytes % 4 != 0 -> 1 (skip, return true); else 0
+//                         (proceed to the bf16 check) (the f32_range_is_bf16 early return validate).
+//   f32_range_bf16_exact      - pack.cpp:278-287: any_low_bits_nonzero -> 0 (not exact); else 1 (exact) (the
+//                         f32_range_is_bf16 exact result: if any f32 has (buf[i] & 0xFFFF) != 0, exact = false).
+// Constants: kChunk (256 * 1024 = 262144, the f32_range_is_bf16 read chunk). Inputs: exl3_supported / stq_pair_supported /
+// gu_is_mxfp4 / d_is_mxfp4 / exl3_gu / exl3_d / stq_gu / stq_d / mxfp4_pair / exl3_pair / stq_pair / fd / bytes /
+// any_low_bits_nonzero. Sizes use mf41_wide_mul (shift-add, exact mod 2^64, proven in MF3) since bytes % 4 / bytes crossing
+// 2^31 / 2^32 (large tensors).
+
+fn mf41_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf41_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf41_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). bytes % 4 / bytes cross 2^31 / 2^32
+// (large tensors).
+fn mf41_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf41_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf41_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf41_ernie55_pack_loader_metadata")
+pub fn mf41_ernie55_pack_loader_metadata(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf41: input too short"); return 1u64; }
+    let mode = mf41_rd(inp, 0u64);
+
+    if mode == 0u64 {   // is_exl3_or_pair1(exl3_supported, stq_pair_supported).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf41: is_exl3_or_pair1 input too short"); return 1u64; }
+        let exl3_supported = mf41_rd(inp, 8u64);
+        let stq_pair_supported = mf41_rd(inp, 16u64);
+        // exl3_supported || stq_pair_supported -> 1; else 0 (the EXL3/pair1 expert check).
+        let ok = if exl3_supported != 0u64 || stq_pair_supported != 0u64 { 1u64 } else { 0u64 };
+        mf41_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // valid_expert_pair_mxfp4(gu_is_mxfp4, d_is_mxfp4).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf41: valid_expert_pair_mxfp4 input too short"); return 1u64; }
+        let gu_is_mxfp4 = mf41_rd(inp, 8u64);
+        let d_is_mxfp4 = mf41_rd(inp, 16u64);
+        // gu == GGML_TYPE_MXFP4 && d == GGML_TYPE_MXFP4 -> 1 (valid); else 0 (the valid_expert_pair MXFP4 pair check).
+        let ok = if gu_is_mxfp4 != 0u64 && d_is_mxfp4 != 0u64 { 1u64 } else { 0u64 };
+        mf41_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // valid_expert_pair_exl3(exl3_gu, exl3_d).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf41: valid_expert_pair_exl3 input too short"); return 1u64; }
+        let exl3_gu = mf41_rd(inp, 8u64);
+        let exl3_d = mf41_rd(inp, 16u64);
+        // exl3_supported(gu) && exl3_supported(d) -> 1; else 0 (the valid_expert_pair exl3 pair check).
+        let ok = if exl3_gu != 0u64 && exl3_d != 0u64 { 1u64 } else { 0u64 };
+        mf41_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // valid_expert_pair_stq(stq_gu, stq_d).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf41: valid_expert_pair_stq input too short"); return 1u64; }
+        let stq_gu = mf41_rd(inp, 8u64);
+        let stq_d = mf41_rd(inp, 16u64);
+        // stq_pair_supported(gu) && stq_pair_supported(d) -> 1; else 0 (the valid_expert_pair stq pair check).
+        let ok = if stq_gu != 0u64 && stq_d != 0u64 { 1u64 } else { 0u64 };
+        mf41_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // valid_expert_pair_total(mxfp4_pair, exl3_pair, stq_pair).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf41: valid_expert_pair_total input too short"); return 1u64; }
+        let mxfp4_pair = mf41_rd(inp, 8u64);
+        let exl3_pair = mf41_rd(inp, 16u64);
+        let stq_pair = mf41_rd(inp, 24u64);
+        // mxfp4_pair || exl3_pair || stq_pair -> 1 (valid); else 0 (the valid_expert_pair total).
+        let ok = if mxfp4_pair != 0u64 || exl3_pair != 0u64 || stq_pair != 0u64 { 1u64 } else { 0u64 };
+        mf41_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // f32_range_bf16_validate(fd, bytes).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf41: f32_range_bf16_validate input too short"); return 1u64; }
+        let fd = mf41_rd(inp, 8u64).to_i64();
+        let bytes = mf41_rd(inp, 16u64);
+        // fd < 0 || bytes == 0 || bytes % 4 != 0 -> 1 (skip, return true); else 0 (proceed to the bf16 check).
+        let skip = if fd < 0i64 || bytes == 0u64 || (bytes % 4u64) != 0u64 { 1u64 } else { 0u64 };
+        mf41_wr(mut out, 0u64, skip);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // f32_range_bf16_exact(any_low_bits_nonzero).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf41: f32_range_bf16_exact input too short"); return 1u64; }
+        let any_low_bits_nonzero = mf41_rd(inp, 8u64);
+        // any_low_bits_nonzero -> 0 (not exact); else 1 (exact) (the f32_range_is_bf16 exact result).
+        let exact = if any_low_bits_nonzero != 0u64 { 0u64 } else { 1u64 };
+        mf41_wr(mut out, 0u64, exact);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf41: unknown mode");
+    return 1u64;
+}

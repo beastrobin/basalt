@@ -1,5 +1,6 @@
 // src/core/ram_classes.cpp - the size classes of a RAM tier that spills to the pack file (ram_classes.hpp).
 #include "basalt/core/ram_classes.hpp"
+#include "basalt/core/m230_blood_ram.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -7,6 +8,11 @@
 namespace basalt::core::policy {
 
 std::vector<uint64_t> least_waste_classes(std::vector<std::pair<uint64_t, uint64_t>> sizes, size_t max_classes) {
+#ifdef _WIN32
+    // M230: the least-waste class sizing (the DP over the distinct sizes) is the pure Blood decision
+    // under opt-in; the stock C++ DP is the default.
+    if (m230::blood_ram_policy_enabled()) return m230::blood_least_waste_classes(sizes, max_classes);
+#endif
     std::sort(sizes.begin(), sizes.end());
     size_t m = 0;
     for (size_t i = 0; i < sizes.size(); ++i) {
@@ -49,6 +55,11 @@ std::vector<size_t> compute_ram_class_counts(const std::vector<uint64_t>& class_
                                              const std::vector<uint64_t>& all_layer_bytes,
                                              const std::vector<uint64_t>& off_gpu_bytes,
                                              const std::vector<uint64_t>& held_bytes) {
+#ifdef _WIN32
+    // M230: how many places of each capacity a layer gets is the pure Blood decision under opt-in.
+    if (m230::blood_ram_policy_enabled())
+        return m230::blood_compute_ram_class_counts(class_caps, all_layer_bytes, off_gpu_bytes, held_bytes);
+#endif
     const size_t C = class_caps.size(), k = held_bytes.size();
     std::vector<size_t> cnt(C, 0);
     if (C == 0 || k == 0) return cnt;
@@ -72,6 +83,12 @@ std::vector<size_t> compute_ram_class_counts(const std::vector<uint64_t>& class_
 uint64_t tiered_class_span_bytes(const std::vector<uint64_t>& class_caps, const std::vector<uint64_t>& all_layer_bytes,
                                  const std::vector<uint64_t>& off_gpu_bytes, const std::vector<uint64_t>& held_bytes,
                                  bool want_spare) {
+#ifdef _WIN32
+    // M230: the bytes of the places are the pure Blood decision under opt-in.
+    if (m230::blood_ram_policy_enabled())
+        return m230::blood_tiered_class_span_bytes(class_caps, all_layer_bytes, off_gpu_bytes, held_bytes,
+                                                   want_spare);
+#endif
     if (class_caps.empty() || held_bytes.empty()) return 0;
     const std::vector<size_t> cnt = compute_ram_class_counts(class_caps, all_layer_bytes, off_gpu_bytes, held_bytes);
     uint64_t sum = want_spare ? class_caps.back() : 0;
@@ -82,6 +99,15 @@ uint64_t tiered_class_span_bytes(const std::vector<uint64_t>& class_caps, const 
 RamClassPlan plan_ram_class_slots(const std::vector<uint64_t>& class_caps, const std::vector<uint64_t>& all_layer_bytes,
                                   const std::vector<uint64_t>& off_gpu_bytes, const std::vector<uint64_t>& held_bytes,
                                   bool want_spare) {
+#ifdef _WIN32
+    // M230: the places themselves (the largest held experts take the widest ones) are the pure Blood
+    // decision under opt-in.
+    if (m230::blood_ram_policy_enabled()) {
+        auto bp = m230::blood_plan_ram_class_slots(class_caps, all_layer_bytes, off_gpu_bytes, held_bytes,
+                                                   want_spare);
+        return RamClassPlan{bp.slot_caps, bp.total_bytes};
+    }
+#endif
     RamClassPlan plan;
     if (class_caps.empty() || held_bytes.empty()) return plan;
     const std::vector<size_t> cnt = compute_ram_class_counts(class_caps, all_layer_bytes, off_gpu_bytes, held_bytes);

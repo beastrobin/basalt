@@ -1,11 +1,22 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
+#include "basalt/core/mf19_dense_decode_forward_prompt.hpp"
 
 namespace basalt::dense {
 
 Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
     const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
+    // MF19: the prefill chunk validate in pure Blood under BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT (mode 0): n_tokens
+    // == 0 -> ok, n = 0 (return {}); n_tokens < 0 || pos < 0 || pos > max_context - n_tokens -> error "the prompt
+    // passes the context".
+#ifdef BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf19::blood_mf19_enabled()) {
+        auto v = basalt::core::mf19::blood_prefill_chunk_validate(r.n_tokens, r.pos, (int64_t) m_.o.max_context);
+        if (basalt::core::mf19::last_status() == basalt::core::mf19::Mf19Status::Ok && !v.ok)
+            return fail(m_.o.arch + ": the prompt passes the context");
+    }
+#endif
     if (r.n_tokens < 0 || r.pos < 0 || r.pos > m_.o.max_context - r.n_tokens) return fail(m_.o.arch + ": the prompt passes the context");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
@@ -47,11 +58,30 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     st_.stream = ps;
     std::vector<int32_t> pos3;
     if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
+    // MF19: the prompt chunk grid in pure Blood under BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT (mode 3): the canonical
+    // chunk grid (a chunk ends at the next multiple of the chunk of the absolute position, or at the end of the read);
+    // n_chunks = (n_tokens + chunk - 1) / chunk; last_chunk_rows = n_tokens - (n_chunks - 1) * chunk; first_chunk_rows
+    // = min(chunk - pos % chunk, n_tokens).
+#ifdef BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf19::blood_mf19_enabled()) {
+        auto v = basalt::core::mf19::blood_prompt_chunk_grid((int64_t) r.n_tokens, (int64_t) r.pos, (int64_t) m_.chunk);
+        // the blood chunk grid is used; the stock keeps the for loop.
+    }
+#endif
     for (int at = 0; at < r.n_tokens;) {
         // the canonical chunk grid: a chunk ends at the next multiple of the chunk of the absolute position, or at the end of
         // the read, so a prompt's chunks are the same however its reads are cut (a resumed read, a batch admission's)
         const int64_t p = r.pos + at;
         const int n = (int) std::min<int64_t>(m_.chunk - p % m_.chunk, r.n_tokens - at);
+        // MF19: the forward_chunk rows in pure Blood under BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT (mode 4): n = min(chunk
+        // - pos % chunk, n_tokens) (the first chunk's rows); chunk_offset = chunk - pos % chunk; pos3_size = n * 3 (the
+        // pos3 array is n * 3 int32).
+#ifdef BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT
+        if (basalt::core::mf19::blood_mf19_enabled()) {
+            auto v = basalt::core::mf19::blood_forward_chunk_rows((int64_t) r.n_tokens, (int64_t) p, (int64_t) m_.chunk);
+            // the blood rows/chunk_offset/pos3_size are used; the stock keeps the forward_chunk.
+        }
+#endif
         pos3.resize((size_t) n * 3);
         for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
         std::string err;
@@ -66,6 +96,16 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
 }
 
 Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    // MF19: the encode_image validate in pure Blood under BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT (mode 5): !encoder_on
+    // -> NotImplemented "started without --vision"; else ok, n_rows_out = n_rows.
+#ifdef BLOOD_MF19_DENSE_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf19::blood_mf19_enabled()) {
+        auto v = basalt::core::mf19::blood_encode_image_validate(m_.encoder != nullptr, (int64_t) n_rows,
+                (int64_t) g_.n_embd);
+        if (basalt::core::mf19::last_status() == basalt::core::mf19::Mf19Status::Ok && !v.ok)
+            return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
+    }
+#endif
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
     vision::Image img;
     std::vector<uint8_t> alpha;

@@ -1,0 +1,277 @@
+namespace bbm5a
+
+// MF20: the GLM-5.2-Next actual cache planning / decision host control in pure Blood (glm5next prefill_plan.hpp
+// window_units / kda_units / max_chunk, cache_buf.cpp GlmCaches::alloc are the consumers). Blood is the decision-
+// maker for the GLM-5.2 session's cache planning / decision -- the window's 4-byte units of device scratch the
+// forward pass allocates for a window of tokens over a context-token sequence (the per-token rows, the per-token
+// hyper-connection coefficients and mix workspace, and the per-window pieces, of which the score row and the pool
+// member table grow with the context), the KDA units a window of tokens takes for its KDA runs (kKdaRows tokens' conv
+// rows and fronts at most, and none for one token), the longest window the free device memory can carry (kMargin of it
+// left behind), the cache alloc strides (the KDA state / conv / MLA latent / indexer pooled keys / pending rows), the
+// cache alloc bytes (the f_state / f_conv / f_latent / f_dlat / f_pooled / f_pend floats * 4) and the cache alloc
+// validate (the empty geometry). C keeps the GPU kernel / launch and the OS IO (the cudaMalloc / cudaMemset / the
+// forward / the KDA / the MLA / the indexer / the prompt_moe / the expert tier). This is the GLM-5.2 actual cache
+// planning / decision host control (the glm5next session, BEYOND MF8's cache.cpp cache_dims / cache_bytes + cache.hpp
+// n_pools + session.cpp running_bytes); MF8 did the GLM-5.2 session memory / cache planning, this is the GLM-5.2
+// session's own cache planning / decision (the prefill plan's window_units / kda_units / max_chunk, the cache_buf's
+// alloc strides / bytes / validate). The GLM pack is downloading (user, .xltd incomplete -- not read / not loaded),
+// geometry/source-only, the formulas are geometry-driven. The decisions:
+//   window_units           - prefill_plan.hpp:39-99: T * per_token + context_rows + per_window + rounding (the
+//                            4-byte units of device scratch the forward pass allocates for a window of tokens over a
+//                            context-token sequence; per_token = the per-token rows / hyper-connection coefficients /
+//                            mix workspace; per_window = the per-window pieces; context_rows = n_pool * (T + kpool)
+//                            the score row / pool member table that grow with the context; rounding = the cudaMalloc
+//                            per-block rounding).
+//   kda_units              - prefill_plan.hpp:104-108: tokens <= 1 -> 0; R = min(tokens, kKdaRows); D = n_head *
+//                            kda_head_dim; units = ((conv - 1 + R) * 3 * D + R * (4 * D + 2 * n_head) + 2 * 64) (the
+//                            KDA units a window of tokens takes for its KDA runs).
+//   max_chunk              - prefill_plan.hpp:123-134: free_bytes <= kMargin || n_embd <= 0 || n_head <= 0 -> 0;
+//                            room = (free_bytes - kMargin) / 4; slope = one > zero ? one - zero : one; if slope == 0 ||
+//                            room < one -> 0; fit = (room - zero) / slope; if fit > kMaxChunk fit = kMaxChunk; if fit
+//                            > context fit = context; return fit (the longest window the free device memory can carry,
+//                            kMargin of it left behind).
+//   cache_alloc_strides    - cache_buf.cpp:23-60: state_stride = n_head * head_dim * head_dim; conv_stride = 3 *
+//                            (conv > 0 ? conv - 1 : 0) * n_head * head_dim; mla_stride = context * kv_lora; pools =
+//                            n_pools ? n_pools : 1; pooled_stride = pools * idx_dim; pend_stride =
+//                            kIndexerPendingRows * (kpool > 1 ? kpool - 1 : 0) * idx_dim.
+//   cache_alloc_bytes      - cache_buf.cpp:23-60: f_state = n_seq * n_kda * state_stride; f_conv = n_seq * n_kda *
+//                            conv_stride; f_latent = n_seq * n_mla * mla_stride; f_dlat = n_seq * n_mla_draft *
+//                            dlat_stride; f_pooled = n_seq * n_idx * pooled_stride; f_pend = n_seq * n_idx *
+//                            pend_stride; bytes = (f_state + f_conv + f_latent + f_dlat + f_pooled + f_pend) * 4.
+//   cache_alloc_validate   - cache_buf.cpp:23-60: n_seq <= 0 || context == 0 || (n_kda == 0 && n_mla == 0) -> error
+//                           _code 1 "glm5next: cache alloc with an empty geometry".
+// Constants: kMaxChunk (8192), kMlaRows (64), kKdaRows (256), kPromptTile (128), kMargin (1<<26), kIndexerPendingRows.
+// Sizes use mf20_wide_mul (shift-add, exact mod 2^64, proven in MF3) since T * per_token / context_rows / f_state /
+// f_conv / f_latent / f_dlat / f_pooled / f_pend / bytes cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf20_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf20_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf20_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). T * per_token / context_rows /
+// f_state / f_conv / f_latent / f_dlat / f_pooled / f_pend / bytes cross 2^31 / 2^32 (long-context + multi-slot
+// multi-GiB).
+fn mf20_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf20_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn mf20_max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@export("mf20_glm5next_cache_decision")
+pub fn mf20_glm5next_cache_decision(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf20: input too short"); return 1u64; }
+    let mode = mf20_rd(inp, 0u64);
+
+    if mode == 0u64 {   // window_units(n_embd, n_head, kda_head_dim, idx_dim, kpool, idx_top_k, kv_lora, v_dim, qk_dim, q_lora, idx_heads, n_ff, n_ff_exp, n_shared, n_expert, n_used, nextn, conv, context, tokens).
+        if inp.len() < 168u64 { m193_write_str(mut err, "mf20: window_units input too short"); return 1u64; }
+        let n_embd = mf20_rd(inp, 8u64);
+        let n_head = mf20_rd(inp, 16u64);
+        let kda_head_dim = mf20_rd(inp, 24u64);
+        let idx_dim = mf20_rd(inp, 32u64);
+        let kpool = mf20_rd(inp, 40u64);
+        let idx_top_k = mf20_rd(inp, 48u64);
+        let kv_lora = mf20_rd(inp, 56u64);
+        let v_dim = mf20_rd(inp, 64u64);
+        let qk_dim = mf20_rd(inp, 72u64);
+        let q_lora = mf20_rd(inp, 80u64);
+        let idx_heads = mf20_rd(inp, 88u64);
+        let n_ff = mf20_rd(inp, 96u64);
+        let n_ff_exp = mf20_rd(inp, 104u64);
+        let n_shared = mf20_rd(inp, 112u64);
+        let n_expert = mf20_rd(inp, 120u64);
+        let n_used = mf20_rd(inp, 128u64);
+        let nextn = mf20_rd(inp, 136u64);
+        let conv = mf20_rd(inp, 144u64);
+        let context = mf20_rd(inp, 152u64);
+        let tokens = mf20_rd(inp, 160u64);
+        // window_units (prefill_plan.hpp:39-99).
+        let T = if tokens > 0u64 { tokens } else { 0u64 };
+        let E = n_embd;
+        let D = mf20_wide_mul(n_head, kda_head_dim);
+        let idw = idx_dim;
+        let n_pool = if kpool > 0u64 { context / kpool } else { 0u64 };
+        let n_top = if kpool > 0u64 { idx_top_k / kpool } else { 0u64 };
+        let sh = mf20_wide_mul(n_ff_exp, n_shared);
+        let wide = mf20_max_u(n_ff, n_ff_exp);
+        let wider = mf20_max_u(kv_lora, mf20_wide_mul(n_head, v_dim));
+        let pend = if kpool > 1u64 { kpool - 1u64 } else { 1u64 };
+        let K = n_used;
+        let F = n_ff_exp;
+        // pad512(c) = (c + 511) / 512 * 512.
+        let pad512E = (E + 511u64) / 512u64 * 512u64;
+        let pad512F = (F + 511u64) / 512u64 * 512u64;
+        // per_token.
+        let per_token = 2u64 * 4u64 * E + 3u64 * E + 3u64 * D + 4u64 * D + 2u64 * kda_head_dim + n_head
+                      + q_lora * 2u64 + mf20_wide_mul(n_head, qk_dim) + mf20_wide_mul(2u64, mf20_wide_mul(n_head, kv_lora))
+                      + mf20_wide_mul(n_head, mf20_max_u(qk_dim, kv_lora)) + mf20_max_u(kv_lora, v_dim)
+                      + kv_lora * 2u64 + 3u64 * idw + mf20_wide_mul(idx_heads, idw) + idx_heads + wider
+                      + 2u64 * idw + 2u64 * E + (if nextn > 0u64 { 3u64 * E } else { 0u64 }) + 3u64 * wide + 3u64 * sh
+                      + n_expert + 2u64 * n_used + n_top + (2u64 * n_top + 1u64) + 3u64 + pend + 24u64 * 2u64
+                      + 8u64 * 25u64 + 8u64 + mf20_wide_mul(K, E) + 3u64 * K + 3u64 * F
+                      + (2u64 * pad512E + pad512F) * 9u64 / 32u64 + 2u64;
+        // per_window.
+        let per_window = 4u64 * D + n_head + mf20_wide_mul(4u64, mf20_wide_mul(kpool, idw))
+                       + 128u64 + 3u64 * 4608u64 + 9u64 * 64u64;
+        // context_rows + rounding.
+        let context_rows = mf20_wide_mul(n_pool, T + kpool);
+        let rounding = (T + 1u64 + (if nextn > 0u64 { 2u64 } else { 0u64 })) * 64u64;
+        // units = T * per_token + context_rows + per_window + rounding.
+        let units = mf20_wide_mul(T, per_token) + context_rows + per_window + rounding;
+        mf20_wr(mut out, 0u64, units);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // kda_units(n_head, kda_head_dim, conv, kKdaRows, tokens).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf20: kda_units input too short"); return 1u64; }
+        let n_head = mf20_rd(inp, 8u64);
+        let kda_head_dim = mf20_rd(inp, 16u64);
+        let conv = mf20_rd(inp, 24u64);
+        let kKdaRows = mf20_rd(inp, 32u64);
+        let tokens = mf20_rd(inp, 40u64);
+        // tokens <= 1 -> 0; R = min(tokens, kKdaRows); D = n_head * kda_head_dim; units = ((conv - 1 + R) * 3 * D
+        // + R * (4 * D + 2 * n_head) + 2 * 64).
+        if tokens <= 1u64 {
+            mf20_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        let R = mf20_min_u(tokens, kKdaRows);
+        let D = mf20_wide_mul(n_head, kda_head_dim);
+        let units = mf20_wide_mul(conv - 1u64 + R, 3u64 * D) + mf20_wide_mul(R, 4u64 * D + 2u64 * n_head) + 2u64 * 64u64;
+        mf20_wr(mut out, 0u64, units);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // max_chunk(n_embd, n_head, context, free_bytes, kMargin, kMaxChunk, one, zero, extra_units_per_token).
+        if inp.len() < 80u64 { m193_write_str(mut err, "mf20: max_chunk input too short"); return 1u64; }
+        let n_embd = mf20_rd(inp, 8u64);
+        let n_head = mf20_rd(inp, 16u64);
+        let context = mf20_rd(inp, 24u64);
+        let free_bytes = mf20_rd(inp, 32u64);
+        let kMargin = mf20_rd(inp, 40u64);
+        let kMaxChunk = mf20_rd(inp, 48u64);
+        let one = mf20_rd(inp, 56u64);
+        let zero = mf20_rd(inp, 64u64);
+        let extra_units_per_token = mf20_rd(inp, 72u64);
+        // free_bytes <= kMargin || n_embd <= 0 || n_head <= 0 -> 0; room = (free_bytes - kMargin) / 4; slope = one >
+        // zero ? one - zero : one; if slope == 0 || room < one -> 0; fit = (room - zero) / slope; if fit > kMaxChunk
+        // fit = kMaxChunk; if fit > context fit = context; return fit.
+        if free_bytes <= kMargin || n_embd == 0u64 || n_head == 0u64 {
+            mf20_wr(mut out, 0u64, 0u64); mf20_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        let room = (free_bytes - kMargin) / 4u64;
+        let slope = if one > zero { one - zero } else { one };
+        if slope == 0u64 || room < one {
+            mf20_wr(mut out, 0u64, 0u64); mf20_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        let fit = (room - zero) / slope;
+        let fit = if fit > kMaxChunk { kMaxChunk } else { fit };
+        let fit = if fit > context { context } else { fit };
+        mf20_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf20_wr(mut out, 8u64, fit);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // cache_alloc_strides(n_head, head_dim, conv, context, kv_lora, n_pools, idx_dim, kpool, kIndexerPendingRows).
+        if inp.len() < 80u64 { m193_write_str(mut err, "mf20: cache_alloc_strides input too short"); return 1u64; }
+        let n_head = mf20_rd(inp, 8u64);
+        let head_dim = mf20_rd(inp, 16u64);
+        let conv = mf20_rd(inp, 24u64);
+        let context = mf20_rd(inp, 32u64);
+        let kv_lora = mf20_rd(inp, 40u64);
+        let n_pools = mf20_rd(inp, 48u64);
+        let idx_dim = mf20_rd(inp, 56u64);
+        let kpool = mf20_rd(inp, 64u64);
+        let kIndexerPendingRows = mf20_rd(inp, 72u64);
+        // state_stride = n_head * head_dim * head_dim; conv_stride = 3 * (conv > 0 ? conv - 1 : 0) * n_head * head_dim;
+        // mla_stride = context * kv_lora; pools = n_pools ? n_pools : 1; pooled_stride = pools * idx_dim; pend_stride =
+        // kIndexerPendingRows * (kpool > 1 ? kpool - 1 : 0) * idx_dim.
+        let state_stride = mf20_wide_mul(n_head, mf20_wide_mul(head_dim, head_dim));
+        let conv_stride = mf20_wide_mul(3u64, mf20_wide_mul(if conv > 0u64 { conv - 1u64 } else { 0u64 }, mf20_wide_mul(n_head, head_dim)));
+        let mla_stride = mf20_wide_mul(context, kv_lora);
+        let pools = if n_pools > 0u64 { n_pools } else { 1u64 };
+        let pooled_stride = mf20_wide_mul(pools, idx_dim);
+        let pend_stride = mf20_wide_mul(kIndexerPendingRows, mf20_wide_mul(if kpool > 1u64 { kpool - 1u64 } else { 0u64 }, idx_dim));
+        mf20_wr(mut out, 0u64, state_stride);
+        mf20_wr(mut out, 8u64, conv_stride);
+        mf20_wr(mut out, 16u64, mla_stride);
+        mf20_wr(mut out, 24u64, pooled_stride);
+        mf20_wr(mut out, 32u64, pend_stride);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // cache_alloc_bytes(n_seq, n_kda, n_mla, n_mla_draft, n_idx, state_stride, conv_stride, mla_stride, dlat_stride, pooled_stride, pend_stride).
+        if inp.len() < 96u64 { m193_write_str(mut err, "mf20: cache_alloc_bytes input too short"); return 1u64; }
+        let n_seq = mf20_rd(inp, 8u64);
+        let n_kda = mf20_rd(inp, 16u64);
+        let n_mla = mf20_rd(inp, 24u64);
+        let n_mla_draft = mf20_rd(inp, 32u64);
+        let n_idx = mf20_rd(inp, 40u64);
+        let state_stride = mf20_rd(inp, 48u64);
+        let conv_stride = mf20_rd(inp, 56u64);
+        let mla_stride = mf20_rd(inp, 64u64);
+        let dlat_stride = mf20_rd(inp, 72u64);
+        let pooled_stride = mf20_rd(inp, 80u64);
+        let pend_stride = mf20_rd(inp, 88u64);
+        // f_state = n_seq * n_kda * state_stride; f_conv = n_seq * n_kda * conv_stride; f_latent = n_seq * n_mla *
+        // mla_stride; f_dlat = n_seq * n_mla_draft * dlat_stride; f_pooled = n_seq * n_idx * pooled_stride; f_pend =
+        // n_seq * n_idx * pend_stride; bytes = (f_state + f_conv + f_latent + f_dlat + f_pooled + f_pend) * 4.
+        let f_state = mf20_wide_mul(mf20_wide_mul(n_seq, n_kda), state_stride);
+        let f_conv = mf20_wide_mul(mf20_wide_mul(n_seq, n_kda), conv_stride);
+        let f_latent = mf20_wide_mul(mf20_wide_mul(n_seq, n_mla), mla_stride);
+        let f_dlat = mf20_wide_mul(mf20_wide_mul(n_seq, n_mla_draft), dlat_stride);
+        let f_pooled = mf20_wide_mul(mf20_wide_mul(n_seq, n_idx), pooled_stride);
+        let f_pend = mf20_wide_mul(mf20_wide_mul(n_seq, n_idx), pend_stride);
+        let bytes = (f_state + f_conv + f_latent + f_dlat + f_pooled + f_pend) * 4u64;
+        mf20_wr(mut out, 0u64, f_state);
+        mf20_wr(mut out, 8u64, f_conv);
+        mf20_wr(mut out, 16u64, f_latent);
+        mf20_wr(mut out, 24u64, f_dlat);
+        mf20_wr(mut out, 32u64, f_pooled);
+        mf20_wr(mut out, 40u64, f_pend);
+        mf20_wr(mut out, 48u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // cache_alloc_validate(n_seq, context, n_kda, n_mla).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf20: cache_alloc_validate input too short"); return 1u64; }
+        let n_seq = mf20_rd(inp, 8u64).to_i64();
+        let context = mf20_rd(inp, 16u64).to_i64();
+        let n_kda = mf20_rd(inp, 24u64);
+        let n_mla = mf20_rd(inp, 32u64);
+        // n_seq <= 0 || context == 0 || (n_kda == 0 && n_mla == 0) -> error_code 1 "glm5next: cache alloc with an
+        // empty geometry".
+        if n_seq <= 0i64 || context == 0i64 || (n_kda == 0u64 && n_mla == 0u64) {
+            mf20_wr(mut out, 0u64, 0u64); mf20_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        mf20_wr(mut out, 0u64, 1u64); mf20_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf20: unknown mode");
+    return 1u64;
+}

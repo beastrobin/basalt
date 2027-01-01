@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "layout.hpp"
+#include "basalt/core/m264_blood_qwen4_stage_plan.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/ggml/ggml.h"
@@ -149,6 +150,13 @@ size_t adapter_floats(const core::ModelGeometry& g, size_t T) {
     return std::max(scratch_floats(3, (int64_t) T, g.adapter_rank), scratch_floats(1, (int64_t) T * g.hc, g.adapter_rank));
 }
 uint64_t gdn_set_bytes(size_t T, bool norm_rows) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        return basalt::core::m264::blood_gdn_set_bytes((uint64_t) T, (uint64_t) g_dims.C, (uint64_t) g_dims.ZV,
+                                                        (uint64_t) g_dims.HV, norm_rows,
+                                                        gdn_work_bytes((int64_t) T, (int) g_dims.HV));
+    }
+#endif
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * C, ok); a.take<uint16_t>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
@@ -160,6 +168,12 @@ uint64_t gdn_set_bytes(size_t T, bool norm_rows) {
 // combine's inputs (Dm, the slots, the router weights, the shared expert's rows, all in the MoE set), so the rows
 // that read writes (the normed rows' image) sit past the MoE set; the rest is written only after it.
 uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        return basalt::core::m264::blood_hc_set_bytes((uint64_t) T, (uint64_t) g_dims.LR, (uint64_t) g_dims.D,
+                                                       (uint64_t) g_dims.N, hc_bf16, moe_bytes);
+    }
+#endif
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * LR, ok);
     if (hc_bf16) { a.take<float>(T * D, ok); a.take<uint16_t>(T * LR, ok); }
@@ -196,6 +210,16 @@ uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks, bool bf) {
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s, bool bf) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        return basalt::core::m264::blood_qsa_set_bytes((uint64_t) T, (uint64_t) cap, (uint64_t) max_blocks,
+                                                        (uint64_t) sel_batch, (uint64_t) attn_batch,
+                                                        (uint64_t) g_dims.ZV, (uint64_t) g_dims.IDXD,
+                                                        (uint64_t) g_dims.IDXQ, bf,
+                                                        qsa_attn_bytes(T, max_blocks, bf),
+                                                        qsa_decode_attn_scratch_floats(cap, s));
+    }
+#endif
     Alloc a; a.count_only = true; bool ok = true;
     if (bf) {
         a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 2 * ZV, ok); a.take<uint16_t>(T * ZV, ok);
@@ -285,9 +309,34 @@ bool fp4_pack() {
     return any;
 }
 size_t fp4_x_bytes(size_t tokens, int64_t /*ne*/) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        const uint64_t gr = group_rows_cap(tokens);
+        return (size_t) basalt::core::m264::blood_fp4_sizing((uint64_t) tokens, (uint64_t) g_dims.N,
+                                                              (uint64_t) g_dims.FF, (uint64_t) g_dims.K,
+                                                              fp4_every_layer(), false,
+                                                              fp4::tma_fits((int) g_dims.N, (int) g_dims.FF),
+                                                              stream_all_min(), fp4::token_bytes((int64_t) tokens,
+                                                                                                 g_dims.N),
+                                                              fp4::a4_bytes((int64_t) gr, g_dims.FF, 16),
+                                                              fp4::scale_count((int64_t) gr, 16), 0).fp4_x;
+    }
+#endif
     return al256(fp4::token_bytes((int64_t) tokens, N)) + al256(tokens * sizeof(float));
 }
 size_t fp4_h_bytes(size_t rows) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        return (size_t) basalt::core::m264::blood_fp4_sizing((uint64_t) rows, (uint64_t) g_dims.N,
+                                                              (uint64_t) g_dims.FF, (uint64_t) g_dims.K,
+                                                              fp4_every_layer(), false,
+                                                              fp4::tma_fits((int) g_dims.N, (int) g_dims.FF),
+                                                              stream_all_min(), fp4::token_bytes((int64_t) rows,
+                                                                                                 g_dims.N),
+                                                              fp4::a4_bytes((int64_t) rows, g_dims.FF, 16),
+                                                              fp4::scale_count((int64_t) rows, 16), 0).fp4_h;
+    }
+#endif
     return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
            al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
 }
@@ -315,12 +364,35 @@ bool fp4_fused_layout(size_t T, bool src) {
 // group above this cap (an expert has at most T rows); a chunk below FP4_MIN_TOKENS runs MMQ, which indexes them by
 // the layer's absolute row, so the cap also covers that chunk's rows.
 size_t group_rows_cap(size_t T) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        // blood mode 8 computes gr internally (group_rows_cap rule); the fp4_a4/fp4_scale inputs only feed
+        // fp4_h, so pass the un-capped T*K rows here (gr is unaffected).
+        return (size_t) basalt::core::m264::blood_fp4_sizing((uint64_t) T, (uint64_t) g_dims.N, (uint64_t) g_dims.FF,
+                                                              (uint64_t) g_dims.K, fp4_every_layer(), false,
+                                                              fp4::tma_fits((int) g_dims.N, (int) g_dims.FF),
+                                                              stream_all_min(), fp4::token_bytes((int64_t) T, g_dims.N),
+                                                              fp4::a4_bytes((int64_t) T * g_dims.K, g_dims.FF, 16),
+                                                              fp4::scale_count((int64_t) T * g_dims.K, 16), 0).gr;
+    }
+#endif
     if (!(fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS)) return T * K;
     return std::min(T * K, std::max(T, (size_t) (FP4_MIN_TOKENS - 1) * K));
 }
 // The floats of Dm, the down products' rows.  The flat FP4 path's TMA down writes BF16 slot rows (T * K of N) and the
 // slots' assignment table after them (expert_fp4.cpp); a chunk below the streamed walk's size runs MMQ's FP32 rows.
 size_t dm_floats(size_t T, bool fp4_fused) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        const uint64_t gr = group_rows_cap(T);
+        return (size_t) basalt::core::m264::blood_fp4_sizing((uint64_t) T, (uint64_t) g_dims.N, (uint64_t) g_dims.FF,
+                                                              (uint64_t) g_dims.K, fp4_every_layer(), fp4_fused,
+                                                              fp4::tma_fits((int) g_dims.N, (int) g_dims.FF),
+                                                              stream_all_min(), fp4::token_bytes((int64_t) T, g_dims.N),
+                                                              fp4::a4_bytes((int64_t) gr, g_dims.FF, 16),
+                                                              fp4::scale_count((int64_t) gr, 16), 0).dm;
+    }
+#endif
     if (!fp4_fused || !fp4::tma_fits((int) N, (int) FF)) return T * K * N;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
     const size_t bf16_rows = al256(T * K * N * sizeof(uint16_t)) + al256(T * K * sizeof(int32_t));
@@ -375,6 +447,26 @@ Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
     return p;
 }
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        const bool fp4_every = fp4_every_layer();
+        const uint64_t gr = (uint64_t) group_rows_cap(T);
+        // q8_bytes arg per branch (matches stock): fp4_fused -> min(T, 1023); !fused -> (fp4_every && T>=1024) ?
+        // 1023 : T; fused (else) -> ts = min(T, stream_all_min - 1).
+        const uint64_t qt = (!fused && !fp4_fused)
+                                ? ((fp4_every && (int64_t) T >= 1024) ? (uint64_t) 1023 : (uint64_t) T)
+                                : std::min((uint64_t) T, (uint64_t) (stream_all_min() - 1));
+        const auto b = basalt::core::m264::blood_moe_bufs(
+            (uint64_t) T, (uint64_t) n_expert, (uint64_t) g_dims.K, (uint64_t) g_dims.N, (uint64_t) g_dims.FF, fused,
+            fp4_fused, fp4_every, fp4_pack(), mmq::q8_bytes((int64_t) (qt * g_dims.K), g_dims.N),
+            mmq::q8_bytes((int64_t) (qt * g_dims.K), g_dims.FF), fp4_x_bytes(T, n_expert), fp4_h_bytes((size_t) gr),
+            fused::group_bytes((int64_t) (T * g_dims.K), (int) n_expert),
+            fused::act_bytes((int64_t) (T * g_dims.K), g_dims.FF), stream_all_min(), gr,
+            fp4::a4_bytes((int64_t) (T * g_dims.K), g_dims.FF, (int) n_expert),
+            fp4::scale_count((int64_t) (T * g_dims.K), (int) n_expert), fused::act_bytes((int64_t) T, g_dims.N));
+        return MoeBufs{b.gu, b.h, b.xq, b.hq};
+    }
+#endif
     MoeBufs b = moe_bufs_mmq(T, n_expert, fused, fp4_fused);
     if (mmq_plan().mx8_any) {
         const MoeBufs x = mx8_bufs(T, n_expert);
@@ -411,6 +503,16 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     return p;
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        const MmqPlan& mp = mmq_plan();
+        const MoeBufs mb = moe_bufs(T, n_expert, fused, fp4_fused);
+        return basalt::core::m264::blood_moe_set_bytes((uint64_t) T, (uint64_t) n_expert, (uint64_t) g_dims.K,
+                                                        (uint64_t) g_dims.N, (uint64_t) g_dims.FF,
+                                                        (uint64_t) g_dims.SFF, mp.fallback, mp.any, mp.mx8_any,
+                                                        mb.gu, mb.h, mb.xq, mb.hq, dm_floats(T, fp4_fused));
+    }
+#endif
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused, fp4_fused);
     Alloc a; a.count_only = true; bool ok = true;

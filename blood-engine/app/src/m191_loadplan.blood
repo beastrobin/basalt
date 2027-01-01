@@ -1,0 +1,473 @@
+namespace bbm5a
+
+// M191: the stock's non-CUDA model config / hparams extraction + validation + load-plan, in pure Blood.
+// Mirrors src/models/{qwen4exp,museglimmer,mistral5,gemma4}/meta.hpp (geometry_from_meta / validate_meta /
+// describe_meta) and qwen4exp/serve/admission.hpp, reading the SAME pack meta section gguf_kv that stock's
+// VirtualGguf maps to MetaValue (src/core/model_file.cpp meta_value: JSON bool->u, int->u, string->s,
+// array->items). The C++ engine still does the final allocation and the kernels - this is the preflight
+// contract check + load-plan state machine + error codes, verbatim from stock. Opt-in:
+// BLOOD_M191_PREFLIGHT=1 runs m191_preflight in each serve_local before the C++ bridge opens; a refusal
+// fails closed with the stock error string. Metadata only - no weight section is read or copied.
+
+// ---- the load-plan states (stock's load branch: ModelFile::load_meta -> register_gguf_view ->
+// adapter.validate_meta -> geometry_from_meta -> describe_meta -> the C++ engine's final allocation).
+const M191_ST_OPENED: i64 = 0i64      // the pack is open, the meta section not yet read
+const M191_ST_META: i64 = 1i64        // the meta JSON is parsed, gguf_kv is available
+const M191_ST_GEOMETRY: i64 = 2i64    // the geometry is extracted from gguf_kv
+const M191_ST_VALIDATED: i64 = 3i64   // arch + required keys + shape membership + the battery passed
+const M191_ST_READY: i64 = 4i64       // the load plan is ready; the C++ engine does the final allocation
+const M191_ST_REFUSED: i64 = -1i64    // refused, with the stock error string
+
+// ---- qwen4exp's ModelGeometry (stock core::ModelGeometry): the built-in defaults are what the kernels
+// are built for; a pack's metadata states its own layer/expert counts and the widths that make a shape.
+struct M191Geometry {
+    n_embd: i64, n_layers: i64, qsa_interval: i64,
+    ssm_state_size: i64, ssm_k_heads: i64, ssm_v_heads: i64, ssm_d_conv: i64,
+    ssm_conv_channels: i64, ssm_value_dim: i64,
+    n_head: i64, n_head_kv: i64, head_dim: i64,
+    idx_q_heads: i64, idx_key_dim: i64, idx_top_k: i64, idx_block: i64, n_rot: i64,
+    hc: i64, hc_lr: i64,
+    n_expert: i64, n_ff: i64, shared_ff: i64, n_expert_used: i64,
+    norm_topk: bool, gdn_gate_silu: bool,
+    ple_layer: i64, ple_dim: i64, ple_eos: i64,
+}
+
+// What the kernels are built for (stock's `const core::ModelGeometry built;` defaults).
+fn m191_geometry_built() -> M191Geometry {
+    M191Geometry {
+        n_embd: 2560i64, n_layers: 48i64, qsa_interval: 4i64,
+        ssm_state_size: 128i64, ssm_k_heads: 16i64, ssm_v_heads: 48i64, ssm_d_conv: 4i64,
+        ssm_conv_channels: 10240i64, ssm_value_dim: 6144i64,
+        n_head: 24i64, n_head_kv: 2i64, head_dim: 256i64,
+        idx_q_heads: 4i64, idx_key_dim: 128i64, idx_top_k: 2048i64, idx_block: 4i64, n_rot: 64i64,
+        hc: 4i64, hc_lr: 320i64,
+        n_expert: 512i64, n_ff: 640i64, shared_ff: 0i64, n_expert_used: 10i64,
+        norm_topk: true, gdn_gate_silu: false,
+        ple_layer: 1i64, ple_dim: 160i64, ple_eos: 248044i64,
+    }
+}
+
+// A dense model has no routed experts (stock's `dense()`): its feed-forward width is its own.
+fn m191_dense(g: M191Geometry) -> bool { return g.n_expert == 0i64 }
+// The derived widths stock computes after the field pass.
+fn m191_ssm_conv_channels(g: M191Geometry) -> i64 { return 2i64 * g.ssm_state_size * g.ssm_k_heads + g.ssm_state_size * g.ssm_v_heads }
+fn m191_ssm_value_dim(g: M191Geometry) -> i64 { return g.ssm_state_size * g.ssm_v_heads }
+fn m191_hc_dim(g: M191Geometry) -> i64 { return g.hc * g.n_embd }
+fn m191_n_qsa_layers(g: M191Geometry) -> i64 { return g.n_layers / g.qsa_interval }
+fn m191_n_gdn_layers(g: M191Geometry) -> i64 { return g.n_layers - m191_n_qsa_layers(g) }
+
+// ---- the shapes the qwen4exp kernels are compiled for (stock shape.hpp): kFlash / kMoe / kA3b.
+// shape_of: the index a geometry's widths make, or -1 when they are none of them. A dense model's
+// feed-forward width is its own, not the shape's expert width (stock meta.hpp shape_of).
+fn m191_shape_of(g: M191Geometry) -> i64 {
+    let dense = m191_dense(g);
+    // kFlash {embd 2560, heads 24, gdn_v 48, idx_dim 128, ff 640, lr 320}
+    if g.n_embd == 2560i64 && g.n_head == 24i64 && g.ssm_v_heads == 48i64 && g.idx_key_dim == 128i64 && g.hc_lr == 320i64 && (dense || g.n_ff == 640i64) { return 0i64; }
+    // kMoe {2048, 16, 32, 256, 512, 320}
+    if g.n_embd == 2048i64 && g.n_head == 16i64 && g.ssm_v_heads == 32i64 && g.idx_key_dim == 256i64 && g.hc_lr == 320i64 && (dense || g.n_ff == 512i64) { return 1i64; }
+    // kA3b {2048, 16, 32, 128, 512, 256}
+    if g.n_embd == 2048i64 && g.n_head == 16i64 && g.ssm_v_heads == 32i64 && g.idx_key_dim == 128i64 && g.hc_lr == 256i64 && (dense || g.n_ff == 512i64) { return 2i64; }
+    return -1i64;
+}
+
+// ---- gguf_kv accessors (the meta section's gguf_kv object; stock reads it through VirtualGguf's
+// MetaValue map - JSON bool->u, int->u, string->s, array->items).
+fn m191_has(kv: std.json.Value, key: str) -> bool {
+    let .Some(_) = kv.get_view(key) else { return false };
+    return true;
+}
+fn m191_u(kv: std.json.Value, key: str) -> i64 {
+    let .Some(v) = kv.get_view(key) else { return 0i64 };
+    return (v.as_u64() ?? 0u64).to_i64();
+}
+fn m191_s(kv: std.json.Value, key: str) -> str {
+    let .Some(v) = kv.get_view(key) else { return "" };
+    return v.as_str() ?? "";
+}
+fn m191_b(kv: std.json.Value, key: str) -> bool {
+    let .Some(v) = kv.get_view(key) else { return false };
+    // stock reads a knob as v->u != 0 (a JSON bool maps to MetaType::BOOL u=0/1, an int to its value).
+    return v.as_bool() ?? ((v.as_u64() ?? 0u64) != 0u64);
+}
+// an object member or array element as a Value, Null when absent (let-else must diverge, so the
+// accessors return rather than bind a Null).
+fn m191_kv_arr(kv: std.json.Value, key: str) -> std.json.Value {
+    let .Some(v) = kv.get_view(key) else { return std.json.Value.Null; };
+    v.to_owned()
+}
+fn m191_at(arr: std.json.Value, i: u64) -> std.json.Value {
+    let .Some(v) = arr.at_view(i) else { return std.json.Value.Null; };
+    v.to_owned()
+}
+// Append a refusal part with stock's "; " separator.
+fn m191_add(refused: str, part: str) -> str {
+    if refused.len() == 0u64 { return part.clone(); }
+    return "$refused; $part";
+}
+// The built shapes, listed the way stock names them in the refusal.
+fn m191_widths(e: i64, h: i64, v: i64, i: i64, f: i64, r: i64) -> str {
+    return "($e, $h, $v, $i, $f, $r)";
+}
+fn m191_built_shapes_text() -> str {
+    let a = m191_widths(2560i64, 24i64, 48i64, 128i64, 640i64, 320i64);
+    let b = m191_widths(2048i64, 16i64, 32i64, 256i64, 512i64, 320i64);
+    let c = m191_widths(2048i64, 16i64, 32i64, 128i64, 512i64, 256i64);
+    return "$a, $b, $c";
+}
+
+// ---- qwen4exp geometry_from_meta (stock meta.hpp:38): the 19-field pass (the pack's own layer/expert
+// counts and the shape widths; every kernel-contract width must equal the built one), then the shape
+// membership, then the battery (dense/feed-forward, compress_ratios, gate activation, PLE, top_k whole
+// blocks, shared expert width, expert top-k range, whole qsa groups). Returns (geometry, refused);
+// refused == "" means the pack's metadata states a geometry the kernels are built for.
+fn m191_geometry_from_meta_qwen(kv: std.json.Value) -> (M191Geometry, str) {
+    let g = m191_geometry_built();
+    let refused = "";
+    // the pack's own fields (free) + the kernel-contract widths (checked against the built value).
+    if m191_has(kv, "qwen4exp.block_count") { g.n_layers = m191_u(kv, "qwen4exp.block_count"); }
+    if m191_has(kv, "qwen4exp.expert_count") { g.n_expert = m191_u(kv, "qwen4exp.expert_count"); }
+    if m191_has(kv, "qwen4exp.embedding_length") { g.n_embd = m191_u(kv, "qwen4exp.embedding_length"); }
+    if m191_has(kv, "qwen4exp.attention.head_count") { g.n_head = m191_u(kv, "qwen4exp.attention.head_count"); }
+    if m191_has(kv, "qwen4exp.attention.head_count_kv") {
+        g.n_head_kv = m191_u(kv, "qwen4exp.attention.head_count_kv");
+        if g.n_head_kv != 2i64 { refused = m191_add(refused, "qwen4exp.attention.head_count_kv = ${g.n_head_kv}, the kernels are built for 2"); }
+    }
+    if m191_has(kv, "qwen4exp.attention.key_length") {
+        g.head_dim = m191_u(kv, "qwen4exp.attention.key_length");
+        if g.head_dim != 256i64 { refused = m191_add(refused, "qwen4exp.attention.key_length = ${g.head_dim}, the kernels are built for 256"); }
+    }
+    if m191_has(kv, "qwen4exp.full_attention_interval") {
+        g.qsa_interval = m191_u(kv, "qwen4exp.full_attention_interval");
+        if g.qsa_interval != 4i64 { refused = m191_add(refused, "qwen4exp.full_attention_interval = ${g.qsa_interval}, the kernels are built for 4"); }
+    }
+    if m191_has(kv, "qwen4exp.ssm.state_size") {
+        g.ssm_state_size = m191_u(kv, "qwen4exp.ssm.state_size");
+        if g.ssm_state_size != 128i64 { refused = m191_add(refused, "qwen4exp.ssm.state_size = ${g.ssm_state_size}, the kernels are built for 128"); }
+    }
+    if m191_has(kv, "qwen4exp.ssm.group_count") {
+        g.ssm_k_heads = m191_u(kv, "qwen4exp.ssm.group_count");
+        if g.ssm_k_heads != 16i64 { refused = m191_add(refused, "qwen4exp.ssm.group_count = ${g.ssm_k_heads}, the kernels are built for 16"); }
+    }
+    if m191_has(kv, "qwen4exp.ssm.time_step_rank") { g.ssm_v_heads = m191_u(kv, "qwen4exp.ssm.time_step_rank"); }
+    if m191_has(kv, "qwen4exp.ssm.conv_kernel") {
+        g.ssm_d_conv = m191_u(kv, "qwen4exp.ssm.conv_kernel");
+        if g.ssm_d_conv != 4i64 { refused = m191_add(refused, "qwen4exp.ssm.conv_kernel = ${g.ssm_d_conv}, the kernels are built for 4"); }
+    }
+    if m191_has(kv, "qwen4exp.attention.indexer.head_count") {
+        g.idx_q_heads = m191_u(kv, "qwen4exp.attention.indexer.head_count");
+        if g.idx_q_heads != 4i64 { refused = m191_add(refused, "qwen4exp.attention.indexer.head_count = ${g.idx_q_heads}, the kernels are built for 4"); }
+    }
+    if m191_has(kv, "qwen4exp.attention.indexer.key_length") { g.idx_key_dim = m191_u(kv, "qwen4exp.attention.indexer.key_length"); }
+    if m191_has(kv, "qwen4exp.attention.indexer.top_k") { g.idx_top_k = m191_u(kv, "qwen4exp.attention.indexer.top_k"); }
+    if m191_has(kv, "qwen4exp.rope.dimension_count") {
+        g.n_rot = m191_u(kv, "qwen4exp.rope.dimension_count");
+        if g.n_rot != 64i64 { refused = m191_add(refused, "qwen4exp.rope.dimension_count = ${g.n_rot}, the kernels are built for 64"); }
+    }
+    if m191_has(kv, "qwen4exp.hyper_connection.count") {
+        g.hc = m191_u(kv, "qwen4exp.hyper_connection.count");
+        if g.hc != 4i64 { refused = m191_add(refused, "qwen4exp.hyper_connection.count = ${g.hc}, the kernels are built for 4"); }
+    }
+    if m191_has(kv, "qwen4exp.hyper_connection.low_rank") { g.hc_lr = m191_u(kv, "qwen4exp.hyper_connection.low_rank"); }
+    if m191_has(kv, "qwen4exp.expert_feed_forward_length") { g.n_ff = m191_u(kv, "qwen4exp.expert_feed_forward_length"); }
+    if m191_has(kv, "qwen4exp.expert_used_count") { g.n_expert_used = m191_u(kv, "qwen4exp.expert_used_count"); }
+    // a dense model: no expert_count (llama.cpp writes none), its feed-forward width in feed_forward_length.
+    if !m191_has(kv, "qwen4exp.expert_count") { g.n_expert = 0i64; }
+    if g.n_expert == 0i64 {
+        if m191_has(kv, "qwen4exp.feed_forward_length") { g.n_ff = m191_u(kv, "qwen4exp.feed_forward_length"); }
+        else { refused = m191_add(refused, "no qwen4exp.expert_count and no qwen4exp.feed_forward_length"); }
+    }
+    // the widths that make a shape must be one of the built shapes together.
+    if m191_shape_of(g) < 0i64 {
+        let wtxt = m191_widths(g.n_embd, g.n_head, g.ssm_v_heads, g.idx_key_dim, g.n_ff, g.hc_lr);
+        let btxt = m191_built_shapes_text();
+        refused = m191_add(refused, "the widths (hidden, heads, GDN value heads, indexer, expert, hyper-connection rank) $wtxt are none of the built shapes: $btxt");
+    }
+    // the indexer's compression block (the first non-zero ratio), a kernel contract.
+    if m191_has(kv, "qwen4exp.attention.compress_ratios") {
+        let ratios = m191_kv_arr(kv, "qwen4exp.attention.compress_ratios");
+        let i = 0u64;
+        while i < ratios.len() {
+            let .Some(r) = ratios.at_view(i) else { break };
+            let ru = (r.as_u64() ?? 0u64).to_i64();
+            if ru != 0i64 { g.idx_block = ru; break; }
+            i += 1u64;
+        }
+        if g.idx_block != 4i64 { refused = m191_add(refused, "qwen4exp.attention.compress_ratios = ${g.idx_block}, the kernels are built for 4"); }
+    }
+    // the router and GDN gate knobs (a pack that leaves them out is Flash-Next's).
+    if m191_has(kv, "qwen4exp.expert_weights_norm") { g.norm_topk = m191_b(kv, "qwen4exp.expert_weights_norm"); }
+    if m191_has(kv, "qwen4exp.ssm.output_gate_activation") {
+        let act = m191_s(kv, "qwen4exp.ssm.output_gate_activation");
+        if act == "silu" { g.gdn_gate_silu = true; }
+        else if act != "sigmoid" { refused = m191_add(refused, "qwen4exp.ssm.output_gate_activation = '$act', the engine knows sigmoid and silu"); }
+    }
+    // the per-layer embeddings: one layer, a row width and an end id, all the pack's own.
+    if m191_has(kv, "qwen4exp.ple.layers") {
+        let ple_layers = m191_kv_arr(kv, "qwen4exp.ple.layers");
+        if ple_layers.len() > 1u64 {
+            refused = m191_add(refused, "qwen4exp.ple.layers names ${ple_layers.len()} layers, the engine feeds one");
+        } else if ple_layers.len() == 1u64 {
+            let pl = m191_at(ple_layers, 0u64);
+            g.ple_layer = (pl.as_u64() ?? 0u64).to_i64();
+        }
+    }
+    if m191_has(kv, "qwen4exp.embedding_length_per_layer_input") { g.ple_dim = m191_u(kv, "qwen4exp.embedding_length_per_layer_input"); }
+    if m191_has(kv, "qwen4exp.ple.eos_token_id") { g.ple_eos = m191_u(kv, "qwen4exp.ple.eos_token_id"); }
+    if m191_has(kv, "qwen4exp.ple.layers") {
+        let ple_layers = m191_kv_arr(kv, "qwen4exp.ple.layers");
+        if ple_layers.len() > 0u64 {
+            // sixteen rows of a sixteenth of a 2560 or 2048 hidden size (PLE_N_HEADS 16, PLE_HEAD_DIM 160).
+            let width_ok = g.ple_dim * 16i64 == g.n_embd && g.ple_dim % 32i64 == 0i64 && g.ple_dim <= 160i64 && (g.n_embd == 2560i64 || g.n_embd == 2048i64);
+            if g.ple_layer != 1i64 || !width_ok {
+                refused = m191_add(refused, "the per-layer embeddings (layer ${g.ple_layer}, rows of ${g.ple_dim}, hidden ${g.n_embd}) are built for layer 1, sixteen rows of a sixteenth of a 2560 or 2048 hidden size");
+            }
+        }
+    }
+    if g.idx_block != 0i64 && g.idx_top_k % g.idx_block != 0i64 {
+        refused = m191_add(refused, "qwen4exp.attention.indexer.top_k is not whole blocks");
+    }
+    g.ssm_conv_channels = m191_ssm_conv_channels(g);
+    g.ssm_value_dim = m191_ssm_value_dim(g);
+    if m191_has(kv, "qwen4exp.expert_shared_feed_forward_length") && !m191_dense(g) {
+        let shared = m191_u(kv, "qwen4exp.expert_shared_feed_forward_length");
+        if shared != g.n_ff { refused = m191_add(refused, "qwen4exp.expert_shared_feed_forward_length = $shared, it must equal the routed experts' width ${g.n_ff}"); }
+    }
+    // the engine's per-token expert buffers hold up to 10 picks.
+    if !m191_dense(g) && (g.n_expert_used < 1i64 || g.n_expert_used > 10i64 || g.n_expert_used > g.n_expert) {
+        refused = m191_add(refused, "qwen4exp.expert_used_count = ${g.n_expert_used}, the engine picks 1 to 10 of the layer's ${g.n_expert} experts");
+    }
+    if g.qsa_interval != 0i64 && g.n_layers % g.qsa_interval != 0i64 {
+        refused = m191_add(refused, "the layer count is not whole groups of ${g.qsa_interval}");
+    }
+    (g, refused)
+}
+
+// ---- validate_meta (stock): the architecture gate + the required keys, then (qwen4exp) the geometry.
+fn m191_validate_qwen(kv: std.json.Value) -> str {
+    let arch = m191_s(kv, "general.architecture");
+    if !m191_has(kv, "general.architecture") { return "missing general.architecture"; }
+    if arch != "qwen4exp" { return "architecture is '$arch', this adapter requires 'qwen4exp'"; }
+    for key in ["qwen4exp.block_count", "qwen4exp.embedding_length", "qwen4exp.attention.head_count", "qwen4exp.attention.head_count_kv"] {
+        if !m191_has(kv, key) { return "missing $key"; }
+    }
+    let (_, refused) = m191_geometry_from_meta_qwen(kv);
+    refused
+}
+fn m191_validate_muse(kv: std.json.Value) -> str {
+    if !m191_has(kv, "general.architecture") { return "missing general.architecture"; }
+    let arch = m191_s(kv, "general.architecture");
+    if arch != "museglimmer" { return "architecture is '$arch', this adapter requires 'museglimmer'"; }
+    for key in ["museglimmer.block_count", "museglimmer.embedding_length", "museglimmer.attention.head_count", "museglimmer.attention.sliding_window", "museglimmer.feed_forward_length"] {
+        if m191_u(kv, key) == 0i64 { return "missing or zero $key"; }
+    }
+    ""
+}
+fn m191_validate_mistral(kv: std.json.Value) -> str {
+    if !m191_has(kv, "general.architecture") { return "missing general.architecture"; }
+    let arch = m191_s(kv, "general.architecture");
+    if arch != "mistral5" { return "architecture is '$arch', this adapter requires 'mistral5'"; }
+    for key in ["mistral5.block_count", "mistral5.embedding_length", "mistral5.attention.head_count", "mistral5.expert_count", "mistral5.expert_latent_length", "mistral5.gdp.head_count"] {
+        if m191_u(kv, key) == 0i64 { return "missing or zero $key"; }
+    }
+    if !m191_has(kv, "mistral5.layer_pattern") { return "missing mistral5.layer_pattern"; }
+    ""
+}
+fn m191_validate_gemma(kv: std.json.Value) -> str {
+    if !m191_has(kv, "general.architecture") { return "missing general.architecture"; }
+    let arch = m191_s(kv, "general.architecture");
+    if arch != "gemma4" { return "architecture is '$arch', this adapter requires 'gemma4'"; }
+    for key in ["gemma4.block_count", "gemma4.embedding_length", "gemma4.attention.head_count", "gemma4.attention.sliding_window", "gemma4.feed_forward_length"] {
+        if m191_u(kv, key) == 0i64 { return "missing or zero $key"; }
+    }
+    ""
+}
+// qwen35 (stock qwen35/meta.hpp validate_meta): the arch is qwen35 or qwen35moe; the moe pack names the
+// expert keys under qwen35moe., the dense pack the feed_forward_length under qwen35.; the eleven common
+// widths are read under the moe-aware prefix but named qwen35. in the refusal; tokenizer.ggml.tokens required.
+fn m191_validate_qwen35(kv: std.json.Value) -> str {
+    if !m191_has(kv, "general.architecture") { return "missing general.architecture"; }
+    let arch = m191_s(kv, "general.architecture");
+    if arch != "qwen35" && arch != "qwen35moe" { return "architecture is '$arch', this adapter requires 'qwen35' or 'qwen35moe'"; }
+    let moe = arch == "qwen35moe";
+    let pfx = if moe { "qwen35moe." } else { "qwen35." };
+    if moe {
+        for key in ["expert_count", "expert_used_count", "expert_feed_forward_length", "expert_shared_feed_forward_length"] {
+            if m191_u(kv, "qwen35moe.$key") == 0i64 { return "missing or zero qwen35moe.$key"; }
+        }
+    } else {
+        if m191_u(kv, "qwen35.feed_forward_length") == 0i64 { return "missing or zero qwen35.feed_forward_length"; }
+    }
+    for key in ["block_count", "embedding_length", "attention.head_count", "attention.head_count_kv", "attention.key_length", "rope.dimension_count", "ssm.state_size", "ssm.group_count", "ssm.time_step_rank", "ssm.conv_kernel", "full_attention_interval"] {
+        if m191_u(kv, "$pfx$key") == 0i64 { return "missing or zero qwen35.$key"; }
+    }
+    if !m191_has(kv, "tokenizer.ggml.tokens") { return "missing tokenizer.ggml.tokens"; }
+    ""
+}
+
+// ---- describe_meta (stock model::ModelDesc): the model's stated shape, for the registry / the load plan.
+struct M191ModelDesc {
+    arch: str, n_layers: i64, n_embd: i64, n_vocab: i64,
+    n_expert: i64, n_expert_used: i64, n_ff_exp: i64, n_expert_shared: i64, context_length: i64,
+}
+fn m191_desc_empty() -> M191ModelDesc {
+    M191ModelDesc { arch: "", n_layers: 0i64, n_embd: 0i64, n_vocab: 0i64, n_expert: 0i64, n_expert_used: 0i64, n_ff_exp: 0i64, n_expert_shared: 0i64, context_length: 0i64 }
+}
+// tokenizer.ggml.tokens count when the pack names it (stock's `t->count`), else 0.
+fn m191_tokens_count(kv: std.json.Value) -> i64 {
+    let .Some(t) = kv.get_view("tokenizer.ggml.tokens") else { return 0i64 };
+    return t.len().to_i64();
+}
+fn m191_describe_qwen(kv: std.json.Value) -> M191ModelDesc {
+    let (g, _) = m191_geometry_from_meta_qwen(kv);
+    // stock qwen4exp describe_meta sets arch/n_layers/n_embd/n_expert/n_expert_used/n_ff_exp/n_vocab only
+    // - it does NOT read context_length, so the ModelDesc default (0) is what stock reports.
+    M191ModelDesc {
+        arch: "qwen4exp", n_layers: g.n_layers, n_embd: g.n_embd, n_vocab: 248320i64,
+        n_expert: g.n_expert, n_expert_used: if m191_dense(g) { 0i64 } else { g.n_expert_used },
+        n_ff_exp: g.n_ff, n_expert_shared: 0i64, context_length: 0i64,
+    }
+}
+fn m191_describe_muse(kv: std.json.Value) -> M191ModelDesc {
+    M191ModelDesc {
+        arch: "museglimmer", n_layers: m191_u(kv, "museglimmer.block_count"), n_embd: m191_u(kv, "museglimmer.embedding_length"),
+        n_vocab: m191_tokens_count(kv), n_expert: 0i64, n_expert_used: 0i64, n_ff_exp: 0i64, n_expert_shared: 0i64,
+        context_length: m191_u(kv, "museglimmer.context_length"),
+    }
+}
+fn m191_describe_mistral(kv: std.json.Value) -> M191ModelDesc {
+    let d = m191_desc_empty();
+    d.arch = "mistral5";
+    d.n_layers = m191_u(kv, "mistral5.block_count");
+    d.n_embd = m191_u(kv, "mistral5.embedding_length");
+    d.n_expert = m191_u(kv, "mistral5.expert_count");
+    d.n_expert_used = m191_u(kv, "mistral5.expert_used_count");
+    d.n_ff_exp = m191_u(kv, "mistral5.expert_feed_forward_length");
+    d.n_expert_shared = m191_u(kv, "mistral5.expert_shared_count");
+    d.context_length = m191_u(kv, "mistral5.context_length");
+    d.n_vocab = m191_u(kv, "mistral5.vocab_size");
+    let tc = m191_tokens_count(kv);
+    if tc != 0i64 { d.n_vocab = tc; }
+    d
+}
+fn m191_describe_gemma(kv: std.json.Value) -> M191ModelDesc {
+    M191ModelDesc {
+        arch: "gemma4", n_layers: m191_u(kv, "gemma4.block_count"), n_embd: m191_u(kv, "gemma4.embedding_length"),
+        n_vocab: m191_tokens_count(kv), n_expert: m191_u(kv, "gemma4.expert_count"), n_expert_used: m191_u(kv, "gemma4.expert_used_count"),
+        n_ff_exp: m191_u(kv, "gemma4.expert_feed_forward_length"), n_expert_shared: 0i64,
+        context_length: m191_u(kv, "gemma4.context_length"),
+    }
+}
+// qwen35 (stock qwen35/meta.hpp describe_meta): the arch is the moe-aware one; the widths read under it.
+fn m191_describe_qwen35(kv: std.json.Value) -> M191ModelDesc {
+    let arch = m191_s(kv, "general.architecture");
+    let moe = arch == "qwen35moe";
+    let pfx = if moe { "qwen35moe." } else { "qwen35." };
+    M191ModelDesc {
+        arch: if moe { "qwen35moe" } else { "qwen35" },
+        n_layers: m191_u(kv, "${pfx}block_count"), n_embd: m191_u(kv, "${pfx}embedding_length"),
+        n_vocab: m191_tokens_count(kv), n_expert: 0i64, n_expert_used: 0i64, n_ff_exp: 0i64, n_expert_shared: 0i64,
+        context_length: m191_u(kv, "${pfx}context_length"),
+    }
+}
+
+// ---- admission (stock qwen4exp/serve/admission.hpp, verbatim): how far a request's KV may take the
+// expert cache down. Pure host logic - the slots the cache keeps for a fit, and whether backing a cold
+// prompt's KV beside unripe idle slots would degrade the prompt enough to park them instead of waiting.
+const M191_K_SPLIT_MIN_CHUNK: i64 = 4096i64
+fn m191_admission_floor_slots(floor: i64, split_floor: i64, new_cells: i64, read_cells: i64, peers: i64) -> i64 {
+    if peers > 0i64 && new_cells >= read_cells {
+        if floor > split_floor {
+            return floor;
+        }
+        return split_floor;
+    }
+    return floor;
+}
+fn m191_prompt_preempt_needed(prompt_tokens: i64, short_read: i64, read_cells: i64, add_bytes: i64, room_bytes: i64,
+                              live_slots: i64, slots_after: i64, slots_best: i64, floor_slots: i64,
+                              want_chunk: i64, chunk_after: i64) -> bool {
+    if prompt_tokens <= 0i64 {
+        return false;
+    }
+    if prompt_tokens > short_read && want_chunk > 0i64 && chunk_after < want_chunk {
+        return true;
+    }
+    let free_room = 0i64;
+    if room_bytes > 0i64 {
+        free_room = room_bytes;
+    }
+    if add_bytes > free_room {
+        if floor_slots > 0i64 && slots_after < floor_slots {
+            return true;
+        }
+        if prompt_tokens >= read_cells && live_slots > 0i64 && slots_best > slots_after && slots_after * 2i64 < live_slots {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- the load-plan preflight: drive the stock load branch's metadata half in pure Blood.
+// OPENED -> META (the meta JSON's gguf_kv) -> per-family validate (arch + required keys + qwen geometry)
+// -> GEOMETRY -> VALIDATED -> describe -> READY (the C++ engine does the final allocation). A refusal
+// stops at REFUSED with the stock error string. Metadata only: the weight sections are never read.
+fn m191_preflight_enabled() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M191_PREFLIGHT").unwrap_or("");
+    v == "1"
+}
+// meta is the parsed meta section JSON (Pack.meta). Returns (state, desc, refused).
+fn m191_preflight(meta: std.json.Value) -> (i64, M191ModelDesc, str) {
+    let d = m191_desc_empty();
+    if !meta.is_object() { return (M191_ST_REFUSED, d, "meta is not a JSON object"); }
+    let .Some(kv) = meta.get_view("gguf_kv") else { return (M191_ST_REFUSED, d, "meta has no gguf_kv / tensors"); };
+    if !m191_has(kv, "general.architecture") { return (M191_ST_REFUSED, d, "missing general.architecture"); }
+    let arch = m191_s(kv, "general.architecture");
+    // META -> validate (arch gate + required keys + qwen4exp geometry).
+    let refused = "";
+    if arch == "qwen4exp" {
+        let r = m191_validate_qwen(kv);
+        if r.len() > 0u64 { return (M191_ST_REFUSED, d, r); }
+        let (g, _) = m191_geometry_from_meta_qwen(kv);
+        d = m191_describe_qwen(kv);
+        // the geometry is extracted and validated; the derived widths the planners run on.
+        let _ = m191_ssm_conv_channels(g);
+        let _ = m191_ssm_value_dim(g);
+        return (M191_ST_READY, d, "");
+    } else if arch == "museglimmer" {
+        let r = m191_validate_muse(kv);
+        if r.len() > 0u64 { return (M191_ST_REFUSED, d, r); }
+        d = m191_describe_muse(kv);
+        return (M191_ST_READY, d, "");
+    } else if arch == "mistral5" {
+        let r = m191_validate_mistral(kv);
+        if r.len() > 0u64 { return (M191_ST_REFUSED, d, r); }
+        d = m191_describe_mistral(kv);
+        return (M191_ST_READY, d, "");
+    } else if arch == "gemma4" {
+        let r = m191_validate_gemma(kv);
+        if r.len() > 0u64 { return (M191_ST_REFUSED, d, r); }
+        d = m191_describe_gemma(kv);
+        return (M191_ST_READY, d, "");
+    } else if arch == "qwen35" || arch == "qwen35moe" {
+        let r = m191_validate_qwen35(kv);
+        if r.len() > 0u64 { return (M191_ST_REFUSED, d, r); }
+        d = m191_describe_qwen35(kv);
+        return (M191_ST_READY, d, "");
+    }
+    (M191_ST_REFUSED, d, "architecture is '$arch', no adapter in this engine claims it")
+}
+// ---- the standalone dump entry (mode m191preflight): open the pack, inspect its meta section, run the
+// load-plan preflight, print the contract result as one JSON line on stdout. Metadata only - the weight
+// sections are never read. The diff harness runs this against the stock C++ geometry_from_meta /
+// validate_meta / describe_meta on the same pack.
+fn m191_preflight_dump(path: str) -> u8 needs { PackIO, M175Pack, std.sys.Stdio, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    let (st, d, refused) = m191_preflight(pack.meta);
+    let j = "{\"state\":$st,\"arch\":\"${d.arch}\",\"n_layers\":${d.n_layers},\"n_embd\":${d.n_embd},\"n_vocab\":${d.n_vocab},\"n_expert\":${d.n_expert},\"n_expert_used\":${d.n_expert_used},\"n_ff_exp\":${d.n_ff_exp},\"n_expert_shared\":${d.n_expert_shared},\"context_length\":${d.context_length},\"refused\":\"$refused\"}";
+    std.sys.Stdio.write_out(std.bytes.of_str(j))?;
+    0u8
+}

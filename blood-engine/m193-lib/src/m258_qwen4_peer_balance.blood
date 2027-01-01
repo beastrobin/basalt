@@ -1,0 +1,255 @@
+namespace bbm5a
+
+// M258: the Qwen4exp (production Qwen4) prefill peer-balance planning in pure Blood
+// (peer_balance.hpp, a host-only planning header). Blood is the decision-maker for the deterministic
+// prefix of a layer's peer-resident experts that runs on the peer card (minimising max(t_main, t_peer)),
+// the hardware-derived throughput rates and the NVFP4 row padding; C keeps the actual CUDA handles,
+// the device memory and the PeerShare state. The decisions:
+//   balance_peer_layer     - the prefix sweep (k = 0..P) choosing how many fewest-row experts stay on
+//                            the peer card, with the optional peer-side reduction;
+//   analytical_peer_rates - the hardware-derived PeerRates from the link / SM / memory rates;
+//   peer_pad_fp4_rows     - the NVFP4 grouped-GEMM 64-row tile padding.
+// Constants: kPeerFp4TileRows 64, kMmqMacsPerSmCycle 128, fallbacks link 25e9 / sm 2.5e11 / mem 1e12.
+//
+// Input `in` (little-endian), `in[0]` = mode. f64 packs as IEEE bits.
+
+const M258_FP4_TILE: i64 = 64i64
+const M258_MMQ_MACS: f64 = 128.0f64
+const M258_FALLBACK_LINK: f64 = 25.0e9f64
+const M258_FALLBACK_SM: f64 = 2.5e11f64
+const M258_FALLBACK_MEM: f64 = 1.0e12f64
+
+fn m258_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m258_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn m258_f64(bits: u64) -> f64 { f64.from_bits(bits) }
+fn m258_f64_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn m258_f64_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+// isfinite(x): nan fails x == x; inf fails x - x == 0.
+fn m258_isfinite(x: f64) -> bool { x == x && x - x == 0.0f64 }
+// peer_pad_fp4_rows(rows) = rows > 0 ? ((rows + 63) / 64) * 64 : 0.
+fn m258_pad_fp4(rows: i64) -> i64 {
+    if rows > 0i64 { ((rows + M258_FP4_TILE - 1i64) / M258_FP4_TILE) * M258_FP4_TILE } else { 0i64 }
+}
+
+@export("m258_qwen4_peer_balance")
+pub fn m258_qwen4_peer_balance(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m258: input too short"); return 1u64; }
+    let mode = m258_rd(inp, 0u64);
+
+    if mode == 0u64 {   // balance_peer_layer.
+        if inp.len() < 152u64 { m193_write_str(mut err, "m258: balance_peer_layer input too short"); return 1u64; }
+        let link0 = m258_f64(m258_rd(inp, 8u64));
+        let link1 = m258_f64(m258_rd(inp, 16u64));
+        let main_mmq_a = m258_f64(m258_rd(inp, 24u64));
+        let main_mmq_b = m258_f64(m258_rd(inp, 32u64));
+        let main_fp4_a = m258_f64(m258_rd(inp, 40u64));
+        let main_fp4_b = m258_f64(m258_rd(inp, 48u64));
+        let peer_mmq_a = m258_f64(m258_rd(inp, 56u64));
+        let peer_mmq_b = m258_f64(m258_rd(inp, 64u64));
+        let peer_fixed = m258_f64(m258_rd(inp, 72u64));
+        let main_is_fp4 = m258_rd(inp, 80u64) != 0u64;
+        let peer_exclusive = m258_rd(inp, 88u64) != 0u64;
+        let cap_rows = m258_rd(inp, 96u64).to_i64();
+        let n_main_exp = m258_rd(inp, 104u64).to_i64();
+        let main_comp_rows = m258_rd(inp, 112u64).to_i64();
+        let ram_bytes = m258_rd(inp, 120u64);
+        let out_row_bytes = m258_rd(inp, 128u64);
+        let act_bytes = m258_rd(inp, 136u64);
+        let n_cands = m258_rd(inp, 144u64);
+        let cand_base = 152u64;
+        let cpu_base = cand_base + n_cands * 24u64;
+        let out_cap_base = cpu_base + 8u64;
+        if inp.len() < out_cap_base + 8u64 { m193_write_str(mut err, "m258: balance_peer_layer input too short"); return 1u64; }
+        let cpu_share = m258_f64(m258_rd(inp, cpu_base));
+        let out_cap_rows = m258_rd(inp, out_cap_base).to_i64();
+        // r.valid(): all rates finite, link0/link1 > 0, others >= 0.
+        let valid = m258_isfinite(link0) && link0 > 0.0f64 && m258_isfinite(link1) && link1 > 0.0f64 &&
+                    m258_isfinite(main_mmq_a) && main_mmq_a >= 0.0f64 && m258_isfinite(main_mmq_b) && main_mmq_b >= 0.0f64 &&
+                    m258_isfinite(main_fp4_a) && main_fp4_a >= 0.0f64 && m258_isfinite(main_fp4_b) && main_fp4_b >= 0.0f64 &&
+                    m258_isfinite(peer_mmq_a) && peer_mmq_a >= 0.0f64 && m258_isfinite(peer_mmq_b) && peer_mmq_b >= 0.0f64 &&
+                    m258_isfinite(peer_fixed) && peer_fixed >= 0.0f64;
+        let take = 0i64;
+        let best_s = 0.0f64;
+        let none_s = 0.0f64;
+        let all_s = 0.0f64;
+        let reduce = false;
+        if !valid || n_cands == 0u64 || cap_rows <= 0i64 {
+            m258_wr(mut out, 0u64, take.to_u64()); m258_wr(mut out, 8u64, best_s.to_bits());
+            m258_wr(mut out, 16u64, none_s.to_bits()); m258_wr(mut out, 24u64, all_s.to_bits());
+            m258_wr(mut out, 32u64, if reduce { 1u64 } else { 0u64 });
+            return 0u64;
+        }
+        // insertion-sort cands ascending by (rows, expert) in inp.
+        let i = 1u64;
+        while i < n_cands {
+            let key_e = m258_rd(inp, cand_base + i * 24u64);
+            let key_r = m258_rd(inp, cand_base + i * 24u64 + 8u64);
+            let key_b = m258_rd(inp, cand_base + i * 24u64 + 16u64);
+            let j = i;
+            while j > 0u64 {
+                let pe = m258_rd(inp, cand_base + (j - 1u64) * 24u64);
+                let pr = m258_rd(inp, cand_base + (j - 1u64) * 24u64 + 8u64);
+                // prev > key? (rows, then expert).
+                let greater = pr.to_i64() > key_r.to_i64() || (pr.to_i64() == key_r.to_i64() && pe.to_i64() > key_e.to_i64());
+                if !greater { break; }
+                m258_wr(mut inp, cand_base + j * 24u64, pe);
+                m258_wr(mut inp, cand_base + j * 24u64 + 8u64, pr);
+                m258_wr(mut inp, cand_base + j * 24u64 + 16u64, m258_rd(inp, cand_base + (j - 1u64) * 24u64 + 16u64));
+                j -= 1u64;
+            }
+            m258_wr(mut inp, cand_base + j * 24u64, key_e);
+            m258_wr(mut inp, cand_base + j * 24u64 + 8u64, key_r);
+            m258_wr(mut inp, cand_base + j * 24u64 + 16u64, key_b);
+            i += 1u64;
+        }
+        let P = n_cands.to_i64();
+        let a_main = if main_is_fp4 { main_fp4_a } else { main_mmq_a };
+        let b_main = if main_is_fp4 { main_fp4_b } else { main_mmq_b };
+        let t_peer_act = act_bytes.to_f64() * (1.0f64 / link0 + 1.0f64 / link1);
+        let keep_ram = if m258_isfinite(cpu_share) && cpu_share > 0.0f64 && cpu_share < 1.0f64 { 1.0f64 - cpu_share } else { 1.0f64 };
+        let ret_bytes_red = if out_cap_rows > 0i64 { out_cap_rows.to_f64() * out_row_bytes.to_f64() } else { 0.0f64 };
+        let t_ret_red = if out_cap_rows > 0i64 { ret_bytes_red / m258_f64_min(link0, link1) } else { 0.0f64 };
+        let raw_take = 0i64;
+        let raw_best_s = 0.0f64;
+        let red_at_raw_s = 0.0f64;
+        let peer_rows = 0i64;
+        let peer_comp_rows = 0i64;
+        let peer_bytes = 0u64;
+        let total_peer_comp_rows = 0i64;
+        let total_peer_bytes = 0u64;
+        let c = 0u64;
+        while c < n_cands {
+            let rows = m258_rd(inp, cand_base + c * 24u64 + 8u64).to_i64();
+            let comp = if main_is_fp4 { m258_pad_fp4(rows) } else { rows };
+            total_peer_comp_rows += comp;
+            total_peer_bytes += m258_rd(inp, cand_base + c * 24u64 + 16u64);
+            c += 1u64;
+        }
+        let k = 0i64;
+        while k <= P {
+            if k > 0i64 {
+                let cur_r = m258_rd(inp, cand_base + (k.to_u64() - 1u64) * 24u64 + 8u64).to_i64();
+                let cur_b = m258_rd(inp, cand_base + (k.to_u64() - 1u64) * 24u64 + 16u64);
+                peer_rows += cur_r;
+                peer_comp_rows += if main_is_fp4 { m258_pad_fp4(cur_r) } else { cur_r };
+                peer_bytes += cur_b;
+                if peer_rows > cap_rows { k = P + 1i64; }
+            }
+            if k <= P {
+                let spilled_exp = P - k;
+                let spilled_comp_rows = total_peer_comp_rows - peer_comp_rows;
+                let spilled_bytes = total_peer_bytes - peer_bytes;
+                let eff_stream = ram_bytes.to_f64() * keep_ram + spilled_bytes.to_f64();
+                let t_main_comp = (n_main_exp + spilled_exp).to_f64() * a_main +
+                                  (main_comp_rows + spilled_comp_rows).to_f64() * b_main;
+                let t_peer_comp = if k > 0i64 { peer_fixed + k.to_f64() * peer_mmq_a + peer_rows.to_f64() * peer_mmq_b } else { 0.0f64 };
+                let ret_bytes_raw = peer_rows.to_f64() * out_row_bytes.to_f64();
+                let t_main_raw = m258_f64_max((eff_stream + ret_bytes_raw) / link0, t_main_comp);
+                let t_peer_raw = 0.0f64;
+                if k > 0i64 {
+                    t_peer_raw = t_peer_act + m258_f64_max(t_peer_comp, ret_bytes_raw / link1);
+                    if peer_exclusive && spilled_bytes > 0u64 {
+                        t_peer_raw = m258_f64_max(t_peer_raw, (ret_bytes_raw + spilled_bytes.to_f64()) / link1);
+                    }
+                } else if peer_exclusive && spilled_bytes > 0u64 {
+                    t_main_raw = m258_f64_max(t_main_raw, spilled_bytes.to_f64() / link1);
+                }
+                let t_raw = m258_f64_max(t_main_raw, t_peer_raw);
+                if k == 0i64 {
+                    none_s = t_raw;
+                    raw_best_s = t_raw;
+                    red_at_raw_s = t_raw;
+                    raw_take = 0i64;
+                } else if t_raw < raw_best_s {
+                    raw_best_s = t_raw;
+                    raw_take = k;
+                    red_at_raw_s = t_raw;
+                    if out_cap_rows > 0i64 && peer_rows > out_cap_rows {
+                        let t_main_red = m258_f64_max((eff_stream + ret_bytes_red) / link0, t_main_comp);
+                        let t_peer_red = t_peer_act + t_peer_comp + t_ret_red;
+                        if peer_exclusive && spilled_bytes > 0u64 {
+                            t_peer_red = m258_f64_max(t_peer_red, (ret_bytes_red + spilled_bytes.to_f64()) / link1);
+                        }
+                        red_at_raw_s = m258_f64_max(t_main_red, t_peer_red);
+                    }
+                }
+                if k == P { all_s = t_raw; }
+            }
+            k += 1i64;
+        }
+        take = raw_take;
+        reduce = red_at_raw_s < raw_best_s;
+        best_s = if reduce { red_at_raw_s } else { raw_best_s };
+        m258_wr(mut out, 0u64, take.to_u64()); m258_wr(mut out, 8u64, best_s.to_bits());
+        m258_wr(mut out, 16u64, none_s.to_bits()); m258_wr(mut out, 24u64, all_s.to_bits());
+        m258_wr(mut out, 32u64, if reduce { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // analytical_peer_rates.
+        if inp.len() < 96u64 { m193_write_str(mut err, "m258: analytical_peer_rates input too short"); return 1u64; }
+        let link0 = m258_f64(m258_rd(inp, 8u64));
+        let sm_hz0 = m258_f64(m258_rd(inp, 16u64));
+        let mem_bw0 = m258_f64(m258_rd(inp, 24u64));
+        let link1 = m258_f64(m258_rd(inp, 32u64));
+        let sm_hz1 = m258_f64(m258_rd(inp, 40u64));
+        let mem_bw1 = m258_f64(m258_rd(inp, 48u64));
+        let fp4_pack = m258_rd(inp, 56u64) != 0u64;
+        let peer_no_fp4 = m258_rd(inp, 64u64) != 0u64;
+        let n_embd = m258_rd(inp, 72u64).to_i64();
+        let n_ff = m258_rd(inp, 80u64).to_i64();
+        let blob_bytes = m258_rd(inp, 88u64);
+        let l0 = if m258_isfinite(link0) && link0 > 0.0f64 { link0 } else { M258_FALLBACK_LINK };
+        let l1 = if m258_isfinite(link1) && link1 > 0.0f64 { link1 } else { M258_FALLBACK_LINK };
+        let s0 = if m258_isfinite(sm_hz0) && sm_hz0 > 0.0f64 { sm_hz0 } else { M258_FALLBACK_SM };
+        let s1 = if m258_isfinite(sm_hz1) && sm_hz1 > 0.0f64 { sm_hz1 } else { M258_FALLBACK_SM };
+        let bw0 = if m258_isfinite(mem_bw0) && mem_bw0 > 0.0f64 { mem_bw0 } else { M258_FALLBACK_MEM };
+        let bw1 = if m258_isfinite(mem_bw1) && mem_bw1 > 0.0f64 { mem_bw1 } else { M258_FALLBACK_MEM };
+        // share_rates: macs = 3*n_embd*n_ff; rows0 = s0*128/macs; rows1 = s1*128/macs.
+        let macs = 3.0f64 * n_embd.to_f64() * n_ff.to_f64();
+        let rows0 = s0 * M258_MMQ_MACS / macs;
+        let rows1 = s1 * M258_MMQ_MACS / macs;
+        let peer_mmq_scale = if fp4_pack && peer_no_fp4 { 3.0f64 } else { 1.0f64 };
+        let main_mmq_b = if rows0 > 0.0f64 { 1.0f64 / rows0 } else { 0.0f64 };
+        let main_fp4_b = if rows0 > 0.0f64 { 0.25f64 / rows0 } else { 0.0f64 };
+        let peer_mmq_b = if rows1 > 0.0f64 { peer_mmq_scale / rows1 } else { 0.0f64 };
+        let read0 = blob_bytes.to_f64() / bw0;
+        let read1 = blob_bytes.to_f64() / bw1;
+        let main_mmq_a = read0 + 1.5e-6f64;
+        let main_fp4_a = read0 + 1.0e-6f64;
+        let peer_mmq_a = read1 * 2.0f64 + 3.0e-6f64;
+        let peer_fixed = 100.0e-6f64;
+        m258_wr(mut out, 0u64, l0.to_bits()); m258_wr(mut out, 8u64, l1.to_bits());
+        m258_wr(mut out, 16u64, main_mmq_a.to_bits()); m258_wr(mut out, 24u64, main_mmq_b.to_bits());
+        m258_wr(mut out, 32u64, main_fp4_a.to_bits()); m258_wr(mut out, 40u64, main_fp4_b.to_bits());
+        m258_wr(mut out, 48u64, peer_mmq_a.to_bits()); m258_wr(mut out, 56u64, peer_mmq_b.to_bits());
+        m258_wr(mut out, 64u64, peer_fixed.to_bits());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // peer_pad_fp4_rows.
+        if inp.len() < 16u64 { m193_write_str(mut err, "m258: peer_pad_fp4_rows input too short"); return 1u64; }
+        let rows = m258_rd(inp, 8u64).to_i64();
+        m258_wr(mut out, 0u64, m258_pad_fp4(rows).to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m258: unknown mode");
+    return 1u64;
+}

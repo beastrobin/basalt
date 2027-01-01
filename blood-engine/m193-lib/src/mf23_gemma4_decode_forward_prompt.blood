@@ -1,0 +1,220 @@
+namespace bbm5a
+
+// MF23: the Gemma4 true continuation / prefill / decode host control in pure Blood (gemma4 session_decode.cpp
+// decode_window, session_forward.cpp stage / launch_window / forward, session_prompt.cpp prefill_chunk are the
+// consumers). Blood is the decision-maker for the Gemma4 session's true continuation / prefill / decode host control
+// -- the decode window's validate ext (the empty window / the window starts past valid cells / the stale / the window
+// runs past the context, beyond MF4's mode 6 decode_window_validate), the decode window's chunks (the kRows granule,
+// the last chunk's rows), the decode window's head (the want = row_tokens || (last && (next_token || logits)), the
+// head = !want ? 0 : row_tokens ? n : 1), the forward's staging keys (the io bytes = 2 * R * 4, the lookups = rows *
+// n_used * n_layers, the full layers' keys), the forward's graph key (the keys << 16 | head << 8 | rows), the prefill
+// chunk's validate (the prompt starts past valid cells / the stale / the prompt runs past the context) and the
+// prefill chunk's canonical grid (each ends at the next multiple of kChunk of the absolute position). C keeps the GPU
+// kernel / launch and the OS IO (the cudaMemcpyAsync / cudaEventRecord / cudaStreamSynchronize / the forward / the
+// stage / the graph / the body / the draw / the host_sync / the device_copy / the capture_or_direct / the experts'
+// begin_window / end_window). This is the Gemma4 true continuation / prefill / decode host control (the gemma4
+// session, BEYOND MF4's session_lifecycle.hpp 7 modes + session_state.cpp); MF4 did the Gemma4 / Muse session
+// lifecycle state machine, MF2 did the Gemma4 attention-window / layer-shape / VRAM-room / attention-plane planning,
+// this is the Gemma4 session's own true continuation / prefill / decode host control (the decode window, the forward's
+// staging / graph key, the prefill chunk, the prefill chunk's canonical grid). Model geometry only, no model
+// read/load. The Gemma4 packs are local (Gemma-4-26B-A4B-it-NVFP4-F8.basalt, Gemma-4-31B-it-NVFP4-F8.basalt); the
+// pack is read-only metadata (not loaded), the formulas are geometry-driven. The decisions:
+//   decode_window_validate_ext - session_decode.cpp:11-50: n_tokens < 1 -> error_code 1 Error "gemma4: an empty
+//                           window"; pos < 0 || pos > cells_valid -> error_code 2 Error "gemma4: the window starts
+//                           past valid cells"; stale && pos > 0 -> error_code 3 stale(); pos + n_tokens > context ->
+//                           error_code 4 Refused "gemma4: the window runs past the context"; else ok.
+//   decode_window_chunks      - session_decode.cpp:11-50: kRows; n_chunks = (n_tokens + kRows - 1) / kRows;
+//                           last_chunk_rows = n_tokens - (n_chunks - 1) * kRows.
+//   decode_window_head        - session_decode.cpp:11-50: want = row_tokens || (last && (next_token || logits)); head
+//                           = !want ? 0 : row_tokens ? n_tokens : 1.
+//   forward_stage_keys        - session_forward.cpp:21-63: io_bytes = 2 * R * 4 (the stage's io bytes, the tokens +
+//                           positions); lookups = rows * n_used * n_layers (the expert lookups); keys = rows * n_used
+//                           * n_layers (the full layers' keys, the stage's return).
+//   forward_key               - session_forward.cpp:48-63: key = (keys << 16) | (head << 8) | rows (the forward's
+//                           graph key).
+//   prefill_chunk_validate    - session_prompt.cpp:12-57: pos < 0 || pos > cells_valid || n_tokens < 0 -> error_code
+//                           1 Error "gemma4: the prompt starts past valid cells"; stale && pos > 0 -> error_code 2
+//                           stale(); pos + n_tokens > context -> error_code 3 Refused "gemma4: the prompt runs past
+//                           the context"; else ok.
+//   prefill_chunk_grid        - session_prompt.cpp:12-57: the canonical chunk grid (each ends at the next multiple of
+//                           kChunk of the absolute position); at = pos + t0; n = min(n_tokens - t0, (at / kChunk + 1)
+//                           * kChunk - at); n_chunks = (n_tokens + kChunk - 1) / kChunk; last_chunk_rows = n_tokens -
+//                           (n_chunks - 1) * kChunk; first_chunk_rows = min((pos / kChunk + 1) * kChunk - pos,
+//                           n_tokens).
+// Constants: kRows, kStage, kChunk. Sizes use mf23_wide_mul (shift-add, exact mod 2^64, proven in MF3) since rows *
+// n_used * n_layers / io_bytes = 2 * R * 4 / n_chunks * kRows / pos + n_tokens / (pos / kChunk + 1) * kChunk cross
+// 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf23_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf23_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf23_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). rows * n_used * n_layers /
+// io_bytes = 2 * R * 4 / n_chunks * kRows / pos + n_tokens / (pos / kChunk + 1) * kChunk cross 2^31 / 2^32
+// (long-context + multi-slot multi-GiB).
+fn mf23_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf23_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@export("mf23_gemma4_decode_forward_prompt")
+pub fn mf23_gemma4_decode_forward_prompt(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf23: input too short"); return 1u64; }
+    let mode = mf23_rd(inp, 0u64);
+
+    if mode == 0u64 {   // decode_window_validate_ext(n_tokens, pos, cells_valid, stale, context).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf23: decode_window_validate_ext input too short"); return 1u64; }
+        let n_tokens = mf23_rd(inp, 8u64).to_i64();
+        let pos = mf23_rd(inp, 16u64).to_i64();
+        let cells_valid = mf23_rd(inp, 24u64).to_i64();
+        let stale = mf23_rd(inp, 32u64) != 0u64;
+        let context = mf23_rd(inp, 40u64).to_i64();
+        // n_tokens < 1 -> error_code 1 Error "gemma4: an empty window"; pos < 0 || pos > cells_valid -> error_code 2
+        // Error "gemma4: the window starts past valid cells"; stale && pos > 0 -> error_code 3 stale(); pos + n_tokens
+        // > context -> error_code 4 Refused "gemma4: the window runs past the context"; else ok.
+        if n_tokens < 1i64 {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if pos < 0i64 || pos > cells_valid {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if stale && pos > 0i64 {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        if pos + n_tokens > context {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 4u64); return 0u64;
+        }
+        mf23_wr(mut out, 0u64, 1u64); mf23_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // decode_window_chunks(n_tokens, kRows).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf23: decode_window_chunks input too short"); return 1u64; }
+        let n_tokens = mf23_rd(inp, 8u64).to_i64();
+        let kRows = mf23_rd(inp, 16u64).to_i64();
+        // kRows; n_chunks = (n_tokens + kRows - 1) / kRows; last_chunk_rows = n_tokens - (n_chunks - 1) * kRows.
+        if n_tokens <= 0i64 || kRows <= 0i64 {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        let n_chunks = (n_tokens + kRows - 1i64) / kRows;
+        let last_chunk_rows = n_tokens - (n_chunks - 1i64) * kRows;
+        mf23_wr(mut out, 0u64, n_chunks.to_u64());
+        mf23_wr(mut out, 8u64, last_chunk_rows.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // decode_window_head(n_tokens, row_tokens, last, next_token, logits).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf23: decode_window_head input too short"); return 1u64; }
+        let n_tokens = mf23_rd(inp, 8u64).to_i64();
+        let row_tokens = mf23_rd(inp, 16u64) != 0u64;
+        let last = mf23_rd(inp, 24u64) != 0u64;
+        let next_token = mf23_rd(inp, 32u64) != 0u64;
+        let logits = mf23_rd(inp, 40u64) != 0u64;
+        // want = row_tokens || (last && (next_token || logits)); head = !want ? 0 : row_tokens ? n_tokens : 1.
+        let want = row_tokens || (last && (next_token || logits));
+        let head = if !want { 0i64 } else if row_tokens { n_tokens } else { 1i64 };
+        mf23_wr(mut out, 0u64, if want { 1u64 } else { 0u64 });   // want
+        mf23_wr(mut out, 8u64, head.to_u64());   // head
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // forward_stage_keys(rows, R, n_used, n_layers).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf23: forward_stage_keys input too short"); return 1u64; }
+        let rows = mf23_rd(inp, 8u64);
+        let R = mf23_rd(inp, 16u64);
+        let n_used = mf23_rd(inp, 24u64);
+        let n_layers = mf23_rd(inp, 32u64);
+        // io_bytes = 2 * R * 4 (the stage's io bytes, the tokens + positions); lookups = rows * n_used * n_layers
+        // (the expert lookups); keys = rows * n_used * n_layers (the full layers' keys, the stage's return).
+        let io_bytes = mf23_wide_mul(2u64, mf23_wide_mul(R, 4u64));
+        let lookups = mf23_wide_mul(mf23_wide_mul(rows, n_used), n_layers);
+        let keys = lookups;   // the full layers' keys = rows * n_used * n_layers.
+        mf23_wr(mut out, 0u64, io_bytes);
+        mf23_wr(mut out, 8u64, lookups);
+        mf23_wr(mut out, 16u64, keys);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // forward_key(keys, head, rows).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf23: forward_key input too short"); return 1u64; }
+        let keys = mf23_rd(inp, 8u64);
+        let head = mf23_rd(inp, 16u64);
+        let rows = mf23_rd(inp, 24u64);
+        // key = (keys << 16) | (head << 8) | rows (the forward's graph key, session_forward.cpp:51).
+        let key = (keys << 16u64) | (head << 8u64) | rows;
+        mf23_wr(mut out, 0u64, key);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // prefill_chunk_validate(n_tokens, pos, cells_valid, stale, context).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf23: prefill_chunk_validate input too short"); return 1u64; }
+        let n_tokens = mf23_rd(inp, 8u64).to_i64();
+        let pos = mf23_rd(inp, 16u64).to_i64();
+        let cells_valid = mf23_rd(inp, 24u64).to_i64();
+        let stale = mf23_rd(inp, 32u64) != 0u64;
+        let context = mf23_rd(inp, 40u64).to_i64();
+        // pos < 0 || pos > cells_valid || n_tokens < 0 -> error_code 1 Error "gemma4: the prompt starts past valid
+        // cells"; stale && pos > 0 -> error_code 2 stale(); pos + n_tokens > context -> error_code 3 Refused
+        // "gemma4: the prompt runs past the context"; else ok.
+        if pos < 0i64 || pos > cells_valid || n_tokens < 0i64 {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if stale && pos > 0i64 {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if pos + n_tokens > context {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        mf23_wr(mut out, 0u64, 1u64); mf23_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // prefill_chunk_grid(n_tokens, pos, kChunk).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf23: prefill_chunk_grid input too short"); return 1u64; }
+        let n_tokens = mf23_rd(inp, 8u64).to_i64();
+        let pos = mf23_rd(inp, 16u64).to_i64();
+        let kChunk = mf23_rd(inp, 24u64).to_i64();
+        // the canonical chunk grid (each ends at the next multiple of kChunk of the absolute position); at = pos + t0;
+        // n = min(n_tokens - t0, (at / kChunk + 1) * kChunk - at); n_chunks = (n_tokens + kChunk - 1) / kChunk;
+        // last_chunk_rows = n_tokens - (n_chunks - 1) * kChunk; first_chunk_rows = min((pos / kChunk + 1) * kChunk -
+        // pos, n_tokens).
+        if n_tokens <= 0i64 || kChunk <= 0i64 {
+            mf23_wr(mut out, 0u64, 0u64); mf23_wr(mut out, 8u64, 0u64); mf23_wr(mut out, 16u64, 0u64); return 0u64;
+        }
+        let n_chunks = (n_tokens + kChunk - 1i64) / kChunk;
+        let last_chunk_rows = n_tokens - (n_chunks - 1i64) * kChunk;
+        let first_chunk_rows = mf23_min_u(((pos / kChunk + 1i64) * kChunk - pos).to_u64(), n_tokens.to_u64()).to_i64();
+        mf23_wr(mut out, 0u64, n_chunks.to_u64());
+        mf23_wr(mut out, 8u64, last_chunk_rows.to_u64());
+        mf23_wr(mut out, 16u64, first_chunk_rows.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf23: unknown mode");
+    return 1u64;
+}

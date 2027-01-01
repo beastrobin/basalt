@@ -1,0 +1,76 @@
+// M195: the Blood layer_norm wired into the M152 encoder's running graph via the thinnest C ABI
+// callback, now on the real HTTP vision path (the m195_pipeline.dll encoder). The C++ encoder's
+// encode loop stays stock (GEMM, attention, gelu, RoPE, residual, the merge); its layer_norm call
+// sites (ln1, ln2, post_ln - 2*layers+1 per encode) route through the callback (g_m195_ln) when the
+// opt-in (BLOOD_M195_LAYERNORM=1) is set. The callback is the Blood cdylib's exported m195_ln (the
+// whole tensor at once - no per-row C ABI round trips), which calls this Blood entry (the
+// dispatcher): it reads the request from the thread_local C slots, runs the pure-Blood layer_norm
+// (the M190 logic), and writes y.
+//
+// The slots are thread_local (every thread/encode has its own request - no cross-thread state) and
+// are CLEARED after the dispatch (m195_abi.c). The default (no opt-in) is the stock C++ layer_norm,
+// untouched. Fail-closed: m195_ln returns a named error code (null/negative/overflow/partial/eps),
+// the C++ side fail-closes on non-zero (no silent stock fallback), and a non-finite GENI is rejected
+// (rc 7) BEFORE it reaches the inference bridge.
+//
+// The data crosses via the m89-style mutable [f32] parameters: the dispatcher copies the encoder's
+// x/w/b out (m195_read_x/w/b, the whole tensor in one call), runs the layer_norm, and copies y back
+// (m195_write_y). No std.Unsafe / raw pointers in the package.
+namespace bbm195
+
+// the C slot interface (m195_abi.c). The array readers/writers take Blood's own buffer (ptr, len);
+// C copies the whole tensor in one call (no per-row round trips).
+extern service M195Req {
+    fn m195_read_x(mut out: [f32]) -> u64 = "m195_read_x";
+    fn m195_read_w(mut out: [f32]) -> u64 = "m195_read_w";
+    fn m195_read_b(mut out: [f32]) -> u64 = "m195_read_b";
+    fn m195_write_y(src: [f32]) -> u64 = "m195_write_y";
+    fn m195_rows() -> u64 = "m195_rows";
+    fn m195_n() -> u64 = "m195_n";
+    fn m195_eps() -> f32 = "m195_eps";
+}
+
+// the entry (the dispatcher): the c_source's m195_ln calls this symbol. It reads the request from the
+// thread_local C slots, runs the pure-Blood layer_norm (mirrors src/vision/encoder_cpu.cpp:41-55:
+// f64 sum/sq accumulation, f32 mean/scale, f32 elementwise), and writes y back through m195_write_y.
+// The read counts are checked: a short read leaves y unwritten (g_y_written stays 0), which the C
+// side's completeness check turns into the named partial-copy error (5) - no silent garbage.
+pub fn main() -> u8 {
+    provide { M195Req } {
+        let rows = M195Req.m195_rows();
+        let n = M195Req.m195_n();
+        let eps = M195Req.m195_eps();
+        let nx = rows * n;
+        // copy the encoder's x / w / b out (the whole tensor, one call each); check the counts
+        let xbuf = Vec.filled<f32>(nx, 0.0f32);
+        let cx = M195Req.m195_read_x(mut xbuf.items.slice_mut(0u64, nx));
+        let wbuf = Vec.filled<f32>(n, 0.0f32);
+        let cw = M195Req.m195_read_w(mut wbuf.items.slice_mut(0u64, n));
+        let bbuf = Vec.filled<f32>(n, 0.0f32);
+        let cb = M195Req.m195_read_b(mut bbuf.items.slice_mut(0u64, n));
+        // a short read (the slots were not set / the buffers too small): leave y unwritten so the C
+        // side's completeness check names the partial copy (5) instead of computing on garbage.
+        if cx == nx && cw == n && cb == n {
+            // the layer_norm into ybuf (f64 sum/sq accumulation, f32 mean/scale, f32 elementwise)
+            let ybuf = Vec.filled<f32>(nx, 0.0f32);
+            let r = 0u64;
+            while r < rows {
+                let off = r * n;
+                let sum = 0.0f64;
+                let i = 0u64;
+                while i < n { sum += xbuf[off + i].to_f64(); i += 1u64; }
+                let mean = (sum / n.to_f64()).to_f32();
+                let sq = 0.0f64;
+                let i2 = 0u64;
+                while i2 < n { let d = xbuf[off + i2] - mean; sq += d.to_f64() * d.to_f64(); i2 += 1u64; }
+                let scale = 1.0f32 / std.f32.sqrt((sq / n.to_f64()).to_f32() + eps);
+                let i3 = 0u64;
+                while i3 < n { ybuf[off + i3] = (xbuf[off + i3] - mean) * scale * wbuf[i3] + bbuf[i3]; i3 += 1u64; }
+                r += 1u64;
+            }
+            // copy y back into the encoder's y buffer (the whole tensor, one call)
+            M195Req.m195_write_y(ybuf.view_of());
+        }
+        return 0u8;
+    }
+}

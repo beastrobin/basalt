@@ -4,6 +4,7 @@
 // its pick; tests/models/qwen4exp/kernels/mtp_rows_parity.cpp), or per slot with the slot's own rows as the round
 // graph runs it (the hyper-connection reads, the K/V appends and attention into the slot's store, the shared expert).
 #include "common.hpp"
+#include "basalt/core/m285_blood_mtp_draft.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 
@@ -88,6 +89,36 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
                        head_->i8p() != nullptr && head_->type() != 13 && dvocab_ != nullptr && rows_mapped_ &&
                        screen_ == nullptr && proxy_ == nullptr && q4_ == nullptr && diag_ == nullptr && !capture_h_ &&
                        gstamp_ == nullptr && !async_ && window_ == 0 && std::min(max_t_ - 1, max_drafts_) >= 1;
+#ifdef BLOOD_M285_MTP_DRAFT
+    const bool m285_on = basalt::core::m285::blood_mtp_draft_enabled();
+    if (m285_on && n <= 64) {
+        // M285: Blood plans the slot pass's validity (the window low bound, the per-slot window / position
+        // checks, the duplicate-id check, the chain threshold rule, the slot count, the pass arena) + the
+        // failure bucket. C keeps the layer path's state queries, in_place / work_holds / view_ok and the
+        // store's held cell0.
+        int32_t ids[64]; int64_t T[64], a[64], p[64], cap[64], kept_end_f[64], pend_cell0_f[64];
+        uint64_t in_place_f[64], work_holds_f[64], view_ok_f[64];
+        for (int i = 0; i < n; ++i) {
+            const SlotDraft& d = s[i];
+            ids[i] = d.id; T[i] = d.T; a[i] = d.a; p[i] = d.p; cap[i] = d.cap;
+            in_place_f[i] = in_place(d.id) ? 1 : 0;
+            work_holds_f[i] = work_holds(d.id) ? 1 : 0;
+            const int64_t lo = std::min(kept_end(d.id) >= 0 ? pend_cell0_[(size_t) d.id] : d.p, d.p);
+            view_ok_f[i] = view_ok(d.id, lo, d.p + d.T + max_t_ + 1) ? 1 : 0;
+            kept_end_f[i] = kept_end(d.id);
+            pend_cell0_f[i] = pend_cell0_[(size_t) d.id];
+        }
+        const auto so = basalt::core::m285::blood_slots_ok(
+            (uint64_t) n, dead_, layer, (uint64_t) max_t_, (uint64_t) basalt::kernels::kVerifySegMaxT,
+            (uint64_t) max_drafts_, (uint64_t) kMtpChainMax, (uint64_t) kPassSlots, pass_arena_ == nullptr,
+            rule_.on > 0.5f, ids, T, a, p, cap, in_place_f, work_holds_f, view_ok_f, kept_end_f, pend_cell0_f);
+        if (so.ok) {
+            if (!so.ok_flag) { pass_count_[so.bucket]++; return false; }
+            return true;
+        }
+        // else: the stock below (safe fallback).
+    }
+#endif
     if (!layer) { ++pass_count_[2]; return false; }
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
@@ -130,11 +161,34 @@ bool MtpDrafter::round_put(const RoundState& r) {
     for (size_t i = r.xlist.size(); i < xlist_.size(); ++i) in_sub_[(size_t) xlist_[i]] = 0;
     for (int32_t t : xpend_) in_sub_[(size_t) t] = 0;
     for (int32_t t : r.xpend) in_sub_[(size_t) t] = 1;
+#ifdef BLOOD_M285_MTP_DRAFT
+    // M285: Blood plans the round state's put-back (the context rows' refill decision + the page table's
+    // view switch). C keeps the memset / memcpy / sync.
+    const bool m285_rp_on = basalt::core::m285::blood_mtp_draft_enabled();
+    uint64_t m285_memset_needed = (n_xused_ > r.n_xused) ? 1 : 0;
+    uint64_t m285_pt_view = (uint64_t) (r.view ? r.cur + 1 : 0);
+    if (m285_rp_on) {
+        const auto rs = basalt::core::m285::blood_round_state(
+            (uint64_t) view_, (uint64_t) cur_, (uint64_t) dirty_lo_, (uint64_t) dirty_hi_, (uint64_t) store_hi_,
+            (uint64_t) store_lo_, (uint64_t) pend_tok_, (uint64_t) pend_cell0_, (uint64_t) n_xused_,
+            (uint64_t) tier_, (uint64_t) tier2_recent_, (uint64_t) rounds, (uint64_t) r.view, (uint64_t) r.cur,
+            (uint64_t) r.dirty_lo, (uint64_t) r.dirty_hi, (uint64_t) r.store_hi, (uint64_t) r.store_lo,
+            (uint64_t) r.pend_tok, (uint64_t) r.pend_cell0, (uint64_t) r.n_xused, (uint64_t) r.tier,
+            (uint64_t) r.tier2_recent, (uint64_t) r.rounds);
+        if (rs.ok) { m285_memset_needed = rs.memset_needed; m285_pt_view = rs.page_table_view; }
+    }
+    bool ok = !m285_memset_needed ||
+              cudaMemsetAsync(dvocab_ + xbase_ + r.n_xused, 0xff, (size_t) (n_xused_ - r.n_xused) * 4, cs_) == cudaSuccess;
+    // st_'s table: the store held in place, or the working K/V's own
+    ok = ok && cudaMemcpyAsync(st_.page_table, view_tabs_ + (size_t) m285_pt_view * (size_t) st_.n_pages,
+                               (size_t) st_.n_pages * 4, cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
+#else
     bool ok = n_xused_ <= r.n_xused ||
               cudaMemsetAsync(dvocab_ + xbase_ + r.n_xused, 0xff, (size_t) (n_xused_ - r.n_xused) * 4, cs_) == cudaSuccess;
     // st_'s table: the store held in place, or the working K/V's own
     ok = ok && cudaMemcpyAsync(st_.page_table, view_tabs_ + (size_t) (r.view ? r.cur + 1 : 0) * (size_t) st_.n_pages,
                                (size_t) st_.n_pages * 4, cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
+#endif
     ok = ok && cudaStreamSynchronize(cs_) == cudaSuccess;
     view_ = r.view; cur_ = r.cur; dirty_lo_ = r.dirty_lo; dirty_hi_ = r.dirty_hi;
     store_hi_ = r.store_hi; store_lo_ = r.store_lo; pend_tok_ = r.pend_tok; pend_cell0_ = r.pend_cell0;
@@ -253,7 +307,26 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     // the chains: each slot goes on while its cap allows and the rule its chain stops by keeps its last draft, with the
     // context limit and tier of its first draft (a chain adds no context row); a depth of several slots in passes, a
     // single slot on its own step graphs
+#ifdef BLOOD_M285_MTP_DRAFT
+    // M285: Blood plans each slot's step cap (the chain threshold rule). C keeps goes_on (the threshold
+    // rules over the device's drafts) + the chain step graphs.
+    const bool m285_cap_on = basalt::core::m285::blood_mtp_draft_enabled() && n <= 64;
+    uint64_t m285_cap_of[64] = {0};
+    if (m285_cap_on) {
+        int64_t cap_arr[64];
+        for (int i = 0; i < n; ++i) cap_arr[i] = s[i].cap;
+        const auto cp = basalt::core::m285::blood_chains_plan((uint64_t) n, (uint64_t) max_t_,
+                                                              (uint64_t) max_drafts_, (uint64_t) kMtpChainMax,
+                                                              rule_.on > 0.5f, cap_arr);
+        if (cp.ok) for (int i = 0; i < n; ++i) m285_cap_of[i] = cp.cap_of[i];
+    }
+    auto cap_of = [&](int i) {
+        if (m285_cap_on && m285_cap_of[i] != 0) return (int) m285_cap_of[i];
+        return s[i].cap > 0 ? std::min(max_steps, s[i].cap) : max_steps;
+    };
+#else
     auto cap_of = [&](int i) { return s[i].cap > 0 ? std::min(max_steps, s[i].cap) : max_steps; };
+#endif
     auto goes_on = [&](int i, int j) { return keep_draft(probs + (size_t) i * D, j, s[i].cum_th, by_host[(size_t) i] != 0); };
     std::vector<int> live;
     for (int i = 0; i < n; ++i)

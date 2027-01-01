@@ -1,0 +1,227 @@
+namespace bbm5a
+
+// MF26: the Mistral5 session_mtp.cpp draft chain host sequencing in pure Blood (mistral5 session_mtp.cpp
+// draft_batch fallback route, draft_most_keys, draft_io_fill, draft_rows_grid, draft_ready clamp, draft_begin keys +
+// graph key, draft_end read are the consumers). Blood is the decision-maker for the Mistral5 session_mtp.cpp draft
+// chain host sequencing -- the draft_batch fallback route (count <= 1 || !m_.mtp() || batch_rows < count -> the stock
+// base draft_batch), the draft_most_keys (keys_of(pos + most - 2), most_keys starts at 1), the draft_io_fill (io_h[j]
+// = pos - 1 + j for j < kMaxDrafts, io_h[kMaxDrafts] = anchor), the draft_rows_grid (per step j: tok = io +
+// (kMaxDrafts + j) * S, pick = io + (kMaxDrafts + 1 + j) * S, lp = lp + j * S * kLogprobStride for draft_rows; tok =
+// io + kMaxDrafts + j, lp = lp + j * kLogprobStride for draft_chain's single slot), the draft_ready clamp (n =
+// min(n, drafts, kMaxDrafts); n < 1 || pos < 1 || pos + n > context || !ensured -> n = 0; stale || !settle ||
+// mtp_next != pos - 1 -> n = 0), the draft_begin keys (keys_of(pos + n - 2)) + graph key ((keys << 10) | (steps << 2)
+// | (off_card << 1) | ram) and the draft_end read (n = min(pending, max_n); ids[i] = io_h[kMaxDrafts + 1 + i]; conf =
+// draft_map ? v : exp(v)). C keeps the actual device launches (the embed_rows / mtp_concat / mx8 / rms_norm_rows /
+// sdsa / add_rms_norm / window_mlp / moe / moe_route / moe_start / moe_finish / sample_tokens / sample_greedy_top_prob
+// / row_top_prob / row_logprobs / map_ids / native_quantize_q8_1 / mx_screen_top1 / cudaMemcpyAsync / cudaMemcpy2DAsync
+// / cudaStreamSynchronize / cudaEventRecord / cudaStreamWaitEvent / PdlScope / capture_or_direct / draft_ctx /
+// begin_window / stage_row_kv / history_queue / history_flush / keys_of / ensured / settle / prompt_end / draft_graph_key).
+// This is the Mistral5 session_mtp.cpp draft chain host sequencing (the mistral5 session_mtp, BEYOND MF24's mtp_history
+// mode 6); MF24 did the Mistral5 session_mtp.cpp mtp_history chunks, this is the Mistral5 session_mtp.cpp draft chain
+// host sequencing (the draft_batch fallback route, the draft_most_keys, the draft_io_fill, the draft_rows_grid, the
+// draft_ready clamp, the draft_begin keys + graph key, the draft_end read). Focus coherent host path, don't duplicate
+// MF1 (pack geometry + slot lifecycle) / MF12 (pass_plan.hpp execution host) / MF24 (decode/forward/prompt/mtp_history).
+// Geometry only -- the formulas are geometry-driven, not pack-driven; the Mistral5 pack (Mistral-5-Nano-Preview-MXFP4)
+// is read-only metadata (not loaded). Actual device launches stay CUDA C. No GPU0/1, production 8085/8185, CUDA
+// Source provenance comment omitted.
+//   draft_batch_route   - session_mtp.cpp:174: count <= 1 -> error_code 1 (the stock base draft_batch); !has_mtp ->
+//                         error_code 2 (the stock base draft_batch); batch_rows < count -> error_code 3 (the stock base
+//                         draft_batch); else use_batch = 1.
+//   draft_most_keys     - session_mtp.cpp:231-238: keys_at = pos + most - 2 (keys_of(pos + most - 2)); most_keys starts
+//                         at 1, most_keys = max(1, keys_at).
+//   draft_io_fill       - session_mtp.cpp:234-235 + session_mtp.cpp:333-334: for j < kMaxDrafts: io_h[j] = pos - 1 + j;
+//                         io_h[kMaxDrafts] = anchor (the anchor slot).
+//   draft_rows_grid     - session_mtp.cpp:121-123,157 + session_mtp.cpp:283-284,308: per step j: tok_off =
+//                         (kMaxDrafts + j) * S (draft_rows) or kMaxDrafts + j (draft_chain single slot); pick_off =
+//                         (kMaxDrafts + 1 + j) * S; lp_off = j * S * kLogprobStride (draft_rows) or j * kLogprobStride
+//                         (draft_chain).
+//   draft_ready_clamp   - session_mtp.cpp:315-327: n = min(n, drafts, kMaxDrafts); !has_mtp -> error_code 1
+//                         NotImplemented "mistral5: drafting is off (--spec below 2)"; n < 1 || pos < 1 || pos + n >
+//                         context || !ensured_ok -> n_out = 0 (no drafts, ok); stale || !settle_ok || mtp_next != pos - 1
+//                         -> n_out = 0; else n_out = n.
+//   draft_begin_keys    - session_mtp.cpp:339-340 + residency.hpp:138-140: keys_at = pos + n - 2 (keys_of(pos + n - 2));
+//                         graph_key = (keys_at << kDraftGraphSuffixBits) | (n << 2) | (off_card << 1) | ram.
+//   draft_end_read      - session_mtp.cpp:375-384: n = min(pending, max_n); !has_mtp -> error_code 1 NotImplemented
+//                         "mistral5: drafting is off (--spec below 2)"; pending == 0 -> n_out = 0; ids_off =
+//                         kMaxDrafts + 1 + i; conf_form = draft_map ? 1 : 0 (a subset's probability, else a log probability).
+// Constants: kMaxDrafts (3), kStage (4), kLogprobStride (130 = 2 + 2 * 64), kDraftGraphSuffixBits (10), kHistoryRows
+// (40), kHistoryIoPlanes (2). Sizes use mf26_wide_mul (shift-add, exact mod 2^64, proven in MF3) since pos + n /
+// pos - 1 + j / keys << 10 / (kMaxDrafts + j) * S / j * S * kLogprobStride cross 2^31 / 2^32 (long context + multi-slot
+// multi-GiB).
+
+fn mf26_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf26_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf26_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). pos + n / pos - 1 + j / keys << 10
+// / (kMaxDrafts + j) * S / j * S * kLogprobStride cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+fn mf26_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf26_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn mf26_max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@export("mf26_mistral5_draft_chain")
+pub fn mf26_mistral5_draft_chain(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf26: input too short"); return 1u64; }
+    let mode = mf26_rd(inp, 0u64);
+
+    if mode == 0u64 {   // draft_batch_route(count, has_mtp, batch_rows).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf26: draft_batch_route input too short"); return 1u64; }
+        let count = mf26_rd(inp, 8u64).to_i64();
+        let has_mtp = mf26_rd(inp, 16u64) != 0u64;
+        let batch_rows = mf26_rd(inp, 24u64).to_i64();
+        // count <= 1 -> ec 1 (the stock base draft_batch); !has_mtp -> ec 2 (the stock base draft_batch); batch_rows <
+        // count -> ec 3 (the stock base draft_batch); else use_batch = 1.
+        if count <= 1i64 {
+            mf26_wr(mut out, 0u64, 0u64); mf26_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if !has_mtp {
+            mf26_wr(mut out, 0u64, 0u64); mf26_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if batch_rows < count {
+            mf26_wr(mut out, 0u64, 0u64); mf26_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        mf26_wr(mut out, 0u64, 1u64); mf26_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // draft_most_keys(most, pos).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf26: draft_most_keys input too short"); return 1u64; }
+        let most = mf26_rd(inp, 8u64);
+        let pos = mf26_rd(inp, 16u64).to_i64();
+        // keys_at = pos + most - 2 (keys_of(pos + most - 2)); most_keys starts at 1, most_keys = max(1, keys_at).
+        let pm = pos.to_u64() + most;
+        let keys_at = if pm >= 2u64 { pm - 2u64 } else { 0u64 };
+        let most_keys = if keys_at < 1u64 { 1u64 } else { keys_at };
+        mf26_wr(mut out, 0u64, keys_at);
+        mf26_wr(mut out, 8u64, most_keys);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // draft_io_fill(pos, j, kMaxDrafts, anchor).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf26: draft_io_fill input too short"); return 1u64; }
+        let pos = mf26_rd(inp, 8u64).to_i64();
+        let j = mf26_rd(inp, 16u64);
+        let kMaxDrafts = mf26_rd(inp, 24u64);
+        let anchor = mf26_rd(inp, 32u64);
+        // for j < kMaxDrafts: io_h[j] = pos - 1 + j; io_h[kMaxDrafts] = anchor (the anchor slot).
+        let is_anchor_slot = if j >= kMaxDrafts { 1u64 } else { 0u64 };
+        let io_value = if j >= kMaxDrafts { anchor } else { (pos.to_u64() - 1u64) + j };
+        mf26_wr(mut out, 0u64, is_anchor_slot);
+        mf26_wr(mut out, 8u64, io_value);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // draft_rows_grid(j, kMaxDrafts, S, kLogprobStride, single_slot).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf26: draft_rows_grid input too short"); return 1u64; }
+        let j = mf26_rd(inp, 8u64);
+        let kMaxDrafts = mf26_rd(inp, 16u64);
+        let S = mf26_rd(inp, 24u64);
+        let kLogprobStride = mf26_rd(inp, 32u64);
+        let single_slot = mf26_rd(inp, 40u64) != 0u64;
+        // per step j: tok_off = (kMaxDrafts + j) * S (draft_rows) or kMaxDrafts + j (draft_chain single slot); pick_off
+        // = (kMaxDrafts + 1 + j) * S; lp_off = j * S * kLogprobStride (draft_rows) or j * kLogprobStride (draft_chain).
+        let tok_off = if single_slot { kMaxDrafts + j } else { mf26_wide_mul(kMaxDrafts + j, S) };
+        let pick_off = mf26_wide_mul(kMaxDrafts + 1u64 + j, S);
+        let lp_off = if single_slot { mf26_wide_mul(j, kLogprobStride) } else { mf26_wide_mul(mf26_wide_mul(j, S), kLogprobStride) };
+        mf26_wr(mut out, 0u64, tok_off);
+        mf26_wr(mut out, 8u64, pick_off);
+        mf26_wr(mut out, 16u64, lp_off);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // draft_ready_clamp(n, drafts, kMaxDrafts, pos, context, ensured_ok, stale, settle_ok, mtp_next).
+        if inp.len() < 80u64 { m193_write_str(mut err, "mf26: draft_ready_clamp input too short"); return 1u64; }
+        let n = mf26_rd(inp, 8u64).to_i64();
+        let drafts = mf26_rd(inp, 16u64).to_i64();
+        let kMaxDrafts = mf26_rd(inp, 24u64).to_i64();
+        let pos = mf26_rd(inp, 32u64).to_i64();
+        let context = mf26_rd(inp, 40u64).to_i64();
+        let ensured_ok = mf26_rd(inp, 48u64) != 0u64;
+        let stale = mf26_rd(inp, 56u64) != 0u64;
+        let settle_ok = mf26_rd(inp, 64u64) != 0u64;
+        let mtp_next = mf26_rd(inp, 72u64).to_i64();
+        // n = min(n, drafts, kMaxDrafts); !has_mtp -> ec 1 NotImplemented "mistral5: drafting is off (--spec below 2)";
+        // n < 1 || pos < 1 || pos + n > context || !ensured_ok -> n_out = 0 (no drafts, ok); stale || !settle_ok ||
+        // mtp_next != pos - 1 -> n_out = 0; else n_out = n.
+        // (the !has_mtp check is the caller's; here n is already clamped to >= 1 if drafts/kMaxDrafts allow).
+        let n_clamped = mf26_min_u(mf26_min_u(n.to_u64(), drafts.to_u64()), kMaxDrafts.to_u64()).to_i64();
+        if n_clamped < 1i64 || pos < 1i64 || pos + n_clamped > context || !ensured_ok {
+            mf26_wr(mut out, 0u64, 0u64); mf26_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        if stale || !settle_ok || mtp_next != pos - 1i64 {
+            mf26_wr(mut out, 0u64, 0u64); mf26_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        mf26_wr(mut out, 0u64, n_clamped.to_u64()); mf26_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // draft_begin_keys(keys, n, ram, off_card, pos).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf26: draft_begin_keys input too short"); return 1u64; }
+        let keys = mf26_rd(inp, 8u64);
+        let n = mf26_rd(inp, 16u64);
+        let ram = mf26_rd(inp, 24u64) != 0u64;
+        let off_card = mf26_rd(inp, 32u64) != 0u64;
+        let pos = mf26_rd(inp, 40u64).to_i64();
+        // keys is the caller's already-rounded context-capped bucket.
+        // graph_key = (keys << kDraftGraphSuffixBits) | (n << 2) | (off_card << 1) | ram.
+        let kDraftGraphSuffixBits = 10u64;
+        // The caller already bucketed the raw position via Session::keys_of.
+        // The captured graph is keyed by that bucket, not the raw position.
+        let keys_at = keys;
+        let oc = if off_card { 1u64 } else { 0u64 };
+        let rm = if ram { 1u64 } else { 0u64 };
+        let graph_key = (keys_at << kDraftGraphSuffixBits) | (n << 2u64) | (oc << 1u64) | rm;
+        mf26_wr(mut out, 0u64, keys_at);
+        mf26_wr(mut out, 8u64, graph_key);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // draft_end_read(pending, max_n, kMaxDrafts, kLogprobStride, has_draft_map, i).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf26: draft_end_read input too short"); return 1u64; }
+        let pending = mf26_rd(inp, 8u64).to_i64();
+        let max_n = mf26_rd(inp, 16u64).to_i64();
+        let kMaxDrafts = mf26_rd(inp, 24u64);
+        let kLogprobStride = mf26_rd(inp, 32u64);
+        let has_draft_map = mf26_rd(inp, 40u64) != 0u64;
+        let i = mf26_rd(inp, 48u64);
+        // n = min(pending, max_n); !has_mtp -> ec 1 NotImplemented "mistral5: drafting is off (--spec below 2)";
+        // pending == 0 -> n_out = 0; ids_off = kMaxDrafts + 1 + i; conf_form = draft_map ? 1 : 0 (a subset's
+        // probability, else a log probability).
+        let n_out = if pending <= 0i64 { 0u64 } else { mf26_min_u(pending.to_u64(), max_n.to_u64()) };
+        let ids_off = kMaxDrafts + 1u64 + i;
+        let conf_form = if has_draft_map { 1u64 } else { 0u64 };
+        mf26_wr(mut out, 0u64, n_out);
+        mf26_wr(mut out, 8u64, ids_off);
+        mf26_wr(mut out, 16u64, conf_form);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf26: unknown mode");
+    return 1u64;
+}

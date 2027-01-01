@@ -333,12 +333,16 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
 // or collapse the live expert cache by more than half. 0 when the read runs cleanly beside those idle slots.
 uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
                                           const basalt::model::ModelSession* const* idle, int n_idle) {
-    if (kv_floor <= 0 || prompt_tokens <= 0) return 0;
+    basalt::core::m248::m248_note_preempt_room_entry();   // M323: the scheduler entry (via session_pool prompt_preempt_wanted; the m170cb bridge lane bypasses it)
+    if (kv_floor <= 0 || prompt_tokens <= 0) {
+        if (kv_floor <= 0) basalt::core::m248::m248_note_skip_kv_floor0();   // M323: the elastic KV floor is off
+        return 0;
+    }
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
     uint64_t want = 0;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         const KvSide sd = kv_side(k);
-        if (!sd.cache->segmented()) continue;
+        if (!sd.cache->segmented()) { basalt::core::m248::m248_note_skip_not_segmented(); continue; }   // M323: resident (non-segmented) cache
         const basalt::core::SessionState& u = stage_state((size_t) k, b);
         int64_t add = 0;
         int64_t read_new = 0;
@@ -409,13 +413,11 @@ uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prom
         const int64_t base_floor = cache_floor_slots_side(sd);
         const int64_t split_floor = k == 0 && o.batch > 1 ? split_floor_slots() : 0;
         const int peers = k == 0 && o.batch > 1 ? peers_with_cells(sd, u) : 0;
-        const int64_t floor_slots = admission_floor_slots(base_floor, split_floor, read_new, kReadCells, peers);
-        if (prompt_preempt_needed(prompt_tokens, o.short_read, kReadCells, add, room, sd.cache->slots(),
-                                  slots_after, slots_best, floor_slots, want_chunk, chunk_after)) {
-            const int64_t free_room = std::max<int64_t>(0, room);
-            const uint64_t shortfall = add > free_room
-                ? (uint64_t) (add - free_room)
-                : (uint64_t) std::max<int64_t>(1, full_b - mapped);
+        const int64_t floor_slots = admission_floor_slots_blood(base_floor, split_floor, read_new, kReadCells, peers);   // M293: the Blood admission floor
+        if (prompt_preempt_needed_blood(prompt_tokens, o.short_read, kReadCells, add, room, sd.cache->slots(),
+                                slots_after, slots_best, floor_slots, want_chunk, chunk_after)) {
+            // M293: the Blood preempt shortfall under BLOOD_M248_KV_ADMISSION=1 (the stock formula otherwise).
+            const uint64_t shortfall = preempt_shortfall_blood(add, room, full_b, mapped);
             want = std::max(want, shortfall);
         }
     }

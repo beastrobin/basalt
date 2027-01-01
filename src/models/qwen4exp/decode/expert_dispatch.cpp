@@ -2,6 +2,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
+#include "basalt/core/m282_blood_expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -146,6 +147,34 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     } else if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
+#ifdef BLOOD_M282_EXPERT_DISPATCH
+        const bool m282_on = basalt::core::m282::blood_expert_dispatch_enabled();
+        // M284: the blood distinct is used only when it is a real plan (status Ok) with at least one
+        // distinct (n>=1 here); on an infra failure (DllFail/BloodErr/Truncated/Exc) or a zero nd the
+        // stock distinct loop below runs (not the nd=0 garbage: first_of all 0, distinct/kind uninit).
+        bool m282_dist_ok = false;
+        basalt::core::m282::DistinctFirstM m282_df{};
+        if (m282_on) {
+            m282_df = basalt::core::m282::blood_distinct_first(ids, (uint64_t) n);
+            m282_dist_ok = basalt::core::m282::m282_last_status() == basalt::core::m282::M282Status::Ok
+                            && m282_df.nd > 0;
+        }
+        if (m282_dist_ok) {
+            // M282: Blood plans the distinct experts in routing order (first_of / distinct), the bus
+            // selection (bus_by_rows: the most-rows experts go over the bus) + the per-entry kind
+            // (-1 CPU / 0 VRAM / 1 PCIe / 2 peer GPU). C keeps the device pointers + the VRAM group /
+            // PCIe fetch planning + the job map.
+            nd = (int) m282_df.nd;
+            for (int64_t i = 0; i < n; ++i) first_of[i] = (int64_t) m282_df.first_of[i];
+            for (int q = 0; q < nd; ++q) distinct[q] = (int64_t) m282_df.distinct[q];
+            for (int q = 0; q < nd; ++q) {
+                const int32_t e = ids[distinct[q]];
+                if (e >= 0 && e < d.n_expert &&
+                    (d.host_res == nullptr || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0) &&
+                    !(d.peer != nullptr && d.peer->has(d.layers, e))) ++nmiss;
+            }
+        } else
+#endif
         for (int64_t i = 0; i < n; ++i) {
             first_of[i] = i;
             for (int64_t j = 0; j < i; ++j)
@@ -165,8 +194,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& P = *d.plan;
         struct Fetch { int64_t i0; int part; };
         Fetch pcie_q[64];
-        // ---- the bus's share (core::ExpertTier::bus_by_rows): the experts with the most rows go over the bus, the pool keeps the thin ones
+        // ---- the bus's share: the experts with the most rows go over the bus, the pool keeps the thin ones.
         uint8_t to_bus[kMaxWindowEntries] = {};
+        int64_t host_res_slot[kMaxWindowEntries];
+        uint64_t peer_has_arr[kMaxWindowEntries];
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            host_res_slot[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr)
+                                   ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] : -1;
+            peer_has_arr[i] = (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 1u : 0u;
+        }
+#ifdef BLOOD_M282_EXPERT_DISPATCH
+        const bool m282_bus = m282_on;
+        uint64_t to_bus_u64[kMaxWindowEntries] = {};
+#endif
         if (pcie_ok) {
             int mq[kMaxWindowEntries], mrows[kMaxWindowEntries], nm = 0;
             uint8_t mcopy[kMaxWindowEntries];
@@ -184,74 +225,209 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ++nm;
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
-            uint8_t sel[kMaxWindowEntries];
-            ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
-                                    (int) std::min<int64_t>(P.staging_cap, 64), sel);
-            for (int j = 0; j < nm; ++j) to_bus[mq[j]] = sel[j];
+#ifdef BLOOD_M282_EXPERT_DISPATCH
+            // M284: the blood bus selection is used only when it is a real plan (status Ok); on an infra
+            // failure the stock ExpertTier::bus_by_rows runs below (and mirrors into to_bus_u64).
+            bool m282_bus_ok = false;
+            if (m282_bus && nm > 0) {
+                int64_t mrows64[kMaxWindowEntries];
+                uint64_t mcopy64[kMaxWindowEntries];
+                for (int j = 0; j < nm; ++j) { mrows64[j] = (int64_t) mrows[j]; mcopy64[j] = (uint64_t) mcopy[j]; }
+                const auto bus = basalt::core::m282::blood_bus_by_rows(
+                    mrows64, mcopy64, (uint64_t) nm, (uint64_t) d.cpu_us_expert, (uint64_t) (bus_us * 1e6),
+                    d.pcie_num >= 256, (uint64_t) kGroupMaxEntries, (uint64_t) (int) std::min<int64_t>(P.staging_cap, 64));
+                m282_bus_ok = basalt::core::m282::m282_last_status() == basalt::core::m282::M282Status::Ok;
+                if (m282_bus_ok) {
+                    for (int j = 0; j < nm; ++j) to_bus_u64[mq[j]] = bus.to_bus[j];
+                    for (int j = 0; j < nm; ++j) to_bus[mq[j]] = (uint8_t) bus.to_bus[j];
+                }
+            }
+            if (m282_bus_ok) {
+                // the blood bus selection is in to_bus / to_bus_u64.
+            } else
+#endif
+            {
+                uint8_t sel[kMaxWindowEntries];
+                ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
+                                        (int) std::min<int64_t>(P.staging_cap, 64), sel);
+                for (int j = 0; j < nm; ++j) {
+                    to_bus[mq[j]] = sel[j];
+#ifdef BLOOD_M282_EXPERT_DISPATCH
+                    to_bus_u64[mq[j]] = sel[j];   // M284: mirror the stock bus selection (blood bus failed/off)
+#endif
+                }
+            }
         }
+#ifdef BLOOD_M282_EXPERT_DISPATCH
+        // Blood's per-entry kind (-1 CPU / 0 VRAM / 1 PCIe / 2 peer GPU); a wide window (the peer over
+        // capacity) runs the peer's entries on the CPU.
+        const bool m282_peer_ok = d.peer != nullptr && n <= basalt::core::PeerExperts::capacity();
+        uint64_t distinct64[kMaxWindowEntries], first_of64[kMaxWindowEntries];
+        for (int64_t i = 0; i < n; ++i) first_of64[i] = (uint64_t) first_of[i];
+        for (int q = 0; q < nd; ++q) distinct64[q] = (uint64_t) distinct[q];
+        basalt::core::m282::KindPlanM m282_kp{};
+        // M284: the blood kind is used only when it is a real plan (status Ok); on an infra failure the stock
+        // per-distinct kind decision runs below (not the all-VRAM zero default -> a garbage ptr for a non-resident).
+        bool m282_kind_ok = false;
+        if (m282_bus) {
+            m282_kp = basalt::core::m282::blood_kind_plan(ids, (uint64_t) n, (uint64_t) nd, host_res_slot,
+                                                           peer_has_arr, distinct64, first_of64, to_bus_u64, m282_peer_ok);
+            m282_kind_ok = basalt::core::m282::m282_last_status() == basalt::core::m282::M282Status::Ok;
+        }
+#endif
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
             int kd = -1;
-            unsigned long long ptr = 0;
+#ifdef BLOOD_M282_EXPERT_DISPATCH
+            if (m282_kind_ok) {
+                // Blood's kind for this distinct expert's first entry.
+                kd = (m282_kp.kind[i0] == 0xFFFFFFFFFFFFFFFFu) ? -1 : (int) m282_kp.kind[i0];
+            } else
+#endif
             if (e >= 0 && e < d.n_expert) {
                 const int32_t slot = d.host_res != nullptr ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] : -1;
                 if (slot >= 0) {
                     kd = 0;
-                    ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
-                                                                                 : (size_t) slot * (size_t) d.cache_blob));
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else if (to_bus[q]) {
-                    int cnt = 0;
-                    for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                     kd = 1;
-                    for (int part = 0; part * kGroupMaxEntries < cnt; ++part) pcie_q[fetches++] = Fetch{i0, part};
-                    ++d.pcie_experts;
                 }
             }
+            if (kd == 1) ++d.pcie_experts;
+#ifdef BLOOD_M282_EXPERT_DISPATCH
+            if (m282_kind_ok) {
+                // Blood's per-entry kind is authoritative; copy it into the stock kind[] array.
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0) kind[i] = (m282_kp.kind[i] == 0xFFFFFFFFFFFFFFFFu) ? -1 : (int) m282_kp.kind[i];
+            } else
+#endif
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;
-            if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
-            // a group of more entries than the grouped kernels keep (kGroupMaxEntries) is several groups of one blob
-            P.ptr[groups] = ptr;
-            P.start[groups] = entries;
-            int in_group = 0;
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    if (in_group == kGroupMaxEntries) {
-                        ++groups;
-                        P.ptr[groups] = ptr;
-                        P.start[groups] = entries;
-                        in_group = 0;
-                    }
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                    ++in_group;
-                }
-            ++groups;
         }
-        P.start[groups] = entries;
-        for (int q = 0; q < fetches; ++q) {       // the PCIe groups: the arena alias, entries after the VRAM ones
-            const int64_t i0 = pcie_q[q].i0;
-            P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
-            P.start2[q] = entries;
-            int seen = 0;   // an expert of more entries than a group keeps is several groups of one blob
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    if (seen / kGroupMaxEntries == pcie_q[q].part) {
+        // M284: the VRAM groups + the PCIe fetch queue + the per-entry dst/tok + the counts. blood_group_plan
+        // (mode 3) plans them; consumed when it is a real blood plan, else C's stock construction runs (the old
+        // code never called blood_group_plan - mode 3 was dead in the real path, C duplicated it at :300-338).
+#ifdef BLOOD_M282_EXPERT_DISPATCH
+        basalt::core::m282::GroupPlanM m282_gp{};
+        bool m282_group_ok = false;
+        if (m282_bus) {
+            int64_t kind64[kMaxWindowEntries];
+            for (int64_t i = 0; i < n; ++i) kind64[i] = kind[i];
+            m282_gp = basalt::core::m282::blood_group_plan(ids, (uint64_t) n, (uint64_t) k, (uint64_t) nd,
+                                                           (uint64_t) kGroupMaxEntries, distinct64, first_of64,
+                                                           kind64, host_res_slot, to_bus_u64);
+            // M288 v2 sync: the plan-level ok gates too - a cap rejection (M282Status::CapReject, ok = false)
+            // is NOT a valid plan even though the blood run itself succeeded.
+            m282_group_ok = basalt::core::m282::m282_last_status() == basalt::core::m282::M282Status::Ok
+                         && m282_gp.ok;
+        }
+        if (m282_group_ok) {
+            // blood's VRAM groups drive P.start / P.dst / P.tok; C keeps the device pointers P.ptr (the
+            // cache_base+slot of the VRAM distinct owning each group, tracked in blood's grouping order) and
+            // P.ptr2 (the PCIe arena alias), and the PCIe per-entry dst/tok after the VRAM ones.
+            groups = (int) m282_gp.groups;
+            entries = (int) m282_gp.entries;
+            fetches = (int) m282_gp.fetches;
+            int g = 0;
+            for (int q = 0; q < nd && g < groups; ++q) {
+                const int64_t i0 = distinct[q];
+                const int32_t e = ids[i0];
+                const int32_t slot = (e >= 0 && e < d.n_expert && d.host_res != nullptr)
+                                         ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] : -1;
+                if (slot < 0) continue;   // blood groups the slot>=0 (VRAM) distincts, in order
+                int cnt = 0;
+                for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
+                const int ngroups = (cnt + kGroupMaxEntries - 1) / kGroupMaxEntries;
+                const unsigned long long gptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                                        : (size_t) slot * (size_t) d.cache_blob));
+                for (int t = 0; t < ngroups && g < groups; ++t) P.ptr[g++] = gptr;
+            }
+            for (g = 0; g < groups; ++g) P.start[g] = (int) m282_gp.group_start[g];
+            for (int ee = 0; ee < entries; ++ee) { P.dst[ee] = (int32_t) m282_gp.entry_dst[ee]; P.tok[ee] = (int32_t) m282_gp.entry_tok[ee]; }
+            for (int f = 0; f < fetches; ++f) pcie_q[f] = Fetch{ (int64_t) m282_gp.fetch_i0[f], (int) m282_gp.fetch_part[f] };
+            // the PCIe entries after the VRAM ones: the arena alias + the start + the per-entry dst/tok.
+            for (int f = 0; f < fetches; ++f) {
+                const int64_t i0 = pcie_q[f].i0;
+                P.ptr2[f] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
+                P.start2[f] = entries;
+                int seen = 0;
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0) {
+                        if (seen / kGroupMaxEntries == pcie_q[f].part) {
+                            P.dst[entries] = (int32_t) i;
+                            P.tok[entries] = (int32_t) (i / k);
+                            ++entries;
+                        }
+                        ++seen;
+                    }
+            }
+            P.start2[fetches] = entries;
+            P.counts[0] = groups;
+            P.counts[1] = entries;
+            P.counts[2] = fetches;
+        } else
+#endif
+        {
+            // C's stock VRAM group + PCIe fetch construction (kind[] is set above; rebuild the VRAM groups +
+            // pcie_q + P.* the stock way - the old :300-338). Runs when blood_group_plan is off or failed.
+            fetches = 0;
+            for (int q = 0; q < nd; ++q) {
+                const int64_t i0 = distinct[q];
+                const int32_t e = ids[i0];
+                const int32_t slot = (e >= 0 && e < d.n_expert && d.host_res != nullptr)
+                                         ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] : -1;
+                const int kd = kind[i0];
+                if (kd == 1) {
+                    int cnt = 0;
+                    for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
+                    for (int part = 0; part * kGroupMaxEntries < cnt; ++part) pcie_q[fetches++] = Fetch{i0, part};
+                }
+                if (kd != 0) continue;
+                const unsigned long long ptr = slot >= 0
+                    ? (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                             : (size_t) slot * (size_t) d.cache_blob))
+                    : 0;
+                P.ptr[groups] = ptr;
+                P.start[groups] = entries;
+                int in_group = 0;
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0) {
+                        if (in_group == kGroupMaxEntries) {
+                            ++groups;
+                            P.ptr[groups] = ptr;
+                            P.start[groups] = entries;
+                            in_group = 0;
+                        }
                         P.dst[entries] = (int32_t) i;
                         P.tok[entries] = (int32_t) (i / k);
                         ++entries;
+                        ++in_group;
                     }
-                    ++seen;
-                }
+                ++groups;
+            }
+            P.start[groups] = entries;
+            for (int q = 0; q < fetches; ++q) {
+                const int64_t i0 = pcie_q[q].i0;
+                P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
+                P.start2[q] = entries;
+                int seen = 0;
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0) {
+                        if (seen / kGroupMaxEntries == pcie_q[q].part) {
+                            P.dst[entries] = (int32_t) i;
+                            P.tok[entries] = (int32_t) (i / k);
+                            ++entries;
+                        }
+                        ++seen;
+                    }
+            }
+            P.start2[fetches] = entries;
+            P.counts[0] = groups;
+            P.counts[1] = entries;
+            P.counts[2] = fetches;
         }
-        P.start2[fetches] = entries;
-        P.counts[0] = groups;
-        P.counts[1] = entries;
-        P.counts[2] = fetches;
         d.fetch_groups[(size_t) d.layers] = fetches;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (P.publish) P.publish(P.ctx);

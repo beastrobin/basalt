@@ -10,6 +10,7 @@
 
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/core/mf2_blood_gemma4_attention.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -155,7 +156,15 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 /// What a (row, query head) keeps between two passes: its softmax's maximum, then its four partial sums (floats).
 constexpr int kPassCarry = 8;
 /// The bytes of planes whose passes hold `keys` keys: what the rows keep, then the keys and the values as fp16.
+/// MF2: under BLOOD_MF2_GEMMA4_ATTENTION=1 the size is decided by pure Blood (mf2_gemma4_attention mode 2);
+/// a missing DLL / Blood error falls back to the stock formula below.
 inline size_t key_plane_bytes(const LayerShape& sh, int rows, int64_t keys) {
+#ifdef BLOOD_MF2_GEMMA4_ATTENTION
+    if (basalt::core::mf2::blood_mf2_enabled()) {
+        uint64_t b = basalt::core::mf2::blood_key_plane_bytes(sh.n_head, sh.n_kv, sh.hd, rows, keys);
+        if (basalt::core::mf2::last_status() == basalt::core::mf2::Mf2Status::Ok) return (size_t) b;
+    }
+#endif
     return (size_t) rows * sh.n_head * kPassCarry * sizeof(float) + (size_t) keys * sh.n_kv * sh.hd * 2 * sizeof(uint16_t);
 }
 

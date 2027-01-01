@@ -3,6 +3,7 @@
 #include "session_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/m288_blood_session_graphs.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/platform/clock.hpp"
 #include <algorithm>
@@ -47,11 +48,37 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     gr.split_captured = split;
     gr.n = 0;
 
+#ifdef BLOOD_M288_SESSION_GRAPHS
+    // M288: Blood plans the capture's host scheduling - the layer range normalisation, the per-layer
+    // QSA-state selection (the QSA layer's running index vs the primary) + the qsa_index trajectory. C
+    // keeps the CUDA graph capture / instantiation / launch + the device buffers.
+    const bool m288_on = basalt::core::m288::blood_session_graphs_enabled();
+    std::vector<uint64_t> m288_qsa((size_t) g.n_layers, 0);
+    for (int64_t l = 0; l < g.n_layers; ++l) m288_qsa[(size_t) l] = is_qsa_layer(g, l) ? 1 : 0;
+    const auto cp = m288_on
+        ? basalt::core::m288::blood_capture_plan((uint64_t) g.n_layers, layer_lo, layer_hi, split,
+                                                 (uint64_t) s.qsa_ord0, (uint64_t) s.qsa_primary(),
+                                                 m288_qsa.data())
+        : basalt::core::m288::CapturePlanM{};
+    const int64_t cap_lo = cp.ok ? (int64_t) cp.lo : layer_lo;
+    const int64_t cap_hi = cp.ok ? (int64_t) cp.hi : layer_hi;
+#else
+    const int64_t cap_lo = layer_lo;
+    const int64_t cap_hi = layer_hi;
+#endif
+
     int64_t qsa_index = s.qsa_ord0;
-    for (int64_t l = layer_lo; l < layer_hi; ++l) {
+    for (int64_t l = cap_lo; l < cap_hi; ++l) {
         gdn_point_at(g, l, s);
         const bool qsa = is_qsa_layer(g, l);
+#ifdef BLOOD_M288_SESSION_GRAPHS
+        // Blood's per-layer QSA-state selection (the QSA layer's running index vs the primary).
+        const uint64_t qst_idx = cp.ok ? cp.qst_sel[(size_t) (l - cap_lo)]
+                                       : (qsa ? (uint64_t) qsa_index : (uint64_t) s.qsa_primary());
+        QsaState& qst = s.qsa_states[qst_idx];
+#else
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_primary()];
+#endif
 
         // **TWO GRAPHS PER LAYER, SPLIT AT THE ROUTER.**  `pre` ends with the doorbell rung; the host then runs
         // the CPU pool on what it published; `post` combines those experts with THIS layer's weights.  Capturing
@@ -143,10 +170,31 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
 
 bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                          SessionGraphs& gr, void* stream, std::string& err) {
+#ifdef BLOOD_M288_SESSION_GRAPHS
+    // M288: Blood plans the replay guard (captured / n == n_layers / post graphs). C keeps the launch.
+    const bool m288_on = basalt::core::m288::blood_session_graphs_enabled();
+    bool m288_rp_ok = false;
+    uint64_t m288_guard_fail = 0;
+    if (m288_on) {
+        const auto rp = basalt::core::m288::blood_replay_plan(1, gr.captured, (uint64_t) gr.n,
+                                                              (uint64_t) g.n_layers, gr.posts == nullptr,
+                                                              gr.split_captured, gr.preA == nullptr,
+                                                              gr.preB == nullptr, gr.preP[0] == nullptr, 0);
+        m288_rp_ok = rp.ok;
+        if (rp.ok) m288_guard_fail = rp.guard_fail;
+    }
+    if ((m288_rp_ok && m288_guard_fail != 0) ||
+        (!m288_rp_ok && (!gr.captured || gr.n != g.n_layers || gr.posts == nullptr))) {
+        err = m288_rp_ok ? ("session_replay_full: guard " + std::to_string(m288_guard_fail))
+                         : std::string("session_replay_full: not captured with post graphs");
+        return false;
+    }
+#else
     if (!gr.captured || gr.n != g.n_layers || gr.posts == nullptr) {
         err = "session_replay_full: not captured with post graphs";
         return false;
     }
+#endif
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -336,28 +384,45 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 }
 
 void session_graphs_free(SessionGraphs& gr) {
-    if (gr.execs) {
+    // M288: Blood plans which graph arrays to free + the reset. C keeps the cudaGraphExecDestroy / delete[].
+    uint64_t m288_free_execs = gr.execs != nullptr ? 1 : 0, m288_free_posts = gr.posts != nullptr ? 1 : 0;
+    uint64_t m288_free_preA = gr.preA != nullptr ? 1 : 0, m288_free_preB = gr.preB != nullptr ? 1 : 0;
+    uint64_t m288_preP_free = 0;
+    for (int k = 0; k < 5; ++k) if (gr.preP[k] != nullptr) m288_preP_free |= (1u << k);
+#ifdef BLOOD_M288_SESSION_GRAPHS
+    if (basalt::core::m288::blood_session_graphs_enabled()) {
+        uint64_t preP_null_mask = 0;
+        for (int k = 0; k < 5; ++k) if (gr.preP[k] == nullptr) preP_null_mask |= (1u << k);
+        const auto fp = basalt::core::m288::blood_free_plan(gr.execs != nullptr, gr.posts != nullptr,
+                                                            gr.preA != nullptr, gr.preB != nullptr, preP_null_mask);
+        if (fp.ok) {
+            m288_free_execs = fp.free_execs; m288_free_posts = fp.free_posts;
+            m288_free_preA = fp.free_preA; m288_free_preB = fp.free_preB; m288_preP_free = fp.preP_free;
+        }
+    }
+#endif
+    if (m288_free_execs && gr.execs) {
         for (int64_t i = 0; i < gr.n; ++i)
             if (gr.execs[i] != nullptr) cudaGraphExecDestroy(gr.execs[i]);
         delete[] gr.execs;
     }
-    if (gr.posts) {
+    if (m288_free_posts && gr.posts) {
         for (int64_t i = 0; i < gr.n; ++i)
             if (gr.posts[i] != nullptr) cudaGraphExecDestroy(gr.posts[i]);
         delete[] gr.posts;
     }
-    if (gr.preA) {
+    if (m288_free_preA && gr.preA) {
         for (int64_t i = 0; i < gr.n; ++i)
             if (gr.preA[i] != nullptr) cudaGraphExecDestroy(gr.preA[i]);
         delete[] gr.preA;
     }
-    if (gr.preB) {
+    if (m288_free_preB && gr.preB) {
         for (int64_t i = 0; i < gr.n; ++i)
             if (gr.preB[i] != nullptr) cudaGraphExecDestroy(gr.preB[i]);
         delete[] gr.preB;
     }
     for (int k = 0; k < 5; ++k) {
-        if (gr.preP[k] == nullptr) continue;
+        if (gr.preP[k] == nullptr || !(m288_preP_free & (1u << k))) continue;
         for (int64_t i = 0; i < gr.n; ++i)
             if (gr.preP[k][i] != nullptr) cudaGraphExecDestroy(gr.preP[k][i]);
         delete[] gr.preP[k];

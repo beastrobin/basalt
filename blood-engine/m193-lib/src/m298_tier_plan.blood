@@ -1,0 +1,336 @@
+namespace bbm5a
+
+// M298: the expert tier's placement orchestration in pure Blood (src/model/memory_plan.cpp). plan_tier
+// sizes an expert tier from a TierAsk (the experts' sizes, the card's free memory when the tier opens, the
+// main card bytes each arrangement leaves free, the host RAM it reads, the second cards' slots): the
+// copies / homes / RAM / file split, the base and start slots per layer and their bytes. plan_tier_card
+// is the per-card accounting on top (the experts resident at start and at the whole context, the bytes,
+// the experts the host computes). The stock core::policy primitives (slots_beside / homes_beside /
+// grow_slots / kv_floor_credit / plan_homes, M245 / M236) and the platform RAM reading (ram_usable /
+// ram_tier_room / file_cache_keep) are inlined here so the orchestration is self-contained; C keeps the
+// platform-dependent RAM reading (usable / usable_phys / whole / plan_extra), the device memory, the file
+// reads and the CUDA handles.
+//
+// Flat `out` layouts (all little-endian u64; signed as two's complement):
+//   mode 0 plan_tier:
+//     [0] room  [8] main  [16] peer  [24] ram  [32] file  [40] base  [48] start
+//     [56] one_each  [64] one_each_ram
+//   mode 1 plan_tier_card:
+//     [0] experts  [8] expert_bytes  [16] experts_full  [24] host_experts_add  [32] host_expert_bytes_add
+//     [40] fit_empty (1: the tier could not open, f = {})  [48] refuse_card (1: p.why = refusal)
+//
+// mode 0 in:  [8] n_blobs  [16] n_expert  [24] top_k  [32] free  [40] copies  [48] homes  [56] beside_homes
+//   [64] modules  [72] caches  [80] per_off  [88] vram_floor  [96] kv_floor  [104] kv_floor_one_conv
+//   [112] peer_slots  [120] cap (i64)  [128] diag_tier_ram (i64)  [136] resident_budget  [144] host_buffers
+//   [152] ram_reserve  [160] plan_extra  [168] usable  [176] usable_phys  [184] whole  [192 ..] blob[]
+// mode 1 in:  [8] kv  [16] kv_full  [24] caches  [32] n_expert  [40] n_layers  [48] top_k
+//   [56] one_each  [64] one_each_ram  [72] main  [80] peer  [88] ram  [96] file  [104] base  [112] start
+//   [120] why_empty (1: p.why was empty before the card)
+
+fn m298_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m298_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8();
+        i += 1;
+    }
+}
+
+fn m298_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn m298_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+// i64 as two's complement u64 -> i64 comparison helper: a < b on i64.
+fn m298_i64_lt(a: u64, b: u64) -> bool {
+    // both as i64 (two's complement); a < b.
+    let sa = a >> 63u64;   // sign mask
+    let sb = b >> 63u64;
+    if sa != sb { sa > sb } else { a < b }
+}
+
+// slots_beside (tier_policy.hpp): slots per layer that fit in free_bytes with keep left free; at most most.
+fn m298_slots_beside(free_bytes: u64, keep: u64, one_each: u64, most: u64) -> u64 {
+    if free_bytes <= keep || one_each == 0u64 || most == 0u64 { return 0u64; }
+    let n = (free_bytes - keep) / one_each;
+    if n < most { n } else { most }
+}
+
+// kv_floor_credit (tier_policy.hpp): the bytes of a KV floor held before the tier that an arrangement counts free.
+fn m298_kv_floor_credit(floor_bytes: u64, one_conv: u64, caches: u64, beside: u64, modules: u64) -> u64 {
+    let room = if beside > modules { beside - modules } else { 0u64 };
+    m298_min(m298_min(floor_bytes, one_conv), m298_min(caches, room))
+}
+
+// homes_beside (tier_policy.hpp): homes per layer that fit with keep left free and per_off more for each of the
+// most experts a layer leaves off the card.
+fn m298_homes_beside(free_bytes: u64, keep: u64, one_each: u64, per_off: u64, most: u64) -> u64 {
+    if most == 0u64 || (per_off > 0u64 && per_off >= one_each) { return 0u64; }
+    m298_slots_beside(free_bytes, keep + most * per_off, one_each - per_off, most)
+}
+
+// grow_slots (tier_policy.hpp): extra slots per layer beside per_layer open ones.
+fn m298_grow_slots(free_bytes: u64, room: u64, floor: u64, one_each: u64, per_layer: u64, n_expert: u64, cap: u64) -> u64 {
+    // limit = cap >= 0 && cap < n_expert ? cap : n_expert. cap as i64 (two's complement): cap >= 0 iff top bit clear.
+    let limit = if (cap >> 63u64) == 0u64 && cap < n_expert { cap } else { n_expert };
+    m298_slots_beside(free_bytes, room + floor, one_each, limit - per_layer)
+}
+
+// ram_tier_room (ram_load.hpp): the bytes a RAM tier may take with avail available, above reserve, less the
+// driver's tracking of its pages when pinned.
+fn m298_ram_tier_room(avail: u64, reserve: u64, pinned: bool) -> u64 {
+    let above = if avail > reserve { avail - reserve } else { 0u64 };
+    if pinned { above - (above + 36u64) / 37u64 } else { above }
+}
+
+// file_cache_floor (ram_load.hpp): the file cache's floor while file_bytes of want_bytes experts are read from
+// the file. kMinFileCacheBytes = 4 GiB.
+fn m298_file_cache_floor(file_bytes: u64, want_bytes: u64, layer_bytes: u64, prompt_file_bytes: u64) -> u64 {
+    if file_bytes == 0u64 { return 0u64; }
+    let k_min = 4u64 << 30u64;
+    let share = if want_bytes > file_bytes { file_bytes.to_f64() / want_bytes.to_f64() } else { 1.0f64 };
+    let pass = prompt_file_bytes + 2u64 * ((layer_bytes.to_f64() * share).to_u64() + 1u64);
+    if pass > k_min { pass } else { k_min }
+}
+
+// file_cache_keep (ram_load.hpp, the two-reading variant): the keep for a tier that must fit two readings.
+fn m298_file_cache_keep(avail: u64, avail_physical: u64, reserve: u64, pinned: bool, want_bytes: u64,
+                        layer_bytes: u64, prompt_file_bytes: u64) -> u64 {
+    if avail_physical <= avail {
+        // the single-reading variant.
+        let bare = m298_ram_tier_room(avail, reserve, pinned);
+        if want_bytes <= bare { return 0u64; }
+        let file = want_bytes;
+        let keep = 0u64;
+        let i = 0u64;
+        while i < 16u64 {
+            keep = m298_file_cache_floor(file, want_bytes, layer_bytes, prompt_file_bytes);
+            let room = m298_ram_tier_room(avail, reserve + keep, pinned);
+            file = want_bytes - m298_min(room, want_bytes);
+            i += 1;
+        }
+        let short_bytes = want_bytes - bare;
+        if keep < short_bytes { keep } else { short_bytes }
+    } else {
+        let bare = m298_ram_tier_room(avail, reserve, pinned);
+        if want_bytes <= bare { return 0u64; }
+        let file = want_bytes;
+        let keep = 0u64;
+        let i = 0u64;
+        while i < 16u64 {
+            keep = m298_file_cache_floor(file, want_bytes, layer_bytes, prompt_file_bytes);
+            let phys = if avail_physical > keep { avail_physical - keep } else { 0u64 };
+            let room = m298_ram_tier_room(m298_min(phys, avail), reserve, pinned);
+            file = want_bytes - m298_min(room, want_bytes);
+            i += 1;
+        }
+        let phys = if avail_physical > keep { avail_physical - keep } else { 0u64 };
+        let bite = avail - m298_min(phys, avail);
+        let short_bytes = want_bytes - bare;
+        if bite < short_bytes { bite } else { short_bytes }
+    }
+}
+
+// plan_homes (tier_policy.cpp): where a layer's experts live (the main / peer / ram / file split).
+// out: [0] main [8] peer [16] ram [24] file.
+fn m298_plan_homes(n_expert: u64, main_slots: u64, peer_slots: u64, ram_slots: u64, ram_cap: u64, mut o: [u8]) {
+    let peer = m298_min(peer_slots, n_expert);
+    let left = n_expert - peer;
+    let homed = m298_min(main_slots, left);
+    // roomy = ram_slots >= left && (ram_cap < 0 || ram_cap >= left + homed). ram_cap as i64.
+    let roomy = ram_slots >= left && ((ram_cap >> 63u64) != 0u64 || ram_cap >= left + homed);
+    let main = if roomy { 0u64 } else { homed };
+    let rest = left - main;
+    let ram = m298_min(ram_slots, rest);
+    let file = rest - ram;
+    m298_wr(mut o, 0u64, main);
+    m298_wr(mut o, 8u64, peer);
+    m298_wr(mut o, 16u64, ram);
+    m298_wr(mut o, 24u64, file);
+}
+
+@export("m298_tier_plan")
+pub fn m298_tier_plan(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m298: input too short"); return 1u64; }
+    let mode = m298_rd(inp, 0u64);
+
+    if mode == 0u64 {   // plan_tier.
+        if inp.len() < 200u64 { m193_write_str(mut err, "m298: plan_tier input too short"); return 1u64; }
+        let n_blobs = m298_rd(inp, 8u64);
+        if n_blobs > (inp.len()-192u64)/8u64 || out.len()<72u64 { return 1u64; }
+        let n_expert = m298_rd(inp, 16u64);
+        let top_k = m298_rd(inp, 24u64);
+        let free = m298_rd(inp, 32u64);
+        let copies_ask = m298_rd(inp, 40u64);
+        let homes_ask = m298_rd(inp, 48u64);
+        let beside_homes = m298_rd(inp, 56u64);
+        let modules = m298_rd(inp, 64u64);
+        let caches = m298_rd(inp, 72u64);
+        let per_off = m298_rd(inp, 80u64);
+        let vram_floor = m298_rd(inp, 88u64);
+        let kv_floor = m298_rd(inp, 96u64);
+        let kv_floor_one_conv = m298_rd(inp, 104u64);
+        let peer_slots = m298_rd(inp, 112u64);
+        let cap = m298_rd(inp, 120u64);          // i64.
+        let diag_tier_ram = m298_rd(inp, 128u64); // i64.
+        let resident_budget = m298_rd(inp, 136u64);
+        let host_buffers = m298_rd(inp, 144u64);
+        let plan_extra = m298_rd(inp, 160u64);
+        let usable = m298_rd(inp, 168u64);
+        let usable_phys = m298_rd(inp, 176u64);
+        let whole = m298_rd(inp, 184u64);
+        let blob_at = 192u64;
+        // one_each = sum((b + 255) / 256 * 256); one_each_ram = sum(b).
+        let one_each = 0u64;
+        let one_each_ram = 0u64;
+        let layer_bytes = 0u64;
+        let bi = 0u64;
+        while bi < n_blobs {
+            let b = m298_rd(inp, blob_at + bi * 8u64);
+            one_each = one_each + (b + 255u64) / 256u64 * 256u64;
+            one_each_ram = one_each_ram + b;
+            if b > layer_bytes { layer_bytes = b; }
+            bi += 1;
+        }
+        // layer_bytes for the file cache = max(n_expert * b).
+        let cache_layer = n_expert * layer_bytes;
+        if one_each == 0u64 {
+            m298_wr(mut out, 0u64, 0u64); m298_wr(mut out, 8u64, 0u64); m298_wr(mut out, 16u64, 0u64);
+            m298_wr(mut out, 24u64, 0u64); m298_wr(mut out, 32u64, 0u64); m298_wr(mut out, 40u64, 0u64);
+            m298_wr(mut out, 48u64, 0u64); m298_wr(mut out, 56u64, 0u64); m298_wr(mut out, 64u64, 0u64);
+            return 0u64;
+        }
+        // the credit a held KV floor gives an arrangement.
+        let credit_copies = m298_kv_floor_credit(kv_floor, kv_floor_one_conv, caches, copies_ask, modules);
+        let credit_homes = m298_kv_floor_credit(kv_floor, kv_floor_one_conv, caches, homes_ask, modules);
+        let copies = m298_slots_beside(free + credit_copies, copies_ask + vram_floor, one_each, n_expert);
+        let main_homes = m298_homes_beside(free + credit_homes, homes_ask + vram_floor, one_each, per_off, n_expert);
+        // cap >= 0: clamp copies / main_homes to the cap.
+        if (cap >> 63u64) == 0u64 {
+            if cap < copies { copies = cap; }
+            if cap < main_homes { main_homes = cap; }
+        }
+        let ram_given = resident_budget > 0u64;
+        let tier_extra = 0u64;
+        // ram_slots(): diag_tier_ram >= 0 -> min(diag, n_expert); else places = ram_tier_room(usable,
+        // plan_extra + tier_extra) / one_each_ram, available = min(places>0?places-1:0, n_expert),
+        // ram_given ? slots_beside(resident_budget, 0, one_each_ram, available) : available.
+        // ram_cap: diag >= 0 -> diag; ram_given -> -1; else min(cap_places>0?cap_places-1:0, 1<<20).
+        let cap_places = whole / one_each_ram;
+        let ram_cap = if (diag_tier_ram >> 63u64) == 0u64 {
+            diag_tier_ram
+        } else if ram_given {
+            0xFFFFFFFFFFFFFFFFu64   // -1.
+        } else {
+            let c = if cap_places > 0u64 { cap_places - 1u64 } else { 0u64 };
+            m298_min(c, 1u64 << 20u64)
+        };
+        // the plan_homes + file-cache loop: h = plan_homes(...); if h.file > 0 && diag < 0: tier_extra =
+        // file_cache_keep(...), then plan_homes again with the new ram_slots.
+        let h_main = 0u64; let h_peer = 0u64; let h_ram = 0u64; let h_file = 0u64;
+        let ho: [u8; 32] = [0u8; 32];
+        // first plan_homes with tier_extra = 0.
+        {
+            let ram_slots0 = if (diag_tier_ram >> 63u64) == 0u64 {
+                m298_min(diag_tier_ram, n_expert)
+            } else {
+                let places = m298_ram_tier_room(usable, plan_extra + tier_extra, true) / one_each_ram;
+                let available = m298_min(if places > 0u64 { places - 1u64 } else { 0u64 }, n_expert);
+                if ram_given { m298_slots_beside(resident_budget, 0u64, one_each_ram, available) } else { available }
+            };
+            m298_plan_homes(n_expert, main_homes, peer_slots, ram_slots0, ram_cap, mut ho);
+            h_main = m298_rd(ho, 0u64); h_peer = m298_rd(ho, 8u64); h_ram = m298_rd(ho, 16u64); h_file = m298_rd(ho, 24u64);
+        }
+        if h_file > 0u64 && (diag_tier_ram >> 63u64) != 0u64 {
+            // size beside the file cache before applying the resident cap.
+            let want = (h_ram + h_file + 1u64) * one_each_ram;
+            tier_extra = m298_file_cache_keep(usable, usable_phys, plan_extra, true, want, cache_layer, 0u64);
+            let ram_slots1 = if (diag_tier_ram >> 63u64) == 0u64 {
+                m298_min(diag_tier_ram, n_expert)
+            } else {
+                let places = m298_ram_tier_room(usable, plan_extra + tier_extra, true) / one_each_ram;
+                let available = m298_min(if places > 0u64 { places - 1u64 } else { 0u64 }, n_expert);
+                if ram_given { m298_slots_beside(resident_budget, 0u64, one_each_ram, available) } else { available }
+            };
+            m298_plan_homes(n_expert, main_homes, peer_slots, ram_slots1, ram_cap, mut ho);
+            h_main = m298_rd(ho, 0u64); h_peer = m298_rd(ho, 8u64); h_ram = m298_rd(ho, 16u64); h_file = m298_rd(ho, 24u64);
+        }
+        let base = if h_main > 0u64 { h_main } else { copies };
+        // the tier refuses: not enough device memory (main 0 and base < top_k) -> start stays 0.
+        if h_main == 0u64 && m298_i64_lt(base, top_k) {
+            m298_wr(mut out, 0u64, main_homes); m298_wr(mut out, 8u64, h_main); m298_wr(mut out, 16u64, h_peer);
+            m298_wr(mut out, 24u64, h_ram); m298_wr(mut out, 32u64, h_file); m298_wr(mut out, 40u64, base);
+            m298_wr(mut out, 48u64, 0u64); m298_wr(mut out, 56u64, one_each); m298_wr(mut out, 64u64, one_each_ram);
+            return 0u64;
+        }
+        // plan_ext: the slots beside the base arena and a short prompt's reserve, while experts are left to cache.
+        let taken = base * one_each;
+        let ext_source = h_main == 0u64 || h_peer + h_ram + h_file > 0u64;
+        let ext = 0u64;
+        if m298_i64_lt(base, n_expert) && ext_source {
+            let free_beside = if free > taken { free - taken } else { 0u64 };
+            ext = m298_grow_slots(free_beside, beside_homes + modules, vram_floor, one_each, base, n_expert, cap);
+        }
+        let start = base + ext;
+        m298_wr(mut out, 0u64, main_homes); m298_wr(mut out, 8u64, h_main); m298_wr(mut out, 16u64, h_peer);
+        m298_wr(mut out, 24u64, h_ram); m298_wr(mut out, 32u64, h_file); m298_wr(mut out, 40u64, base);
+        m298_wr(mut out, 48u64, start); m298_wr(mut out, 56u64, one_each); m298_wr(mut out, 64u64, one_each_ram);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // plan_tier_card (the per-card accounting on top of plan_tier's TierFit).
+        if inp.len() < 128u64 { m193_write_str(mut err, "m298: plan_tier_card input too short"); return 1u64; }
+        if out.len()<56u64 { return 1u64; }
+        let kv = m298_rd(inp, 8u64);
+        let kv_full = m298_rd(inp, 16u64);
+        let caches = m298_rd(inp, 24u64);
+        let n_expert = m298_rd(inp, 32u64);
+        let n_layers = m298_rd(inp, 40u64);
+        let top_k = m298_rd(inp, 48u64);
+        let one_each = m298_rd(inp, 56u64);
+        let one_each_ram = m298_rd(inp, 64u64);
+        let main = m298_rd(inp, 72u64);
+        let peer = m298_rd(inp, 80u64);
+        let ram = m298_rd(inp, 88u64);
+        let base = m298_rd(inp, 104u64);
+        let start = m298_rd(inp, 112u64);
+        let why_empty = m298_rd(inp, 120u64);
+        // the tier refuses: p.why = refusal when p.why was empty and the main card cannot hold the tier.
+        let refuse_card = if why_empty != 0u64 {
+            if main == 0u64 && m298_i64_lt(base, top_k) { 1u64 } else { 0u64 }
+        } else { 0u64 };
+        // f = {} when p.why is non-empty (already, or just set by the refusal).
+        let fit_empty = if why_empty != 0u64 { refuse_card } else { 1u64 };
+        if fit_empty != 0u64 {
+            m298_wr(mut out, 0u64, 0u64); m298_wr(mut out, 8u64, 0u64); m298_wr(mut out, 16u64, 0u64);
+            m298_wr(mut out, 24u64, n_expert * n_layers); m298_wr(mut out, 32u64, 0u64);
+            m298_wr(mut out, 40u64, 1u64); m298_wr(mut out, 48u64, refuse_card);
+            return 0u64;
+        }
+        // the experts resident at start and at the whole context.
+        let experts = start * n_layers;
+        let expert_bytes = start * one_each;
+        let grown = if kv_full > kv { kv_full - kv } else { 0u64 };
+        let grow = if grown > caches { grown - caches } else { 0u64 };
+        let give = if one_each != 0u64 { (grow + one_each - 1u64) / one_each } else { 0u64 };
+        // experts_full = max(max(start - give, main), 0) * n_layers. start - give as i64.
+        let sg = if start > give { start - give } else { 0u64 };
+        let experts_full = m298_max(sg, main) * n_layers;
+        let held = m298_min(start + peer, n_expert);
+        let host_experts_add = if n_expert > held { (n_expert - held) * n_layers } else { 0u64 };
+        let host_expert_bytes_add = ram * one_each_ram;
+        m298_wr(mut out, 0u64, experts); m298_wr(mut out, 8u64, expert_bytes); m298_wr(mut out, 16u64, experts_full);
+        m298_wr(mut out, 24u64, host_experts_add); m298_wr(mut out, 32u64, host_expert_bytes_add);
+        m298_wr(mut out, 40u64, 0u64); m298_wr(mut out, 48u64, refuse_card);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m298: unknown mode");
+    return 1u64;
+}

@@ -1,0 +1,228 @@
+namespace bbm5a
+
+// MF25: the GLM5Next forward.cpp actual host layer visit / cache / adapter / draft / state shape in pure Blood
+// (glm5next forward.cpp GlmForward::GlmForward geometry validate, draft_selection_stride, kda_first_floats, run's layer
+// visit / validate, checkpoint_bytes are the consumers). Blood is the decision-maker for the GLM5Next forward.cpp
+// actual host layer visit / cache / adapter / draft / state shape -- the geometry validate (the pack's geometry is not
+// usable / the sparse-MLA kernels want kv_lora_rank == 512 and head_count % 8 == 0 / a geometry the kernels refuse /
+// the pack's kda.gate_lower_bound / the router wants n_embd % 128 and n_expert % 32), the draft selection stride (the
+// indexer's pools, the selected cells), the KDA first floats (one KDA layer's saved state and conv window), the run's
+// validate (the empty window / the indexer's pending-window bookkeeping is kept for one sequence at a time / the window
+// reaches position past the context), the run's layer visit (is_mla -> mla_attention else kda_attention) and the
+// checkpoint bytes (the drafter's hidden + cells + the vocab). C keeps the GPU kernel / launch and the OS IO (the
+// cudaMalloc / cudaMemcpy / cudaMemset / the hc_mixes / the hc_pre_rms_norm / the hc_post / the mla_attention / the
+// kda_attention / the mlp / the embed / the proj / the mtp_rows / the window_sync::host_sync / the cell_expand_n_sel).
+// This is the GLM5Next forward.cpp actual host layer visit / cache / adapter / draft / state shape (the glm5next
+// forward, BEYOND MF20's prefill_plan.hpp window_units / kda_units / max_chunk + cache_buf.cpp GlmCaches::alloc and
+// MF8's cache.hpp / cache.cpp / session.cpp); MF20 did the GLM5Next cache planning / decision host control, MF8 did
+// the GLM5Next session memory / cache planning, this is the GLM5Next forward.cpp actual host layer visit / cache /
+// adapter / draft / state shape (the geometry validate, the draft selection stride, the KDA first floats, the run's
+// validate / layer visit, the checkpoint bytes). Focus coherent host path, don't duplicate MF8 / MF20 or TK. The GLM
+// pack is incomplete (user downloading .xltd, unavailable until Root confirms SHA, never inspect .xltd); the pack is
+// read-only metadata (not loaded), the formulas are geometry-driven. Source / geometry CPU only. No CUDA kernel /
+// Source provenance comment omitted.
+//   geometry_validate       - forward.cpp:74-112: E <= 0 || D <= 0 || n_vocab <= 0 || kpool <= 0 || idx_top_k <= 0 ||
+//                           conv < 2 || kda_head_dim > 1024 -> error_code 1 Error "glm5next forward: the pack's
+//                           geometry is not usable"; kv_lora != 512 || n_head % 8 -> error_code 2 Error "glm5next
+//                           forward: the sparse-MLA kernels want kv_lora_rank == 512 and head_count % 8 == 0"; kda_
+//                           head_dim > 256 || kda_head_dim % 4 || idx_dim % 4 || v_dim % 4 || kv_lora % 4 || idx_top_k
+//                           / kpool > 2048 -> error_code 3 Error "glm5next forward: a geometry the kernels refuse";
+//                           gate_lower_bound != kGateLowerBound -> error_code 4 Error "glm5next forward: the pack's
+//                           kda.gate_lower_bound is ... but the KDA kernel is built for ..."; E % 128 || n_expert % 32
+//                           || D % 16 || E % 16 -> error_code 5 Error "glm5next forward: a geometry the kernels
+//                           refuse - the router wants n_embd % 128 and n_expert % 32, the fp32 product wants every
+//                           input width a multiple of 16"; else ok.
+//   draft_selection_stride  - forward.cpp:61-64: pools = context / kpool; n_sel = max(1, min(pools, idx_top_k /
+//                           kpool)); stride = kpool * n_sel (the draft selection stride, cell_expand_n_sel(kpool,
+//                           n_sel, true) -> kpool * n_sel).
+//   kda_first_floats        - forward.cpp:69-72: D = n_head * kda_head_dim; return D * kda_head_dim + 3 * (conv > 0 ?
+//                           conv - 1 : 0) * D (one KDA layer's saved state and conv window, as kda_first_ keeps them).
+//   forward_run_validate    - forward.cpp:545-558: n_tokens <= 0 -> error_code 1 Error "glm5next forward: an empty
+//                           window"; seq != 0 -> error_code 2 Error "glm5next forward: the indexer's pending-window
+//                           bookkeeping is kept for one sequence at a time"; pos < 0 || pos + n_tokens > context ->
+//                           error_code 3 Error "glm5next forward: the window reaches position ... past the ...-token
+//                           context"; else ok.
+//   forward_layer_visit     - forward.cpp:606-624: is_mla(layer) -> mla_attention (visit_kind 1) else kda_attention
+//                           (visit_kind 0); the run's layer visit (the per-layer staging / attn / mlp / conv / gdn /
+//                           attention / expert / routing).
+//   checkpoint_bytes        - forward.cpp:506-509: nextn > 0 ? 2 * 4 + (n_embd + draft_selection_stride(context,
+//                           kpool, idx_top_k)) * 4 : 0 (the drafter's hidden + cells + the vocab).
+// Constants: kHcCoef (24), kGateLowerBound. Sizes use mf25_wide_mul (shift-add, exact mod 2^64, proven in MF3) since
+// D * kda_head_dim / 3 * (conv - 1) * D / n_embd * draft_selection_stride / context / kpool / pos + n_tokens cross
+// 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf25_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf25_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf25_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). D * kda_head_dim / 3 * (conv - 1)
+// * D / n_embd * draft_selection_stride / context / kpool / pos + n_tokens cross 2^31 / 2^32 (long-context + multi-slot
+// multi-GiB).
+fn mf25_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf25_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn mf25_max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@export("mf25_glm5next_forward_host")
+pub fn mf25_glm5next_forward_host(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf25: input too short"); return 1u64; }
+    let mode = mf25_rd(inp, 0u64);
+
+    if mode == 0u64 {   // geometry_validate(n_embd, D, n_vocab, kpool, idx_top_k, conv, kda_head_dim, kv_lora, n_head, idx_dim, v_dim, n_expert, gate_lower_bound).
+        if inp.len() < 112u64 { m193_write_str(mut err, "mf25: geometry_validate input too short"); return 1u64; }
+        let n_embd = mf25_rd(inp, 8u64).to_i64();
+        let D = mf25_rd(inp, 16u64).to_i64();
+        let n_vocab = mf25_rd(inp, 24u64).to_i64();
+        let kpool = mf25_rd(inp, 32u64).to_i64();
+        let idx_top_k = mf25_rd(inp, 40u64).to_i64();
+        let conv = mf25_rd(inp, 48u64).to_i64();
+        let kda_head_dim = mf25_rd(inp, 56u64).to_i64();
+        let kv_lora = mf25_rd(inp, 64u64).to_i64();
+        let n_head = mf25_rd(inp, 72u64).to_i64();
+        let idx_dim = mf25_rd(inp, 80u64).to_i64();
+        let v_dim = mf25_rd(inp, 88u64).to_i64();
+        let n_expert = mf25_rd(inp, 96u64).to_i64();
+        let gate_lower_bound = mf25_rd(inp, 104u64).to_i64();
+        // E <= 0 || D <= 0 || n_vocab <= 0 || kpool <= 0 || idx_top_k <= 0 || conv < 2 || kda_head_dim > 1024 -> ec 1;
+        // kv_lora != 512 || n_head % 8 -> ec 2; kda_head_dim > 256 || kda_head_dim % 4 || idx_dim % 4 || v_dim % 4 ||
+        // kv_lora % 4 || idx_top_k / kpool > 2048 -> ec 3; gate_lower_bound != kGateLowerBound -> ec 4; E % 128 ||
+        // n_expert % 32 || D % 16 || E % 16 -> ec 5; else ok. kGateLowerBound = 1 (the reference's bounded-decay
+        // constant; a pack with another bound is refused).
+        let kGateLowerBound = 1i64;
+        if n_embd <= 0i64 || D <= 0i64 || n_vocab <= 0i64 || kpool <= 0i64 || idx_top_k <= 0i64 || conv < 2i64 ||
+            kda_head_dim > 1024i64 {
+            mf25_wr(mut out, 0u64, 0u64); mf25_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if kv_lora != 512i64 || n_head % 8 != 0i64 {
+            mf25_wr(mut out, 0u64, 0u64); mf25_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if kda_head_dim > 256i64 || kda_head_dim % 4 != 0i64 || idx_dim % 4 != 0i64 || v_dim % 4 != 0i64 ||
+            kv_lora % 4 != 0i64 || idx_top_k / kpool > 2048i64 {
+            mf25_wr(mut out, 0u64, 0u64); mf25_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        if gate_lower_bound != kGateLowerBound {
+            mf25_wr(mut out, 0u64, 0u64); mf25_wr(mut out, 8u64, 4u64); return 0u64;
+        }
+        if n_embd % 128 != 0i64 || n_expert % 32 != 0i64 || D % 16 != 0i64 || n_embd % 16 != 0i64 {
+            mf25_wr(mut out, 0u64, 0u64); mf25_wr(mut out, 8u64, 5u64); return 0u64;
+        }
+        mf25_wr(mut out, 0u64, 1u64); mf25_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // draft_selection_stride(context, kpool, idx_top_k).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf25: draft_selection_stride input too short"); return 1u64; }
+        let context = mf25_rd(inp, 8u64);
+        let kpool = mf25_rd(inp, 16u64);
+        let idx_top_k = mf25_rd(inp, 24u64);
+        // pools = context / kpool; n_sel = max(1, min(pools, idx_top_k / kpool)); stride = kpool * n_sel (the draft
+        // selection stride, cell_expand_n_sel(kpool, n_sel, true) -> kpool * n_sel).
+        let pools = context / kpool;
+        let n_sel = mf25_max_u(1u64, mf25_min_u(pools, idx_top_k / kpool));
+        let stride = mf25_wide_mul(kpool, n_sel);
+        mf25_wr(mut out, 0u64, stride);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // kda_first_floats(n_head, kda_head_dim, conv).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf25: kda_first_floats input too short"); return 1u64; }
+        let n_head = mf25_rd(inp, 8u64);
+        let kda_head_dim = mf25_rd(inp, 16u64);
+        let conv = mf25_rd(inp, 24u64).to_i64();
+        // D = n_head * kda_head_dim; return D * kda_head_dim + 3 * (conv > 0 ? conv - 1 : 0) * D (one KDA layer's
+        // saved state and conv window, as kda_first_ keeps them).
+        let D = mf25_wide_mul(n_head, kda_head_dim);
+        let conv_minus_1 = if conv > 0i64 { (conv - 1i64).to_u64() } else { 0u64 };
+        let floats = mf25_wide_mul(D, kda_head_dim) + mf25_wide_mul(mf25_wide_mul(3u64, conv_minus_1), D);
+        mf25_wr(mut out, 0u64, floats);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // forward_run_validate(n_tokens, pos, context, seq).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf25: forward_run_validate input too short"); return 1u64; }
+        let n_tokens = mf25_rd(inp, 8u64).to_i64();
+        let pos = mf25_rd(inp, 16u64).to_i64();
+        let context = mf25_rd(inp, 24u64).to_i64();
+        let seq = mf25_rd(inp, 32u64).to_i64();
+        // n_tokens <= 0 -> ec 1 Error "glm5next forward: an empty window"; seq != 0 -> ec 2 Error "glm5next forward:
+        // the indexer's pending-window bookkeeping is kept for one sequence at a time"; pos < 0 || pos + n_tokens >
+        // context -> ec 3 Error "glm5next forward: the window reaches position ... past the ...-token context"; else ok.
+        if n_tokens <= 0i64 {
+            mf25_wr(mut out, 0u64, 0u64); mf25_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if seq != 0i64 {
+            mf25_wr(mut out, 0u64, 0u64); mf25_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if pos < 0i64 || pos + n_tokens > context {
+            mf25_wr(mut out, 0u64, 0u64); mf25_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        mf25_wr(mut out, 0u64, 1u64); mf25_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // forward_layer_visit(layer, n_model_layers, is_mla).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf25: forward_layer_visit input too short"); return 1u64; }
+        let layer = mf25_rd(inp, 8u64);
+        let n_model_layers = mf25_rd(inp, 16u64);
+        let is_mla = mf25_rd(inp, 24u64) != 0u64;
+        // is_mla(layer) -> mla_attention (visit_kind 1) else kda_attention (visit_kind 0); the run's layer visit (the
+        // per-layer staging / attn / mlp / conv / gdn / attention / expert / routing).
+        let is_mla_layer = if is_mla { 1u64 } else { 0u64 };
+        let visit_kind = if is_mla { 1u64 } else { 0u64 };
+        mf25_wr(mut out, 0u64, is_mla_layer);
+        mf25_wr(mut out, 8u64, visit_kind);
+        mf25_wr(mut out, 16u64, layer);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // checkpoint_bytes(nextn, n_embd, context, kpool, idx_top_k).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf25: checkpoint_bytes input too short"); return 1u64; }
+        let nextn = mf25_rd(inp, 8u64).to_i64();
+        let n_embd = mf25_rd(inp, 16u64);
+        let context = mf25_rd(inp, 24u64);
+        let kpool = mf25_rd(inp, 32u64);
+        let idx_top_k = mf25_rd(inp, 40u64);
+        // nextn > 0 ? 2 * 4 + (n_embd + draft_selection_stride(context, kpool, idx_top_k)) * 4 : 0 (the drafter's
+        // hidden + cells + the vocab).
+        if nextn <= 0i64 {
+            mf25_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        let pools = context / kpool;
+        let n_sel = mf25_max_u(1u64, mf25_min_u(pools, idx_top_k / kpool));
+        let stride = mf25_wide_mul(kpool, n_sel);
+        let bytes = 2u64 * 4u64 + mf25_wide_mul(n_embd + stride, 4u64);
+        mf25_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf25: unknown mode");
+    return 1u64;
+}

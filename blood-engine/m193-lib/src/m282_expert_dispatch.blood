@@ -1,0 +1,258 @@
+namespace bbm5a
+
+// M282: the Qwen4exp decode expert-dispatch host launch planning / selection / queue in pure Blood
+// (decode/expert_dispatch.cpp's expert_pool_dispatch_multi). Blood plans the host decisions from the
+// explicit current state; C keeps the device pointers (the cache_base + slot * cache_blob VRAM blob, the
+// device_alias PCIe arena), the job map (job_of / jobs_multi), the CPU activation quant, the peer GPU
+// launch and the grouped kernels.
+//   0 kind_plan      - the per-entry kind (-1 CPU / 0 VRAM / 1 PCIe / 2 peer GPU): resident -> VRAM,
+//                      peer -> GPU, bus-selected -> PCIe, else CPU; a wide window (the peer over capacity)
+//                      runs the peer's entries on the CPU.
+//   1 bus_by_rows    - the bus selection: the copyable experts with the most rows go over the bus (up to
+//                      the CPU/bus share), the pool keeps the thin ones.
+//   2 distinct_first - the distinct experts in routing order (first_of[i] = the first occurrence of ids[i]).
+//   3 group_plan     - the VRAM groups (the resident distinct experts, kGroupMaxEntries each) + the PCIe
+//                      fetch queue (the bus-selected distinct experts, several parts each) + the per-entry
+//                      dst / tok + the group / entry / fetch counts.
+
+const M282_CAP: u64 = 2560u64
+
+fn m282_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m282_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m282_expert_dispatch")
+pub fn m282_expert_dispatch(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m282: input too short"); return 1u64; }
+    let mode = m282_rd(inp, 0u64);
+    let i = 0u64;
+    let q = 0u64;
+    let j = 0u64;
+
+    if mode == 2u64 {   // distinct_first: the distinct experts in routing order.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m282: distinct input too short"); return 1u64; }
+        let n = m282_rd(inp, 8u64);
+        let ids_base = m282_rd(inp, 16u64);
+        let nc = if n < M282_CAP { n } else { M282_CAP };
+        let first_of = [0u64; 2560];
+        let distinct = [0u64; 2560];
+        let nd = 0u64;
+        i = 0u64;
+        while i < nc {
+            let e = m282_rd(inp, ids_base + i * 8u64);
+            let fo = i;
+            j = 0u64;
+            while j < i {
+                if m282_rd(inp, ids_base + j * 8u64) == e { fo = j; break; }
+                j += 1;
+            }
+            first_of[i] = fo;
+            if fo == i { distinct[nd] = i; nd += 1; }
+            i += 1;
+        }
+        m282_wr(mut out, 0u64, nd);
+        q = 0u64;
+        while q < nc { m282_wr(mut out, 8u64 + q * 8u64, first_of[q]); q += 1; }
+        q = 0u64;
+        while q < nd { m282_wr(mut out, 8u64 + 2560u64 * 8u64 + q * 8u64, distinct[q]); q += 1; }
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // bus_by_rows: the most-rows experts go over the bus.
+        if inp.len() < 72u64 { m193_write_str(mut err, "m282: bus input too short"); return 1u64; }
+        let nm = m282_rd(inp, 8u64);
+        let rows_base = m282_rd(inp, 16u64);
+        let copyable_base = m282_rd(inp, 24u64);
+        let cpu_us = m282_rd(inp, 32u64);
+        let bus_us = m282_rd(inp, 40u64);
+        let all_bus = m282_rd(inp, 48u64) != 0u64;
+        let group_rows = m282_rd(inp, 56u64);
+        let groups_cap = m282_rd(inp, 64u64);
+        let nmc = if nm < M282_CAP { nm } else { M282_CAP };
+        let to_bus = [0u64; 2560];
+        let rows = [0u64; 2560];
+        let cand = [0u64; 2560];
+        let ncand = 0u64;
+        i = 0u64;
+        while i < nmc {
+            rows[i] = m282_rd(inp, rows_base + i * 8u64);
+            if m282_rd(inp, copyable_base + i * 8u64) != 0u64 { cand[ncand] = i; ncand += 1; }
+            i += 1;
+        }
+        // stable sort cand by rows descending (most rows first).
+        i = 1u64;
+        while i < ncand {
+            let kc = cand[i];
+            let kr = rows[kc];
+            j = i;
+            while j > 0u64 && rows[cand[j - 1u64]] < kr {
+                cand[j] = cand[j - 1u64];
+                j -= 1;
+            }
+            cand[j] = kc;
+            i += 1;
+        }
+        // want = the CPU/bus share of the experts (all_bus -> all of them).
+        let want = if all_bus {
+            nmc
+        } else if cpu_us + bus_us == 0u64 {
+            0u64
+        } else {
+            (nmc * cpu_us + (cpu_us + bus_us) / 2u64) / (cpu_us + bus_us)
+        };
+        let used = 0u64;
+        let ci = 0u64;
+        while ci < ncand {
+            if used >= want { break; }
+            let idx = cand[ci];
+            let r = rows[idx];
+            let parts = if group_rows == 0u64 { 0u64 } else { (r + group_rows - 1u64) / group_rows };
+            if used + parts > groups_cap {
+                ci += 1;
+                continue;
+            }
+            to_bus[idx] = 1u64;
+            used += parts;
+            ci += 1;
+        }
+        m282_wr(mut out, 0u64, used);
+        i = 0u64;
+        while i < nmc { m282_wr(mut out, 8u64 + i * 8u64, to_bus[i]); i += 1; }
+        return 0u64;
+    }
+
+    if mode == 0u64 {   // kind_plan: the per-entry kind (-1 CPU / 0 VRAM / 1 PCIe / 2 peer GPU).
+        if inp.len() < 80u64 { m193_write_str(mut err, "m282: kind input too short"); return 1u64; }
+        let n = m282_rd(inp, 8u64);
+        let nd = m282_rd(inp, 16u64);
+        let peer_ok = m282_rd(inp, 72u64) != 0u64;
+        let nc = if n < M282_CAP { n } else { M282_CAP };
+        let ndc = if nd < M282_CAP { nd } else { M282_CAP };
+        // the arrays live at fixed offsets after the 80-byte header.
+        let ids_at = 80u64;
+        let slot_at = ids_at + 2560u64 * 8u64;
+        let peer_at = slot_at + 2560u64 * 8u64;
+        let distinct_at = peer_at + 2560u64 * 8u64;
+        let first_of_at = distinct_at + 2560u64 * 8u64;
+        let to_bus_at = first_of_at + 2560u64 * 8u64;
+        i = 0u64;
+        while i < nc {
+            let fo = m282_rd(inp, first_of_at + i * 8u64);
+            // the distinct expert of entry i is the one whose first-occurrence index is fo.
+            let bus = 0u64;
+            q = 0u64;
+            while q < ndc {
+                if m282_rd(inp, distinct_at + q * 8u64) == fo { bus = m282_rd(inp, to_bus_at + q * 8u64); break; }
+                q += 1;
+            }
+            let slot = m282_rd(inp, slot_at + i * 8u64).to_i64();
+            let peer = m282_rd(inp, peer_at + i * 8u64) != 0u64;
+            let kd = 18446744073709551615u64;   // -1 (CPU).
+            if slot >= 0i64 {
+                kd = 0u64;   // resident: VRAM.
+            } else if peer {
+                kd = 2u64;   // the peer GPU computes it.
+            } else if bus != 0u64 {
+                kd = 1u64;   // over the bus (PCIe).
+            }
+            // a wide window (the peer over capacity) runs the peer's entries on the CPU.
+            if kd == 2u64 && !peer_ok { kd = 18446744073709551615u64; }
+            m282_wr(mut out, i * 8u64, kd);
+            i += 1;
+        }
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // group_plan: the VRAM groups + the PCIe fetch queue + the per-entry dst / tok.
+        if inp.len() < 88u64 { m193_write_str(mut err, "m282: group input too short"); return 1u64; }
+        let n = m282_rd(inp, 8u64);
+        let k = m282_rd(inp, 16u64);
+        let nd = m282_rd(inp, 24u64);
+        let group_max = m282_rd(inp, 32u64);   // kGroupMaxEntries.
+        let nc = if n < M282_CAP { n } else { M282_CAP };
+        let ndc = if nd < M282_CAP { nd } else { M282_CAP };
+        let ids_at = 88u64;
+        let distinct_at = ids_at + 2560u64 * 8u64;
+        let first_of_at = distinct_at + 2560u64 * 8u64;
+        let kind_at = first_of_at + 2560u64 * 8u64;
+        let slot_at = kind_at + 2560u64 * 8u64;
+        let to_bus_at = slot_at + 2560u64 * 8u64;
+        // the output regions: group starts @8, per-entry dst/tok @8+512*8, the PCIe fetch queue @8+512*8+512*16,
+        // the counts @8+512*8+512*16+512*16.
+        let gstart_at = 8u64;
+        // group_start holds 2561 slots (indices 0..2560: groups can reach M282_CAP = 2560), so the entry
+        // region starts at 8 + 2561*8 = 20496 (group_start[2560]@20488 no longer overlaps entry_dst[0]).
+        let entry_at = 8u64 + 2561u64 * 8u64;
+        let fetch_at = entry_at + 2560u64 * 16u64;
+        let count_at = fetch_at + 2560u64 * 16u64;
+        let groups = 0u64;
+        let entries = 0u64;
+        let fetches = 0u64;
+        q = 0u64;
+        while q < ndc {
+            let i0 = m282_rd(inp, distinct_at + q * 8u64);
+            let slot = m282_rd(inp, slot_at + q * 8u64).to_i64();
+            let bus = m282_rd(inp, to_bus_at + q * 8u64) != 0u64;
+            // the entry count of this distinct expert.
+            let cnt = 0u64;
+            i = i0;
+            while i < nc {
+                if m282_rd(inp, first_of_at + i * 8u64) == i0 { cnt += 1; }
+                i += 1;
+            }
+            if slot >= 0i64 {
+                // a VRAM group: kGroupMaxEntries entries per group (one blob, several groups if more).
+                let in_group = 0u64;
+                i = i0;
+                while i < nc {
+                    if m282_rd(inp, first_of_at + i * 8u64) == i0 {
+                        if in_group == group_max {
+                            groups += 1;
+                            m282_wr(mut out, gstart_at + groups * 8u64, entries);
+                            in_group = 0u64;
+                        }
+                        m282_wr(mut out, entry_at + entries * 16u64, i);          // dst.
+                        m282_wr(mut out, entry_at + entries * 16u64 + 8u64, i / k);   // tok.
+                        entries += 1;
+                        in_group += 1;
+                    }
+                    i += 1;
+                }
+                groups += 1;
+                m282_wr(mut out, gstart_at + groups * 8u64, entries);
+            } else if bus {
+                // a PCIe group: several parts of kGroupMaxEntries entries each (the fetch queue).
+                let parts = if group_max == 0u64 { 0u64 } else { (cnt + group_max - 1u64) / group_max };
+                let part = 0u64;
+                while part < parts {
+                    m282_wr(mut out, fetch_at + fetches * 16u64, i0);
+                    m282_wr(mut out, fetch_at + fetches * 16u64 + 8u64, part);
+                    fetches += 1;
+                    part += 1;
+                }
+            }
+            q += 1;
+        }
+        m282_wr(mut out, 0u64, groups);
+        m282_wr(mut out, count_at, entries);
+        m282_wr(mut out, count_at + 8u64, fetches);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m282: unknown mode");
+    return 1u64;
+}

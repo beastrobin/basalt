@@ -168,6 +168,11 @@ bool Session::fold_read_tail(const int32_t* tokens, int rows) {
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
 cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
+/// M113/M114 bridge-era (stage-local, restored): the verifier's stream + the raw-prompt recorder.
+cudaStream_t Session::verify_stream_cs() const { return e_.ver.stream(); }
+void Session::note_prompt_raw(const int32_t* ids, int np) { e_.dflash2.note_prompt(ids, np); }
+/// M251 (stage-local, restored): the verifier's solo_max_t - the tb read slot's window width.
+int64_t Session::solo_read_width() const { return e_.ver.solo_max_t(); }
 
 // the last window's commit lands before this window's rows are staged
 bool Session::batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) {

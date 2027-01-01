@@ -1,0 +1,954 @@
+// M107: the Gemma 4 native chat - the blood bridge's generic ModelSession route (M104) behind a
+// BLOOD-side Gemma4 dialect layer that is the stock v0.12 Gemma4 serve/models/gemma4.py + the pack's
+// own chat_template.jinja ("Google Gemma 4 Canonical"), not the Qwen or Muse forms. Both installed
+// packs (Gemma-4-31B dense, Gemma-4-26B-A4B MoE) are ONE architecture (gemma4) with a byte-identical
+// tokenizer, so one code path serves both.
+//
+//   prompt   = the pack's chat_template.jinja plain (no-tools) path: <bos> + (the thinking switch on:
+//              <|turn>system\n<|think|>\n + an optional leading system/developer turn + <turn|>\n) +
+//              every message as <|turn>ROLE\n + content (assistant -> model; its content runs the
+//              template's strip_thinking; reasoning_content renders as a <|channel>thought\n...\n<channel|>
+//              block when the message is after the last user turn) + <turn|>\n turn closures + the
+//              <|turn>model\n generation prompt (an empty <|channel>thought\n<channel|> when thinking
+//              is off). The framing specials are the template's own.
+//   encode   = bb_gemma_tok_encode: the pack's SentencePiece BPE (one piece per span between specials,
+//              byte fallback, merges applied), the stock serve's single parse_special=True encode of
+//              the whole rendered prompt.
+//   reply    = the Gemma4 dialect: an optional <|channel>thought\n...<channel|> reasoning, then the
+//              answer, then any <|tool_call>call:NAME{...}<tool_call|> calls. The parser is the stock
+//              Gemma4Parser state machine (between / reasoning / content; calls are off - no tools are
+//              offered - so a call the model writes anyway is answer text). reasoning -> reasoning_content,
+//              the answer -> content.
+//   stop     = <turn|> / <eos> / <|tool_response> (the adapter's stop names): the bridge's eos ids
+//              (the probe resolved them from the pack's vocabulary), so finish_reason is stop on them.
+//
+// The Qwen chat path (m89_chat_serve_local's qwen4exp arm) and the Muse path (m89_muse_serve_local)
+// are untouched; this file is the gemma4 arm the chat role dispatches to.
+
+namespace bbm5a
+
+const GEMMA_CHAT_MODEL: str = "gemma4-blood-chat"
+const GEMMA_MAX_MESSAGES: u64 = 16u64
+const GEMMA_MAX_NEW: u64 = 256u64
+const GEMMA_BOS: str = "<bos>"
+const GEMMA_TURN_OPEN: str = "<|turn>"
+const GEMMA_TURN_CLOSE: str = "<turn|>"
+const GEMMA_THINK: str = "<|think|>"
+const GEMMA_CHANNEL: str = "<|channel>"
+const GEMMA_THOUGHT: str = "<|channel>thought"
+const GEMMA_HEAD: str = "<|channel>thought\n"
+const GEMMA_CLOSE: str = "<channel|>"
+const GEMMA_CALL: str = "<|tool_call>"
+const GEMMA_CALLEND: str = "<tool_call|>"
+const GEMMA_EOS: str = "<eos>"
+const GEMMA_RESPONSE: str = "<|tool_response>"
+
+// ---- byte helpers (the prompt is built as bytes and fed straight to the SentencePiece encode) ----
+
+fn gemma_push(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s);
+    for x in b { out.push(x); }
+}
+
+fn gemma_drop_front(buf: Vec<u8>, n: u64) -> Vec<u8> {
+    let cap = if buf.len() > n { buf.len() - n } else { 0u64 };
+    let out: Vec<u8> = Vec.with_capacity(cap);
+    let k = n;
+    while k < buf.len() { out.push(buf[k]); k += 1u64; }
+    out
+}
+
+fn gemma_bytes_at(buf: Vec<u8>, at: u64, lit: Vec<u8>) -> bool {
+    if at + lit.len() > buf.len() { return false; }
+    let k = 0u64;
+    while k < lit.len() {
+        if buf[at + k] != lit[k] { return false; }
+        k += 1u64;
+    }
+    true
+}
+
+// part is a prefix of full (part.len() <= full.len() and the bytes match)
+fn gemma_prefix_of(part: Vec<u8>, full: Vec<u8>) -> bool {
+    if part.len() > full.len() { return false; }
+    let k = 0u64;
+    while k < part.len() {
+        if part[k] != full[k] { return false; }
+        k += 1u64;
+    }
+    true
+}
+
+fn gemma_find(buf: Vec<u8>, lit: Vec<u8>, from: u64) -> i64 {
+    if lit.len() == 0u64 { return from.to_i64(); }
+    let i = from;
+    while i + lit.len() <= buf.len() {
+        if gemma_bytes_at(buf, i, lit) { return i.to_i64(); }
+        i += 1u64;
+    }
+    -1i64
+}
+
+// the longest suffix of buf that is a proper prefix of one of the literals (held back while streaming)
+fn gemma_holdback(buf: Vec<u8>, lits: Vec<str>) -> u64 {
+    let mut_hold = 0u64;
+    for lit in lits {
+        let lb = std.bytes.of_str(lit);
+        let p = 1u64;
+        while p < lb.len() {
+            if buf.len() >= p {
+                let start = buf.len() - p;
+                let k = 0u64;
+                let mut_ok = true;
+                while k < p {
+                    if buf[start + k] != lb[k] { mut_ok = false; break; }
+                    k += 1u64;
+                }
+                if mut_ok && p > mut_hold { mut_hold = p; }
+            }
+            p += 1u64;
+        }
+    }
+    mut_hold
+}
+
+// ---- the template's strip_thinking macro: split on <channel|>, drop each part's <|channel>.. tail,
+// join, trim. A model content with an embedded thinking channel renders only its answer. ----
+fn gemma_strip_thinking(text: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(text.len());
+    let parts = text.split(GEMMA_CLOSE);
+    let np = parts.len();
+    let i = 0u64;
+    while i < np {
+        let part = parts[i];
+        if part.contains(GEMMA_CHANNEL) {
+            let sub = part.split(GEMMA_CHANNEL);
+            let fb = std.bytes.of_str(sub[0]);
+            for x in fb { out.push(x); }
+        } else {
+            let pb = std.bytes.of_str(part);
+            for x in pb { out.push(x); }
+        }
+        i += 1u64;
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+// one message's content as the template writes it: a string (model -> strip_thinking, else trim) or a
+// parts array (text parts the same way). Image/audio/video parts are refused at parse time, so the
+// array path here only ever sees text.
+fn gemma_render_content(cv: std.json.Value, is_model: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(2048u64);
+    if cv.is_array() {
+        let n = cv.len();
+        let i = 0u64;
+        while i < n {
+            let part = cv.at_view(i) ?? std.json.Value.Null;
+            let ptype = "";
+            if part.get_view("type") is .Some(tv) { ptype = tv.as_str() ?? ""; }
+            if ptype == "text" {
+                let txt = "";
+                if part.get_view("text") is .Some(xv) { txt = xv.as_str() ?? ""; }
+                let body = if is_model { gemma_strip_thinking(txt) } else { txt.trim().clone() };
+                let bb = std.bytes.of_str(body);
+                for x in bb { out.push(x); }
+            }
+            i += 1u64;
+        }
+    } else {
+        let s = cv.as_str() ?? "";
+        let body = if is_model { gemma_strip_thinking(s) } else { s.trim().clone() };
+        let bb = std.bytes.of_str(body);
+        for x in bb { out.push(x); }
+    }
+    out
+}
+
+// the role name the template writes: assistant -> model, everything else verbatim
+fn gemma_role_name(role: str) -> str {
+    if role == "assistant" { "model" } else { role.clone() }
+}
+
+// The whole rendered prompt (the template's plain, no-tools path), as bytes ready for the encode.
+// enable_thinking is the serve's switch (on by default); it drives the <|think|> system block and the
+// empty thinking channel at the generation prompt.
+fn gemma_render_prompt(messages: std.json.Value, enable_thinking: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8192u64);
+    gemma_push(mut out, GEMMA_BOS);
+    let n = messages.len();
+    let first_role = "";
+    if n > 0u64 {
+        let m0 = messages.at_view(0) ?? std.json.Value.Null;
+        if m0.get_view("role") is .Some(rv) { first_role = rv.as_str() ?? ""; }
+    }
+    let has_system = (n > 0u64) && (first_role == "system" || first_role == "developer");
+    let start = 0u64;
+    // the system/tool-definitions block: the thinking switch on, tools (never here), or a leading
+    // system/developer turn
+    if enable_thinking || has_system {
+        gemma_push(mut out, "<|turn>system\n");
+        if enable_thinking { gemma_push(mut out, "<|think|>\n"); }
+        if has_system {
+            let m0 = messages.at_view(0) ?? std.json.Value.Null;
+            let c = m0.get_view("content") ?? std.json.Value.Null;
+            if c.is_array() {
+                let nc = c.len();
+                let ci = 0u64;
+                while ci < nc {
+                    let item = c.at_view(ci) ?? std.json.Value.Null;
+                    let txt = "";
+                    if item.get_view("text") is .Some(xv) { txt = xv.as_str() ?? ""; }
+                    gemma_push(mut out, txt.trim().clone());
+                    gemma_push(mut out, " ");
+                    ci += 1u64;
+                }
+            } else {
+                let s = c.as_str() ?? "";
+                gemma_push(mut out, s.trim().clone());
+            }
+        }
+        gemma_push(mut out, "<turn|>\n");
+        start = 1u64;
+    }
+    let loop_n = n - start;
+    // last_user_idx over loop_messages (the reasoning guard)
+    let last_user_idx = -1i64;
+    {
+        let i = 0u64;
+        while i < loop_n {
+            let m = messages.at_view(start + i) ?? std.json.Value.Null;
+            let role = "";
+            if m.get_view("role") is .Some(rv) { role = rv.as_str() ?? ""; }
+            if role == "user" { last_user_idx = i.to_i64(); }
+            i += 1u64;
+        }
+    }
+    let prev_non_tool_role = "";
+    let i0 = 0u64;
+    while i0 < loop_n {
+        let idx = i0.to_i64();
+        let m = messages.at_view(start + i0) ?? std.json.Value.Null;
+        let role = "";
+        if m.get_view("role") is .Some(rv) { role = rv.as_str() ?? ""; }
+        let rname = gemma_role_name(role);
+        let is_model = (rname == "model");
+        let continue_same_model_turn = is_model && (prev_non_tool_role == "assistant");
+        if !continue_same_model_turn {
+            gemma_push(mut out, "<|turn>");
+            gemma_push(mut out, rname);
+            gemma_push(mut out, "\n");
+        }
+        // reasoning_content / reasoning renders as a thinking channel, but only after the last user turn
+        let thinking_text = "";
+        if m.get_view("reasoning_content") is .Some(rv) { thinking_text = rv.as_str() ?? ""; }
+        if thinking_text == "" && m.get_view("reasoning") is .Some(rv) { thinking_text = rv.as_str() ?? ""; }
+        let thinking_gate = idx > last_user_idx;
+        if thinking_text != "" && thinking_gate {
+            gemma_push(mut out, "<|channel>thought\n");
+            gemma_push(mut out, thinking_text);
+            gemma_push(mut out, "\n<channel|>");
+        }
+        let content = m.get_view("content") ?? std.json.Value.Null;
+        let rendered = gemma_render_content(content, is_model);
+        for x in rendered { out.push(x); }
+        // the next non-tool role (for the continuation rule); plain text has no tool messages
+        let next_role = "";
+        let found = false;
+        let j = i0 + 1u64;
+        while j < loop_n && !found {
+            let mn = messages.at_view(start + j) ?? std.json.Value.Null;
+            let mr = "";
+            if mn.get_view("role") is .Some(rv) { mr = rv.as_str() ?? ""; }
+            if mr != "tool" { next_role = mr; found = true; }
+            j += 1u64;
+        }
+        // continues_into_next: a model turn followed by another assistant turn merges (no <turn|>)
+        let continues_into_next = is_model && (next_role == "assistant");
+        if !continues_into_next {
+            gemma_push(mut out, "<turn|>\n");
+        }
+        prev_non_tool_role = role;
+        i0 += 1u64;
+    }
+    // add_generation_prompt (the previous message type is never a tool one here)
+    gemma_push(mut out, "<|turn>model\n");
+    if !enable_thinking {
+        gemma_push(mut out, "<|channel>thought\n<channel|>");
+    }
+    out
+}
+
+// ---- the request parse ----
+
+struct GemmaRequest {
+    messages: std.json.Value,
+    enable_thinking: bool,
+    max_new: u64,
+    stream: bool,
+}
+
+// one message is acceptable when its role is plain text and its content is a string or text-only parts
+fn gemma_message_ok(m: std.json.Value) -> bool {
+    let role = "";
+    if m.get_view("role") is .Some(rv) { role = rv.as_str() ?? ""; }
+    if role != "system" && role != "developer" && role != "user" && role != "assistant" { return false; }
+    if m.get_view("tool_calls") is .Some(_) { return false; }
+    if m.get_view("tool_responses") is .Some(_) { return false; }
+    let .Some(cv) = m.get_view("content") else { return false; };
+    if cv.is_array() {
+        let n = cv.len();
+        let i = 0u64;
+        while i < n {
+            let part = cv.at_view(i) ?? std.json.Value.Null;
+            let ptype = "";
+            if part.get_view("type") is .Some(tv) { ptype = tv.as_str() ?? ""; }
+            if ptype != "text" { return false; }
+            i += 1u64;
+        }
+    }
+    true
+}
+
+fn gemma_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<GemmaRequest> {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return .None; }
+    let .Some(messages) = body.get_view("messages") else { return .None; };
+    if !messages.is_array() || messages.len() == 0u64 || messages.len() > GEMMA_MAX_MESSAGES { return .None; }
+    if body.get_view("tools") is .Some(tv) && !tv.is_null() { return .None; }
+    if body.get_view("response_format") is .Some(rv) && !rv.is_null() { return .None; }
+    // messages is the only required key; every other accepted key adds one to the strict count
+    let expected = 1u64;
+    if body.get_view("model") is .Some(mv) {
+        let m = mv.as_str() ?? "";
+        if m != model_name { return .None; }
+        expected += 1u64;
+    }
+    let mut_stream = false;
+    if body.get_view("stream") is .Some(value) {
+        let .Some(enabled) = value.as_bool() else { return .None; };
+        mut_stream = enabled;
+        expected += 1u64;
+    }
+    let mut_max = GEMMA_MAX_NEW;
+    let has_max_tokens = false;
+    let has_max_completion = false;
+    if body.get_view("max_tokens") is .Some(value) {
+        mut_max = value.as_u64() ?? 0u64;
+        expected += 1u64;
+        has_max_tokens = true;
+    }
+    if body.get_view("max_completion_tokens") is .Some(value) {
+        mut_max = value.as_u64() ?? 0u64;
+        expected += 1u64;
+        has_max_completion = true;
+    }
+    if has_max_tokens && has_max_completion { return .None; }
+    if body.get_view("temperature") is .Some(value) {
+        if (value.as_f64() ?? -1.0f64) != 0.0f64 { return .None; }
+        expected += 1u64;
+    }
+    // the thinking switch: on by default (the serve's default), the template's own default is off
+    let mut_thinking = true;
+    if body.get_view("enable_thinking") is .Some(value) {
+        let .Some(th) = value.as_bool() else { return .None; };
+        mut_thinking = th;
+        expected += 1u64;
+    }
+    if body.len() != expected { return .None; }
+    if mut_max == 0u64 || mut_max > max_new_cap { return .None; }
+    let nm = messages.len();
+    let mi = 0u64;
+    while mi < nm {
+        let m = messages.at_view(mi) ?? std.json.Value.Null;
+        if !gemma_message_ok(m) { return .None; }
+        mi += 1u64;
+    }
+    .Some(GemmaRequest { messages: messages.to_owned(), enable_thinking: mut_thinking, max_new: mut_max, stream: mut_stream })
+}
+
+// ---- the Gemma4 reply parser (the stock Gemma4Parser state machine over the decoded token bytes) ----
+// state: 0 between (the thinking opening may still arrive), 1 reasoning, 2 content. calls are off (no
+// tools are offered), so a <|tool_call> the model writes anyway is answer text.
+
+// the stock _thought_opening: (consumed length, next state 1=reasoning/2=content); consumed -1 = wait
+fn gemma_thought_opening(buf: Vec<u8>) -> (i64, i64) {
+    let hb = std.bytes.of_str(GEMMA_HEAD);
+    let tb = std.bytes.of_str(GEMMA_THOUGHT);
+    let cb = std.bytes.of_str(GEMMA_CLOSE);
+    let lb = std.bytes.of_str(GEMMA_CALL);
+    let eb = std.bytes.of_str(GEMMA_CALLEND);
+    if gemma_bytes_at(buf, 0u64, hb) { return (hb.len().to_i64(), 1i64); }
+    if gemma_prefix_of(buf, hb) { return (-1i64, 0i64); }   // HEAD.startswith(buf): the opening may arrive
+    if gemma_bytes_at(buf, 0u64, tb) {
+        let following: Vec<u8> = gemma_drop_front(buf, tb.len());
+        if gemma_bytes_at(following, 0u64, cb) { return ((tb.len() + cb.len()).to_i64(), 2i64); }
+        if gemma_prefix_of(following, cb) { return (-1i64, 0i64); }
+        if gemma_bytes_at(following, 0u64, lb) { return (tb.len().to_i64(), 2i64); }   // a call: keep it for content
+        if gemma_prefix_of(following, lb) { return (-1i64, 0i64); }
+        if gemma_bytes_at(following, 0u64, eb) { return ((tb.len() + eb.len()).to_i64(), 2i64); }
+        if gemma_prefix_of(following, eb) { return (-1i64, 0i64); }
+    }
+    return (0i64, 2i64);
+}
+
+// one feed step: resolve one marker (or flush the held text). Returns (more, content_out, reasoning_out,
+// new_state, new_fresh) - the same progress the stock Gemma4Parser.feed makes on one buffer.
+fn gemma_feed_step(buf: Vec<u8>, state: u64, fresh: bool) -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, u64, bool) {
+    let cb = std.bytes.of_str(GEMMA_CLOSE);
+    let chb = std.bytes.of_str(GEMMA_CHANNEL);
+    let none: Vec<u8> = Vec.with_capacity(0u64);
+    let work: Vec<u8> = buf.clone();   // an owned local (mutable), so the buffer advances without a mut parameter
+    if state == 0u64 {   // between
+        let (consumed, next) = gemma_thought_opening(work);
+        if consumed < 0i64 { return (false, work, none.clone(), none.clone(), 0u64, fresh); }
+        let nbuf = gemma_drop_front(work, consumed.to_u64());
+        let nstate = if next == 1i64 { 1u64 } else { 2u64 };
+        return (true, nbuf, none.clone(), none.clone(), nstate, fresh);
+    }
+    if state == 1u64 {   // reasoning
+        if fresh {
+            let (consumed, next) = gemma_thought_opening(work);
+            if consumed < 0i64 { return (false, work, none.clone(), none.clone(), 1u64, fresh); }
+            work = gemma_drop_front(work, consumed.to_u64());
+            if next == 2i64 { return (true, work, none.clone(), none.clone(), 2u64, false); }
+        }
+        let end = gemma_find(work, cb, 0u64);
+        if end >= 0 {
+            let ei = end.to_u64();
+            let rout: Vec<u8> = Vec.with_capacity(ei);
+            for k in 0u64..ei { rout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, ei + cb.len());
+            return (true, nbuf, none.clone(), rout, 2u64, false);
+        }
+        let clits: Vec<str> = Vec.with_capacity(1u64);
+        clits.push(GEMMA_CLOSE.clone());
+        let keep = gemma_holdback(work, clits);
+        if work.len() > keep {
+            let cut = work.len() - keep;
+            let rout: Vec<u8> = Vec.with_capacity(cut);
+            for k in 0u64..cut { rout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, cut);
+            return (false, nbuf, none.clone(), rout, 1u64, false);
+        }
+        return (false, work, none.clone(), none.clone(), 1u64, false);
+    }
+    // state == 2: content
+    let at = gemma_find(work, chb, 0u64);
+    if at < 0 {
+        let hlits: Vec<str> = Vec.with_capacity(1u64);
+        hlits.push(GEMMA_CHANNEL.clone());
+        let keep = gemma_holdback(work, hlits);
+        if work.len() > keep {
+            let cut = work.len() - keep;
+            let cout: Vec<u8> = Vec.with_capacity(cut);
+            for k in 0u64..cut { cout.push(work[k]); }
+            let nbuf = gemma_drop_front(work, cut);
+            return (false, nbuf, cout, none.clone(), 2u64, fresh);
+        }
+        return (false, work, none.clone(), none.clone(), 2u64, fresh);
+    }
+    let ai = at.to_u64();
+    let cout: Vec<u8> = Vec.with_capacity(ai + chb.len());
+    for k in 0u64..ai { cout.push(work[k]); }
+    let rest = gemma_drop_front(work, ai);
+    let (consumed, next) = gemma_thought_opening(rest);
+    if consumed < 0i64 { return (false, rest, cout, none.clone(), 2u64, fresh); }
+    if consumed > 0i64 {
+        let nbuf = gemma_drop_front(rest, consumed.to_u64());
+        let nstate = if next == 1i64 { 1u64 } else { 2u64 };
+        return (true, nbuf, cout, none.clone(), nstate, false);
+    }
+    // a channel of another name is text: emit the literal <|channel> and carry on
+    for x in chb { cout.push(x); }
+    let nbuf = gemma_drop_front(rest, chb.len());
+    return (true, nbuf, cout, none.clone(), 2u64, fresh);
+}
+
+// One generated token through the visible-reply path. A probed stop marker (<turn|>/<eos>/
+// <|tool_response>) stays in generated_ids but its text is NOT part of the reply: the stock serve
+// (service.py) appends the stop token to raw_ids and breaks BEFORE detok.push/parser.feed, so the
+// marker never reaches the parser. Any other token's bytes go to the parser, which emits the
+// content/reasoning deltas. Returns (new pbuf, new state, new fresh, content delta, reasoning delta).
+fn gemma_drain_token(reg: [M180Slot], resident: M167Gemma, gemma_tok: u64, tid: u64, is_stop: bool, pbuf: Vec<u8>, state: u64, fresh: bool) -> (Vec<u8>, u64, bool, Vec<u8>, Vec<u8>) needs { GemmaTok, M135Reg, std.sys.Env } {
+    let p: Vec<u8> = pbuf.clone();
+    let st = state;
+    let fr = fresh;
+    let cd2: Vec<u8> = Vec.with_capacity(0u64);
+    let rd2: Vec<u8> = Vec.with_capacity(0u64);
+    if !is_stop {
+        let piece = if m180_blood_reg() || m135_native_gemma_backend() {
+            let (p, pe) = m180_gspell_one(resident, tid);
+            if !pe.is_empty() { Vec.with_capacity(0u64) } else { p }
+        } else {
+            gemma_token_bytes(gemma_tok, tid) catch {
+                Invalid { reason } => { Vec.with_capacity(0u64) }
+            }
+        };
+        for x in piece { p.push(x); }
+        let more = true;
+        while more {
+            let (m2, nbuf, co, ro, ns, nf) = gemma_feed_step(p, st, fr);
+            p = nbuf; st = ns; fr = nf;
+            for x in co { cd2.push(x); }
+            for x in ro { rd2.push(x); }
+            more = m2;
+        }
+    }
+    return (p, st, fr, cd2, rd2);
+}
+
+// The full reply text (literal Gemma4 framing) -> (content, reasoning): the stock Gemma4Parser fed the
+// whole text then finished. The /gemma/parse test hook and the CPU oracle compare it against the stock
+// parser on identical text. thinking = the serve's switch (on by default).
+fn gemma_parse_full(text: Vec<u8>, thinking: bool) -> (Vec<u8>, Vec<u8>) {
+    let buf: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    for x in text { buf.push(x); }
+    let state = if thinking { 0u64 } else { 2u64 };
+    let fresh = false;
+    let content_acc: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    let reasoning_acc: Vec<u8> = Vec.with_capacity(text.len() + 16u64);
+    let more = true;
+    while more {
+        let (m2, nbuf, co, ro, ns, nf) = gemma_feed_step(buf, state, fresh);
+        buf = nbuf; state = ns; fresh = nf;
+        for x in co { content_acc.push(x); }
+        for x in ro { reasoning_acc.push(x); }
+        more = m2;
+    }
+    // the stock finish(): the held remainder flushes to its channel (reasoning state -> reasoning, else content)
+    if state == 1u64 {
+        for x in buf { reasoning_acc.push(x); }
+    } else {
+        for x in buf { content_acc.push(x); }
+    }
+    return (content_acc, reasoning_acc);
+}
+
+// M107: the Gemma SSE chunk - the same wire format as m85_sse_chunk, but the model is the parameter
+// (m85_sse_chunk hardcodes the Qwen CHAT_MODEL). Every Gemma frame carries gemma4-blood-chat.
+fn gemma_sse_chunk(client: u64, tag: u64, created: u64, delta: str, model: str) -> bool needs { ChatHttp } {
+    let line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$model\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}\n\n";
+    ChatHttp.send(client, std.bytes.of_str(line), M136_SEND_TIMEOUT_MS) == 1
+}
+
+// One parsed body chunk -> an SSE delta on the right channel (content / reasoning_content), with the
+// pending-buffer UTF-8 coalescing the Qwen path uses (a multi-byte char split across tokens is held).
+fn gemma_emit_chunk(client: u64, tag: u64, created: u64, chunk: Vec<u8>, reasoning: bool, mut pending: std.bytes.Bytes, alias: str) -> bool
+    needs { ChatHttp } {
+    for b in chunk { pending.push_byte(b); }
+    let fname = if reasoning { "reasoning_content" } else { "content" };
+    if pending.len() > 24u64 {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+        let ok = gemma_sse_chunk(client, tag, created, "{\"$fname\":$lossy}", alias);
+        pending.clear();
+        return ok;
+    }
+    if !pending.is_empty() {
+        let complete = std.text.from_utf8_slice(pending.view_of()) ?? "";
+        if !complete.is_empty() {
+            let tj = std.json.encode(complete);
+            let ok = gemma_sse_chunk(client, tag, created, "{\"$fname\":$tj}", alias);
+            pending.clear();
+            return ok;
+        }
+    }
+    true
+}
+
+// One chat turn's Gemma generation: render -> encode -> enqueue -> drain, parsing the Gemma4 framing
+// out of the decoded stream. Returns (prompt_len, gen_count, finish).
+fn m89_gemma_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, gemma_tok: u64, client: u64, tag: u64,
+                      created: u64, stream: bool, load_ms: u64, thinking: bool, eos_ids: Vec<u64>, alias: str) -> (u64, u64, str)
+    needs { GemmaTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
+    if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "gemma_prompt_context" }; }
+    if ngen == 0u64 || ngen > GEMMA_MAX_NEW { fail Invalid { reason: "gemma_ngen" }; }
+    let resident = if m180_blood_reg() {
+        let (t, e) = m180_gemma_get(reg, gemma_tok);
+        if !e.is_empty() { fail Invalid { reason: e }; }
+        t
+    } else if m135_native_gemma_backend() {
+        let (t, e) = m167_tok_get(gemma_tok);
+        if !e.is_empty() { fail Invalid { reason: e }; }
+        t
+    } else {
+        m167_empty_tok()
+    };
+
+    if stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        if !gemma_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias) {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    let t_req = ChatHttp.monotonic_ms();
+    let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
+    for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
+    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
+    if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
+    let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
+    let pbuf: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let state = if thinking { 0u64 } else { 2u64 };
+    let fresh = false;
+    let content_acc: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let reasoning_acc: Vec<u8> = Vec.with_capacity(ngen * 4u64);
+    let pending_c = std.bytes.Bytes.new();
+    let pending_r = std.bytes.Bytes.new();
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    let settled = false;
+    let eos_hit = false;
+    while !settled {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
+        let packed_u = packed.to_u64();
+        let state_p = packed_u / 1000000u64;
+        let n = packed_u - state_p * 1000000u64;
+        let i = 0u64;
+        while i < n {
+            let tid = tokbuf[i].to_u64();
+            gen_ids.push(tid);
+            // the probed stop marker (<turn|>/<eos>/<|tool_response>) stays in generated_ids but its
+            // text is NOT part of the visible reply: the stock serve appends the stop token to
+            // raw_ids and breaks before detok.push/parser.feed, so the marker never reaches the parser
+            let is_stop = false;
+            let en = eos_ids.len();
+            let k = 0u64;
+            while k < en {
+                if eos_ids[k] == tid { is_stop = true; eos_hit = true; break; }
+                k += 1u64;
+            }
+            let (np, ns, nf, cd, rd) = gemma_drain_token(reg, resident, gemma_tok, tid, is_stop, pbuf, state, fresh);
+            pbuf = np; state = ns; fresh = nf;
+            if cd.len() > 0u64 {
+                for x in cd { content_acc.push(x); }
+                if stream { let _e = gemma_emit_chunk(client, tag, created, cd, false, mut pending_c, alias); }
+            }
+            if rd.len() > 0u64 {
+                for x in rd { reasoning_acc.push(x); }
+                if stream { let _e = gemma_emit_chunk(client, tag, created, rd, true, mut pending_r, alias); }
+            }
+            i += 1u64;
+        }
+        if state_p == 3u64 { settled = true; }
+        else if state_p == 4u64 { settled = true; }
+        else if state_p == 5u64 {
+            let ebuf = Vec.filled<u8>(512, 0u8);
+            let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+            let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            fail Invalid { reason: "m89_bridge_failed: $reason" };
+        } else if stream && ChatHttp.connected(client) != 1 {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    // the stock finish(): the held remainder flushes to its channel
+    if state == 1u64 {
+        if pbuf.len() > 0u64 {
+            for x in pbuf { reasoning_acc.push(x); }
+            if stream { let _e = gemma_emit_chunk(client, tag, created, pbuf, true, mut pending_r, alias); }
+        }
+    } else if pbuf.len() > 0u64 {
+        for x in pbuf { content_acc.push(x); }
+        if stream { let _e = gemma_emit_chunk(client, tag, created, pbuf, false, mut pending_c, alias); }
+    }
+    // flush the held incomplete UTF-8 of each channel
+    if stream && !pending_c.is_empty() {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending_c.view_of()));
+        let _f = gemma_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias);
+        pending_c.clear();
+    }
+    if stream && !pending_r.is_empty() {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending_r.view_of()));
+        let _f = gemma_sse_chunk(client, tag, created, "{\"reasoning_content\":$lossy}", alias);
+        pending_r.clear();
+    }
+    let gen_count = gen_ids.len();
+    let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
+    let request_ms = ChatHttp.monotonic_ms() - t_req;
+    let prompt_len = prompt.len();
+    let total = prompt_len + gen_count;
+    if stream {
+        let model_j = std.json.encode(alias);
+        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+        return (prompt_len, gen_count, finish);
+    }
+    let content_s = std.text.from_utf8_lossy(content_acc.view_of());
+    let reasoning_s = std.text.from_utf8_lossy(reasoning_acc.view_of());
+    let cj = std.json.encode(content_s);
+    let rj = std.json.encode(reasoning_s);
+    let prompt_ids_j = std.json.encode(prompt);
+    let gen_ids_j = std.json.encode(gen_ids);
+    let model_j = std.json.encode(alias);
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj,\"reasoning_content\":$rj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"arch\":\"gemma4\",\"load_ms\":$load_ms,\"request_ms\":$request_ms}}";
+    m85_json_response(client, "200 OK", body);
+    return (prompt_len, gen_count, finish);
+}
+
+// One Gemma chat turn: parse -> render -> encode -> generate. Returns (handle, alive).
+fn m89_gemma_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, gemma_tok: u64, tag: u64,
+                       load_ms: u64, eos_ids: Vec<u64>, alias: str) -> (u64, bool) needs { GemmaTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } {
+    let parsed = gemma_parse_request(body, GEMMA_MAX_NEW, alias);
+    if parsed is .None {
+        m85_error(client, "400 Bad Request", "Gemma4 chat needs {model, messages:[{role: system|developer|user|assistant, content: string or text parts[, reasoning_content]}], max_tokens 1..256, stream, temperature 0, enable_thinking; tools/response_format/image parts unsupported (the plain-text lane)");
+        return (h, true);
+    }
+    let .Some(req) = parsed else { return (h, true); };
+    let rendered = gemma_render_prompt(req.messages, req.enable_thinking);
+    let prompt = gemma_encode(reg, gemma_tok, rendered.view_of()) catch {
+        Invalid { reason } => {
+            m85_error(client, "500 Internal Server Error", "gemma encode failed: $reason");
+            return (h, true);
+        }
+    };
+    let created = ChatHttp.epoch();
+    let r = m89_gemma_generate(reg, h, prompt, req.max_new, gemma_tok, client, tag, created, req.stream, load_ms, req.enable_thinking, eos_ids, alias) catch {
+        Invalid { reason } => {
+            if reason == "client_gone" { return (h, true); }
+            if !req.stream {
+                m85_error(client, "500 Internal Server Error", "Gemma generation failed: $reason");
+            }
+            let _rel = BB88Bridge.release(h);
+            let (new_h, _l) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
+                Invalid { reason: _r2 } => { return (0u64, false); }
+            };
+            return (new_h, true);
+        }
+    };
+    let (_pt, _ct, _fin) = r;
+    return (h, true);
+}
+
+// The Gemma chat serve loop: /v1/models + /gemma/parse + /v1/chat/completions. Serial over the one bridge.
+fn m89_gemma_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, gemma_tok: u64, load_ms: u64,
+                        eos_ids: Vec<u64>, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
+    needs { GemmaTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid } {
+    let resident = if m180_blood_reg() {
+        let (t, e) = m180_gemma_get(reg, gemma_tok);
+        if !e.is_empty() { fail Invalid { reason: e }; }
+        t
+    } else if m135_native_gemma_backend() {
+        let (t, e) = m167_tok_get(gemma_tok);
+        if !e.is_empty() { fail Invalid { reason: e }; }
+        t
+    } else {
+        m167_empty_tok()
+    };
+    let h = h_in;
+    let tag = 0u64;
+    let bridge_dead = false;
+    let status = 0u8;
+    while true {
+        let client = ChatHttp.accept(listener, 0u32);
+        if client == 18446744073709551615u64 { status = 0u8; break; }
+        if client == 0u64 { status = 4u8; break; }
+        tag += 1u64;
+        let rbuf: Vec<u8> = Vec.new();
+        let (code, req, _rest) = nt_read_request(client, mut rbuf, port, 524288u64);
+        if code != 0 {
+            nt_send_status_error(client, code);
+            ChatHttp.close(client);
+        } else {
+                if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
+                    let alias_j = std.json.encode(alias);
+                    let rm_j = std.json.encode(reg_model);
+                    let rq_j = std.json.encode(reg_quant);
+                    let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"}]}";
+                    m85_json_response(client, "200 OK", models_body);
+                    ChatHttp.close(client);
+                } else if req.method == "POST" && req.path == "/gemma/parse" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                    // M107 test hook: the Gemma4 reply parser on a raw text (literal framing), so the
+                    // CPU oracle compares it against the stock Gemma4Parser on identical text.
+                    let bj = std.json.Value.parse(body) ?? std.json.Value.Null;
+                    let text = "";
+                    if bj.get_view("text") is .Some(tv) { text = tv.as_str() ?? ""; }
+                    let thinking = true;
+                    if bj.get_view("thinking") is .Some(thv) {
+                        if thv.as_bool() ?? true { thinking = true; } else { thinking = false; }
+                    }
+                    let tb = std.bytes.of_str(text);
+                    let (ca, ra) = gemma_parse_full(tb, thinking);
+                    let cs = std.text.from_utf8_lossy(ca.view_of());
+                    let rs = std.text.from_utf8_lossy(ra.view_of());
+                    let cj = std.json.encode(cs);
+                    let rj = std.json.encode(rs);
+                    let resp = "{\"content\":$cj,\"reasoning_content\":$rj}";
+                    m85_json_response(client, "200 OK", resp);
+                    ChatHttp.close(client);
+                } else if req.method == "POST" && req.path == "/gemma/render" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                    // M107 test hook: the rendered prompt (the template's plain path) as text + its
+                    // stock-encoded ids, so the CPU oracle compares the render byte-for-byte and the
+                    // ids against the stock _Renderer + tokenizer on identical messages.
+                    let bj = std.json.Value.parse(body) ?? std.json.Value.Null;
+                    if bj.get_view("messages") is .Some(msgs) {
+                        let thinking = true;
+                        if bj.get_view("enable_thinking") is .Some(thv) { thinking = thv.as_bool() ?? true; }
+                        let rendered = gemma_render_prompt(msgs.to_owned(), thinking);
+                        let rendered_s = std.text.from_utf8_lossy(rendered.view_of());
+                        let ids = gemma_encode(reg, gemma_tok, rendered.view_of()) catch {
+                            Invalid { reason } => { Vec.with_capacity(0u64) }
+                        };
+                        let n_ids = ids.len();
+                        let rj = std.json.encode(rendered_s);
+                        let ij = std.json.encode(ids);
+                        let resp = "{\"prompt\":$rj,\"ids\":$ij,\"n_ids\":$n_ids}";
+                        m85_json_response(client, "200 OK", resp);
+                    } else {
+                        m85_error(client, "400 Bad Request", "gemma render needs messages");
+                    }
+                    ChatHttp.close(client);
+                } else if req.method == "POST" && req.path == "/gemma/gen" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                    // M107 test hook: run the visible-reply suppression on injected generated token ids
+                    // (no bridge), so the CPU test drives the actual terminal stop ids (<turn|>=106,
+                    // <eos>=1, <|tool_response>=50) through the same decode/suppress/parse path the
+                    // chat arm runs - streaming and non-streaming.
+                    let bj = std.json.Value.parse(body) ?? std.json.Value.Null;
+                    if bj.get_view("gen_ids") is .Some(gids) && gids.is_array() {
+                        let thinking = true;
+                        if bj.get_view("thinking") is .Some(thv) { thinking = thv.as_bool() ?? true; }
+                        let stream = false;
+                        if bj.get_view("stream") is .Some(sv) { stream = sv.as_bool() ?? false; }
+                        let ng = gids.len();
+                        let gen_out: Vec<u64> = Vec.with_capacity(ng);
+                        let pbuf: Vec<u8> = Vec.with_capacity(ng * 4u64);
+                        let state = if thinking { 0u64 } else { 2u64 };
+                        let fresh = false;
+                        let content_acc: Vec<u8> = Vec.with_capacity(ng * 4u64);
+                        let reasoning_acc: Vec<u8> = Vec.with_capacity(ng * 4u64);
+                        let eos_hit = false;
+                        let deltas: Vec<str> = Vec.with_capacity(ng);
+                        let gi = 0u64;
+                        while gi < ng {
+                            let tv = gids.at_view(gi) ?? std.json.Value.Null;
+                            let tid = tv.as_u64() ?? 0u64;
+                            gen_out.push(tid);
+                            let is_stop = false;
+                            let en = eos_ids.len();
+                            let k = 0u64;
+                            while k < en {
+                                if eos_ids[k] == tid { is_stop = true; eos_hit = true; break; }
+                                k += 1u64;
+                            }
+                            let (np, ns, nf, cd, rd) = gemma_drain_token(reg, resident, gemma_tok, tid, is_stop, pbuf, state, fresh);
+                            pbuf = np; state = ns; fresh = nf;
+                            if cd.len() > 0u64 {
+                                for x in cd { content_acc.push(x); }
+                                if stream { deltas.push(std.json.encode(std.text.from_utf8_lossy(cd.view_of()))); }
+                            }
+                            if rd.len() > 0u64 {
+                                for x in rd { reasoning_acc.push(x); }
+                                if stream { deltas.push(std.json.encode(std.text.from_utf8_lossy(rd.view_of()))); }
+                            }
+                            gi += 1u64;
+                        }
+                        // the held remainder flushes to its channel (the stock finish())
+                        if state == 1u64 {
+                            if pbuf.len() > 0u64 {
+                                for x in pbuf { reasoning_acc.push(x); }
+                                if stream { deltas.push(std.json.encode(std.text.from_utf8_lossy(pbuf.view_of()))); }
+                            }
+                        } else if pbuf.len() > 0u64 {
+                            for x in pbuf { content_acc.push(x); }
+                            if stream { deltas.push(std.json.encode(std.text.from_utf8_lossy(pbuf.view_of()))); }
+                        }
+                        let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
+                        let content_s = std.text.from_utf8_lossy(content_acc.view_of());
+                        let reasoning_s = std.text.from_utf8_lossy(reasoning_acc.view_of());
+                        let cj = std.json.encode(content_s);
+                        let rj = std.json.encode(reasoning_s);
+                        let gj = std.json.encode(gen_out);
+                        let dj = std.json.encode(deltas);
+                        let resp = "{\"content\":$cj,\"reasoning_content\":$rj,\"finish\":$finish,\"generated_ids\":$gj,\"gen_count\":$ng,\"deltas\":$dj}";
+                        m85_json_response(client, "200 OK", resp);
+                    } else {
+                        m85_error(client, "400 Bad Request", "gemma gen needs gen_ids (an array of token ids)");
+                    }
+                    ChatHttp.close(client);
+                } else if req.method == "POST" && req.path == "/v1/chat/completions" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                    if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_gemma_chat_turn(reg, h, client, body, path, real, gemma_tok, tag, load_ms, eos_ids, alias);
+                        let (new_h, alive) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        ChatHttp.close(client);
+                    }
+                } else if req.path == "/v1/models" || req.path == "/health" {
+                    nt_405(client, "GET", false);
+                    ChatHttp.close(client);
+                } else if req.path == "/v1/chat/completions" || req.path == "/bench/generate"
+                    || req.path == "/muse/parse" || req.path == "/gemma/parse" || req.path == "/gemma/render"
+                    || req.path == "/gemma/gen" || req.path == "/mistral/parse" || req.path == "/mistral/render"
+                    || req.path == "/mistral/gen" {
+                    nt_405(client, "POST", false);
+                    ChatHttp.close(client);
+                } else {
+                    m85_error(client, "404 Not Found", "route unavailable");
+                    ChatHttp.close(client);
+                }
+        }
+    }
+    return status;
+}
+
+// The Gemma chat role (m89chat/m89real over a gemma4 pack): open the pack's SentencePiece tokenizer,
+// open the bridge, probe the pack's own stop ids, serve the Gemma4 chat.
+fn m89_gemma_serve_local(path: str, real: bool, alias: str) -> u8
+    needs { PackIO, M175Pack, GemmaTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    // M141: the CP1 registry identity of the served pack (the /v1/models row carries it)
+    let layout_text = "";
+    for entry in pack.sections {
+        if entry.name == "experts.layout" {
+            let lraw = if use_m175 { m175_read(id, entry.offset, entry.bytes)? } else { range(id, entry.offset, entry.bytes)? };
+            layout_text = utf8(lraw.view_of())?;
+            break;
+        }
+    }
+    let rid = mr_identify(pack.meta, layout_text);
+    let eff_alias = if alias.len() > 0u64 { alias.clone() } else { GEMMA_CHAT_MODEL };
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let gemma_tok = gemma_tokenizer_for(mut reg, id, pack)?;
+    defer { if use_blood_reg { m180_gemma_close(mut reg, gemma_tok); } else if m135_native_gemma_backend() { m167_gemma_close(gemma_tok); } else { GemmaTok.close(gemma_tok); } }
+    let (h, load_ms) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP)?;
+    // the adapter's stop ids from the probe (gemma4: <turn|>/<eos>/<|tool_response>), for the finish_reason
+    let (_prc, _nv, eos_ids, _arch) = m89_probe_pack(path);
+    let port = m136_resolve_port().to_u64();
+    if port == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    let listener = ChatHttp.listen(port.to_u32());
+    if listener == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    defer { ChatHttp.close(listener); }
+    let banner = if real {
+        "M107 Gemma 4 native chat (bb88_bridge.dll generic route, REAL configured GPU, SentencePiece gemma4) listening on http://127.0.0.1:18770\n"
+    } else {
+        "M107 Gemma 4 native chat (bb88_bridge.dll generic route, MOCK pure host - synthetic tokens, SentencePiece gemma4) listening on http://127.0.0.1:18770\n"
+    };
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed {
+        let _rel = BB88Bridge.release(h);
+        return 4u8;
+    }
+    let status = m89_gemma_serve_loop(reg.view_of(), listener, h, path, real, gemma_tok, load_ms, eos_ids, port, eff_alias, rid.model.clone(), rid.quant.clone())?;
+    let _rel = BB88Bridge.release(h);
+    return status;
+}

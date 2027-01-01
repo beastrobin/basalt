@@ -1,6 +1,5 @@
-// src/artifact/gguf_reader.cpp - the `basalt-gguf` CLI.  The reader itself is header-only in
-// include/basalt/artifact/gguf_reader.hpp; this file is just the entry point, so it cannot drift
-// from the library it exercises.
+// src/artifact/gguf_reader.cpp - the `basalt-gguf` CLI. Parsing lives in the generic GGUF
+// library (gguf_file.cpp); the check below deliberately validates geometry independently.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"

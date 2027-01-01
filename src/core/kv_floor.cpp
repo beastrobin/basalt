@@ -1,9 +1,14 @@
 // src/core/kv_floor.cpp - the KV a start holds as a floor: the flag's value, the plan and its refusals (kv_floor.hpp).
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/m218_blood_kv.hpp"
 
 namespace basalt::core {
 
 bool parse_kv_floor(const std::string& v, int64_t& floor, std::string& err) {
+#ifdef _WIN32
+    // M218: the --kv-pool value parse in pure Blood under opt-in; the stock C++ parse is the default.
+    if (m218::blood_kv_enabled()) return m218::blood_kv_parse(v, floor, err);
+#endif
     if (v == "on") return floor = 0, true;
     if (v == "full") return floor = kKvFloorFull, true;
     uint64_t mult = 1;
@@ -27,6 +32,10 @@ std::string kv_floor_text(int64_t floor) {
 }
 
 uint64_t KvFloorPlan::bytes(int64_t floor) const {
+#ifdef _WIN32
+    // M218: the floor's KV (with the first-conversation adjustment) in pure Blood under opt-in.
+    if (m218::blood_kv_enabled()) return m218::blood_kv_bytes(*this, floor);
+#endif
     const uint64_t b = kv_floor_size(floor, slots, context, conv);
     if (!first || b == 0) return b;
     const int64_t p = floor == kKvFloorFull || floor >= context ? context : floor;   // the first conversation's positions
@@ -34,6 +43,10 @@ uint64_t KvFloorPlan::bytes(int64_t floor) const {
 }
 
 int64_t KvFloorPlan::fit(uint64_t room) const {
+#ifdef _WIN32
+    // M218: the largest floor that fits the room (a binary search) in pure Blood under opt-in.
+    if (m218::blood_kv_enabled()) return m218::blood_kv_fit(*this, room);
+#endif
     int64_t lo = 0, hi = (int64_t) slots * context;
     while (lo < hi) {
         const int64_t mid = lo + (hi - lo + 1) / 2;
@@ -44,6 +57,10 @@ int64_t KvFloorPlan::fit(uint64_t room) const {
 }
 
 uint64_t kv_floor_room(uint64_t budget, uint64_t free, uint64_t after) {
+#ifdef _WIN32
+    // M218: the room a floor may take in pure Blood under opt-in.
+    if (m218::blood_kv_enabled()) return m218::blood_kv_room(budget, free, after);
+#endif
     return std::min(budget, free > after ? free - after : 0);
 }
 
@@ -53,6 +70,11 @@ std::string kv_floor_asked(int64_t floor, int slots, int64_t context) {
 }
 
 std::string kv_floor_refusal(int64_t floor, const std::vector<KvFloorCard>& cards) {
+#ifdef _WIN32
+    // M218: the refusal (the first card a floor does not fit, with the numbers and the largest count
+    // that fits every card) in pure Blood under opt-in.
+    if (m218::blood_kv_enabled()) return m218::blood_kv_refusal(floor, cards);
+#endif
     if (floor == 0) return "";
     const KvFloorCard* short_card = nullptr;
     int64_t fits = -1;

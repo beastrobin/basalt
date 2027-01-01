@@ -3,8 +3,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <vector>
+#include "basalt/core/m261_blood_qwen4_grouped_plan.hpp"
 
 namespace basalt::prefill::detail {
+
+// M261: the pure Blood Qwen4 grouped-plan bridge (basalt::core::m261), aliased for the opt-in dispatches.
+namespace m261 = basalt::core::m261;
 
 /// One layer group spanning one or more consecutive QSA layers (or trailing GDN layers after the last QSA layer).
 struct LayerGroup {
@@ -18,6 +22,15 @@ struct LayerGroup {
 /// (`l % qsa_interval == qsa_interval - 1`). Trailing GDN layers after the last QSA layer form a final group.
 inline std::vector<LayerGroup> build_layer_groups(int64_t lb, int64_t le, int64_t qsa_interval,
                                                   int64_t qsa_per_group = 1) {
+#ifdef _WIN32
+    // M261: the Qwen4 prefill grouped-plan decisions are the pure Blood ones under opt-in.
+    if (m261::blood_qwen4_grouped_plan_enabled()) {
+        auto bg = m261::blood_build_layer_groups(lb, le, qsa_interval, qsa_per_group);
+        std::vector<LayerGroup> groups;
+        for (const auto& g : bg) groups.push_back(LayerGroup{g.lb, g.le, g.qsa_begin, g.qsa_end});
+        return groups;
+    }
+#endif
     std::vector<LayerGroup> groups;
     if (lb < 0 || le <= lb) return groups;
     const int64_t interval = qsa_interval > 0 ? qsa_interval : 1;
@@ -47,6 +60,11 @@ inline std::vector<LayerGroup> build_layer_groups(int64_t lb, int64_t le, int64_
 
 /// Global layer index at which drafter tap slot targeting `target_layer` writes into `df_taps_`.
 inline int64_t tap_write_layer(int target_layer, int64_t n_layers, bool hc_mean) {
+#ifdef _WIN32
+    // M261: the Qwen4 prefill grouped-plan decisions are the pure Blood ones under opt-in.
+    if (m261::blood_qwen4_grouped_plan_enabled())
+        return m261::blood_tap_write_layer(target_layer, n_layers, hc_mean);
+#endif
     if ((int64_t) target_layer + 1 == n_layers) return n_layers - 1;
     return hc_mean ? (int64_t) target_layer : (int64_t) target_layer + 1;
 }
@@ -54,6 +72,11 @@ inline int64_t tap_write_layer(int target_layer, int64_t n_layers, bool hc_mean)
 /// Safe pageable host RAM budget (in bytes) for inter-group BF16 residual and drafter tap storage.
 /// Leaves at least 4 GiB system headroom and uses at most 25% of the remaining available RAM, capped at 8 GiB.
 inline uint64_t grouped_host_budget_bytes(uint64_t avail_mib) {
+#ifdef _WIN32
+    // M261: the Qwen4 prefill grouped-plan decisions are the pure Blood ones under opt-in.
+    if (m261::blood_qwen4_grouped_plan_enabled())
+        return m261::blood_grouped_host_budget_bytes(avail_mib);
+#endif
     constexpr uint64_t kHeadroomMib = 4096;
     constexpr uint64_t kMaxMib = 8192;
     if (avail_mib <= kHeadroomMib) return 0;
@@ -98,6 +121,15 @@ struct GroupedPlan {
 inline std::vector<SuperWindow> partition_super_windows(const std::vector<int64_t>& chunk_lens,
                                                         uint64_t rb_row_bytes, uint64_t tap_bytes_per_chunk,
                                                         uint64_t budget_bytes) {
+#ifdef _WIN32
+    // M261: the Qwen4 prefill grouped-plan decisions are the pure Blood ones under opt-in.
+    if (m261::blood_qwen4_grouped_plan_enabled()) {
+        auto bw = m261::blood_partition_super_windows(chunk_lens, rb_row_bytes, tap_bytes_per_chunk, budget_bytes);
+        std::vector<SuperWindow> out;
+        for (const auto& w : bw) out.push_back(SuperWindow{(size_t) w.chunk_begin, (size_t) w.chunk_end, w.tok_begin, w.tok_count});
+        return out;
+    }
+#endif
     std::vector<SuperWindow> out;
     if (chunk_lens.empty() || rb_row_bytes == 0 || budget_bytes == 0) return out;
     size_t i = 0;
@@ -123,6 +155,22 @@ inline std::vector<SuperWindow> partition_super_windows(const std::vector<int64_
 
 /// Decides whether layer-grouped prefill beats chunk-major prefill under the hardware bandwidth and host RAM budget.
 inline GroupedPlan plan_layer_grouped(const GroupedPlanInput& in) {
+#ifdef _WIN32
+    // M261: the layer-grouped vs chunk-major decision is the pure Blood one under opt-in.
+    if (m261::blood_qwen4_grouped_plan_enabled()) {
+        m261::GroupedPlanInputM im;
+        im.chunk_lens = in.chunk_lens; im.pos0 = in.pos0; im.n_groups = in.n_groups; im.n_qsa_groups = in.n_qsa_groups;
+        im.rb_row_bytes = in.rb_row_bytes; im.tap_bytes_per_chunk = in.tap_bytes_per_chunk; im.kv_block_bytes = in.kv_block_bytes;
+        im.page_size = in.page_size; im.disk_kv = in.disk_kv; im.link_gbps = in.link_gbps; im.card_bw_gbps = in.card_bw_gbps;
+        im.qsa_interval = in.qsa_interval; im.host_budget_bytes = in.host_budget_bytes;
+        auto bp = m261::blood_plan_layer_grouped(im);
+        GroupedPlan plan;
+        plan.use_grouped = bp.use_grouped; plan.max_win_tokens = bp.max_win_tokens; plan.max_win_chunks = bp.max_win_chunks;
+        plan.est_kv_saved_ms = bp.est_kv_saved_ms; plan.est_rb_ms = bp.est_rb_ms;
+        for (const auto& w : bp.windows) plan.windows.push_back(SuperWindow{(size_t) w.chunk_begin, (size_t) w.chunk_end, w.tok_begin, w.tok_count});
+        return plan;
+    }
+#endif
     GroupedPlan plan;
     if (in.chunk_lens.size() < 2 || in.n_groups < 1 || in.n_qsa_groups <= 0 || in.kv_block_bytes == 0 ||
         in.page_size <= 0)

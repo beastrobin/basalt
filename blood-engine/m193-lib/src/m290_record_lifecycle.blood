@@ -1,0 +1,164 @@
+namespace bbm5a
+
+// M290: the Qwen4 verify record lifecycle's host planning in pure Blood (decode/verify/record*.cpp).
+// Blood plans the host lifecycle decisions from the explicit current state; C keeps the CUDA kernels /
+// launches / events / streams / device buffers (dec_gdn_rec, dense_tc_pair, dense_proj, stq_gemm_chunked,
+// the hc read, the router, the experts, the combine, copy_from_mapped, signal_flag, cudaStreamWaitEvent,
+// cudaEventRecordWithFlags) and the record buffers.
+//   0 run_lifecycle_plan - the run() lifecycle: the fuse_head_gr decision, the per-layer post / pre order
+//                          + counts, the lz_open join, the layer split's earlier-stage hand-off (the
+//                          residual / bias / injection copies + the next stage's signal flag), the
+//                          df_taps_event decision + the terminal (head vs hand-off).
+//   1 layer_mapping_plan - the per-layer state index mapping (a QSA layer -> qsa_idx, else gdn_idx, each
+//                          numbered separately) + gdn_first (the stage's first GDN index) + the lazy GDN
+//                          decision.
+//   2 dispatch_plan      - the window's dispatch selection: the fused hc read (dec_hc), the programmatic
+//                          dependent launch (pdl / pdl2), the adapted window + the device-planned tail (dm).
+
+const M290_RL_CAP: u64 = 128u64
+
+fn m290_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m290_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m290_record_lifecycle")
+pub fn m290_record_lifecycle(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m290: input too short"); return 1u64; }
+    let mode = m290_rd(inp, 0u64);
+    let i = 0u64;
+
+    if mode == 0u64 {   // run_lifecycle_plan: the run() lifecycle.
+        if inp.len() < 144u64 { m193_write_str(mut err, "m290: run input too short"); return 1u64; }
+        let T = m290_rd(inp, 8u64);
+        let n_layers = m290_rd(inp, 16u64);
+        let lb = m290_rd(inp, 24u64);
+        let le = m290_rd(inp, 32u64);
+        let head_loaded = m290_rd(inp, 40u64) != 0u64;
+        let tp_head_w = m290_rd(inp, 48u64) != 0u64;
+        let steered_last = m290_rd(inp, 56u64) != 0u64;
+        let lz_open = m290_rd(inp, 64u64) != 0u64;
+        let batch_rec = m290_rd(inp, 72u64) != 0u64;
+        let has_next = m290_rd(inp, 80u64) != 0u64;
+        let next_m_flag = m290_rd(inp, 88u64) != 0u64;
+        let df_taps_event = m290_rd(inp, 96u64) != 0u64;
+        let df_layers_empty = m290_rd(inp, 104u64) != 0u64;
+        let df_layers_has_last = m290_rd(inp, 112u64) != 0u64;
+        let cs_is_main = m290_rd(inp, 120u64) != 0u64;
+        let HC = m290_rd(inp, 128u64);
+        let N = m290_rd(inp, 136u64);
+        // the fuse_head_gr decision: the whole stage's layers, a loaded head, the last layer not steered.
+        let fuse_head_gr = if le == n_layers && (head_loaded || tp_head_w) && !steered_last { 1u64 } else { 0u64 };
+        // the per-layer order: pre(lb), then post(l) / pre(l+1) for l in [lb, le).
+        let n_rec = if le > lb { le - lb } else { 0u64 };
+        let post_count = n_rec;
+        let pre_count = n_rec;   // pre(lb) + pre(lb+1 .. le-1).
+        // the lz_open join (a lazy GDN launch not joined yet).
+        let lz_join = if lz_open { 1u64 } else { 0u64 };
+        // the layer split's earlier stage: hand the residual on, no head.
+        let handoff = if le < n_layers { 1u64 } else { 0u64 };
+        let copy_R = T * HC * N;
+        let copy_bo = T * N;
+        let copy_inj2 = T * HC;
+        let signal_flag = if !batch_rec && has_next && next_m_flag { 1u64 } else { 0u64 };
+        // the df_taps_event decision: a solo window's taps, beside the head.
+        let df_taps = if df_taps_event && !batch_rec && cs_is_main && !df_layers_empty && !df_layers_has_last { 1u64 } else { 0u64 };
+        // the terminal: a layer split hands the residual on (no head); else the head.
+        let terminal = handoff;   // 0 head, 1 hand-off.
+        m290_wr(mut out, 0u64, fuse_head_gr);
+        m290_wr(mut out, 8u64, post_count);
+        m290_wr(mut out, 16u64, pre_count);
+        m290_wr(mut out, 24u64, lz_join);
+        m290_wr(mut out, 32u64, handoff);
+        m290_wr(mut out, 40u64, copy_R);
+        m290_wr(mut out, 48u64, copy_bo);
+        m290_wr(mut out, 56u64, copy_inj2);
+        m290_wr(mut out, 64u64, signal_flag);
+        m290_wr(mut out, 72u64, df_taps);
+        m290_wr(mut out, 80u64, terminal);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // layer_mapping_plan: the per-layer state index mapping + gdn_first + lazy.
+        if inp.len() < 72u64 { m193_write_str(mut err, "m290: mapping input too short"); return 1u64; }
+        let n_layers = m290_rd(inp, 8u64);
+        let lb = m290_rd(inp, 16u64);
+        let le = m290_rd(inp, 24u64);
+        let lazy_on = m290_rd(inp, 32u64) != 0u64;
+        let batch_rec = m290_rd(inp, 40u64) != 0u64;
+        let cs_is_main = m290_rd(inp, 48u64) != 0u64;
+        let dm = m290_rd(inp, 56u64) != 0u64;
+        let is_qsa_at = 72u64;   // per-layer is_qsa_layer(g, l), l < n_layers.
+        let nc = if n_layers < M290_RL_CAP { n_layers } else { M290_RL_CAP };
+        // the per-layer state indices: a QSA layer -> qsa_idx, else gdn_idx, each numbered separately.
+        let qi = 0u64;
+        let gi = 0u64;
+        let gdn_first = 18446744073709551615u64;   // -1 (none yet).
+        i = 0u64;
+        while i < nc {
+            let qsa = m290_rd(inp, is_qsa_at + i * 8u64) != 0u64;
+            let gidx = if qsa { 18446744073709551615u64 } else { gi };
+            let qidx = if qsa { qi } else { 18446744073709551615u64 };
+            m290_wr(mut out, 16u64 + i * 8u64, gidx);
+            m290_wr(mut out, 16u64 + 128u64 * 8u64 + i * 8u64, qidx);
+            if !qsa { gi += 1; } else { qi += 1; }
+            // gdn_first: the stage's first GDN index (the first layer in [lb, le) that is a GDN layer).
+            if gdn_first == 18446744073709551615u64 && i >= lb && i < le && !qsa { gdn_first = gi - 1u64; }
+            i += 1;
+        }
+        // the lazy GDN decision: lazy_on, a solo window, the main stream, the device-planned tail.
+        let lazy = if lazy_on && !batch_rec && cs_is_main && dm { 1u64 } else { 0u64 };
+        m290_wr(mut out, 0u64, gdn_first);
+        m290_wr(mut out, 8u64, lazy);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // dispatch_plan: the window's dispatch selection.
+        if inp.len() < 120u64 { m193_write_str(mut err, "m290: dispatch input too short"); return 1u64; }
+        let hc_fused_supported = m290_rd(inp, 8u64) != 0u64;
+        let dense = m290_rd(inp, 16u64) != 0u64;
+        let shape_flash = m290_rd(inp, 24u64) != 0u64;
+        let shape_a3b = m290_rd(inp, 32u64) != 0u64;
+        let pdl_rec = m290_rd(inp, 40u64) != 0u64;
+        let prof_on = m290_rd(inp, 48u64) != 0u64;
+        let pdl2_requested = m290_rd(inp, 56u64) != 0u64;
+        let batch_rec = m290_rd(inp, 64u64) != 0u64;
+        let adapted_flag = m290_rd(inp, 72u64);
+        let adapter_ge0 = m290_rd(inp, 80u64);
+        let tail_on = m290_rd(inp, 88u64) != 0u64;
+        let T = m290_rd(inp, 96u64);
+        let dm_rows = m290_rd(inp, 104u64);
+        let batch_tail = m290_rd(inp, 112u64) != 0u64;
+        // the fused hc read: Flash-Next's widths (or the 2048-wide A3b shape), never a dense model.
+        let dec_hc = if hc_fused_supported && !dense && (shape_flash || shape_a3b) { 1u64 } else { 0u64 };
+        // the programmatic dependent launch (never with the profile's stamps).
+        let pdl = if pdl_rec && !prof_on { 1u64 } else { 0u64 };
+        let pdl2 = if pdl != 0u64 && pdl2_requested { 1u64 } else { 0u64 };
+        // the adapted window (a batch recorder's adapted flag, else an adapter present).
+        let adapted = if batch_rec { adapted_flag } else { adapter_ge0 };
+        // the device-planned tail (one group; a window wider than the tail holds plans on the host).
+        let dm = if batch_rec { if batch_tail { 1u64 } else { 0u64 } } else { if tail_on && T <= dm_rows { 1u64 } else { 0u64 } };
+        m290_wr(mut out, 0u64, dec_hc);
+        m290_wr(mut out, 8u64, pdl);
+        m290_wr(mut out, 16u64, pdl2);
+        m290_wr(mut out, 24u64, adapted);
+        m290_wr(mut out, 32u64, dm);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m290: unknown mode");
+    return 1u64;
+}

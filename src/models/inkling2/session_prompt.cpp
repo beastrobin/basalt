@@ -1,5 +1,6 @@
 // src/models/inkling2/session_prompt.cpp - a session's reads: prefill chunks, windows, images and embeddings.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/core/mf17_inkling2_decode_forward_prompt.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -7,6 +8,26 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
     std::unique_lock<std::recursive_mutex> place(m_.placement_mu());
+    // MF17: the prefill chunk validate in pure Blood under BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT (mode 1): pos < 0
+    // || pos > cells_valid || n_tokens < 0 -> error "inkling2: the prompt starts past valid cells"; stale && pos > 0
+    // -> stale; pos + n_tokens > context -> Refused "inkling2: the prompt runs past the context"; beside && (piece !=
+    // n_tokens || !staged) -> error "inkling2: a read beside the windows is one prompt-path piece of the grid".
+#ifdef BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf17::blood_mf17_enabled()) {
+        const int grid0 = prefill_window_rows();
+        const auto piece0 = [&](int64_t at, int64_t left) { return (int) (grid0 > 0 ? std::min<int64_t>(left, (at / grid0 + 1) * grid0 - at) : left); };
+        const bool staged0 = sh_->prompt && r.n_tokens > window_read();
+        auto v = basalt::core::mf17::blood_prefill_chunk_validate(r.pos, cells_valid_, r.n_tokens,
+                (int64_t) m_.context(), stale_, r.pos > 0, r.beside, staged0, piece0(r.pos, r.n_tokens) == r.n_tokens,
+                grid0 > 0);
+        if (basalt::core::mf17::last_status() == basalt::core::mf17::Mf17Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "inkling2: the prompt starts past valid cells"};
+            if (v.error_code == 2) return stale();
+            if (v.error_code == 3) return {model::Status::Refused, "inkling2: the prompt runs past the context"};
+            if (v.error_code == 4) return {model::Status::Error, "inkling2: a read beside the windows is one prompt-path piece of the grid"};
+        }
+    }
+#endif
     if (r.pos < 0 || r.pos > cells_valid_ || r.n_tokens < 0)
         return {model::Status::Error, "inkling2: the prompt starts past valid cells"};
     if (stale_ && r.pos > 0) return stale();

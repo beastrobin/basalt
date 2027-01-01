@@ -13,6 +13,7 @@
 #include "models/inkling2/meta.hpp"
 #include "models/inkling2/model.hpp"
 #include "models/inkling2/sizing.hpp"
+#include "basalt/core/mf42_inkling2_cpu_experts_adapter_lifecycle.hpp"  // MF42: the Inkling2 host lifecycle scheduling / adapter / metadata operations in pure Blood
 
 #include <cstdlib>
 
@@ -61,7 +62,20 @@ public:
     // an idle slot on the KV pool costs its counters alone
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // on two cards (a gpu-mode) a prompt reads alone (Session::prefill_window_rows)
-    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
+    bool reads_beside(const program::CommonOptions& o) const override {
+        // MF42: the adapter reads_beside in pure Blood under BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE (mode 0):
+        // gpu_mode all whitespace -> 1 (reads_beside); else 0. When blood Ok, the blood result is used (pure Blood output
+        // actually consumed); else stock.
+        bool rb = o.gpu_mode.find_first_not_of(" \t") == std::string::npos;
+#ifdef BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE
+        if (basalt::core::mf42::blood_mf42_enabled()) {
+            auto v = basalt::core::mf42::blood_reads_beside((uint64_t) (o.gpu_mode.find_first_not_of(" \t") == std::string::npos ? 1 : 0));
+            if (basalt::core::mf42::last_status() == basalt::core::mf42::Mf42Status::Ok)
+                rb = v != 0;
+        }
+#endif
+        return rb;
+    }
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { inkling2::plan_memory(ask, out); }
 

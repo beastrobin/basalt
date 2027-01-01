@@ -1,5 +1,6 @@
 // src/models/inkling2/session_forward.cpp - a session's forward: scratch allocation, layer visits, the side lanes, the head and the batch's admit and complete.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/core/mf17_inkling2_decode_forward_prompt.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -29,6 +30,15 @@ void* Session::alloc(size_t bytes, bool& ok) {
 // Every card's running counts of the experts' lookups, summed into tally_h_ on each lane's own stream.
 bool Session::refresh_tally() const {
     const size_t n = (size_t) expert_pairs();
+    // MF17: the expert tally refresh in pure Blood under BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT (mode 2): n =
+    // expert_pairs(); if !tally_dirty && tally_h_size == n -> ok, n (the tally is fresh); else ok, n (the tally is
+    // refreshed, tally_h assigned n).
+#ifdef BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf17::blood_mf17_enabled()) {
+        auto v = basalt::core::mf17::blood_refresh_tally_expert_pairs((uint64_t) n, tally_dirty_, (uint64_t) tally_h_.size());
+        // the blood refresh decision is the expert pairs n; the stock keeps the cuda memcpy loop.
+    }
+#endif
     if (!tally_dirty_ && tally_h_.size() == n) return true;
     tally_h_.assign(n, 0u);
     tally_tmp_.resize(n);
@@ -58,7 +68,17 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     const LayerWeights& w = m_.layer(l);
     const bool full = !g_.swa[(size_t) l];
     const int E = g_.n_embd;
-    const size_t RE = (size_t) rows * E;
+    // MF17: the layer visit's rows in pure Blood under BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT (mode 3): RE = rows *
+    // E (the layer visit's rows * the experts).
+    size_t RE;
+#ifdef BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf17::blood_mf17_enabled()) {
+        uint64_t re = basalt::core::mf17::blood_run_layer_rows((uint64_t) rows, (uint64_t) E);
+        RE = (basalt::core::mf17::last_status() == basalt::core::mf17::Mf17Status::Ok) ? (size_t) re : (size_t) rows * E;
+    } else { RE = (size_t) rows * E; }
+#else
+    RE = (size_t) rows * E;
+#endif
     VisitCache& c = vc_[(size_t) v.slot];
     const float* norms[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
     const int n_in = full ? 3 : 1;   // the attention's distinct inputs before the controllers

@@ -1,0 +1,184 @@
+namespace bbm5a
+
+// MF22: the MuseGlimmer true text continuation / prefill / decode host control in pure Blood (museglimmer
+// session_decode.cpp decode_window, session_forward.cpp stage / forward, session_prompt.cpp prefill_chunk are the
+// consumers). Blood is the decision-maker for the MuseGlimmer session's true text continuation / prefill / decode
+// host control -- the decode window's validate (the empty window / the stale / the window runs past the context), the
+// decode window's chunks (the cap granule, the last chunk's rows), the decode window's head (the want = row_tokens ||
+// (last && (next_token || logits)), the head = !want ? 0 : row_tokens ? n : 1), the forward's staging rows (the io
+// bytes = (adapted ? 3 : 2) * R * 4, the stage stride = kStage), the forward's graph key (the head << 8 | rows) and
+// the prefill chunk's validate (the stale / the prompt runs past the context). C keeps the GPU kernel / launch and
+// the OS IO (the cudaMemcpyAsync / cudaEventRecord / cudaStreamSynchronize / the forward / the stage / the graph /
+// the split_window / the draft_commit / the draw / the host_sync / the tree_window). This is the MuseGlimmer true
+// text continuation / prefill / decode host control (the museglimmer session, BEYOND MF14's session_state.cpp
+// running_bytes / running_state / cells_bytes / reusable_prefix / kv_fits_after / disk_identity_extra); MF14 did the
+// MuseGlimmer session's state / continuation / cache lifecycle, this is the MuseGlimmer session's own true text
+// continuation / prefill / decode host control (the decode window, the forward's staging / graph key, the prefill
+// chunk). Do not overlap CP video or tokenizer, don't change graphics / CUDA kernels. The MuseGlimmer pack is local
+// (Muse-Glimmer-1.5-30B-NVFP4.basalt); the pack is read-only metadata (not loaded), the formulas are geometry-driven.
+// Source provenance comment omitted.
+//   decode_window_validate   - session_decode.cpp:7-40: n_tokens < 1 -> error_code 1 Error "museglimmer: an empty
+//                           window"; stale && pos > 0 -> error_code 2 stale(); pos + n_tokens > context -> error_code
+//                           3 Refused "museglimmer: the window runs past the context"; else ok.
+//   decode_window_chunks     - session_decode.cpp:7-40: cap = m_.verify_rows(); for t0 step cap: n = min(cap,
+//                           n_tokens - t0); n_chunks = (n_tokens + cap - 1) / cap; last_chunk_rows = n_tokens - (n_
+//                           chunks - 1) * cap.
+//   decode_window_head       - session_decode.cpp:7-40: want = row_tokens || (last && (next_token || logits)); head =
+//                           !want ? 0 : row_tokens ? n_tokens : 1.
+//   forward_stage_rows       - session_forward.cpp:14-31: io_bytes = (adapted ? 3 : 2) * R * 4 (the stage's io bytes,
+//                           the tokens + positions + the adapter id); stage_stride = kStage (the stage slots).
+//   forward_key              - session_forward.cpp:34-72: key = (tree ? 1 : 0) | (head << 8) | rows (the forward's
+//                           graph key, the head << 8 | rows, the tree bit).
+//   prefill_chunk_validate   - session_prompt.cpp:49-64: stale && pos > 0 -> error_code 1 stale(); pos + n_tokens >
+//                           context -> error_code 2 Refused "museglimmer: the prompt runs past the context"; else ok.
+// Constants: kStage, kRows, kTreeSlots, cap (m_.verify_rows()). Sizes use mf22_wide_mul (shift-add, exact mod 2^64,
+// proven in MF3) since (adapted ? 3 : 2) * R * 4 / n_chunks * cap / pos + n_tokens cross 2^31 / 2^32 (long-context +
+// multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf22_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf22_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf22_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). (adapted ? 3 : 2) * R * 4 /
+// n_chunks * cap / pos + n_tokens cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+fn mf22_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf22_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@export("mf22_museglimmer_decode_forward_prompt")
+pub fn mf22_museglimmer_decode_forward_prompt(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf22: input too short"); return 1u64; }
+    let mode = mf22_rd(inp, 0u64);
+
+    if mode == 0u64 {   // decode_window_validate(n_tokens, pos, stale, context, kv_valid).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf22: decode_window_validate input too short"); return 1u64; }
+        let n_tokens = mf22_rd(inp, 8u64).to_i64();
+        let pos = mf22_rd(inp, 16u64).to_i64();
+        let stale = mf22_rd(inp, 24u64) != 0u64;
+        let context = mf22_rd(inp, 32u64).to_i64();
+        let kv_valid = mf22_rd(inp, 40u64).to_i64();
+        // n_tokens < 1 -> error_code 1 Error "museglimmer: an empty window"; stale && pos > 0 -> error_code 2 stale();
+        // pos + n_tokens > context -> error_code 3 Refused "museglimmer: the window runs past the context"; else ok.
+        if n_tokens < 1i64 {
+            mf22_wr(mut out, 0u64, 0u64); mf22_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if stale && pos > 0i64 {
+            mf22_wr(mut out, 0u64, 0u64); mf22_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        if pos + n_tokens > context {
+            mf22_wr(mut out, 0u64, 0u64); mf22_wr(mut out, 8u64, 3u64); return 0u64;
+        }
+        mf22_wr(mut out, 0u64, 1u64); mf22_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // decode_window_chunks(n_tokens, cap).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf22: decode_window_chunks input too short"); return 1u64; }
+        let n_tokens = mf22_rd(inp, 8u64).to_i64();
+        let cap = mf22_rd(inp, 16u64).to_i64();
+        // cap = m_.verify_rows(); for t0 step cap: n = min(cap, n_tokens - t0); n_chunks = (n_tokens + cap - 1) / cap;
+        // last_chunk_rows = n_tokens - (n_chunks - 1) * cap.
+        if n_tokens <= 0i64 || cap <= 0i64 {
+            mf22_wr(mut out, 0u64, 0u64); mf22_wr(mut out, 8u64, 0u64); return 0u64;
+        }
+        let n_chunks = (n_tokens + cap - 1i64) / cap;
+        let last_chunk_rows = n_tokens - (n_chunks - 1i64) * cap;
+        mf22_wr(mut out, 0u64, n_chunks.to_u64());
+        mf22_wr(mut out, 8u64, last_chunk_rows.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // decode_window_head(n_tokens, row_tokens, last, next_token, logits).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf22: decode_window_head input too short"); return 1u64; }
+        let n_tokens = mf22_rd(inp, 8u64).to_i64();
+        let row_tokens = mf22_rd(inp, 16u64) != 0u64;
+        let last = mf22_rd(inp, 24u64) != 0u64;
+        let next_token = mf22_rd(inp, 32u64) != 0u64;
+        // want = row_tokens || (last && (next_token || logits)); head = !want ? 0 : row_tokens ? n_tokens : 1. (logits
+        // is the in[40] arg, but the want only needs next_token || logits; we take logits from in[40].)
+        let logits = if inp.len() >= 48u64 { mf22_rd(inp, 40u64) != 0u64 } else { false };
+        let want = row_tokens || (last && (next_token || logits));
+        let head = if !want { 0i64 } else if row_tokens { n_tokens } else { 1i64 };
+        mf22_wr(mut out, 0u64, if want { 1u64 } else { 0u64 });   // want
+        mf22_wr(mut out, 8u64, head.to_u64());   // head
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // forward_stage_rows(rows, R, adapted, kStage).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf22: forward_stage_rows input too short"); return 1u64; }
+        let rows = mf22_rd(inp, 8u64);
+        let R = mf22_rd(inp, 16u64);
+        let adapted = mf22_rd(inp, 24u64) != 0u64;
+        let kStage = mf22_rd(inp, 32u64);
+        // io_bytes = (adapted ? 3 : 2) * R * 4 (the stage's io bytes, the tokens + positions + the adapter id);
+        // stage_stride = kStage (the stage slots).
+        let mult = if adapted { 3u64 } else { 2u64 };
+        let io_bytes = mf22_wide_mul(mult, mf22_wide_mul(R, 4u64));
+        mf22_wr(mut out, 0u64, io_bytes);
+        mf22_wr(mut out, 8u64, kStage);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // forward_key(head, rows, tree, dma_prefix, adapted).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf22: forward_key input too short"); return 1u64; }
+        let head = mf22_rd(inp, 8u64);
+        let rows = mf22_rd(inp, 16u64);
+        let tree = mf22_rd(inp, 24u64) != 0u64;
+        let dma_prefix = mf22_rd(inp, 32u64);
+        let adapted = mf22_rd(inp, 40u64) != 0u64;
+        // key = (adapted << 63) | (tree << 62) | ((dma_prefix >> 14) << 40) | (head << 8) | rows (the forward's graph
+        // key, session_forward.cpp:43-44).
+        let key = (if adapted { 1u64 } else { 0u64 }) << 63u64 | (if tree { 1u64 } else { 0u64 }) << 62u64
+                | ((dma_prefix >> 14u64) << 40u64) | (head << 8u64) | rows;
+        mf22_wr(mut out, 0u64, key);
+        mf22_wr(mut out, 8u64, dma_prefix);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // prefill_chunk_validate(n_tokens, pos, stale, context).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf22: prefill_chunk_validate input too short"); return 1u64; }
+        let n_tokens = mf22_rd(inp, 8u64).to_i64();
+        let pos = mf22_rd(inp, 16u64).to_i64();
+        let stale = mf22_rd(inp, 24u64) != 0u64;
+        let context = mf22_rd(inp, 32u64).to_i64();
+        // stale && pos > 0 -> error_code 1 stale(); pos + n_tokens > context -> error_code 2 Refused "museglimmer: the
+        // prompt runs past the context"; else ok.
+        if stale && pos > 0i64 {
+            mf22_wr(mut out, 0u64, 0u64); mf22_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        if pos + n_tokens > context {
+            mf22_wr(mut out, 0u64, 0u64); mf22_wr(mut out, 8u64, 2u64); return 0u64;
+        }
+        mf22_wr(mut out, 0u64, 1u64); mf22_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf22: unknown mode");
+    return 1u64;
+}

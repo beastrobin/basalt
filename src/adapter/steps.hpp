@@ -20,6 +20,14 @@ inline void require(bool ok, const std::string& why) {
 std::string shown(const std::string& name);
 
 inline uint64_t size_of(Num t) { return t == Num::F32 ? 4 : 2; }
+inline uint64_t checked_mul(uint64_t a, uint64_t b) {
+    require(a == 0 || b <= UINT64_MAX / a, "adapter factor byte count overflows");
+    return a * b;
+}
+inline uint64_t checked_add(uint64_t a, uint64_t b) {
+    require(b <= UINT64_MAX - a, "adapter factor byte count overflows");
+    return a + b;
+}
 inline constexpr uint64_t kSlabAlign = 256;
 inline constexpr uint64_t slab_aligned(uint64_t n) { return (n + kSlabAlign - 1) & ~(kSlabAlign - 1); }
 
@@ -29,7 +37,7 @@ struct Mat {
     Num type = Num::F32;
     bool q8 = false;                  ///< Q8_0 blocks (32 values: an F16 scale, then their int8), widened to F32 as it is read
     uint64_t se = 0, sr = 0, sj = 0;
-    uint64_t bytes() const { return q8 ? count / 32 * 34 : count * size_of(type); }
+    uint64_t bytes() const { return q8 ? checked_mul(count / 32, 34) : checked_mul(count, size_of(type)); }
 };
 
 struct Step {

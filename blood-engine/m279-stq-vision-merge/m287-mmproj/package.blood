@@ -1,0 +1,13 @@
+Package {
+    name: "bbm287p"
+    version: "0.1.0"
+    src: "src"
+    entry: "bbm287p.main"
+    ffi: Ffi {
+        symbols: ["m287_mmproj_parse", "m287_set_input", "m287_set_proj", "m287_input_ptr", "m287_input_len", "m287_g_proj", "m287_read_u8", "m287_read_u16", "m287_read_u32", "m287_read_i32", "m287_read_u64", "m287_read_i64", "m287_read_f32_bits", "m287_read_f64_bits", "m287_set_hp", "m287_get_hp", "m287_set_tensor", "m287_get_tensor", "m287_set_n_tensors", "m287_get_n_tensors", "m287_set_rc"]
+        windows: Link {
+            libs: [],
+            c_sources: ["src/m287_mmproj_abi.c"],
+        },
+    }
+}

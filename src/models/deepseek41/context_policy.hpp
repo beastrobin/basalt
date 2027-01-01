@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/core/m249_blood_ctx_policy.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -12,8 +13,16 @@
 
 namespace basalt::models::deepseek41::ctxp {
 
+// M249: the pure Blood context policy bridge (basalt::core::m249), aliased for the opt-in dispatches.
+namespace m249 = basalt::core::m249;
+
 // Returning borrowed expert slots frees physical pages but cannot enlarge the logical pool.
 inline std::string pool_refusal(uint64_t budget, uint64_t first, int device) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled())
+        if (!m249::blood_pool_refusal(budget, first)) return {};
+#endif
     if (budget >= first) return {};
     return "deepseek41: CUDA" + std::to_string(device) + " KV pool cannot back the first position (" +
            std::to_string(budget) + " bytes available, " + std::to_string(first) +
@@ -42,6 +51,11 @@ inline constexpr int kSplitCuts[] = {2, 8, 14, 20};
 
 /// The kv-source layers: the ones that own compressed caches (ratio != 0 and one of the source layer indices).
 inline bool owns_cache(int layer, int ratio) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled())
+        return m249::blood_owns_cache(layer, ratio);
+#endif
     if (ratio == 0) return false;
     for (int b : kSplitCuts)
         if (layer == b) return true;
@@ -53,6 +67,11 @@ inline bool owns_cache(int layer, int ratio) {
 /// must leave the second card a layer. The only exception-free 50/50 cut of a 40-layer pack is 20: the first card keeps
 /// the caches of layers 2, 8 and 14, the second runs layers 20..39 over layer 20's.
 inline std::vector<int> split_cuts(int n_layers) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled())
+        return m249::blood_split_cuts(n_layers);
+#endif
     std::vector<int> cuts;
     for (int b : kSplitCuts)
         if (b < n_layers) cuts.push_back(b);
@@ -60,7 +79,14 @@ inline std::vector<int> split_cuts(int n_layers) {
 }
 
 /// Rows a cache holds for `positions` positions at a compression ratio.
-inline uint64_t cache_rows(int64_t positions, int ratio) { return (uint64_t) positions / (uint64_t) ratio + 1; }
+inline uint64_t cache_rows(int64_t positions, int ratio) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled())
+        return m249::blood_cache_rows(positions, ratio);
+#endif
+    return (uint64_t) positions / (uint64_t) ratio + 1;
+}
 
 /// The card the drafter of a two-card split runs on: 1 (the head card, where it shares its output matrix in place and
 /// stages beside the window), or 0 when that feeds both cards' expert tiers better. `room` is what each card had for
@@ -71,6 +97,13 @@ inline uint64_t cache_rows(int64_t positions, int ratio) { return (uint64_t) pos
 /// back, and the bottleneck card's count decides. The head card wins ties: no output matrix copy, no cross-card staging.
 inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_drafter[2], const uint64_t expert_slot_bytes[2],
                                uint64_t drafter_on_head, uint64_t drafter_on_card0, bool same_device) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled())
+        return m249::blood_choose_drafter_card(room[0], room[1], base_no_drafter[0], base_no_drafter[1],
+                                               expert_slot_bytes[0], expert_slot_bytes[1], drafter_on_head,
+                                               drafter_on_card0, same_device);
+#endif
     if (same_device || drafter_on_head == 0) return 1;   // one card backs both parts, or there is no drafter to move
     const uint64_t need[2][2] = {
         {base_no_drafter[0] + drafter_on_card0, base_no_drafter[1]},   // card 0: the drafter and its copy of the matrix
@@ -90,6 +123,13 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
 
 /// Sums each layer's mean routed-expert blob size onto its split card for `choose_drafter_card`.
 inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, int cut, uint64_t out[2]) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled()) {
+        m249::blood_mean_expert_slot_bytes(layer_avg_blob, cut, out);
+        return;
+    }
+#endif
     out[0] = 0;
     out[1] = 0;
     for (int l = 0; l < (int) layer_avg_blob.size(); ++l) out[l >= cut] += layer_avg_blob[(size_t) l];
@@ -97,6 +137,11 @@ inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, 
 
 /// Device bytes of the compressed latents and index keys of every kv-source layer at `positions`.
 inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled())
+        return m249::blood_cache_bytes(positions, ratios, (int) f);
+#endif
     uint64_t b = 0;
     for (int r : ratios)
         if (r > 0) b += cache_rows(positions, r) * (latent_row_bytes(f) + index_row_bytes(f));
@@ -104,10 +149,22 @@ inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, C
 }
 
 /// Device bytes of the decode indexer's score workspace (scores, block scores, block flags) at `positions`.
-inline uint64_t workspace_bytes(int64_t positions) { return (uint64_t) kDecodeTokens * ((uint64_t) positions + 1) * 9; }
+inline uint64_t workspace_bytes(int64_t positions) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled())
+        return m249::blood_workspace_bytes(positions);
+#endif
+    return (uint64_t) kDecodeTokens * ((uint64_t) positions + 1) * 9;
+}
 
 /// Everything that grows with the context.
 inline uint64_t context_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f) {
+#ifdef _WIN32
+    // M249: the deepseek41 context policy is the pure Blood decision under opt-in.
+    if (m249::blood_ctx_policy_enabled())
+        return m249::blood_context_bytes(positions, ratios, (int) f);
+#endif
     return cache_bytes(positions, ratios, f) + workspace_bytes(positions);
 }
 
@@ -122,6 +179,38 @@ struct Plan {
 /// are buffers that need more than half the free memory; a quarter or more gives a warning (the expert tier needs the
 /// rest).
 inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, const std::vector<int>& ratios, CacheFormat f) {
+#ifdef _WIN32
+    // M249: the context decision is the pure Blood one under opt-in; the refusal / warning strings stay stock.
+    if (m249::blood_ctx_policy_enabled()) {
+        int64_t context = 0;
+        int refuse = 0, warn = 0;
+        uint64_t need = 0;
+        m249::blood_plan_context(requested, native, free_bytes, ratios, (int) f, context, refuse, warn, need);
+        Plan p;
+        const int64_t nat = native <= 0 ? kLegacyContext : native;
+        if (refuse == 1) {
+            p.error = "--max-context " + std::to_string(requested) + " is below the least DeepSeek context, " +
+                      std::to_string(kMinContext);
+            return p;
+        }
+        if (refuse == 2) {
+            p.error = "--max-context " + std::to_string(requested) + " is past the model's maximum context of " +
+                      std::to_string(nat) + " tokens";
+            return p;
+        }
+        if (refuse == 3) {
+            p.error = "--max-context " + std::to_string(requested) + " needs " + std::to_string(need >> 20) +
+                      " MiB of compressed caches, more than half of the " + std::to_string(free_bytes >> 20) +
+                      " MiB free after the weights (a smaller --max-context makes them smaller)";
+            return p;
+        }
+        if (warn == 1)
+            p.note = "--max-context " + std::to_string(requested) + " can take up to " + std::to_string(need >> 20) +
+                     " MiB for the caches of a full context, a quarter or more of the free memory; a prompt that fills it leaves the expert tier smaller";
+        p.context = context;
+        return p;
+    }
+#endif
     Plan p;
     if (native <= 0) native = kLegacyContext;
     const uint64_t quarter = free_bytes / 4, half = free_bytes / 2;

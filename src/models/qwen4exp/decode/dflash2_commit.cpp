@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/core/m296_dflash2_host.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/diag.hpp"
@@ -115,29 +116,43 @@ bool Dflash2Drafter::device_taps(Lane& ln, const uint16_t* taps, int row0, int n
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
                             const uint16_t* taps_override) {
     if (n <= 0) return true;
-    if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > lane_[lane].rows) {
-        err = "dflash2: a commit outside the drafter's rows";
-        return false;
+    // Validate indices before touching lane_ or per-session storage, even in a macro-ON build with
+    // runtime OFF. Keep the floor read/modify/write under the original mutex.
+    if (!m296::valid_lane_session(lane,sess,rings_.size()) || !m296::valid_rows(row0,n,lane_[lane].rows)) {
+        err = "dflash2: a commit outside the drafter's rows"; return false;
     }
     if (!has_rings(sess)) { err = "dflash2: a commit for a session without its rings"; return false; }
-    if (lane == 1 && lane_[1].scratch_rows > 0 && n > lane_[1].scratch_rows) {
-        const int step = lane_[1].scratch_rows;
-        for (int off = 0; off < n; off += step) {
-            const int cnt = std::min(step, n - off);
-            if (!commit(1, sess, row0 + off, cnt, pos + off, s, err, taps_override)) return false;
+    Lane& ln=lane_[lane];
+    const int srows=ln.scratch_rows>0?ln.scratch_rows:ln.rows;
+    m296::CommitPlanM plan;
+    {
+        std::lock_guard<std::mutex> guard(from_mu_);
+        if ((size_t)sess>=from_.size()) { err="dflash2: a commit outside the drafter's rows";return false; }
+        plan=m296::commit_host(lane,sess,row0,n,pos,ln.rows,true,lane_[1].scratch_rows,
+                              (int)std::min<size_t>(rings_.size(),INT_MAX),ln.at,kStages,from_[(size_t)sess],srows,
+                              [](auto... args)->m296::CommitPlanM {
+#ifdef BLOOD_M296_DFLASH2_COMMIT
+                                  if(m296::blood_dflash2_commit_enabled())return m296::blood_commit_plan(args...);
+#endif
+                                  return {};
+                              });
+        if(plan.error==0&&!plan.split)from_[(size_t)sess]=(int64_t)plan.from_next;
+    }
+    if(plan.error) {err=plan.error==2?"dflash2: a commit for a session without its rings":"dflash2: a commit outside the drafter's rows";return false;}
+    if(plan.split){
+        const int step=(int)plan.step;
+        for(int off=0;off<n;){
+            const int cnt=std::min(step,n-off);
+            if(!commit(1,sess,row0+off,cnt,pos+off,s,err,taps_override))return false;
+            off+=cnt;
         }
         return true;
     }
-    { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
-    Lane& ln = lane_[lane];
-    if (lane == 1) s = own_;
-    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
-    // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
-    // committed between two syncs are far fewer than the ring holds
-    const int srows = ln.scratch_rows > 0 ? ln.scratch_rows : ln.rows;
-    if (ln.at + n > (int64_t) kStages * srows) ln.at = 0;
-    int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
-    ln.at += n;
+    if(lane==1)s=own_;
+    const int64_t N=n_embd_, KV=(int64_t)c_.n_kv*c_.head_dim, K=tap_ld();
+    // The stock wrap starts at row zero and advances by n, NOT next_at=0.
+    ln.at=(int64_t)plan.ring_at_next;
+    int32_t* hp=ln.h_pos+(size_t)(ln.at-n)*3;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
     if (const cudaError_t e = cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s); e != cudaSuccess) {
         err = std::string("dflash2: commit: ") + cudaGetErrorString(e);
@@ -157,7 +172,12 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
-    const int per = kv_layers(ln, n);
+    const int per=m296::kv_per(c_.layers,kTapRows,ln.kv_rows,n,[](auto... args)->m296::KvLayersM{
+#ifdef BLOOD_M296_DFLASH2_COMMIT
+        if(m296::blood_dflash2_commit_enabled())return m296::blood_kv_layers(args...);
+#endif
+        return {};
+    });
     for (int l0 = 0; l0 < c_.layers; l0 += per) {
         const int l1 = std::min(c_.layers, l0 + per);
         kv_project(ln, n, l0, l1, s);
@@ -187,25 +207,19 @@ bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t po
 
 bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count,
                                    cudaStream_t s, std::string& err, const uint16_t* taps_override) {
-    int T = 0;
-    for (int i = 0; i < count; ++i) {
-        if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > lane_[0].rows) {
-            err = "dflash2: a commit outside the drafter's rows";
-            return false;
-        }
-        if (!has_rings(sess[i])) { err = "dflash2: a commit for a session without its rings"; return false; }
-        T = std::max(T, row0[i] + n[i]);
-    }
-    if (T == 0) return true;
-    if (count > kernels::kWindowSegsMax || row0[0] != 0) {
-        err = "dflash2: a commit's windows do not start at row 0 or exceed the segments of a launch";
-        return false;
-    }
-    for (int i = 0; i + 1 < count; ++i)
-        if (row0[i + 1] <= row0[i]) {
-            err = "dflash2: a commit's windows are not in row order";
-            return false;
-        }
+    const auto plan=m296::window_host(sess,row0,n,count,rings_.size(),lane_[0].rows,kernels::kWindowSegsMax,
+        [&](int id){return has_rings(id);},[](auto... args)->m296::CommitWindowM{
+#ifdef BLOOD_M296_DFLASH2_COMMIT
+            if(m296::blood_dflash2_commit_enabled())return m296::blood_commit_window(args...);
+#endif
+            return {};
+        });
+    if(plan.error==1){err="dflash2: a commit outside the drafter's rows";return false;}
+    if(plan.error==4){err="dflash2: a commit for a session without its rings";return false;}
+    if(plan.error==2){err="dflash2: a commit's windows do not start at row 0 or exceed the segments of a launch";return false;}
+    if(plan.error==3){err="dflash2: a commit's windows are not in row order";return false;}
+    const int T=(int)plan.T;
+    if(T==0)return true;
     {
         std::lock_guard<std::mutex> guard(from_mu_);
         for (int i = 0; i < count; ++i)

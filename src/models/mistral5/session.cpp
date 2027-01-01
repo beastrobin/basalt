@@ -12,6 +12,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "basalt/core/mf36_mistral5_session_host_lifecycle.hpp"  // MF36: the Mistral5 session host lifecycle in pure Blood
 
 #include <algorithm>
 #include <exception>
@@ -21,9 +22,31 @@ namespace bk = basalt::kernels;
 
 namespace {
 
-size_t q8_bytes(int64_t rows, int64_t K) { return (size_t) rows * (size_t) (K / 32) * 36; }
+size_t q8_bytes(int64_t rows, int64_t K) {
+    // MF36: the q8_bytes in pure Blood under BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE (mode 0): rows * (K / 32) * 36.
+    // When blood Ok, the blood bytes is used (actual decision consumption); else stock.
+#ifdef BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE
+    if (basalt::core::mf36::blood_mf36_enabled()) {
+        auto bytes = basalt::core::mf36::blood_q8_bytes((uint64_t) rows, (uint64_t) K);
+        if (basalt::core::mf36::last_status() == basalt::core::mf36::Mf36Status::Ok)
+            return (size_t) bytes;
+    }
+#endif
+    return (size_t) rows * (size_t) (K / 32) * 36;
+}
 
 int64_t proj_width(const Geometry& g) {
+    // MF36: the proj_width in pure Blood under BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE (mode 1): max(gdp.conv_cols() +
+    // gdp.out_cols(), n_head * head_dim + 2 * head_dim, 2 * n_embd) (the MTP block's concatenated input too). When blood
+    // Ok, the blood width is used (actual decision consumption); else stock.
+#ifdef BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE
+    if (basalt::core::mf36::blood_mf36_enabled()) {
+        auto w = basalt::core::mf36::blood_proj_width((int64_t) g.gdp.conv_cols(), (int64_t) g.gdp.out_cols(),
+                (int64_t) g.n_head, (int64_t) g.head_dim, (int64_t) g.n_embd);
+        if (basalt::core::mf36::last_status() == basalt::core::mf36::Mf36Status::Ok)
+            return w;
+    }
+#endif
     return std::max<int64_t>({(int64_t) g.gdp.conv_cols() + g.gdp.out_cols(), (int64_t) g.n_head * g.head_dim + 2 * g.head_dim,
                               2 * (int64_t) g.n_embd});   // the MTP block's concatenated input too
 }
@@ -156,8 +179,23 @@ void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * rows * cc), o.rec_conv = f((int64_t) ng * rows * cc), o.rec_ab = f((int64_t) ng * rows * ab);
-    o.logits = f((int64_t) rows * g.n_vocab);
-    o.h_last = f((rows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
+    // MF36: the lay_own_logits (mode 6) + lay_own_h_last (mode 5) in pure Blood under BLOOD_MF36_MISTRAL5_SESSION_HOST_
+    // LIFECYCLE: logits = rows * n_vocab; h_last = (rows + 1) * n_embd (the previous state followed by the window,
+    // contiguous for MTP history). When blood Ok, the blood floats are used (actual decision consumption); else stock.
+    uint64_t logits_floats = (uint64_t) rows * g.n_vocab;
+    uint64_t h_last_floats = (uint64_t) (rows + 1) * E;
+#ifdef BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE
+    if (basalt::core::mf36::blood_mf36_enabled()) {
+        auto lg = basalt::core::mf36::blood_lay_own_logits((uint64_t) rows, (uint64_t) g.n_vocab);
+        if (basalt::core::mf36::last_status() == basalt::core::mf36::Mf36Status::Ok)
+            logits_floats = lg;
+        auto hl = basalt::core::mf36::blood_lay_own_h_last((uint64_t) rows, (uint64_t) E);
+        if (basalt::core::mf36::last_status() == basalt::core::mf36::Mf36Status::Ok)
+            h_last_floats = hl;
+    }
+#endif
+    o.logits = f((int64_t) logits_floats);
+    o.h_last = f((int64_t) h_last_floats);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 2 * rows);
 }
 
@@ -204,6 +242,15 @@ uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
 }
 
 size_t lp_floats(const Geometry& g, int rows) {
+    // MF36: the lp_floats in pure Blood under BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE (mode 2): row_logprobs_scratch_floats
+    // (rows, n_vocab) + rows * kLogprobStride. When blood Ok, the blood floats is used (actual decision consumption); else stock.
+#ifdef BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE
+    if (basalt::core::mf36::blood_mf36_enabled()) {
+        auto floats = basalt::core::mf36::blood_lp_floats((uint64_t) rows, (uint64_t) g.n_vocab);
+        if (basalt::core::mf36::last_status() == basalt::core::mf36::Mf36Status::Ok)
+            return (size_t) floats;
+    }
+#endif
     return bk::row_logprobs_scratch_floats(rows, g.n_vocab) + (size_t) rows * bk::kLogprobStride;
 }
 
@@ -227,12 +274,32 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
 }
 
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
+    // MF36: the cell_bytes in pure Blood under BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE (mode 3): sum of (b + 15) / 16 * 16
+    // over cell_sizes (per sdsa layer {kv_row_bytes, kIdxRowBytes}; if mtp {kv_row_bytes(Bf16), kIdxRowBytes}). When blood
+    // Ok, the blood bytes is used (actual decision consumption); else stock.
+#ifdef BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE
+    if (basalt::core::mf36::blood_mf36_enabled()) {
+        auto bytes = basalt::core::mf36::blood_cell_bytes((uint64_t) g.sdsa_layers(), (uint64_t) kv_row_bytes(kv),
+                (uint64_t) kIdxRowBytes, mtp, (uint64_t) kv_row_bytes(KvFmt::Bf16));
+        if (basalt::core::mf36::last_status() == basalt::core::mf36::Mf36Status::Ok)
+            return bytes;
+    }
+#endif
     uint64_t sum = 0;
     for (const uint64_t b : cell_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
     return sum;
 }
 
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
+    // MF36: the slot_bytes in pure Blood under BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE (mode 4): fixed_bytes(g, mtp, rows)
+    // + (64 << 20) (and its windows' graphs). When blood Ok, the blood bytes is used (actual decision consumption); else stock.
+#ifdef BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE
+    if (basalt::core::mf36::blood_mf36_enabled()) {
+        auto bytes = basalt::core::mf36::blood_slot_bytes(fixed_bytes(g, mtp, rows));
+        if (basalt::core::mf36::last_status() == basalt::core::mf36::Mf36Status::Ok)
+            return bytes;
+    }
+#endif
     return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
 }
 

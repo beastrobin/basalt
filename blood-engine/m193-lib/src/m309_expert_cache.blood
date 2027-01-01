@@ -1,0 +1,121 @@
+// M309: the expert-cache elastic shrink / grow host decision. ExpertCache::shrink(keep_bytes) keeps the
+// segments whose start is below keep_bytes and unmaps the rest (vmm::unmap, C); grow(want_bytes) maps more
+// segments while their end fits want_bytes (vmm::map, C). The HOST decision - how many segments to keep,
+// the bytes a shrink keeps, the slot counts after the resize - is pure integer arithmetic on the segment
+// layout (off[]/size[]) + mapped_segs_ + keep_bytes/want_bytes + the slot-end table off_. The CUDA parts
+// (cudaDeviceSynchronize, vmm::map/unmap, cuda_checkpoint, the residency_ table mutation) stay in C.
+//
+// Flat u64 ABI (matches the m306 bridge):
+//   in[0]      = mode (0 = shrink decision, 1 = grow decision)
+//   in[384]    = mapped_segs        in[392] = keep_bytes (shrink) / want_bytes (grow)
+//   in[400]    = n_segs (segs_.size())  in[408] = slots_   in[416] = blob_
+//   in[424]    = full_bytes         in[432] = n_slot_ends (off_.size(), 0 when not open_sized)
+//   in[512+]   = layout off[] (n_segs), then layout size[] (n_segs), then off_[] slot ends (n_slot_ends)
+//   out[0]     = code (1 = ok)
+//   out[8]     = keep count (shrink) / grow count (grow)
+//   out[16]    = kept_bytes (shrink, -1 when every mapped segment is kept) / new_mapped_segs (grow)
+//   out[24]    = slots_after_shrink (shrink) / live_slots (grow)
+//   out[32]    = early_true (shrink: keep >= mapped_segs_, nothing to unmap)
+namespace bbm5a
+
+// slots_within(bytes): with the open_sized slot-end table off_, count the slots whose end is at most
+// `bytes` (off_[1..n] <= b); else a non-segmented arena: all slots when bytes >= full_bytes, else
+// bytes / blob_. Mirrors ExpertCache::slots_within.
+fn m309_sw(inp: [u8], slotend_at: u64, noff: i64, fullb: i64, slots: i64, blob: i64, b: i64) -> i64 {
+    // mirrors ExpertCache::sized_slots_within (the segmented + open_sized path): a slot counts when its
+    // end retains kReadPast (4096) mapped bytes inside `b`, i.e. off[i] <= b - kReadPast; if the limit
+    // reaches the last slot's end, every slot fits.
+    if noff > 1 {
+        if b <= 4096 { return 0; }
+        let limit = b - 4096;
+        let back = m306_i(m306_rd(inp, slotend_at + m306_u(noff - 1) * 8u64));
+        if limit >= back { return noff - 1; }
+        let cnt = 0i64;
+        let i = 1i64;
+        let g = 0u64;
+        while i < noff && g < 1000000u64 {
+            g += 1u64;
+            if m306_i(m306_rd(inp, slotend_at + m306_u(i) * 8u64)) <= limit { cnt += 1; }
+            i += 1;
+        }
+        cnt
+    } else if b >= fullb {
+        slots
+    } else if b <= 0 {
+        0i64
+    } else if blob > 0 {
+        b / blob
+    } else { 0i64 }
+}
+
+@export("m309_expert_cache_shrink_grow")
+pub fn m309_expert_cache_shrink_grow(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 512u64 {
+        err[0] = 77u8; err[1] = 9u8; err[2] = 9u8;
+        return 1u64;
+    }
+    let mode = m306_rd(inp, 0u64);
+    let mapped = m306_i(m306_rd(inp, 384u64));
+    let kwant = m306_i(m306_rd(inp, 392u64));
+    let nsegs = m306_i(m306_rd(inp, 400u64));
+    let slots = m306_i(m306_rd(inp, 408u64));
+    let blob = m306_i(m306_rd(inp, 416u64));
+    let fullb = m306_i(m306_rd(inp, 424u64));
+    let noff = m306_i(m306_rd(inp, 432u64));
+    // layout off[] at in[512], size[] at in[512+nsegs*8], off_[] slot ends after.
+    let off_at = 512u64;
+    let size_at = off_at + m306_u(nsegs) * 8u64;
+    let slotend_at = size_at + m306_u(nsegs) * 8u64;
+
+    // slots_within(bytes) is the named helper m309_sw (blood closures are second-class, can't be stored).
+
+    if mode == 0u64 {
+        // shrink: keep = the segments whose start is below keep_bytes.
+        let keep = 0i64;
+        let g = 0u64;
+        while keep < nsegs && g < 1000000u64 {
+            g += 1u64;
+            if m306_i(m306_rd(inp, off_at + m306_u(keep) * 8u64)) < kwant { keep += 1; } else { break; }
+        }
+        // kept_after_shrink: -1 when every mapped segment is kept (keep >= mapped), else the end byte of
+        // the last kept segment (off[keep-1]+size[keep-1], or 0 when keep == 0).
+        let kept = if keep >= mapped { -1i64 } else if keep > 0 {
+            m306_i(m306_rd(inp, off_at + m306_u(keep - 1) * 8u64)) + m306_i(m306_rd(inp, size_at + m306_u(keep - 1) * 8u64))
+        } else { 0i64 };
+        let slots_after = if kept < 0 { slots } else { m309_sw(inp, slotend_at, noff, fullb, slots, blob, kept) };
+        let early = if keep >= mapped { 1u64 } else { 0u64 };
+        m306_wr(mut out, 0u64, 1u64);
+        m306_wr(mut out, 8u64, m306_u(keep));
+        m306_wr(mut out, 16u64, m306_u(kept));
+        m306_wr(mut out, 24u64, m306_u(slots_after));
+        m306_wr(mut out, 32u64, early);
+        return 0u64;
+    }
+
+    if mode == 1u64 {
+        // grow: map segments [mapped, nsegs) while their end (off[i]+size[i]) is <= want_bytes.
+        let newmapped = mapped;
+        let g = 0u64;
+        while newmapped < nsegs && g < 1000000u64 {
+            g += 1u64;
+            let end = m306_i(m306_rd(inp, off_at + m306_u(newmapped) * 8u64)) + m306_i(m306_rd(inp, size_at + m306_u(newmapped) * 8u64));
+            if end <= kwant { newmapped += 1; } else { break; }
+        }
+        let grow_count = newmapped - mapped;
+        // live_slots after grow = slots_within(mapped_bytes()); mapped_bytes() = off[newmapped-1]+size[newmapped-1]
+        // (0 when nothing is mapped).
+        let mapped_bytes = if newmapped > 0 {
+            m306_i(m306_rd(inp, off_at + m306_u(newmapped - 1) * 8u64)) + m306_i(m306_rd(inp, size_at + m306_u(newmapped - 1) * 8u64))
+        } else { 0i64 };
+        let live = m309_sw(inp, slotend_at, noff, fullb, slots, blob, mapped_bytes);
+        m306_wr(mut out, 0u64, 1u64);
+        m306_wr(mut out, 8u64, m306_u(grow_count));
+        m306_wr(mut out, 16u64, m306_u(newmapped));
+        m306_wr(mut out, 24u64, m306_u(live));
+        m306_wr(mut out, 32u64, 0u64);
+        return 0u64;
+    }
+
+    err[0] = 77u8; err[1] = 10u8; err[2] = 9u8;
+    return 1u64;
+}

@@ -1,0 +1,413 @@
+namespace bbm5a
+
+// M247: the remaining non-CUDA tier_policy decisions in pure Blood - the host decisions the stock
+// ExpertTier open / peer / places / ram / share / split and the peer_experts_run / memory_plan consume.
+// Blood is the decision-maker; C keeps the irreplaceable device memory, the file reads, the CUDA handles
+// and the ExpertTier state (the templates keep their C++ callback / storage boundary: C builds the flat
+// arrays from the callbacks, Blood makes the decision). The functions:
+//   unified_carve_homes_by_bytes - the scan for the main-card homes to yield so want_ram pinned RAM
+//                                  slots fit above tier_reserve (non-uniform tiered v8);
+//   place_of_rank               - where the expert at routing rank r lives (main / peer / ram / file,
+//                                  interleaving main and peer by peer_share);
+//   swap_sizes_of_ranks         - the distinct expert sizes among a start's GPU homes that also appear
+//                                  in its RAM tier;
+//   split_trim                  - the PeerSplit of only the first homes peer ranks;
+//   lead_dup_in_layer           - how many of a layer's copy slots take an expert the second card homes;
+//   lead_places_fit             - the most RAM places whose duplicates fit in room_bytes (binary search);
+//   peer_groups                 - the second card's grouped-kernel group count;
+//   peer_share_tune_budget      - the peer VRAM budget for prompt-share tuning;
+//   resident_budget_limited_by_ram - whether the resident budget is limited by RAM;
+//   PeerMoveGate::allow         - the starvation-free peer-move queue gate.
+//
+// Input `in` (little-endian), `in[0]` = mode. Floats are IEEE bits (f64 in a u64).
+
+fn m247_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m247_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn m247_f64(bits: u64) -> f64 { return f64.from_bits(bits); }
+fn m247_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn m247_max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+fn m247_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn m247_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+// peer_upto(k) = clamp(floor(k * peer_share + 0.5), k > main_n ? k - main_n : 0, h_peer).
+fn m247_peer_upto(k: i64, main_n: i64, h_peer: i64, peer_share: f64) -> i64 {
+    if k <= 0i64 { return 0i64; }
+    let want = (k.to_f64() * peer_share + 0.5f64).to_i64();
+    let lo = if k > main_n { k - main_n } else { 0i64 };
+    m247_max_i(lo, m247_min_i(want, h_peer))
+}
+
+// place_of_rank core. Returns 0=Main, 1=Peer, 2=Ram, 3=File.
+fn m247_place(h_main: i64, h_peer: i64, h_ram: i64, copies: i64, r: i64, peer_share: f64) -> i64 {
+    if peer_share > 0.0f64 && h_peer > 0i64 {
+        let main_n = if h_main > 0i64 { h_main } else { if copies < h_ram { copies } else { h_ram } };
+        let gpu_n = main_n + h_peer;
+        if r >= 0i64 && r < gpu_n {
+            if m247_peer_upto(r + 1i64, main_n, h_peer, peer_share) > m247_peer_upto(r, main_n, h_peer, peer_share) {
+                return 1i64;   // Peer.
+            }
+            return if h_main > 0i64 { 0i64 } else { 2i64 };   // Main or Ram.
+        }
+        return if r < h_main + h_peer + h_ram { 2i64 } else { 3i64 };   // Ram or File.
+    }
+    if r < h_main { return 0i64; }   // Main.
+    let lead = if h_main > 0i64 { 0i64 } else { if copies < h_ram { copies } else { h_ram } };
+    if r - h_main < lead { return 2i64; }   // Ram.
+    if r - h_main - lead < h_peer { return 1i64; }   // Peer.
+    return if r < h_main + h_peer + h_ram { 2i64 } else { 3i64 };   // Ram or File.
+}
+
+@export("m247_tier_rest")
+pub fn m247_tier_rest(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m247: input too short"); return 1u64; }
+    let mode = m247_rd(inp, 0u64);
+
+    if mode == 0u64 {   // unified_carve_homes_by_bytes scan.
+        if inp.len() < 72u64 { m193_write_str(mut err, "m247: unified_carve_homes_by_bytes input too short"); return 1u64; }
+        let host_avail = m247_rd(inp, 8u64);
+        let main_homes = m247_rd(inp, 16u64).to_i64();
+        let one_each_ram = m247_rd(inp, 24u64);
+        let gpu_reserve = m247_rd(inp, 32u64);
+        let tier_reserve = m247_rd(inp, 40u64);
+        let want_ram = m247_rd(inp, 48u64).to_i64();
+        let min_main = m247_rd(inp, 56u64).to_i64();
+        if want_ram <= 0i64 || main_homes <= min_main || one_each_ram == 0u64 { m247_wr(mut out, 0u64, 0u64); return 0u64; }
+        let need_room = (want_ram.to_u64() + 1u64) * one_each_ram;
+        let need_above = need_room + (need_room + 35u64) / 36u64;
+        let need_avail = if tier_reserve > 18446744073709551615u64 - need_above { 18446744073709551615u64 } else { tier_reserve + need_above };
+        let n = main_homes - min_main + 1i64;
+        let need = 64u64 + n.to_u64() * 8u64;
+        if inp.len() < need { m193_write_str(mut err, "m247: unified_carve_homes_by_bytes input too short"); return 1u64; }
+        let h = main_homes;
+        while h > min_main {
+            let hb = m247_rd(inp, 64u64 + (h - min_main).to_u64() * 8u64);
+            let commit = if hb > 18446744073709551615u64 - gpu_reserve { 18446744073709551615u64 } else { hb + gpu_reserve };
+            let avail = if host_avail > commit { host_avail - commit } else { 0u64 };
+            if avail >= need_avail { break; }
+            h -= 1i64;
+        }
+        m247_wr(mut out, 0u64, (main_homes - h).to_u64());
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // place_of_rank.
+        if inp.len() < 56u64 { m193_write_str(mut err, "m247: place_of_rank input too short"); return 1u64; }
+        let h_main = m247_rd(inp, 8u64).to_i64();
+        let h_peer = m247_rd(inp, 16u64).to_i64();
+        let h_ram = m247_rd(inp, 24u64).to_i64();
+        let copies = m247_rd(inp, 32u64).to_i64();
+        let r = m247_rd(inp, 40u64).to_i64();
+        let peer_share = m247_f64(m247_rd(inp, 48u64));
+        m247_wr(mut out, 0u64, m247_place(h_main, h_peer, h_ram, copies, r, peer_share).to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // swap_sizes_of_ranks: both written to out[8 + i*8], n_both at out[0].
+        if inp.len() < 64u64 { m193_write_str(mut err, "m247: swap_sizes_of_ranks input too short"); return 1u64; }
+        let h_main = m247_rd(inp, 8u64).to_i64();
+        let h_peer = m247_rd(inp, 16u64).to_i64();
+        let h_ram = m247_rd(inp, 24u64).to_i64();
+        let copies = m247_rd(inp, 32u64).to_i64();
+        let n_expert = m247_rd(inp, 40u64).to_i64();
+        let include_peer = m247_rd(inp, 48u64) != 0u64;
+        let need = 56u64 + n_expert.to_u64() * 8u64;
+        if inp.len() < need { m193_write_str(mut err, "m247: swap_sizes_of_ranks input too short"); return 1u64; }
+        if (h_main <= 0i64 && (!include_peer || h_peer <= 0i64)) || h_ram <= 0i64 { m247_wr(mut out, 0u64, 0u64); return 0u64; }
+        let both_base = 8u64;
+        let nb = 0u64;
+        let r = 0i64;
+        while r < n_expert {
+            let at = m247_place(h_main, h_peer, h_ram, copies, r, 0.0f64);
+            if at == 2i64 {
+                let b = m247_rd(inp, 56u64 + r.to_u64() * 8u64);
+                // b in homes? scan the Main / (Peer) ranks' sizes.
+                let in_homes = false;
+                let r2 = 0i64;
+                while r2 < n_expert {
+                    let at2 = m247_place(h_main, h_peer, h_ram, copies, r2, 0.0f64);
+                    if at2 == 0i64 || (include_peer && at2 == 1i64) {
+                        if m247_rd(inp, 56u64 + r2.to_u64() * 8u64) == b { in_homes = true; }
+                    }
+                    r2 += 1i64;
+                }
+                // b not already in both?
+                let in_both = false;
+                let j = 0u64;
+                while j < nb {
+                    if m247_rd(out, both_base + j * 8u64) == b { in_both = true; }
+                    j += 1u64;
+                }
+                if in_homes && !in_both {
+                    m247_wr(mut out, both_base + nb * 8u64, b);
+                    nb += 1u64;
+                }
+            }
+            r += 1i64;
+        }
+        m247_wr(mut out, 0u64, nb);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // split_trim: per[n_cards], card_out / at_out sized total (the first min(homes, total) valid).
+        if inp.len() < 32u64 { m193_write_str(mut err, "m247: split_trim input too short"); return 1u64; }
+        let n_cards = m247_rd(inp, 8u64);
+        let homes = m247_rd(inp, 16u64).to_i64();
+        let total = m247_rd(inp, 24u64);
+        let need = 32u64 + total * 16u64;
+        if inp.len() < need { m193_write_str(mut err, "m247: split_trim input too short"); return 1u64; }
+        let card_base = 32u64;
+        let at_base = card_base + total * 8u64;
+        let per_base = 0u64;
+        let card_out_base = n_cards * 8u64;
+        let at_out_base = n_cards * 8u64 + total * 8u64;
+        let c = 0u64;
+        while c < n_cards {
+            m247_wr(mut out, per_base + c * 8u64, 0u64);
+            c += 1u64;
+        }
+        let n = 0i64;
+        while n < homes && n < total.to_i64() {
+            let card = m247_rd(inp, card_base + n.to_u64() * 8u64).to_i64();
+            let at = m247_rd(inp, at_base + n.to_u64() * 8u64);
+            m247_wr(mut out, card_out_base + n.to_u64() * 8u64, card.to_u64());
+            m247_wr(mut out, at_out_base + n.to_u64() * 8u64, at);
+            let per = m247_rd(out, per_base + card.to_u64() * 8u64);
+            m247_wr(mut out, per_base + card.to_u64() * 8u64, per + 1u64);
+            n += 1i64;
+        }
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // lead_dup_in_layer.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m247: lead_dup_in_layer input too short"); return 1u64; }
+        let base_n = m247_rd(inp, 8u64).to_i64();
+        let homes_ram = m247_rd(inp, 16u64).to_i64();
+        let homes_peer = m247_rd(inp, 24u64).to_i64();
+        let places = m247_rd(inp, 32u64).to_i64();
+        let upto = m247_min_i(base_n, places);
+        let n = upto - homes_ram;
+        let r = if n <= 0i64 { 0i64 } else { m247_min_i(n, homes_peer) };
+        m247_wr(mut out, 0u64, r.to_u64());
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // lead_places_fit (binary search).
+        if inp.len() < 32u64 { m193_write_str(mut err, "m247: lead_places_fit input too short"); return 1u64; }
+        let homes_ram = m247_rd(inp, 8u64).to_i64();
+        let cap = m247_rd(inp, 16u64).to_i64();
+        let room_bytes = m247_rd(inp, 24u64);
+        let n = cap - homes_ram + 1i64;
+        let need = 32u64 + n.to_u64() * 8u64;
+        if inp.len() < need { m193_write_str(mut err, "m247: lead_places_fit input too short"); return 1u64; }
+        let lo = homes_ram;
+        let hi = if cap > homes_ram { cap } else { homes_ram };
+        while lo < hi {
+            let mid = lo + (hi - lo + 1i64) / 2i64;
+            let bf = m247_rd(inp, 32u64 + (mid - homes_ram).to_u64() * 8u64);
+            if bf <= room_bytes { lo = mid; } else { hi = mid - 1i64; }
+        }
+        m247_wr(mut out, 0u64, lo.to_u64());
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // peer_groups.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m247: peer_groups input too short"); return 1u64; }
+        let n_tok = m247_rd(inp, 8u64).to_i64();
+        let peer_share = m247_f64(m247_rd(inp, 16u64));
+        let legacy = 2i64 * n_tok + 1i64;
+        if peer_share <= 0.0f64 { m247_wr(mut out, 0u64, legacy.to_u64()); return 0u64; }
+        let t = if n_tok > 1i64 { n_tok } else { 1i64 };
+        let p = if peer_share > 1.0f64 { 1.0f64 } else { peer_share };   // clamp(peer_share, 0, 1).
+        let prod = t.to_f64() * 16.0f64 * p;
+        let scaled = if prod > prod.to_i64().to_f64() { prod.to_i64() + 1i64 } else { prod.to_i64() };   // ceil.
+        let g = m247_max_i(legacy, scaled);
+        m247_wr(mut out, 0u64, m247_min_i(24i64, g).to_u64());
+        return 0u64;
+    }
+
+    if mode == 7u64 {   // peer_share_tune_budget.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m247: peer_share_tune_budget input too short"); return 1u64; }
+        let free_bytes = m247_rd(inp, 8u64);
+        let base_peer = m247_rd(inp, 16u64);
+        let peer_reserve = m247_rd(inp, 24u64);
+        let acc_keep = m247_rd(inp, 32u64);
+        let prefill_keep = m247_rd(inp, 40u64);
+        let avail = free_bytes + base_peer;
+        let base_keep = acc_keep + prefill_keep;
+        let grow_keep = peer_reserve + base_keep;
+        let acc_budget = if avail > base_keep { avail - base_keep } else { 0u64 };
+        let grow_budget = if avail > grow_keep { avail - grow_keep } else { 0u64 };
+        m247_wr(mut out, 0u64, m247_min_u(acc_budget, m247_max_u(base_peer, grow_budget)));
+        return 0u64;
+    }
+
+    if mode == 8u64 {   // resident_budget_limited_by_ram.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m247: resident_budget_limited_by_ram input too short"); return 1u64; }
+        let resident_budget = m247_rd(inp, 8u64);
+        let avail_room = m247_rd(inp, 16u64);
+        let file_experts = m247_rd(inp, 24u64).to_i64();
+        let diag_ram_given = m247_rd(inp, 32u64) != 0u64;
+        let r = resident_budget > 0u64 && !diag_ram_given && file_experts > 0i64 && avail_room < resident_budget;
+        m247_wr(mut out, 0u64, if r { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 9u64 {   // PeerMoveGate::allow.
+        if inp.len() < 64u64 { m193_write_str(mut err, "m247: PeerMoveGate input too short"); return 1u64; }
+        let gate = m247_rd(inp, 8u64).to_i64();
+        let cap_layer = m247_rd(inp, 16u64).to_i64();
+        let layer = m247_rd(inp, 24u64).to_i64();
+        let n_layers = m247_rd(inp, 32u64).to_i64();
+        let in_flight = m247_rd(inp, 40u64).to_i64();
+        let cap = m247_rd(inp, 48u64).to_i64();
+        let layer_busy = m247_rd(inp, 56u64) != 0u64;
+        if n_layers <= cap {
+            m247_wr(mut out, 0u64, 1u64);
+            m247_wr(mut out, 8u64, gate.to_u64());
+            m247_wr(mut out, 16u64, cap_layer.to_u64());
+            return 0u64;
+        }
+        let g = gate;
+        let cl = cap_layer;
+        if g >= 0i64 {
+            if layer < g {
+                m247_wr(mut out, 0u64, 0u64);
+                m247_wr(mut out, 8u64, g.to_u64());
+                m247_wr(mut out, 16u64, cl.to_u64());
+                return 0u64;
+            }
+            g = -1i64;
+        }
+        if layer_busy {
+            m247_wr(mut out, 0u64, 0u64);
+            m247_wr(mut out, 8u64, g.to_u64());
+            m247_wr(mut out, 16u64, cl.to_u64());
+            return 0u64;
+        }
+        if in_flight >= cap {
+            if cl < 0i64 {
+                cl = layer;
+            }
+            m247_wr(mut out, 0u64, 0u64);
+            m247_wr(mut out, 8u64, g.to_u64());
+            m247_wr(mut out, 16u64, cl.to_u64());
+            return 0u64;
+        }
+        m247_wr(mut out, 0u64, 1u64);
+        m247_wr(mut out, 8u64, g.to_u64());
+        m247_wr(mut out, 16u64, cl.to_u64());
+        return 0u64;
+    }
+
+    if mode == 10u64 {   // owner_of: which card owns a layer (-1 when none).
+        if inp.len() < 24u64 { m193_write_str(mut err, "m247: owner_of input too short"); return 1u64; }
+        let n = m247_rd(inp, 8u64);
+        let layer = m247_rd(inp, 16u64).to_i64();
+        let need = 24u64 + n * 16u64;
+        if inp.len() < need { m193_write_str(mut err, "m247: owner_of input too short"); return 1u64; }
+        let lo_base = 24u64;
+        let hi_base = lo_base + n * 8u64;
+        let c = 0u64;
+        while c < n {
+            let lo = m247_rd(inp, lo_base + c * 8u64).to_i64();
+            let hi = m247_rd(inp, hi_base + c * 8u64).to_i64();
+            if layer >= lo && layer < hi { m247_wr(mut out, 0u64, c.to_i64().to_u64()); return 0u64; }
+            c += 1u64;
+        }
+        m247_wr(mut out, 0u64, (-1i64).to_u64());
+        return 0u64;
+    }
+
+    if mode == 11u64 {   // local_slot: (layer - lo[owner]) * homes_peer + n.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m247: local_slot input too short"); return 1u64; }
+        let n = m247_rd(inp, 8u64);
+        let homes_peer = m247_rd(inp, 16u64).to_i64();
+        let layer = m247_rd(inp, 24u64).to_i64();
+        let slot_n = m247_rd(inp, 32u64).to_i64();
+        let need = 40u64 + n * 16u64;
+        if inp.len() < need { m193_write_str(mut err, "m247: local_slot input too short"); return 1u64; }
+        let lo_base = 40u64;
+        let hi_base = lo_base + n * 8u64;
+        let owner = -1i64;
+        let c = 0u64;
+        while c < n {
+            let lo = m247_rd(inp, lo_base + c * 8u64).to_i64();
+            let hi = m247_rd(inp, hi_base + c * 8u64).to_i64();
+            if layer >= lo && layer < hi { owner = c.to_i64(); }
+            c += 1u64;
+        }
+        if owner < 0i64 { m247_wr(mut out, 0u64, 0u64); return 0u64; }
+        let lo = m247_rd(inp, lo_base + owner.to_u64() * 8u64).to_i64();
+        m247_wr(mut out, 0u64, ((layer - lo) * homes_peer + slot_n).to_u64());
+        return 0u64;
+    }
+
+    if mode == 12u64 {   // seed_stamp.
+        if inp.len() < 24u64 { m193_write_str(mut err, "m247: seed_stamp input too short"); return 1u64; }
+        let top = m247_rd(inp, 8u64);
+        let put = m247_rd(inp, 16u64).to_i64();
+        m247_wr(mut out, 0u64, if top > put.to_u64() { top - put.to_u64() } else { 1u64 });
+        return 0u64;
+    }
+
+    if mode == 13u64 {   // copy_first.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m247: copy_first input too short"); return 1u64; }
+        let a_ram = m247_rd(inp, 8u64) != 0u64;
+        let a_stamp = m247_rd(inp, 16u64);
+        let b_ram = m247_rd(inp, 24u64) != 0u64;
+        let b_stamp = m247_rd(inp, 32u64);
+        let r = if a_ram != b_ram { a_ram } else { a_stamp > b_stamp };
+        m247_wr(mut out, 0u64, if r { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 14u64 {   // holds_exact.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m247: holds_exact input too short"); return 1u64; }
+        let asked = m247_rd(inp, 8u64).to_i64();
+        let base = m247_rd(inp, 16u64).to_i64();
+        let ext = m247_rd(inp, 24u64).to_i64();
+        let r = asked <= 0i64 || base + ext >= asked;
+        m247_wr(mut out, 0u64, if r { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 15u64 {   // pieces: copies of at most kPieceBytes (1 MiB) needed for bytes.
+        if inp.len() < 16u64 { m193_write_str(mut err, "m247: pieces input too short"); return 1u64; }
+        let bytes = m247_rd(inp, 8u64);
+        let k_piece = 1u64 << 20u64;
+        m247_wr(mut out, 0u64, (bytes + k_piece - 1u64) / k_piece);
+        return 0u64;
+    }
+
+    if mode == 16u64 {   // staging_possible.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m247: staging_possible input too short"); return 1u64; }
+        let free_bytes = m247_rd(inp, 8u64);
+        let one_each = m247_rd(inp, 16u64);
+        let per_off = m247_rd(inp, 24u64);
+        let experts = m247_rd(inp, 32u64).to_i64();
+        if experts <= 0i64 { m247_wr(mut out, 0u64, 1u64); return 0u64; }
+        let min_eo = m247_min_u(one_each, per_off);
+        let r = min_eo <= free_bytes / experts.to_u64();
+        m247_wr(mut out, 0u64, if r { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m247: unknown mode");
+    return 1u64;
+}

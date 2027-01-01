@@ -2,6 +2,7 @@
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/mf11_qwen35_session.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
@@ -18,7 +19,16 @@ program::VramReserve vram_reserve(const model::LoadRequest& req) {
 
 // The device bytes a weight takes: its payload in its card's weight block, 256-byte aligned (load_weights carves every
 // tensor from one allocation per card, so the planner counts exactly what the load takes).
-uint64_t weight_bytes(const TensorInfo& t) { return (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255; }
+uint64_t weight_bytes(const TensorInfo& t) {
+    // MF11: the device bytes a weight takes in pure Blood under BLOOD_MF11_QWEN35_SESSION (mode 0): 256-byte aligned.
+#ifdef BLOOD_MF11_QWEN35_SESSION
+    if (basalt::core::mf11::blood_mf11_enabled()) {
+        uint64_t b = basalt::core::mf11::blood_weight_bytes(tensor_payload_bytes(t));
+        if (basalt::core::mf11::last_status() == basalt::core::mf11::Mf11Status::Ok) return b;
+    }
+#endif
+    return (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255;
+}
 
 // Whether the load places tensor `name` on a card: the layers [lo, hi), and with lo == 0 the head and the drafter in use.
 bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
@@ -67,7 +77,17 @@ std::vector<uint64_t> layer_weights(const GgufFile& gg, int n_layers) {
 }
 
 // What a split keeps free on card `card`: a margin on every card, and the reserve beside it on the main card.
-uint64_t split_keep(size_t card, int reserve_mib) { return ((card == 0 ? (uint64_t) std::max(reserve_mib, 0) : 0) + 512) << 20; }
+uint64_t split_keep(size_t card, int reserve_mib) {
+    // MF11: what a split keeps free on a card in pure Blood under BLOOD_MF11_QWEN35_SESSION (mode 1): a 512 MiB
+    // margin on every card, and the reserve beside it on the main card.
+#ifdef BLOOD_MF11_QWEN35_SESSION
+    if (basalt::core::mf11::blood_mf11_enabled()) {
+        uint64_t b = basalt::core::mf11::blood_split_keep((int64_t) card, reserve_mib);
+        if (basalt::core::mf11::last_status() == basalt::core::mf11::Mf11Status::Ok) return b;
+    }
+#endif
+    return ((card == 0 ? (uint64_t) std::max(reserve_mib, 0) : 0) + 512) << 20;
+}
 
 // What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: its free memory
 // (`free`, per card), less the reserve on the main card and a margin on every card.

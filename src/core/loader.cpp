@@ -2,6 +2,9 @@
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/m210_blood_plan.hpp"
+#include "basalt/core/m213_blood_task.hpp"
+#include "basalt/core/m216_blood_dispatch.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
@@ -177,20 +180,40 @@ int LoadPlan::file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner)
 void LoadPlan::add(LoadItem it) {
     if (it.bytes == 0) return;
     if (it.count == LoadItem::kOut) it.count = conv_out_bytes(it.conv, it.bytes);
-    if (!items_.empty()) {
-        LoadItem& p = items_.back();
+    // M210: the queue is kept raw here; the adjacent merge is a planning decision made at run time
+    // - merge_items_in_place() for the default (stock) run, or the pure Blood plan under
+    // BLOOD_M210_BLOOD_PLAN=1 (Loader::run). add() only drops zero-byte items and resolves the
+    // counted bytes, exactly as it always did.
+    items_.push_back(it);
+}
+
+namespace {
+// The adjacent merge LoadPlan::add used to do inline: a host item adjacent to the last in the file
+// and in memory, with the same conversion, part, span and completion, extends it. Only host items
+// join (two device allocations that touch are still two). The default run calls this; the Blood
+// plan (m210_plan_load) performs the same merge under opt-in.
+void merge_items_in_place(std::vector<LoadItem>& items) {
+    if (items.size() < 2) return;
+    std::vector<LoadItem> merged;
+    merged.reserve(items.size());
+    for (LoadItem& it : items) {
+        if (merged.empty()) { merged.push_back(it); continue; }
+        LoadItem& p = merged.back();
         const uint64_t out = conv_out_bytes(p.conv, p.bytes);
-        // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
         const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
         if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.span == it.span && p.ready == it.ready) {
             p.bytes += it.bytes;
             p.count += it.count;
-            return;
+        } else {
+            merged.push_back(it);
         }
     }
-    items_.push_back(it);
+    items = std::move(merged);
 }
+}  // namespace
+
+void LoadPlan::merge_in_place() { merge_items_in_place(items_); }
 
 void LoadPlan::after_reads(std::function<bool(std::string&)> step) { steps_.push_back(std::move(step)); }
 
@@ -302,42 +325,9 @@ struct Task {
     std::atomic<size_t>* remaining = nullptr;
 };
 
-// A host range may be a run of whole device reads. Share their staging buffers
-// only when they cover it exactly. Partial hits keep the original host read.
-struct Mirror {
-    uint8_t* dst = nullptr;
-    size_t item = 0;
-};
-
-std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
-    std::map<std::pair<int, uint64_t>, size_t> gpu;
-    std::vector<Mirror> result(items.size());
-    if (std::none_of(items.begin(), items.end(), [](const LoadItem& it) { return it.host && !it.from; })) return result;
-    std::vector<size_t> run;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const auto& it = items[i];
-        if (it.from || it.from_device >= 0 || it.conv != Conv::Copy || it.bytes == 0 || it.off > UINT64_MAX - it.bytes) continue;
-        if (it.dev) {
-            gpu.emplace(std::make_pair(it.file, it.off), i);
-            continue;
-        }
-        if (it.count != it.bytes || it.span) continue;   // a span may not be backed yet when the device read lands
-        run.clear();
-        uint64_t offset = 0;
-        while (offset < it.bytes) {
-            const auto found = gpu.find({it.file, it.off + offset});
-            if (found == gpu.end() || result[found->second].dst) break;
-            const auto n = items[found->second].bytes;
-            if (n > it.bytes - offset) break;
-            run.push_back(found->second);
-            offset += n;
-        }
-        if (offset != it.bytes) continue;
-        result[i] = {it.host, i};
-        for (size_t j : run) result[j] = {it.host + (items[j].off - it.off), i};
-    }
-    return result;
-}
+// The staging mirror (which host ranges are runs of whole device reads and share their staging) is
+// computed by the M213 task planner (m213::stock_task_plan / the Blood m213_task_plan), which
+// Loader::run consumes; the old file-local mirrors() / Mirror moved there.
 
 // A worker's copy stream on one device, and the events that guard its two staging slots.
 struct DevState {
@@ -615,39 +605,119 @@ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, st
 bool Loader::run(const LoadPlan& plan, std::string& err) {
     Impl& m = *impl_;
     if (plan.empty()) return true;
-    const auto& items = plan.items();
+    // M210: LoadPlan::add keeps the queue raw; the adjacent merge + per-item validation + plan byte
+    // totals + host-memory admission are planning decisions. Under BLOOD_M210_BLOOD_PLAN=1 the pure
+    // Blood plan makes them (m210_plan_load); the default run merges in C++ (merge_items_in_place)
+    // and validates / totals / admits with the stock logic below. C keeps the platform memory
+    // queries, the CUDA / pinned transfer, the staging mirror and the actual reads.
+    std::vector<LoadItem> items_vec = plan.items();
+    const bool use_blood = m210::blood_plan_enabled();
+    uint64_t blood_plan_file = 0, blood_plan_host = 0, blood_avail = 0;
+    bool blood_keep = false;
+    if (use_blood) {
+        platform::HostMemory hm;
+        uint64_t avail_mem = 0, avail_ram = 0, cg_lim = 0;
+        if (platform::host_available_memory(hm)) {
+            const uint64_t reserve = platform::ram_reserve();
+            avail_ram = platform::ram_usable(hm.physical(), reserve, false);
+            avail_mem = platform::ram_usable(hm, reserve, false);
+            const uint64_t cg_res = platform::cgroup_ram_reserve(reserve);
+            cg_lim = hm.cgroup_limit == ~uint64_t{0} ? hm.cgroup_limit : (hm.cgroup_limit > cg_res ? hm.cgroup_limit - cg_res : 0);
+        }
+        m210::BloodPlan bp;
+        if (!m210::blood_plan_load(items_vec, plan.files().size(), avail_mem, avail_ram, cg_lim,
+                                   kPageCacheMinBytes, kPageCacheMarginBytes, bp, err))
+            return false;
+        // map the merged items' span / ready completion addresses back to the raw queue's handles.
+        std::map<uint64_t, std::shared_ptr<const HostSpan>> span_by;
+        std::map<uint64_t, LoadItem::Completion> ready_by;
+        for (const LoadItem& it : items_vec) {
+            if (it.span) span_by[(uint64_t) (uintptr_t) it.span.get()] = it.span;
+            if (it.ready) ready_by[(uint64_t) (uintptr_t) it.ready.get()] = it.ready;
+        }
+        for (size_t i = 0; i < bp.items.size(); ++i) {
+            if (bp.span_addrs[i] != 0) {
+                auto s = span_by.find(bp.span_addrs[i]);
+                if (s != span_by.end()) bp.items[i].span = s->second;
+            }
+            if (bp.ready_addrs[i] != 0) {
+                auto r = ready_by.find(bp.ready_addrs[i]);
+                if (r != ready_by.end()) bp.items[i].ready = r->second;
+            }
+        }
+        blood_plan_file = bp.plan_file_bytes;
+        blood_plan_host = bp.plan_host_bytes;
+        blood_avail = avail_mem;
+        blood_keep = bp.keep_page_cache;
+        items_vec = std::move(bp.items);
+    } else {
+        merge_items_in_place(items_vec);
+    }
+    const auto& items = items_vec;
 
     // the plan's shape: what it needs of the staging, which devices it writes
     bool any_dev = false;
     std::vector<int> devices;
     std::vector<FileHandle*> handles(plan.files().size(), nullptr);
     for (const LoadItem& it : items) {
-        const bool file_src = it.from == nullptr;
-        if ((it.host != nullptr) == (it.dev != nullptr)) { err = "load plan: an item needs one destination"; return false; }
-        if (it.from_device >= 0 && it.conv != Conv::Copy) { err = "load plan: a device source is copied as is"; return false; }
-        if (file_src && (it.file < 0 || it.file >= (int) handles.size())) { err = "load plan: an item names no file"; return false; }
-        if (it.bytes % conv_unit(it.conv) != 0) { err = "load plan: a converted range is not whole elements"; return false; }
+        if (!use_blood) {   // the Blood plan already validated the items (fail closed).
+            const bool file_src = it.from == nullptr;
+            if ((it.host != nullptr) == (it.dev != nullptr)) { err = "load plan: an item needs one destination"; return false; }
+            if (it.from_device >= 0 && it.conv != Conv::Copy) { err = "load plan: a device source is copied as is"; return false; }
+            if (file_src && (it.file < 0 || it.file >= (int) handles.size())) { err = "load plan: an item names no file"; return false; }
+            if (it.bytes % conv_unit(it.conv) != 0) { err = "load plan: a converted range is not whole elements"; return false; }
+        }
         for (const int d : {it.dev != nullptr ? it.device : -1, it.from_device})
             if (d >= 0) {
                 any_dev = true;
                 if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
             }
     }
+    // M213: the task planning - the staging mirror (which host ranges are runs of whole device reads
+    // and share their staging), the piece split (kChunk, kChunk/4 for a converted range), the
+    // card-ordered stable sort of the device reads, the ready ownership and the two rounds. The
+    // default is the stock C++ planning; BLOOD_M213_TASK_PLAN=1 runs the pure Blood plan over the
+    // same inputs. C keeps the CUDA / pinned transfer, the staging buffers and the actual reads.
+    int main_card = 0;
+    if (cudaGetDevice(&main_card) != cudaSuccess) main_card = 0;
+    m213::BloodTaskPlan tp;
+    if (m213::blood_task_enabled()) {
+        std::string terr;
+        if (!m213::blood_task_plan(items, main_card, kChunk, kAlign, (uint64_t) m.threads,
+                                   plan.files().size(), tp, terr)) {
+            err = terr;
+            return false;
+        }
+    } else {
+        m213::stock_task_plan(items, main_card, kChunk, kAlign, (uint64_t) m.threads, tp);
+    }
     // Keep the OS page cache active on large loads when free host memory comfortably holds both the file and
     // the host allocations with margin; otherwise use O_DIRECT so large reads never evict active memory.
-    const auto mirror = mirrors(items);
     uint64_t plan_file_bytes = 0, plan_host_bytes = 0;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const auto& it = items[i];
-        if (it.from == nullptr) {
-            // A mirrored host destination still needs RAM, but its device reads already count the file bytes.
-            if (!it.host || !mirror[i].dst) plan_file_bytes += it.bytes;
-            if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
+    if (use_blood) {
+        // the Blood plan's totals; the staging-mirror adjustment below is run-internal (C keeps it).
+        plan_file_bytes = blood_plan_file;
+        plan_host_bytes = blood_plan_host;
+    } else {
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            if (it.from == nullptr) {
+                // A mirrored host destination still needs RAM, but its device reads already count the file bytes.
+                if (!it.host || !tp.mirror[i].dst) plan_file_bytes += it.bytes;
+                if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
+            }
         }
     }
     bool allow_direct = true;
     uint64_t avail_bytes = 0;
-    if (should_keep_page_cache(plan_file_bytes, plan_host_bytes, &avail_bytes)) {
+    bool keep_page;
+    if (use_blood) {
+        keep_page = blood_keep;
+        avail_bytes = blood_avail;
+    } else {
+        keep_page = should_keep_page_cache(plan_file_bytes, plan_host_bytes, &avail_bytes);
+    }
+    if (keep_page) {
         allow_direct = false;
         basalt::log::info("basalt loader",
                           "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
@@ -657,43 +727,32 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     for (size_t i = 0; i < handles.size(); ++i)
         if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
 
-    // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
-    // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the
-    // model queued its items in. A host mirror of a card read lands with that read, before the staging slot is reused.
-    std::vector<Task> rounds[2], host_reads;
+    // two rounds: the file reads, then the copies from memory, whose sources those reads fill. The
+    // task plan (stock or Blood) already split the items into pieces, ordered the device reads by
+    // card and counted the ready handles; map it back to the run's Task queue + remaining counters.
+    std::vector<Task> rounds[2];
+    rounds[0].reserve(tp.round0.size());
+    for (const auto& t : tp.round0) rounds[0].push_back(Task{t.item, t.off, t.len, nullptr});
+    rounds[1].reserve(tp.round1.size());
+    for (const auto& t : tp.round1) rounds[1].push_back(Task{t.item, t.off, t.len, nullptr});
     std::map<const std::function<void()>*, std::atomic<size_t>> remaining;
-    uint64_t piece = 0, out_piece = 0, device_bytes = 0;
-    size_t last_card_item = 0;   // the plan's last card read: RAM reads queued before it may run beside the card reads
-    for (size_t i = 0; i < items.size(); ++i)
-        if (items[i].from == nullptr && items[i].dev != nullptr) last_card_item = i;
-    size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
-    for (size_t i = 0; i < items.size(); ++i) {
-        if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
-        // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
-        const bool from_file = items[i].from == nullptr;
-        auto* pending = items[i].ready && from_file && items[i].host ? &remaining[items[i].ready.get()] : nullptr;
-        if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
-        std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;
-        for (uint64_t off = 0; off < items[i].bytes; off += step) {
-            tasks.push_back(Task{(uint32_t) i, off, std::min<uint64_t>(step, items[i].bytes - off), pending});
-            if (pending) ++*pending;
-            if (&tasks == &host_reads && i < last_card_item) early_ram = host_reads.size();
-            piece = std::max(piece, tasks.back().len);
-            if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, tasks.back().len));
-        }
+    for (const auto& kv : tp.ready) {
+        // operator[] default-constructs the counter; atomic<size_t> is assignable from size_t.
+        auto& slot = remaining[(const std::function<void()>*) (uintptr_t) kv.first];
+        slot = kv.second;
     }
-    // one card after the other, in the engine's card order (the main card, the current device, then the others by
-    // ordinal), so each card's share is complete before the next begins: the drive is slower than any card's link
-    int main_card = 0;
-    if (cudaGetDevice(&main_card) != cudaSuccess) main_card = 0;
-    const auto card_rank = [&](int d) { return d == main_card ? -1 : d; };
-    std::stable_sort(rounds[0].begin(), rounds[0].end(), [&](const Task& a, const Task& b) {
-        return card_rank(items[a.item].device) < card_rank(items[b.item].device);
-    });
-    const size_t device_tasks = rounds[0].size();
-    rounds[0].insert(rounds[0].end(), host_reads.begin(), host_reads.end());
-    const int n_workers = (int) std::min<size_t>((size_t) m.threads, std::max(rounds[0].size(), rounds[1].size()));
+    for (int rr = 0; rr < 2; ++rr)
+        for (auto& t : rounds[rr]) {
+            const LoadItem& it = items[t.item];
+            // a file-to-host read with a completion handle counts its pieces down on it.
+            if (it.ready && it.from == nullptr && it.host)
+                t.remaining = &remaining[(const std::function<void()>*) (uintptr_t) it.ready.get()];
+        }
+    const uint64_t piece = tp.piece, out_piece = tp.out_piece, device_bytes = tp.device_bytes;
+    const size_t last_card_item = (size_t) tp.last_card_item;   // RAM reads queued before it may run beside the card reads
+    const size_t early_ram = (size_t) tp.early_ram;             // the first of those RAM reads
+    const size_t device_tasks = (size_t) tp.device_tasks;
+    const int n_workers = (int) std::min<uint64_t>((uint64_t) m.threads, tp.n_workers);
     if (!m.staging(n_workers, round_up(piece), out_piece > 0 ? round_up(out_piece) + kAlign : 0, any_dev, err)) return false;
 
     int prev_device = 0;
@@ -803,7 +862,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         failed.store(true);
     };
 
-    auto work = [&](int wi, const std::vector<Task>& tasks, std::atomic<size_t>& next) {
+    auto work = [&](int wi, const std::vector<Task>& tasks, std::atomic<size_t>& next,
+                    const std::vector<uint64_t>* sched_seq) {
         Worker& w = *m.workers[(size_t) wi];
         std::map<int, DevState*> devs;   // the devices this round's copies of this worker went to
         bool pending[2] = {false, false};
@@ -830,9 +890,16 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             return s;
         };
 
+        size_t seq_i = 0;
         for (;;) {
-            const size_t ti = take(wi, tasks, next);
-            if (ti >= tasks.size() || failed.load()) break;
+            size_t ti;
+            if (sched_seq != nullptr) {   // M216: the Blood static per-worker schedule.
+                if (seq_i >= sched_seq->size() || failed.load()) break;
+                ti = (*sched_seq)[seq_i++];
+            } else {
+                ti = take(wi, tasks, next);
+                if (ti >= tasks.size() || failed.load()) break;
+            }
             const Task& t = tasks[ti];
             const LoadItem& it = items[t.item];
             if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load() == 0) host_label(ti);
@@ -886,7 +953,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 (void) cudaEventRecord(ds->ev[s], ds->stream);
                 pending[s] = true;
                 pending_dev[s] = it.device;
-                if (const auto& copy = mirror[t.item]; copy.dst) {
+                if (const auto& copy = tp.mirror[t.item]; copy.dst) {
                     // The staged bytes stay immutable until the device copy completes.
                     std::memcpy(copy.dst + t.off, src, (size_t) t.len);
                     LoadProgress::placed(t.len, share_of[copy.item]);
@@ -908,18 +975,46 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         }
     };
 
-    for (const std::vector<Task>& tasks : rounds) {   // each round's copies are complete before the next round reads them
-        if (&tasks == &rounds[1] && !failed.load())   // the reads have landed: the plan's steps, before the copies
+    // M216: the host worker dispatch. Default: the stock dynamic take() dispatch. BLOOD_M216_DISPATCH=1:
+    // the pure Blood static per-worker schedule (which task indices each worker processes, in order),
+    // with the device-first round-0 ordering, the early-RAM workers and the ready grouping.
+    const bool use_blood_dispatch = m216::blood_dispatch_enabled();
+    m216::DispatchSchedule sched;
+    if (use_blood_dispatch) {
+        std::string derr;
+        if (!m216::blood_dispatch(items, tp.round0, tp.round1, device_tasks, early_ram,
+                                  (uint64_t) n_workers, (uint64_t) kRamFirst, sched, derr)) {
+            err = derr;
+            return false;
+        }
+    }
+    for (int rnd = 0; rnd < 2; ++rnd) {   // each round's copies are complete before the next round reads them
+        const std::vector<Task>& tasks = rounds[rnd];
+        if (rnd == 1 && !failed.load())   // the reads have landed: the plan's steps, before the copies
             for (const auto& step : plan.steps()) {
                 std::string e;
                 if (!step(e)) { fail(e); break; }
             }
         if (tasks.empty() || failed.load()) continue;
         std::atomic<size_t> next{0};
-        const int n = (int) std::min<size_t>((size_t) n_workers, tasks.size());
+        std::vector<std::vector<uint64_t>> wsched;
+        int n;
+        if (use_blood_dispatch) {
+            const auto& rs = rnd == 0 ? sched.round0 : sched.round1;
+            n = (int) rs.n_workers;
+            wsched = rs.worker_tasks;
+            if (n <= 0) n = 1;
+        } else {
+            n = (int) std::min<size_t>((size_t) n_workers, tasks.size());
+        }
         std::vector<std::thread> pool;
-        for (int i = 1; i < n; ++i) pool.emplace_back(work, i, std::cref(tasks), std::ref(next));
-        work(0, tasks, next);
+        for (int i = 1; i < n; ++i) {
+            const std::vector<uint64_t>* seq =
+                use_blood_dispatch && i < (int) wsched.size() ? &wsched[i] : nullptr;
+            pool.emplace_back(work, i, std::cref(tasks), std::ref(next), seq);
+        }
+        const std::vector<uint64_t>* seq0 = use_blood_dispatch && !wsched.empty() ? &wsched[0] : nullptr;
+        work(0, tasks, next, seq0);
         for (auto& t : pool) t.join();
     }
     if (any_dev) (void) cudaSetDevice(prev_device);

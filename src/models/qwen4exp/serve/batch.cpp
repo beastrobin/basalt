@@ -4,6 +4,8 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/astra_slot_window_host.hpp"   // Astra P1 (M320): the batch window assembly + result adjudication Blood bridge
+#include "basalt/core/astra_round_phase.hpp"   // Astra P0 (M325): phased capture and typed fallback
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
@@ -24,17 +26,51 @@ uint64_t Engine::row_hash(int c, int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
+    // Astra P0 (M325): under BLOOD_ASTRA_ROUND_BEGIN Blood decides the round's host planning. C++ keeps the
+    // actual device / OS operations and RE-CAPTURES the state between apply_pending / ba_join / xq_advance (the
+    // mode 1 re-plan), so the round is planned in phases, never from one round-start snapshot.
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+    const bool rb_blood = basalt::core::astra_round::blood_m325_enabled();
+    const bool rb_loan_pending = (loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty())));
+    // M331 (Luna's second defect): OFF must NEVER dispatch into Blood. The old code called blood_round_plan
+    // UNCONDITIONALLY (even with rb_blood=false) and astra_round_begin_host.cpp's rb_run counted the dispatch
+    // as success regardless of env, so BLOOD_ASTRA_ROUND_BEGIN=OFF was invalid (it still dispatched into Blood
+    // + counted, m325_round_calls > 0 with the flag off). Now OFF -> blood_round_plan is NOT called (no Blood
+    // dispatch at all), rb_ok=false, and the EXACT stock values are used downstream (typed fallback). ON ->
+    // dispatch, rb_ok = the Blood status.
+    basalt::core::astra_round::RoundPlan rb_plan{};
+    bool rb_ok = false;
+    if (rb_blood) {
+        rb_plan = basalt::core::astra_round::blood_round_plan(
+            rb_loan_pending, pipe_since_upkeep_ > 0, pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs, keep_own_,
+            batch_adapt, false, xq_stage != 0, ba_job, pending.empty(), multi_gpu, !drive.d.usage.empty(),
+            o.adapt_every, ba_win, bt_windows, running, give_back_due_);
+        rb_ok = basalt::core::astra_round::last_status() == basalt::core::astra_round::AstraP0Status::Ok;
+    }
+#endif
     // A multi-slot server completes the return here, before the adaptive round ranks: ranking around the
     // loan-protected experts would pick different victims than the synchronous refill's restored residency.
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+    if ((rb_ok ? rb_plan.do_finish_loan_return : rb_loan_pending) && !finish_loan_return(true, e)) return false;
+    if (rb_ok ? rb_plan.bt_drain_inc : (pipe_since_upkeep_ > 0)) {   // round_begin runs only on the serial path, so a count here is exactly one drain
+        ++bt_drain;
+        if (rb_ok ? rb_plan.bt_drain_upkeep_inc : (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs)) ++bt_drain_upkeep;
+    }
+#else
     if ((loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty()))) &&
         !finish_loan_return(true, e)) return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
         if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
     }
+#endif
     pipe_since_upkeep_ = 0;   // (nothing is in flight here: the pipeline's upkeep is this call)
     pipe_ok_ = false;
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+    if (rb_ok ? rb_plan.do_release_kept : !keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
+#else
     if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
+#endif
         release_kept_own();
     }
     const Clock::time_point rb0 = Clock::now();
@@ -75,10 +111,19 @@ bool Engine::round_begin(int running, std::string& e) {
         bt_windows = bt_rows = 0;
         bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;
     }
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+    slots_running_ = rb_ok ? (int) rb_plan.slots_running : running;
+    kv_keep_routed = rb_ok ? rb_plan.kv_keep_routed : (running > 1);   // a fit while slots decode keeps their routed experts
+#else
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
+#endif
     chains_[1].unkept = false;   // nothing is in flight here: a stage 0 that failed after its reserve must not hold the flag
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+    if (rb_ok ? rb_plan.do_give_back : give_back_due_) {
+#else
     if (give_back_due_) {
+#endif
         give_back_due_ = false;
         std::string ge;
         if (!pipe_give_back(ge) && !ge.empty()) basalt::log::warn("basalt serve", "pipe batch: chain B keeps its VRAM (%s)", ge.c_str());
@@ -91,25 +136,64 @@ bool Engine::round_begin(int running, std::string& e) {
     Host::mark(Host::kApplyPending);
     bool any_loan_out = false;
     for (const PfPart& p : pf_parts) any_loan_out = any_loan_out || !p.lent.empty();
-    if (batch_adapt && !any_loan_out) {
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+    // RE-CAPTURE after apply_pending: any_loan_out is now the real value (apply_pending may have changed
+    // pf_parts.lent), so the adaptive branch is re-planned on the recaptured state, not the round-start snapshot.
+    if (rb_blood) {
+        rb_plan = basalt::core::astra_round::blood_round_plan(
+            rb_loan_pending, false, false, keep_own_, batch_adapt, any_loan_out, xq_stage != 0, ba_job,
+            // In mode 0 ba_win is used only for the post-increment stats flag.
+            pending.empty(), multi_gpu, !drive.d.usage.empty(), o.adapt_every, ba_win + 1, bt_windows, running, give_back_due_);
+        rb_ok = basalt::core::astra_round::last_status() == basalt::core::astra_round::AstraP0Status::Ok;
+    }
+    const int rb_branch = rb_ok ? rb_plan.adaptive_branch : (batch_adapt && !any_loan_out ? 1 : (multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0 ? 2 : 0));
+#else
+    const int rb_branch = (batch_adapt && !any_loan_out) ? 1 : ((multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) ? 2 : 0);
+#endif
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+    // Re-read mutable fields at each phase. Each result has its own typed status;
+    // an earlier failure must not bypass later recapture, nor a prior Ok mask it.
+    auto rb_phase = [&](int was, int branch) {
+        using namespace basalt::core::astra_round;
+        return choose_adaptive(rb_blood, {ba_job, xq_stage, was, pending.empty(), ba_win,
+                                         o.adapt_every, multi_gpu, !drive.d.usage.empty(), branch},
+                               blood_adaptive_replan, last_status);
+    };
+#endif
+    if (rb_branch == 1) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
         // each step lands at its window count, whether or not the copies are done (the window waits for them): which
         // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
         // finish would change a row's bits from run to run
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+        if (rb_phase(xq_stage, 1).do_ba_join) {
+#else
         if (ba_job) {
+#endif
             Host::mark(-1);
             ba_join();
             Host::mark(Host::kAdaptJoin);
         }
         {
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+            // Replan after the join, then again after a successful xq_advance;
+            // copy_trigger needs the *observed* pre/post stage transition.
+            const auto rb_replan = rb_phase(xq_stage, 1);
+            if (rb_replan.do_xq_advance) {
+#else
             if (xq_stage != 0) {
+#endif
                 const int was = xq_stage;
                 ok = xq_advance(true);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
                 // for them while the worker runs them
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+                if (ok && rb_phase(was, 1).copy_trigger) {
+#else
                 if (ok && was == 1 && xq_stage == 2) {
+#endif
                     if (std::function<void()> copies = ver.take_post_launch()) {
                         if (basalt::core::diagnostics().decode_timing) {
                             ba_thr.run([this, copies = std::move(copies)] {
@@ -125,7 +209,12 @@ bool Engine::round_begin(int running, std::string& e) {
                     }
                 }
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
+            }
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+            else if (rb_replan.do_xq_round) {
+#else
+            else if (ba_win % o.adapt_every == 0) {
+#endif
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
@@ -138,7 +227,11 @@ bool Engine::round_begin(int running, std::string& e) {
         if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
         if (!ok) { e = "an adaptive refill failed"; return false; }
         ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+        if (rb_ok ? rb_plan.stats_2000 : (ba_win % 2000 == 0 && ba_win > 0)) {   // the swap rate and the hit rate over the last 2000 windows
+#else
         if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
+#endif
             const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
             basalt::log::info("basalt batch adapt", "window %lld: %lld swaps in %lld rounds, VRAM hits %.2f and CPU "
                                  "experts %.2f per layer-window, %lld rounds ranked during the drafts", (long long) ba_win,
@@ -147,10 +240,17 @@ bool Engine::round_begin(int running, std::string& e) {
                          (long long) (ba_ahead - ba_ahead_l));
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m; ba_ahead_l = ba_ahead;
         }
-    } else if (multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) {
+    } else if (rb_branch == 2) {
         // a layer split: the plain round; each swap stays inside its layer's own stage cache
         const Clock::time_point ta = Clock::now();
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+        // Exactly one increment on ON, OFF, or typed failure. Pass that actual
+        // post-increment value to the adaptive planner.
+        basalt::core::astra_round::advance_adaptive_window(ba_win);
+        if (rb_phase(xq_stage, 2).do_adapt) {
+#else
         if (++ba_win % o.adapt_every == 0 && pending.empty()) {
+#endif
             if (!adapt()) { e = "an adaptive refill failed"; return false; }
             if (!pending.empty()) {
                 res_upload();   // the evicted experts leave every device's table before the next window
@@ -159,7 +259,11 @@ bool Engine::round_begin(int running, std::string& e) {
             ++ba_rounds;
         }
         ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+        if (rb_ok ? rb_plan.stats_2000 : (ba_win % 2000 == 0 && ba_win > 0)) {   // the swap rate and the hit rate over the last 2000 windows
+#else
         if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
+#endif
             const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
             basalt::log::info("basalt batch adapt", "split window %lld: %lld swaps in %lld rounds, VRAM hits %.2f and CPU "
                                  "experts %.2f per layer-window", (long long) ba_win, (long long) (ba_swaps - ba_swaps_l),
@@ -171,22 +275,27 @@ bool Engine::round_begin(int running, std::string& e) {
     {   // the pipeline's standing conditions: nothing changes them until the next round_begin (a KV move clears pipe_ok_;
         // swaps start here, loans and reads are commands, which drain the pipeline first, and a window whose graphs are
         // held captures nothing)
-        int why = 0, why_v = -1, why_r = 0;
-        if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (std::any_of(vis_slot.begin(), vis_slot.end(), [](const SlotVision& s) { return !s.imgs.empty(); })) why = 2;
-        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
-        else if (!pipe_experts_home()) why = 7;
-        else {
-            basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
-            for (int k = 0; k < 4 && why == 0; ++k) {
-                if (!vs[k]->zero_doorbell()) why = 4;
-                else if (vs[k]->batch_streamed()) why = 5;
-                else
-                    for (int R = 1; R <= ver.max_t() && why == 0; ++R)
-                        if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
-                if (why != 0) why_v = k;
-            }
-        }
+        // Capture only the state that stock would read. Early reasons 1/2/3/7
+        // must never touch any verifier (the second chain can legally be absent).
+        using namespace basalt::core::astra_round;
+        basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+        const bool capture = rb_blood;
+#else
+        const bool capture = false;
+#endif
+        const auto state = collect_admission(capture, pipe_batch_on, n_stages, xq_stage != 0,
+            ba_job, !pending.empty(), vs,
+            [&] { return std::any_of(vis_slot.begin(), vis_slot.end(), [](const SlotVision& s) { return !s.imgs.empty(); }); },
+            [&] { return pipe_experts_home(); }, [&] { return ver.max_t(); });
+#ifdef BLOOD_ASTRA_ROUND_BEGIN
+        // Early rejects still dispatch mode 2 with an empty verifier vector.
+        // No query is repeated on typed fallback; use the exact captured stock gate.
+        const auto admission = choose_admission(rb_blood, state, blood_admission_reason, last_status);
+#else
+        const auto admission = state.stock;
+#endif
+        const int why = admission.why, why_v = admission.why_v, why_r = admission.why_r;
         pipe_ok_ = why == 0;
         if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
             static const char* const text[8] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
@@ -244,6 +353,98 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     int R = 0, pen_h = 0;
     for (int i = 0; i < n; ++i)
         if (!df_rings(ss[i]->b_, e)) return false;
+#ifdef BLOOD_ASTRA_SLOT_WINDOW
+    if (basalt::core::astra::blood_m320_enabled()) {
+        // Astra P1 (M320): the window assembly in pure Blood (astra_slot_window_host mode 0): the slots / lens / pos /
+        // tok assembly + the per-slot r0 / rows / pos0 / own / reading_win, the draft reuse decision (the sampling
+        // conditions, the bank, the position, the anchor, the length, the per-token match), the penalty-history matrix
+        // (left-padded -1 at the widest history width), the per-row adapter expansion (non-piped). C++ keeps the actual
+        // data / device copies (the penalty-history device_copy) + the executor (run_slot_segs_one) + the side effects
+        // (clear_drawn above, df_rings, set_slot_sampling, set_batch_history, the dflash2 device pointers). Coordinate
+        // with TK (the expert cache slot layout / the dflash2 device pointers stay C++); M292 untouched (OFF both arms).
+        std::vector<basalt::core::astra::ReqInput> ri(n);
+        std::vector<basalt::core::astra::SlotInput> si(n);
+        for (int i = 0; i < n; ++i) {
+            const basalt::model::DecodeRequest& r = reqs[i];
+            Session& s = *ss[i];
+            basalt::kernels::SamplerParams sp = s.sampling(r);
+            ri[i].n_tokens = r.n_tokens; ri[i].pos = r.pos; ri[i].drawn_drafts = r.drawn_drafts;
+            ri[i].history_len = r.history != nullptr ? r.history_len : 0;
+            ri[i].has_history = r.history != nullptr;
+            ri[i].sp_draw_drafts = sp.draw_drafts; ri[i].sp_greedy = sp.greedy;
+            ri[i].sp_temperature_positive = sp.temperature > 0.0f;
+            ri[i].tokens.assign(r.tokens, r.tokens + r.n_tokens);
+            if (r.history != nullptr) ri[i].history.assign(r.history, r.history + (size_t) r.n_tokens * r.history_len);
+            si[i].b = s.b_; si[i].drawn_valid = drawn[i].valid; si[i].drawn_pos = drawn[i].pos;
+            si[i].drawn_anchor = drawn[i].anchor; si[i].drawn_n = drawn[i].n; si[i].drawn_bank = drawn[i].bank;
+            si[i].n_dr = s.n_dr_; si[i].dr.assign(s.dr_, s.dr_ + s.n_dr_);
+            si[i].adapter_of = adapter_of(s.b_);
+        }
+        const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+        auto wa = basalt::core::astra::blood_window_assemble(n, MR, df_on, pipe_batch_on, draw_scale > 0.0f,
+                w.piped, g.adapters != nullptr && g.adapters->experts(), c & 1,
+                df_on ? (int64_t) dflash2.config().top_k : 0, ri, si);
+        if (wa.code == 1) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+        if (wa.code == 2) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
+        if (wa.code == 0) {
+            int Rb = 0;
+            for (int i = 0; i < n; ++i) {
+                const basalt::model::DecodeRequest& r = reqs[i];
+                Session& s = *ss[i];
+                s.chain_ = c & 1;
+                slots[i] = wa.slots[i];
+                basalt::kernels::SamplerParams sp = s.sampling(r);
+                s.last_sp_ = sp;
+                sp.n_drawn = wa.n_drawn[i];
+                sp.drafts = nullptr; sp.q_ids = nullptr; sp.q_p = nullptr; sp.q_n = 0;
+                if (wa.n_drawn[i] > 0) {
+                    sp.q_ids = dflash2.slot_q_ids_dev(s.b_, drawn[i].bank);
+                    sp.q_p = dflash2.slot_q_p_dev(s.b_, drawn[i].bank);
+                    sp.q_n = (int) wa.draft_top_k;
+                }
+                ch.v0->set_slot_sampling(s.b_, sp);
+                if (g.adapters != nullptr) ch.v0->set_slot_adapter(s.b_, adapter_of(s.b_));
+                lens[i] = wa.lens[i];
+                pos[i] = wa.pos[i];
+                s.r0_ = Rb;
+                s.rows_ = r.n_tokens;
+                s.pos0_ = r.pos;
+                s.own_ = r.drawn_drafts;
+                s.reading_win_ = r.sampling == nullptr;
+                if (df_on && s.reading_win_) dflash2.note_prompt(r.tokens, r.n_tokens);
+                std::copy(wa.tok.data() + Rb, wa.tok.data() + Rb + r.n_tokens, tok + Rb);
+                Rb += r.n_tokens;
+            }
+            int pen_hb = (int) wa.pen_h;
+            int32_t* dhb = (c & 1) != 0 && d_hist_b != nullptr ? d_hist_b : d_hist;
+            if (pen_hb > 0) {
+                const basalt::core::OnDevice on_h(hist_dev);
+                if (basalt::core::device_copy(dhb, wa.penalty.data(), (size_t) Rb * (size_t) pen_hb * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    e = "batch: the penalty histories could not be staged"; return false;
+                }
+            }
+            ch.v0->set_batch_history(pen_hb > 0 ? dhb : nullptr, pen_hb);
+            if (!w.piped) {
+                drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false; drive.d.row_adapter = nullptr;
+                if (wa.row_adapter_active) {
+                    row_adapter.assign(wa.row_adapter.begin(), wa.row_adapter.end());
+                    drive.d.adapters = g.adapters; drive.d.row_adapter = row_adapter.data();
+                }
+            }
+            if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(Rb), e)) return false;
+            w.n = n; w.R = Rb; w.w0 = Clock::now();
+            if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
+                auto adj = basalt::core::astra::blood_adjudicate(false, false, w.piped, ch.v0->zero_doorbell(),
+                        ch.v1 ? ch.v1->zero_doorbell() : false, drive.d.failed, drive.d.fail != nullptr, false);
+                if (adj.fail_code == 1 && drive.d.fail) e = drive.d.fail;
+                if (adj.fold_revoke) ch.v0->fold_revoke_window();
+                return false;
+            }
+            return true;
+        }
+        // wa.code < 0 (DllFail / BloodErr / Truncated / Exc / Unsupported) -> fall through to stock (typed fallback).
+    }
+#endif
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
         if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
@@ -342,6 +543,33 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
         ok = nx->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, win_pool_fn, v->next_user(), ch.out, e);
         v = nx;
     }
+#ifdef BLOOD_ASTRA_SLOT_WINDOW
+    if (basalt::core::astra::blood_m320_enabled()) {
+        // Astra P1 (M320): the S0 / S1 different revoke / failed order adjudication in pure Blood (mode 1). s0 already
+        // ran (card-0 stage ok), so s0_ok = true here; ok is the chain tail's result. C++ keeps the executor
+        // (run_slot_segs_one above), fold_revoke_window, the counters. Blood decides the failure / revoke / success
+        // order; a missing DLL / a Blood error / a typed unsupported falls through to stock (typed fallback).
+        auto adj = basalt::core::astra::blood_adjudicate(true, ok, w.piped, ch.v0->zero_doorbell(), ch.v1->zero_doorbell(),
+                drive.d.failed, drive.d.fail != nullptr, loan_return_.state.active());
+        if (!adj.final_ok) {
+            if (adj.fail_code == 1 && drive.d.fail) e = drive.d.fail;
+            if (adj.fold_revoke) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
+            return false;
+        }
+        if (adj.windows_increment) ++loan_return_.windows;
+        const int R = w.R;
+        const int n = w.n;
+        ch.rows = R;
+        ch.segs = n;
+        if (ch.v0->fold_on()) ch.ticket = ch.v0->fold_ticket();
+        if (!w.piped) measure_link(w.chain);
+        bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w.w0).count();
+        ++bt_windows;
+        bt_rows += R;
+        last_window_end_ = Clock::now();
+        return true;
+    }
+#endif
     const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host
     if (!ok || (rang && drive.d.failed)) {
         if (rang && drive.d.failed && drive.d.fail) e = drive.d.fail;

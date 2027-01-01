@@ -1,0 +1,210 @@
+namespace bbm5a
+
+// MF15: the ERNIE-5.5-Flash actual session state / continuation / checkpoint / KV restore in pure Blood (ernie55
+// session_state.cpp running_bytes / running_restored / cells_bytes / can_copy_cells_from / save_cells / trim_kv are
+// the consumers). Blood is the decision-maker for the ERNIE-5.5 session's state / continuation / checkpoint / KV
+// restore -- the running bytes (the HCA layers' window + 2 * state bytes), the running restore (the checkpoint must
+// not exceed valid cells, else the cells are dropped), the cached cells bytes (the DSA layers' positions * (dsa_row +
+// idx_row) + the HCA layers' (positions / ratio + 1) * hca_row), the positional cache copy check (the two sessions
+// of the same model, same nc / split / cut / hca / dsa sizes, positions within context / cells_valid / backed), the
+// save cells sizing (the DSA k / v + the HCA pooled rows) and the elastic KV trim (the target, the freed positions)
+// -- C keeps the GPU kernel / launch and the OS IO. This is the ERNIE-5.5 actual session state / continuation /
+// checkpoint / KV restore (the ernie55 session, BEYOND MF9's cache / context planning -- context_policy.hpp
+// dsa_bytes_per_position / bytes_per_position / dsa_base_positions / startup_positions / startup_kv_bytes /
+// plan_context); MF9 did the ERNIE-5.5 cache / context planning, this is the ERNIE-5.5 session's own state /
+// Source provenance comment omitted.
+// NVFP4.basalt); the pack is read-only metadata (not loaded), the formulas are geometry-driven. The decisions:
+//   running_bytes            - session_state.cpp:8-17: for each layer l, if !is_dsa(l) -> tot += s.win_bytes + 2 *
+//                            s.state_bytes (the HCA layers). running_bytes = n_hca * (win_bytes + 2 * state_bytes).
+//   running_restored_validate - session_state.cpp:43-52: pos < 0 || pos > cells_valid -> error "ernie55: checkpoint
+//                            exceeds valid cells", cells_valid_out = 0; else cells_valid_out = pos.
+//   cells_bytes              - session_state.cpp:60-73: positions <= 0 -> 0; for each layer l, if is_dsa(l) -> tot +=
+//                            positions * (dsa_r + idx_r); else ratio = max(1, compress_ratios[l]); tot += (positions /
+//                            ratio + 1) * hca_r. cells_bytes = n_dsa * positions * (dsa_r + idx_r) + n_hca *
+//                            (positions / ratio + 1) * hca_r.
+//   can_copy_cells_from      - session_state.cpp:75-94: positions < 0 || positions > context || positions >
+//                            cells_valid || positions > backed || !nc_match || !split_match || !cut_match ||
+//                            !hca_size_match || !dsa_size_match -> false.
+//   save_cells_positions     - session_state.cpp:144-194: positions < 0 || positions > context -> error "ernie55:
+//                            positions past context"; DSA: k.k = positions * dsa_r, k.v = positions * idx_r; HCA: rows
+//                            = positions / ratio + 1, k.pooled = rows * hca_r. dsa_k_bytes = n_dsa * positions * dsa_r;
+//                            dsa_v_bytes = n_dsa * positions * idx_r; hca_pooled_bytes = n_hca * (positions / ratio + 1)
+//                            * hca_r.
+//   trim_kv                  - session_state.cpp:441-477: !elastic -> 0; target = keep <= kv_base ? kv_base :
+//                            min(context, (keep + kGrowPositions - 1) / kGrowPositions * kGrowPositions); backed <=
+//                            target -> 0; freed = backed - target.
+// Constants: hca_r 608 (kHcaFp8RowBytes), dsa_r 656 (kDsaFp8RowBytes), idx_r 68 (kIdxFp4RowBytes), kGrowPositions
+// (the elastic KV grow granularity). Sizes use mf15_wide_mul (shift-add, exact mod 2^64, proven in MF3) since n_hca *
+// (win_bytes + 2 * state_bytes) / n_dsa * positions * (dsa_r + idx_r) / n_hca * (positions / ratio + 1) * hca_r /
+// n_dsa * positions * dsa_r cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF15_K_HCA_ROW: u64 = 608u64    // kHcaFp8RowBytes (cache_layout.hpp)
+const MF15_K_DSA_ROW: u64 = 656u64    // kDsaFp8RowBytes (cache_layout.hpp)
+const MF15_K_IDX_ROW: u64 = 68u64     // kIdxFp4RowBytes (cache_layout.hpp)
+
+fn mf15_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf15_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf15_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n_hca * (win_bytes + 2 *
+// state_bytes) / n_dsa * positions * (dsa_r + idx_r) / n_hca * (positions / ratio + 1) * hca_r / n_dsa * positions *
+// dsa_r cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+fn mf15_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf15_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf15_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf15_ernie55_session_state")
+pub fn mf15_ernie55_session_state(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf15: input too short"); return 1u64; }
+    let mode = mf15_rd(inp, 0u64);
+
+    if mode == 0u64 {   // running_bytes(win_bytes, state_bytes, n_hca).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf15: running_bytes input too short"); return 1u64; }
+        let win_bytes = mf15_rd(inp, 8u64);
+        let state_bytes = mf15_rd(inp, 16u64);
+        let n_hca = mf15_rd(inp, 24u64);
+        // running_bytes = n_hca * (win_bytes + 2 * state_bytes) (the HCA layers).
+        mf15_wr(mut out, 0u64, mf15_wide_mul(n_hca, win_bytes + mf15_wide_mul(2u64, state_bytes)));
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // running_restored_validate(pos, cells_valid).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf15: running_restored_validate input too short"); return 1u64; }
+        let pos = mf15_rd(inp, 8u64).to_i64();
+        let cells_valid = mf15_rd(inp, 16u64).to_i64();
+        // pos < 0 || pos > cells_valid -> error "ernie55: checkpoint exceeds valid cells", cells_valid_out = 0; else cells_valid_out = pos.
+        if pos < 0i64 || pos > cells_valid {
+            mf15_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf15_wr(mut out, 8u64, 1u64);   // error_code = 1
+            mf15_wr(mut out, 16u64, 0u64);  // cells_valid_out = 0
+            return 0u64;
+        }
+        mf15_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf15_wr(mut out, 8u64, 0u64);   // error_code = 0
+        mf15_wr(mut out, 16u64, pos.to_u64());   // cells_valid_out = pos
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // cells_bytes(positions, hca_r, dsa_r, idx_r, n_dsa, n_hca, ratio).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf15: cells_bytes input too short"); return 1u64; }
+        let positions = mf15_rd(inp, 8u64).to_i64();
+        let hca_r = mf15_rd(inp, 16u64);
+        let dsa_r = mf15_rd(inp, 24u64);
+        let idx_r = mf15_rd(inp, 32u64);
+        let n_dsa = mf15_rd(inp, 40u64);
+        let n_hca = mf15_rd(inp, 48u64);
+        let ratio = mf15_rd(inp, 56u64);
+        // positions <= 0 -> 0; cells_bytes = n_dsa * positions * (dsa_r + idx_r) + n_hca * (positions / ratio + 1) * hca_r.
+        if positions <= 0i64 {
+            mf15_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        let dsa_bytes = mf15_wide_mul(mf15_wide_mul(n_dsa, positions.to_u64()), dsa_r + idx_r);
+        let hca_bytes = mf15_wide_mul(n_hca, mf15_wide_mul(positions.to_u64() / ratio + 1u64, hca_r));
+        mf15_wr(mut out, 0u64, dsa_bytes + hca_bytes);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // can_copy_cells_from(positions, context, cells_valid, backed, nc_match, split_match, cut_match, hca_size_match, dsa_size_match).
+        if inp.len() < 80u64 { m193_write_str(mut err, "mf15: can_copy_cells_from input too short"); return 1u64; }
+        let positions = mf15_rd(inp, 8u64).to_i64();
+        let context = mf15_rd(inp, 16u64).to_i64();
+        let cells_valid = mf15_rd(inp, 24u64).to_i64();
+        let backed = mf15_rd(inp, 32u64).to_i64();
+        let nc_match = mf15_rd(inp, 40u64) != 0u64;
+        let split_match = mf15_rd(inp, 48u64) != 0u64;
+        let cut_match = mf15_rd(inp, 56u64) != 0u64;
+        let hca_size_match = mf15_rd(inp, 64u64) != 0u64;
+        let dsa_size_match = mf15_rd(inp, 72u64) != 0u64;
+        // positions < 0 || positions > context || positions > cells_valid || positions > backed || !nc_match || !split_match || !cut_match || !hca_size_match || !dsa_size_match -> false.
+        let ok = if positions < 0i64 || positions > context || positions > cells_valid || positions > backed ||
+                     !nc_match || !split_match || !cut_match || !hca_size_match || !dsa_size_match { 0i64 } else { 1i64 };
+        mf15_wr(mut out, 0u64, ok.to_u64());   // ok
+        mf15_wr(mut out, 8u64, if ok == 1i64 { 0u64 } else { 1u64 });   // error_code
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // save_cells_positions(positions, context, dsa_r, idx_r, hca_r, ratio, n_dsa, n_hca).
+        if inp.len() < 72u64 { m193_write_str(mut err, "mf15: save_cells_positions input too short"); return 1u64; }
+        let positions = mf15_rd(inp, 8u64).to_i64();
+        let context = mf15_rd(inp, 16u64).to_i64();
+        let dsa_r = mf15_rd(inp, 24u64);
+        let idx_r = mf15_rd(inp, 32u64);
+        let hca_r = mf15_rd(inp, 40u64);
+        let ratio = mf15_rd(inp, 48u64);
+        let n_dsa = mf15_rd(inp, 56u64);
+        let n_hca = mf15_rd(inp, 64u64);
+        // positions < 0 || positions > context -> error "ernie55: positions past context".
+        if positions < 0i64 || positions > context {
+            mf15_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf15_wr(mut out, 8u64, 1u64);   // error_code = 1
+            mf15_wr(mut out, 16u64, 0u64);  // dsa_k_bytes = 0
+            mf15_wr(mut out, 24u64, 0u64);  // dsa_v_bytes = 0
+            mf15_wr(mut out, 32u64, 0u64);  // hca_pooled_bytes = 0
+            return 0u64;
+        }
+        // dsa_k_bytes = n_dsa * positions * dsa_r; dsa_v_bytes = n_dsa * positions * idx_r; hca_pooled_bytes = n_hca * (positions / ratio + 1) * hca_r.
+        let dsa_k_bytes = mf15_wide_mul(mf15_wide_mul(n_dsa, positions.to_u64()), dsa_r);
+        let dsa_v_bytes = mf15_wide_mul(mf15_wide_mul(n_dsa, positions.to_u64()), idx_r);
+        let hca_pooled_bytes = mf15_wide_mul(n_hca, mf15_wide_mul(positions.to_u64() / ratio + 1u64, hca_r));
+        mf15_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf15_wr(mut out, 8u64, 0u64);   // error_code = 0
+        mf15_wr(mut out, 16u64, dsa_k_bytes);
+        mf15_wr(mut out, 24u64, dsa_v_bytes);
+        mf15_wr(mut out, 32u64, hca_pooled_bytes);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // trim_kv(keep, kv_base, context, backed, kGrowPositions, elastic).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf15: trim_kv input too short"); return 1u64; }
+        let keep = mf15_rd(inp, 8u64).to_i64();
+        let kv_base = mf15_rd(inp, 16u64).to_i64();
+        let context = mf15_rd(inp, 24u64).to_i64();
+        let backed = mf15_rd(inp, 32u64).to_i64();
+        let kGrowPositions = mf15_rd(inp, 40u64).to_i64();
+        let elastic = mf15_rd(inp, 48u64) != 0u64;
+        // !elastic -> 0; target = keep <= kv_base ? kv_base : min(context, (keep + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+        // backed <= target -> 0; freed = backed - target.
+        if !elastic {
+            mf15_wr(mut out, 0u64, 0u64);   // freed = 0
+            mf15_wr(mut out, 8u64, 0u64);   // target = 0
+            return 0u64;
+        }
+        let target = if keep <= kv_base { kv_base }
+                     else { mf15_min_i(context, (keep + kGrowPositions - 1i64) / kGrowPositions * kGrowPositions) };
+        let freed = if backed <= target { 0i64 } else { backed - target };
+        mf15_wr(mut out, 0u64, freed.to_u64());   // freed
+        mf15_wr(mut out, 8u64, target.to_u64());  // target
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf15: unknown mode");
+    return 1u64;
+}

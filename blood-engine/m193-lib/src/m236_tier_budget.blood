@@ -1,0 +1,300 @@
+namespace bbm5a
+
+// M236: the expert tiers' placement and RAM budget in pure Blood - where the experts live (plan_homes:
+// how many of a layer's experts the main card homes, the second card homes, RAM pins and the file
+// holds) and how the host RAM is budgeted across the tiers (split_ram_budgets across the split stages
+// with a 1-slot cache floor, scale_share the overflow-safe proportional share, v8_cap_places the v8
+// per-expert cap, unified_file_cache_slots and unified_carve_homes the unified-memory carve). Blood is
+// the decision-maker; C keeps the irreplaceable device memory, the file reads, the CUDA handles and
+// the ExpertTier state. Constants: the 1-slot cache floor is 2 * one_each_ram.
+//
+// Input `in` (little-endian), `in[0]` = mode.
+//   mode 0 (plan_homes): [8] n_expert, [16] main_slots, [24] peer_slots, [32] ram_slots, [40] ram_cap
+//        (i64, ram_cap -1 = the tier's size was given). out [0] main, [8] peer, [16] ram, [24] file.
+//   mode 1 (scale_share): [8] total, [16] part, [24] whole. out [0] q = floor(total*part/whole), capped
+//        at total (overflow-safe via the 128-bit product + long division).
+//   mode 2 (split_ram_budgets): [8] n_stages, [16] total_ram_bytes, [24] stages[n] (demand_bytes,
+//        one_each_ram; 16B). out [0] n, [8] budgets[n].
+//   mode 3 (v8_cap_places): [8] n_expert, [16] main_homes, [24] peer_slots, [32] slice_room, [40]
+//        compact_ram_total, [48] one_each_ram, [56] main_homes_bytes. out [0] cap_places.
+//   mode 4 (unified_file_cache_slots): [8] n_expert, [16] main_homes, [24] peer_slots, [32] top_k.
+//        out [0] slots.
+//   mode 5 (unified_carve_homes): [8] host_avail, [16] main_homes, [24] one_each_gpu, [32]
+//        one_each_ram, [40] gpu_reserve, [48] tier_reserve, [56] want_ram, [64] min_main. out [0] carve.
+
+const M236_U64MAX: u64 = 18446744073709551615u64
+
+fn m236_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m236_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// unified_ram_available_bytes: the host RAM left for the RAM tier after the main card's homes + reserve.
+fn m236_unified_avail(host_avail: u64, homes_bytes: u64, gpu_reserve: u64) -> u64 {
+    let commit = if homes_bytes <= M236_U64MAX - gpu_reserve { homes_bytes + gpu_reserve } else { M236_U64MAX };
+    if host_avail > commit { host_avail - commit } else { 0u64 }
+}
+
+// unified_ram_need_avail: the minimum unified_ram_available so want_ram pinned slots (+ one swap spare
+// + the 1/37th pinned-page tracking overhead) fit above tier_reserve.
+fn m236_unified_need(tier_reserve: u64, one_each_ram: u64, want_ram: i64) -> u64 {
+    if want_ram <= 0i64 || one_each_ram == 0u64 { return tier_reserve; }
+    let need_room = (want_ram.to_u64() + 1u64) * one_each_ram;
+    let need_above = need_room + (need_room + 35u64) / 36u64;
+    if tier_reserve <= M236_U64MAX - need_above { tier_reserve + need_above } else { M236_U64MAX }
+}
+
+// scale_share: the overflow-safe floor(total * part / whole), capped at total.
+fn m236_scale_share(total: u64, part: u64, whole: u64) -> u64 {
+    if total == 0u64 || part == 0u64 || whole == 0u64 { return 0u64; }
+    if part >= whole { return total; }
+    if part <= M236_U64MAX / total { return (total * part) / whole; }
+    // 128-bit product total * part, then long division by whole.
+    let a0 = total & 0xffffffffu64;
+    let a1 = total >> 32u64;
+    let b0 = part & 0xffffffffu64;
+    let b1 = part >> 32u64;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32u64) + (p01 & 0xffffffffu64) + (p10 & 0xffffffffu64);
+    let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64);
+    let lo = (p00 & 0xffffffffu64) | (mid << 32u64);
+    let q = 0u64;
+    let i = 0u64;
+    while i < 64u64 {
+        let carry = (hi >> 63u64) != 0u64;
+        hi = (hi << 1u64) | (lo >> 63u64);
+        lo = lo << 1u64;
+        q = q << 1u64;
+        if carry || hi >= whole {
+            hi = hi - whole;
+            q = q | 1u64;
+        }
+        i += 1u64;
+    }
+    if q < total { q } else { total }
+}
+
+@export("m236_tier_budget")
+pub fn m236_tier_budget(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m236: input too short"); return 1u64; }
+    let mode = m236_rd(inp, 0u64);
+
+    if mode == 0u64 {   // plan_homes: where a layer's experts live.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m236: plan_homes input too short"); return 1u64; }
+        let n_expert = m236_rd(inp, 8u64).to_i64();
+        let main_slots = m236_rd(inp, 16u64).to_i64();
+        let peer_slots = m236_rd(inp, 24u64).to_i64();
+        let ram_slots = m236_rd(inp, 32u64).to_i64();
+        let ram_cap = m236_rd(inp, 40u64).to_i64();
+        let peer = if peer_slots < n_expert { peer_slots } else { n_expert };
+        let left = n_expert - peer;
+        let homed = if main_slots < left { main_slots } else { left };
+        let roomy = ram_slots >= left && (ram_cap < 0i64 || ram_cap >= left + homed);
+        let main = if !roomy { homed } else { 0i64 };
+        let rest = left - main;
+        let ram = if ram_slots < rest { ram_slots } else { rest };
+        let file = rest - ram;
+        m236_wr(mut out, 0u64, main.to_u64());
+        m236_wr(mut out, 8u64, peer.to_u64());
+        m236_wr(mut out, 16u64, ram.to_u64());
+        m236_wr(mut out, 24u64, file.to_u64());
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // scale_share
+        if inp.len() < 32u64 { m193_write_str(mut err, "m236: scale_share input too short"); return 1u64; }
+        let total = m236_rd(inp, 8u64);
+        let part = m236_rd(inp, 16u64);
+        let whole = m236_rd(inp, 24u64);
+        m236_wr(mut out, 0u64, m236_scale_share(total, part, whole));
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // split_ram_budgets
+        if inp.len() < 24u64 { m193_write_str(mut err, "m236: split_ram_budgets input too short"); return 1u64; }
+        let n = m236_rd(inp, 8u64);
+        let total_ram = m236_rd(inp, 16u64);
+        let base = 24u64;
+        if inp.len() < base + n * 16u64 { m193_write_str(mut err, "m236: stages truncated"); return 1u64; }
+        if n == 0u64 || total_ram == 0u64 { m236_wr(mut out, 0u64, n); return 0u64; }
+        // floor_b[i] = min(demand, 2*one_each_ram); if the floors do not fit, drop them all.
+        let floor_sum = 0u64;
+        let floors_fit = true;
+        let fb_base = 512u64;   // floor_b scratch at out[fb_base + i*8]
+        let rn_base = fb_base + n * 8u64;   // rem_need scratch
+        let i = 0u64;
+        while i < n {
+            let demand = m236_rd(inp, base + i * 16u64);
+            let one_each = m236_rd(inp, base + i * 16u64 + 8u64);
+            let floor_b = if demand == 0u64 || one_each == 0u64 {
+                0u64
+            } else {
+                let two = if one_each <= M236_U64MAX / 2u64 { 2u64 * one_each } else { M236_U64MAX };
+                if demand < two { demand } else { two }
+            };
+            m236_wr(mut out, fb_base + i * 8u64, floor_b);
+            if floor_b > total_ram - floor_sum {
+                floors_fit = false;
+            }
+            floor_sum += floor_b;
+            i += 1u64;
+        }
+        if !floors_fit {
+            // the floors do not fit: drop them all (floor_b = 0, floor_sum = 0).
+            let j = 0u64;
+            while j < n { m236_wr(mut out, fb_base + j * 8u64, 0u64); j += 1u64; }
+            floor_sum = 0u64;
+        }
+        let rem_budget = total_ram - floor_sum;
+        // rem_need[i] = demand - floor_b; total_rem_need; last_active.
+        let total_rem_need = 0u64;
+        let last_active = n;
+        let j = 0u64;
+        while j < n {
+            let demand = m236_rd(inp, base + j * 16u64);
+            let floor_b = m236_rd(out, fb_base + j * 8u64);
+            let rem_need = demand - floor_b;
+            m236_wr(mut out, rn_base + j * 8u64, rem_need);
+            if rem_need > 0u64 {
+                last_active = j;
+                total_rem_need = if rem_need > M236_U64MAX - total_rem_need { M236_U64MAX } else { total_rem_need + rem_need };
+            }
+            j += 1u64;
+        }
+        // out[i] = floor_b + add; add = last_active ? min(left, rem_need) : min(scale_share(rem_budget, rem_need, total_rem_need), min(left, rem_need)).
+        let out_base = 8u64;   // budgets at out[8 + i*8]
+        let left = rem_budget;
+        let j = 0u64;
+        while j < n {
+            let floor_b = m236_rd(out, fb_base + j * 8u64);
+            let rem_need = m236_rd(out, rn_base + j * 8u64);
+            let add = 0u64;
+            if rem_need > 0u64 {
+                if j == last_active {
+                    add = if left < rem_need { left } else { rem_need };
+                } else {
+                    let share = m236_scale_share(rem_budget, rem_need, total_rem_need);
+                    let cap = if left < rem_need { left } else { rem_need };
+                    add = if share < cap { share } else { cap };
+                }
+            }
+            m236_wr(mut out, out_base + j * 8u64, floor_b + add);
+            left -= add;
+            j += 1u64;
+        }
+        // second pass: hand the leftover to the stages with room.
+        let j = 0u64;
+        while j < n && left > 0u64 {
+            let demand = m236_rd(inp, base + j * 16u64);
+            let cur = m236_rd(out, out_base + j * 8u64);
+            let room = demand - cur;
+            if room > 0u64 {
+                let extra = if left < room { left } else { room };
+                m236_wr(mut out, out_base + j * 8u64, cur + extra);
+                left -= extra;
+            }
+            j += 1u64;
+        }
+        m236_wr(mut out, 0u64, n);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // v8_cap_places
+        if inp.len() < 64u64 { m193_write_str(mut err, "m236: v8_cap_places input too short"); return 1u64; }
+        let n_expert = m236_rd(inp, 8u64);
+        let main_homes = m236_rd(inp, 16u64);
+        let peer_slots = m236_rd(inp, 24u64);
+        let slice_room = m236_rd(inp, 32u64);
+        let compact_ram_total = m236_rd(inp, 40u64);
+        let one_each_ram = m236_rd(inp, 48u64);
+        let main_homes_bytes = m236_rd(inp, 56u64);
+        if slice_room < compact_ram_total {
+            m236_wr(mut out, 0u64, if one_each_ram > 0u64 { slice_room / one_each_ram } else { 0u64 });
+            return 0u64;
+        }
+        let excess = slice_room - compact_ram_total;
+        let left = n_expert - (if peer_slots < n_expert { peer_slots } else { n_expert });
+        let homed = if main_homes < left { main_homes } else { left };
+        let extra = 0u64;
+        if homed > 0u64 && main_homes_bytes > 0u64 {
+            let h = homed;
+            if excess >= main_homes_bytes {
+                extra = h + (if one_each_ram > 0u64 { (excess - main_homes_bytes) / one_each_ram } else { 0u64 });
+            } else if excess <= M236_U64MAX / h {
+                extra = (excess * h) / main_homes_bytes;
+            } else {
+                // double fallback: min(h-1, excess * h / main_homes_bytes) in double.
+                let d = (excess.to_f64() * (h.to_f64() / main_homes_bytes.to_f64()));
+                let di = d.to_u64();
+                extra = if di < h - 1u64 { di } else { h - 1u64 };
+            }
+        } else if one_each_ram > 0u64 {
+            extra = excess / one_each_ram;
+        }
+        m236_wr(mut out, 0u64, n_expert + 1u64 + extra);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // unified_file_cache_slots
+        if inp.len() < 40u64 { m193_write_str(mut err, "m236: unified_file_cache_slots input too short"); return 1u64; }
+        let n_expert = m236_rd(inp, 8u64);
+        let main_homes = m236_rd(inp, 16u64);
+        let peer_slots = m236_rd(inp, 24u64);
+        let top_k = m236_rd(inp, 32u64);
+        let left = n_expert - (if peer_slots < n_expert { peer_slots } else { n_expert });
+        if left == 0u64 || main_homes >= left { m236_wr(mut out, 0u64, 0u64); return 0u64; }
+        let min_main = if top_k > 1u64 { top_k } else { 1u64 };
+        if main_homes <= min_main { m236_wr(mut out, 0u64, 0u64); return 0u64; }
+        let rest = left - main_homes;
+        let target = if 2u64 * top_k > 8u64 { 2u64 * top_k } else { 8u64 };
+        let cap_main = main_homes / 4u64;
+        let want = if rest < target { rest } else { target };
+        if want > cap_main { want = cap_main; }
+        m236_wr(mut out, 0u64, want);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // unified_carve_homes
+        if inp.len() < 72u64 { m193_write_str(mut err, "m236: unified_carve_homes input too short"); return 1u64; }
+        let host_avail = m236_rd(inp, 8u64);
+        let main_homes = m236_rd(inp, 16u64);
+        let one_each_gpu = m236_rd(inp, 24u64);
+        let one_each_ram = m236_rd(inp, 32u64);
+        let gpu_reserve = m236_rd(inp, 40u64);
+        let tier_reserve = m236_rd(inp, 48u64);
+        let want_ram = m236_rd(inp, 56u64).to_i64();
+        let min_main = m236_rd(inp, 64u64);
+        if want_ram <= 0i64 || main_homes <= min_main || one_each_gpu == 0u64 || one_each_ram == 0u64 {
+            m236_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        let need_avail = m236_unified_need(tier_reserve, one_each_ram, want_ram);
+        let homes = if main_homes > 0u64 { main_homes * one_each_gpu } else { 0u64 };
+        let cur_avail = m236_unified_avail(host_avail, homes, gpu_reserve);
+        if cur_avail >= need_avail { m236_wr(mut out, 0u64, 0u64); return 0u64; }
+        let short_bytes = need_avail - cur_avail;
+        let raw = (short_bytes + one_each_gpu - 1u64) / one_each_gpu;
+        let max_carve = main_homes - min_main;
+        m236_wr(mut out, 0u64, if raw >= max_carve { max_carve } else { raw });
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m236: unknown mode");
+    return 1u64;
+}

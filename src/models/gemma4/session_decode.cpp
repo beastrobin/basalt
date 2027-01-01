@@ -1,27 +1,84 @@
 // src/models/gemma4/session_decode.cpp - a Gemma 4 session's decode windows (its own and a batch's), the sampling calls
 // on a window's rows, and the assistant drafter's drafts.
 #include "models/gemma4/session_internal.hpp"
+#include "models/gemma4/session_lifecycle.hpp"
 
 #include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/mf23_gemma4_decode_forward_prompt.hpp"
+#include "basalt/core/mf27_gemma4_draft_planning.hpp"
 
 namespace basalt::models::gemma4 {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    // MF23: the decode window validate ext in pure Blood under BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT (mode 0):
+    // n_tokens < 1 -> Error "gemma4: an empty window"; pos < 0 || pos > cells_valid -> Error "gemma4: the window
+    // starts past valid cells"; stale && pos > 0 -> stale(); pos + n_tokens > context -> Refused "gemma4: the window
+    // runs past the context" (beyond MF4's mode 6 decode_window_validate).
+#ifdef BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf23::blood_mf23_enabled()) {
+        auto v = basalt::core::mf23::blood_decode_window_validate_ext((int64_t) r.n_tokens, (int64_t) r.pos,
+                (int64_t) cells_valid_, stale_, (int64_t) m_.context());
+        if (basalt::core::mf23::last_status() == basalt::core::mf23::Mf23Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "gemma4: an empty window"};
+            if (v.error_code == 2) return {model::Status::Error, "gemma4: the window starts past valid cells"};
+            if (v.error_code == 3) return stale();
+            if (v.error_code == 4) return {model::Status::Refused, "gemma4: the window runs past the context"};
+        }
+    }
+#endif
     if (r.n_tokens < 1) return {model::Status::Error, "gemma4: an empty window"};
-    if (r.pos < 0 || r.pos > cells_valid_) return {model::Status::Error, "gemma4: the window starts past valid cells"};
-    if (stale_ && r.pos > 0) return stale();
+    // MF4: the decode-window start validation in pure Blood under BLOOD_MF4_SESSION_LIFECYCLE
+    // (mf4_session_lifecycle mode 6): pos < 0 || pos > cells_valid -> 1; stale && pos > 0 -> 2; else 0.
+    int dw_e = mf4_decode_window_validate(r.pos, cells_valid_, stale_);
+    if (dw_e == 1) return {model::Status::Error, "gemma4: the window starts past valid cells"};
+    if (dw_e == 2) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
     cells_valid_ = r.pos;
     stale_ = true;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        const int n = std::min(kRows, r.n_tokens - t0);
-        const bool last = t0 + n == r.n_tokens;
-        const bool want = r.row_tokens || (last && (r.next_token || r.logits));
-        const int head = !want ? 0 : r.row_tokens ? n : 1;
+    // MF23: the decode window chunks in pure Blood under BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT (mode 1): n_chunks =
+    // (n_tokens + kRows - 1) / kRows; last_chunk_rows = n_tokens - (n_chunks - 1) * kRows (the stock keeps the for t0
+    // step kRows loop).
+    // M322: consume the Blood decode window chunks (n_chunks / last_chunk_rows) on a clean result; the stock
+    // ceil-div recompute is the typed fallback (the Blood chunks used to be discarded).
+    int n_chunks = 0, last_rows = 0;
+    bool chunks_ok = false;
+#ifdef BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf23::blood_mf23_enabled()) {
+        auto v = basalt::core::mf23::blood_decode_window_chunks((int64_t) r.n_tokens, (int64_t) kRows);
+        if (basalt::core::mf23::last_status() == basalt::core::mf23::Mf23Status::Ok) {
+            n_chunks = (int) v.n_chunks; last_rows = (int) v.last_chunk_rows; chunks_ok = true;
+        }
+    }
+#endif
+    if (!chunks_ok) {
+        n_chunks = (r.n_tokens + kRows - 1) / kRows;
+        last_rows = r.n_tokens - (n_chunks - 1) * kRows;
+    }
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int t0 = ci * kRows;
+        const int n = (ci == n_chunks - 1) ? last_rows : kRows;
+        const bool last = (ci == n_chunks - 1);
+        // MF23: the decode window head in pure Blood under BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT (mode 2): want =
+        // row_tokens || (last && (next_token || logits)); head = !want ? 0 : row_tokens ? n : 1.
+        // M322: consume the Blood want/head on a clean result; the stock computation is the typed fallback.
+        bool want = false; int head = 0; bool head_ok = false;
+#ifdef BLOOD_MF23_GEMMA4_DECODE_FORWARD_PROMPT
+        if (basalt::core::mf23::blood_mf23_enabled()) {
+            auto h = basalt::core::mf23::blood_decode_window_head((int64_t) n, r.row_tokens != nullptr, last,
+                    r.next_token != nullptr, r.logits != nullptr);
+            if (basalt::core::mf23::last_status() == basalt::core::mf23::Mf23Status::Ok) {
+                want = h.want; head = (int) h.head; head_ok = true;
+            }
+        }
+#endif
+        if (!head_ok) {
+            want = r.row_tokens || (last && (r.next_token || r.logits));
+            head = !want ? 0 : r.row_tokens ? n : 1;
+        }
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "gemma4: " + err};
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
@@ -193,29 +250,62 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.pending = 0;
+    // MF27: the draft_begin clamp in pure Blood under BLOOD_MF27_GEMMA4_DRAFT_PLANNING (mode 0): !has_drafter -> ec 1
+    // NotImplemented "gemma4: the pack has no drafter"; n = min(n, kRows - 1); n < 1 || pos < 1 || pos - 1 < win_pos ||
+    // pos - 1 >= win_pos + win_rows -> n_out = 0 (no state for the row before, return {}); else n_out = n.
+#ifdef BLOOD_MF27_GEMMA4_DRAFT_PLANNING
+    if (basalt::core::mf27::blood_mf27_enabled()) {
+        auto v = basalt::core::mf27::blood_draft_begin_clamp(m_.drafter() != nullptr, (int64_t) n, (int64_t) kRows,
+                pos, (int64_t) win_pos_, (int64_t) win_rows_);
+        if (basalt::core::mf27::last_status() == basalt::core::mf27::Mf27Status::Ok) {
+            if (v.error_code == 1) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
+            n = (int) v.n_out;
+        }
+    }
+#endif
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     n = std::min(n, kRows - 1);
     if (n < 1 || pos < 1 || pos - 1 < win_pos_ || pos - 1 >= win_pos_ + win_rows_) return {};   // no state for the row before
+    // MF27 mode 1: the fallback is local to each element.
+#ifdef BLOOD_MF27_GEMMA4_DRAFT_PLANNING
+    for (uint64_t j = 0; j < 3; ++j)
+        ds_.io_h[j] = basalt::core::mf27::draft_begin_io_or_stock(
+            basalt::core::mf27::blood_mf27_enabled(), pos, anchor, j);
+#else
     ds_.io_h[0] = (int32_t) pos;
     ds_.io_h[1] = (int32_t) pos - 1;
     ds_.io_h[2] = anchor;
+#endif
     cudaMemcpyAsync(ds_.io, ds_.io_h, 3 * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.in + g_.n_embd, tap_ + (size_t) (pos - 1 - win_pos_) * g_.n_embd, (size_t) g_.n_embd * 4,
                     cudaMemcpyDeviceToDevice, stream_);
     std::string err;
     try {
+        // MF27 mode 4: the graph takes precedence over direct/nocapture. Stock
+        // inserts unseen n before the direct run, then permits capture on later calls.
         auto it = ds_.graphs.find(n);
-        if (it != ds_.graphs.end()) {
+        const bool has_graph = it != ds_.graphs.end();
+        const bool seen_direct = ds_.direct.count(n) != 0;
+        const bool nocapture = ds_.nocapture.count(n) != 0;
+        uint64_t route = has_graph ? 0u : (!seen_direct || nocapture ? 1u : 2u);
+#ifdef BLOOD_MF27_GEMMA4_DRAFT_PLANNING
+        route = basalt::core::mf27::draft_graph_route_or_stock(basalt::core::mf27::blood_mf27_enabled(),
+                                                             has_graph, seen_direct, nocapture);
+#endif
+        if (route == 0) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-        } else if (ds_.direct.insert(n).second || ds_.nocapture.count(n) != 0) {
-            draft_chain(n);
         } else {
-            core::CapturedGraph gr;
-            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n); },
-                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
-            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "gemma4: the drafter: " + err};
-            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(n, std::move(gr));
-            else ds_.nocapture.insert(n), note_no_graph();
+            ds_.direct.insert(n);
+            if (route == 1) {
+                draft_chain(n);
+            } else {
+                core::CapturedGraph gr;
+                const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n); },
+                                                                     [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+                if (ran == core::CaptureRun::Failed) return {model::Status::Error, "gemma4: the drafter: " + err};
+                if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(n, std::move(gr));
+                else { ds_.nocapture.insert(n); note_no_graph(); }
+            }
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the drafter: ") + e.what()};
@@ -228,6 +318,20 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     n = 0;
+    // MF27: the draft_end read in pure Blood under BLOOD_MF27_GEMMA4_DRAFT_PLANNING (mode 3): !has_drafter -> ec 1
+    // NotImplemented "gemma4: the pack has no drafter"; pending == 0 -> n_out = 0; n = min(pending, max_n); ids_off = 3
+    // + i (ds_.io_h[3 + i]); conf_form = 0 (conf[i] = exp(ds_.lp_h[i * kLogprobStride]), a log probability
+    // exponentiated).
+#ifdef BLOOD_MF27_GEMMA4_DRAFT_PLANNING
+    if (basalt::core::mf27::blood_mf27_enabled()) {
+        auto v = basalt::core::mf27::blood_draft_end_read(m_.drafter() != nullptr, (int64_t) ds_.pending, (int64_t) max_n,
+                (uint64_t) bk::kLogprobStride, 0);
+        if (basalt::core::mf27::last_status() == basalt::core::mf27::Mf27Status::Ok) {
+            if (v.error_code == 1) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
+            n = (int) v.n_out;
+        }
+    }
+#endif
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     if (ds_.pending == 0) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};

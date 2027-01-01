@@ -1,0 +1,492 @@
+namespace bbm5a
+
+// M200: the Muse Glimmer meta - gguf_kv geometry, the tensor index and the stq block - parsed and
+// validated in pure Blood, consumed by the stock museglimmer::open_pack under
+// BLOOD_M200_BLOOD_MUSE_META=1. It mirrors the stock parse (src/models/museglimmer/pack.cpp) field
+// for field; the STQ arithmetic (stq_pair_type / stq_pair_blob_bytes), the geometry / drafter /
+// tensor / stq validation and the absolute-offset planning live HERE, not in C. C only loads the
+// DLL, passes the meta section text + the pack's section table, and consumes the flat schedule.
+//
+// `sections` input: [n u64] then n x 48-byte records { name[32] NUL-padded, offset u64, bytes u64 }.
+//
+// Flat `out` layout (little-endian u64 / f64 bits):
+//   geometry [0..176): 0 n_layers, 8 n_embd, 16 n_ff, 24 n_head, 32 n_kv, 40 hd, 48 window,
+//     56 n_vocab, 64 context_length, 72 image_token (i64); 80 rms_eps, 88 post_eps, 96 q_scale,
+//     104 rope_base, 112 out_mult, 120 softcap (f64 bits); 128 has_dflash, 136 swa_len,
+//     144 has_stq, 152 stq_w16, 160 stq_w18, 168 n_tensors (u64).
+//   then swa_len bytes (1 = a sliding-window layer).
+//   then, if has_dflash, a 152-byte drafter block: layers, block, mask_id, conv_kernel, conv_group,
+//     rank, top_k, window, n_head, n_kv, hd, n_ff (12 i64), rope_base, eps (f64 bits), targets[5].
+//   then n_tensors x 264-byte records: name[128], type (i64), shape_count (u64), shape[8] (u64),
+//     bytes (u64), section[32], offset (u64 absolute), rate_n (i64).
+
+const M200_GEOM_SZ: u64 = 176u64
+const M200_DFLASH_SZ: u64 = 152u64
+const M200_TENSOR_SZ: u64 = 264u64
+const M200_NAME_SZ: u64 = 128u64
+const M200_SECTION_SZ: u64 = 32u64
+const M200_SEC_REC_SZ: u64 = 48u64
+
+// 192..212 -> n = 24 + 2*(t-192) (W16); 217..227 -> n = 44 + 2*(t-217) (W18); else 0 (not STQ).
+fn m200_stq_pair_type(type_id: i64) -> i64 {
+    if type_id >= 192i64 && type_id <= 212i64 {
+        return 24i64 + 2i64 * (type_id - 192i64);
+    }
+    if type_id >= 217i64 && type_id <= 227i64 {
+        return 44i64 + 2i64 * (type_id - 217i64);
+    }
+    0i64
+}
+
+// Bytes of an STQ-PAIR1 blob: pair-major trellis plus suh[K] and svh[rows] fp16.
+fn m200_stq_pair_blob_bytes(rows: u64, k: u64, n: u64) -> u64 {
+    rows * k * n / 128u64 + 2u64 * (k + rows)
+}
+
+fn m200_read_u64(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+// Write a NUL-padded fixed-size string into buf[at..at+sz].
+fn m200_write_name(mut buf: [u8], at: u64, sz: u64, s: str) {
+    let sb = std.bytes.of_str(s);
+    let n = if sb.len() < sz { sb.len() } else { sz };
+    let k = 0u64;
+    while k < sz {
+        buf[at + k] = if k < n { sb[k] } else { 0u8 };
+        k += 1;
+    }
+}
+
+// A NUL-padded fixed-size field read back as a str (up to the first NUL).
+fn m200_read_name(b: [u8], at: u64, sz: u64) -> str {
+    let nb: Vec<u8> = Vec.with_capacity(sz);
+    let k = 0u64;
+    while k < sz {
+        let c = b[at + k];
+        if c == 0u8 {
+            break;
+        }
+        nb.push(c);
+        k += 1;
+    }
+    std.text.from_utf8_slice(nb.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+// A gguf_kv/stq string field ("" when absent or not a string).
+fn m200_str_at(node: std.json.DocNode, key: str) -> str {
+    let o = std.json.DocNode.get(node, key);
+    if o is .Some(n) {
+        if std.json.DocNode.as_str(n) is .Some(sv) {
+            return sv;
+        }
+    }
+    ""
+}
+
+// A gguf_kv number as f64 (0.0 when absent or not a number), recording the first absent key.
+fn m200_num(kv: std.json.DocNode, key: str, mut missing: str) -> f64 {
+    let j = std.json.DocNode.get(kv, key);
+    let .Some(node) = j else {
+        if missing.is_empty() {
+            missing = key.clone();
+        }
+        return 0.0f64;
+    };
+    let f = std.json.DocNode.as_f64(node);
+    let .Some(v) = f else { return 0.0f64; };
+    v
+}
+
+@export("m200_parse_muse_meta")
+pub fn m200_parse_muse_meta(meta_text: [u8], sections: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    let meta = try { std.text.from_utf8_slice(meta_text)? } catch {
+        std.Malformed { .. } => { m193_write_str(mut err, "meta: invalid utf8"); return 1u64; }
+    };
+    let doc = try { std.json.Doc.parse(meta)? } catch {
+        std.json.Bad { .. } => { m193_write_str(mut err, "meta: invalid json"); return 1u64; }
+    };
+    let root = doc.root();
+    let arch_opt = std.json.DocNode.get(root, "arch");
+    let .Some(arch_n) = arch_opt else { m193_write_str(mut err, "meta: no arch"); return 1u64; };
+    let arch_s = std.json.DocNode.as_str(arch_n);
+    let .Some(arch_str) = arch_s else { m193_write_str(mut err, "meta: arch is not a string"); return 1u64; };
+    if arch_str != "museglimmer" {
+        m193_write_str(mut err, "meta: not a museglimmer pack");
+        return 1u64;
+    }
+    let kv_opt = std.json.DocNode.get(root, "gguf_kv");
+    let .Some(kv) = kv_opt else { m193_write_str(mut err, "meta has no gguf_kv / tensors"); return 1u64; };
+    let tj_opt = std.json.DocNode.get(root, "tensors");
+    let .Some(tj) = tj_opt else { m193_write_str(mut err, "meta has no gguf_kv / tensors"); return 1u64; };
+    if !std.json.DocNode.is_object(kv) || !std.json.DocNode.is_object(tj) {
+        m193_write_str(mut err, "meta has no gguf_kv / tensors");
+        return 1u64;
+    }
+
+    // ---- geometry (gguf_kv, museglimmer.* ; tokenizer.ggml.tokens carries no prefix)
+    let missing = "";
+    let n_layers = m200_num(kv, "museglimmer.block_count", mut missing).to_i64();
+    let n_embd = m200_num(kv, "museglimmer.embedding_length", mut missing).to_i64();
+    let n_ff = m200_num(kv, "museglimmer.feed_forward_length", mut missing).to_i64();
+    let n_head = m200_num(kv, "museglimmer.attention.head_count", mut missing).to_i64();
+    let n_kv = m200_num(kv, "museglimmer.attention.head_count_kv", mut missing).to_i64();
+    let hd = m200_num(kv, "museglimmer.attention.key_length", mut missing).to_i64();
+    let window = m200_num(kv, "museglimmer.attention.sliding_window", mut missing).to_i64();
+    let rms_eps = m200_num(kv, "museglimmer.attention.layer_norm_rms_epsilon", mut missing);
+    let post_eps = m200_num(kv, "museglimmer.attention.post_norm_epsilon", mut missing);
+    let q_scale = m200_num(kv, "museglimmer.attention.q_scale", mut missing);
+    let rope_base = m200_num(kv, "museglimmer.rope.freq_base", mut missing);
+    let out_mult = m200_num(kv, "museglimmer.output_multiplier", mut missing);
+    let softcap = m200_num(kv, "museglimmer.final_logit_softcapping", mut missing);
+    let image_token = m200_num(kv, "museglimmer.image_token_id", mut missing).to_i64();
+    let context_length = m200_num(kv, "museglimmer.context_length", mut missing).to_i64();
+    if !missing.is_empty() {
+        m193_write_str(mut err, "meta.gguf_kv lacks $missing");
+        return 1u64;
+    }
+    // n_vocab = the tokenizer.ggml.tokens array's length (no museglimmer. prefix).
+    let n_vocab = 0i64;
+    let tok_opt = std.json.DocNode.get(kv, "tokenizer.ggml.tokens");
+    let .Some(tok) = tok_opt else { return m200_missing_vocab(mut err); };
+    if std.json.DocNode.is_array(tok) {
+        n_vocab = std.json.DocNode.len(tok).to_i64();
+    }
+    // swa = the sliding_window_pattern bool array.
+    let swa: Vec<bool> = Vec.with_capacity(64u64);
+    let swa_opt = std.json.DocNode.get(kv, "museglimmer.attention.sliding_window_pattern");
+    let .Some(swa_n) = swa_opt else { m193_write_str(mut err, "meta.gguf_kv lacks museglimmer.attention.sliding_window_pattern"); return 1u64; };
+    if !std.json.DocNode.is_array(swa_n) {
+        m193_write_str(mut err, "meta.gguf_kv sliding_window_pattern is not an array");
+        return 1u64;
+    }
+    let sit = std.json.DocNode.elems(swa_n);
+    let se = std.json.DocElems.next(mut sit, swa_n);
+    while se is .Some(en) {
+        let b = std.json.DocNode.as_bool(en);
+        let .Some(bv) = b else { m193_write_str(mut err, "meta.gguf_kv sliding_window_pattern is not bools"); return 1u64; };
+        swa.push(bv);
+        se = std.json.DocElems.next(mut sit, swa_n);
+    }
+    // geometry validation
+    if n_layers <= 0i64 || swa.len().to_i64() != n_layers || n_vocab <= 0i64 || n_embd % 256i64 != 0i64
+        || n_ff % 256i64 != 0i64 || window <= 0i64 || softcap <= 0.0f64 || rms_eps <= 0.0f64
+        || post_eps <= 0.0f64 || q_scale <= 0.0f64 || out_mult <= 0.0f64 {
+        m193_write_str(mut err, "meta.gguf_kv's museglimmer geometry is incomplete");
+        return 1u64;
+    }
+    let group = n_head / n_kv;
+    if hd != 128i64 || n_kv < 1i64 || n_head % n_kv != 0i64 || n_head > 32i64 || group > 16i64
+        || (group & (group - 1i64)) != 0i64 || (n_head * hd) % 256i64 != 0i64 {
+        m193_write_str(mut err, "a Muse Glimmer attention layout this engine does not run");
+        return 1u64;
+    }
+
+    // ---- drafter (dflash), optional
+    let has_dflash = 0u64;
+    let d_layers = 0i64; let d_block = 0i64; let d_mask_id = 0i64; let d_conv_kernel = 0i64;
+    let d_conv_group = 0i64; let d_rank = 0i64; let d_top_k = 0i64; let d_window = 0i64;
+    let d_n_head = 0i64; let d_n_kv = 0i64; let d_hd = 0i64; let d_n_ff = 0i64;
+    let d_rope = 0.0f64; let d_eps = 0.0f64;
+    let d_targets: Vec<i64> = Vec.with_capacity(5u64);
+    let dflash_opt = std.json.DocNode.get(kv, "museglimmer.dflash.block_count");
+    if dflash_opt is .Some(_) {
+        has_dflash = 1u64;
+        d_layers = m200_num(kv, "museglimmer.dflash.block_count", mut missing).to_i64();
+        d_block = m200_num(kv, "museglimmer.dflash.block_size", mut missing).to_i64();
+        d_mask_id = m200_num(kv, "museglimmer.dflash.mask_token_id", mut missing).to_i64();
+        d_conv_kernel = m200_num(kv, "museglimmer.dflash.conv_kernel", mut missing).to_i64();
+        d_conv_group = m200_num(kv, "museglimmer.dflash.conv_group", mut missing).to_i64();
+        d_rank = m200_num(kv, "museglimmer.dflash.selector_rank", mut missing).to_i64();
+        d_top_k = m200_num(kv, "museglimmer.dflash.selector_top_k", mut missing).to_i64();
+        d_window = m200_num(kv, "museglimmer.dflash.sliding_window", mut missing).to_i64();
+        d_n_head = m200_num(kv, "museglimmer.dflash.attention.head_count", mut missing).to_i64();
+        d_n_kv = m200_num(kv, "museglimmer.dflash.attention.head_count_kv", mut missing).to_i64();
+        d_hd = m200_num(kv, "museglimmer.dflash.attention.key_length", mut missing).to_i64();
+        d_n_ff = m200_num(kv, "museglimmer.dflash.feed_forward_length", mut missing).to_i64();
+        d_rope = m200_num(kv, "museglimmer.dflash.rope.freq_base", mut missing);
+        d_eps = m200_num(kv, "museglimmer.dflash.attention.layer_norm_rms_epsilon", mut missing);
+        let tgt_opt = std.json.DocNode.get(kv, "museglimmer.dflash.target_layers");
+        let .Some(tgt) = tgt_opt else { m193_write_str(mut err, "meta.gguf_kv lacks museglimmer.dflash.target_layers"); return 1u64; };
+        if std.json.DocNode.is_array(tgt) {
+            let tit = std.json.DocNode.elems(tgt);
+            let te = std.json.DocElems.next(mut tit, tgt);
+            while te is .Some(en) {
+                let iv = std.json.DocNode.as_i64(en);
+                let .Some(x) = iv else { m193_write_str(mut err, "meta.gguf_kv dflash.target_layers is not ints"); return 1u64; };
+                d_targets.push(x);
+                te = std.json.DocElems.next(mut tit, tgt);
+            }
+        }
+        // drafter validation (kTaps=5, kTapLayers={1,13,25,37,49}, kRows=16)
+        let tap0 = d_targets.len() >= 1u64 && d_targets[0] == 1i64;
+        let tap1 = d_targets.len() >= 2u64 && d_targets[1] == 13i64;
+        let tap2 = d_targets.len() >= 3u64 && d_targets[2] == 25i64;
+        let tap3 = d_targets.len() >= 4u64 && d_targets[3] == 37i64;
+        let tap4 = d_targets.len() >= 5u64 && d_targets[4] == 49i64;
+        let targets_ok = d_targets.len() == 5u64 && tap0 && tap1 && tap2 && tap3 && tap4;
+        if d_layers < 1i64 || d_block < 2i64 || d_block > 16i64 || d_mask_id < 0i64 || d_mask_id >= n_vocab
+            || !targets_ok || d_conv_kernel != 2i64 || d_conv_group < 1i64 || n_embd % d_conv_group != 0i64
+            || d_hd != 128i64 || d_n_kv < 1i64 || d_n_head % d_n_kv != 0i64 || d_rank % 32i64 != 0i64
+            || d_rank < 32i64 || d_top_k < 1i64 || d_top_k > 64i64 || d_window < 1i64 || d_rope <= 0.0f64
+            || d_eps <= 0.0f64 {
+            m193_write_str(mut err, "a Muse Glimmer drafter this engine does not run");
+            return 1u64;
+        }
+    }
+
+    // ---- section table (fixed 48-byte records: name[32], offset, bytes)
+    let n_sec = m200_read_u64(sections, 0);
+    let sec_names: Vec<str> = Vec.with_capacity(n_sec);
+    let sec_offs: Vec<u64> = Vec.with_capacity(n_sec);
+    let sec_bytes: Vec<u64> = Vec.with_capacity(n_sec);
+    let si = 0u64;
+    while si < n_sec {
+        let rec = 8u64 + si * M200_SEC_REC_SZ;
+        sec_names.push(m200_read_name(sections, rec, M200_SECTION_SZ));
+        sec_offs.push(m200_read_u64(sections, rec + M200_SECTION_SZ));
+        sec_bytes.push(m200_read_u64(sections, rec + M200_SECTION_SZ + 8u64));
+        si += 1;
+    }
+
+    // ---- layout: geometry, swa, dflash, tensors
+    let swa_len = swa.len();
+    let n_tensors = std.json.DocNode.len(tj);
+    let tensor_base = M200_GEOM_SZ + swa_len + (if has_dflash == 1u64 { M200_DFLASH_SZ } else { 0u64 });
+
+    // ---- geometry header
+    m193_store_u64(mut out, 0u64, n_layers.to_u64());
+    m193_store_u64(mut out, 8u64, n_embd.to_u64());
+    m193_store_u64(mut out, 16u64, n_ff.to_u64());
+    m193_store_u64(mut out, 24u64, n_head.to_u64());
+    m193_store_u64(mut out, 32u64, n_kv.to_u64());
+    m193_store_u64(mut out, 40u64, hd.to_u64());
+    m193_store_u64(mut out, 48u64, window.to_u64());
+    m193_store_u64(mut out, 56u64, n_vocab.to_u64());
+    m193_store_u64(mut out, 64u64, context_length.to_u64());
+    m193_store_u64(mut out, 72u64, image_token.to_u64());
+    m193_store_u64(mut out, 80u64, std.f64.to_bits(rms_eps));
+    m193_store_u64(mut out, 88u64, std.f64.to_bits(post_eps));
+    m193_store_u64(mut out, 96u64, std.f64.to_bits(q_scale));
+    m193_store_u64(mut out, 104u64, std.f64.to_bits(rope_base));
+    m193_store_u64(mut out, 112u64, std.f64.to_bits(out_mult));
+    m193_store_u64(mut out, 120u64, std.f64.to_bits(softcap));
+    m193_store_u64(mut out, 128u64, has_dflash);
+    m193_store_u64(mut out, 136u64, swa_len);
+    // has_stq / stq_w16 / stq_w18 filled after the tensor loop; placeholder 0 for now.
+    m193_store_u64(mut out, 144u64, 0u64);
+    m193_store_u64(mut out, 152u64, 0u64);
+    m193_store_u64(mut out, 160u64, 0u64);
+    m193_store_u64(mut out, 168u64, n_tensors);
+    // swa bytes
+    let wi = 0u64;
+    while wi < swa_len {
+        out[M200_GEOM_SZ + wi] = if swa[wi] { 1u8 } else { 0u8 };
+        wi += 1;
+    }
+    // drafter block
+    if has_dflash == 1u64 {
+        let db = M200_GEOM_SZ + swa_len;
+        m193_store_u64(mut out, db, d_layers.to_u64());
+        m193_store_u64(mut out, db + 8u64, d_block.to_u64());
+        m193_store_u64(mut out, db + 16u64, d_mask_id.to_u64());
+        m193_store_u64(mut out, db + 24u64, d_conv_kernel.to_u64());
+        m193_store_u64(mut out, db + 32u64, d_conv_group.to_u64());
+        m193_store_u64(mut out, db + 40u64, d_rank.to_u64());
+        m193_store_u64(mut out, db + 48u64, d_top_k.to_u64());
+        m193_store_u64(mut out, db + 56u64, d_window.to_u64());
+        m193_store_u64(mut out, db + 64u64, d_n_head.to_u64());
+        m193_store_u64(mut out, db + 72u64, d_n_kv.to_u64());
+        m193_store_u64(mut out, db + 80u64, d_hd.to_u64());
+        m193_store_u64(mut out, db + 88u64, d_n_ff.to_u64());
+        m193_store_u64(mut out, db + 96u64, std.f64.to_bits(d_rope));
+        m193_store_u64(mut out, db + 104u64, std.f64.to_bits(d_eps));
+        let ti = 0u64;
+        while ti < 5u64 {
+            m193_store_u64(mut out, db + 112u64 + ti * 8u64, d_targets[ti].to_u64());
+            ti += 1;
+        }
+    }
+
+    // ---- tensor loop
+    let has_stq = 0u64;
+    let stq_w16 = 0u64;
+    let stq_w18 = 0u64;
+    let fit = std.json.DocNode.fields(tj);
+    let fld = std.json.DocFields.next(mut fit, tj);
+    let tidx = 0u64;
+    while fld is .Some(field) {
+        let name = std.json.DocField.key_str(field);
+        let v = field.value;
+        let type_id = 0i64;
+        let t_opt = std.json.DocNode.get(v, "type_id");
+        if t_opt is .Some(tn) {
+            let tv = std.json.DocNode.as_i64(tn);
+            if tv is .Some(x) { type_id = x; }
+        }
+        let bytes = 0u64;
+        let b_opt = std.json.DocNode.get(v, "bytes");
+        if b_opt is .Some(bn) {
+            let bv = std.json.DocNode.as_u64(bn);
+            if bv is .Some(x) { bytes = x; }
+        }
+        let section = "gguf";
+        let s_opt = std.json.DocNode.get(v, "section");
+        if s_opt is .Some(sn) {
+            let sv = std.json.DocNode.as_str(sn);
+            if sv is .Some(x) { section = x; }
+        }
+        let off_opt = std.json.DocNode.get(v, "offset");
+        let .Some(on) = off_opt else {
+            m193_write_str(mut err, "tensor $name has no offset");
+            return 1u64;
+        };
+        let ov = std.json.DocNode.as_u64(on);
+        let .Some(t_off) = ov else { m193_write_str(mut err, "tensor $name offset is not a number"); return 1u64; };
+        // shape
+        let shape: Vec<u64> = Vec.with_capacity(8u64);
+        let sh_opt = std.json.DocNode.get(v, "shape");
+        if sh_opt is .Some(shn) && std.json.DocNode.is_array(shn) {
+            let shit = std.json.DocNode.elems(shn);
+            let she = std.json.DocElems.next(mut shit, shn);
+            while she is .Some(en) {
+                let ev = std.json.DocNode.as_u64(en);
+                if ev is .Some(x) { shape.push(x); }
+                she = std.json.DocElems.next(mut shit, shn);
+            }
+        }
+        // section existence
+        let sec_found = false;
+        let sec_off = 0u64;
+        let sec_by = 0u64;
+        let sci = 0u64;
+        while sci < n_sec {
+            if sec_names[sci] == section {
+                sec_found = true;
+                sec_off = sec_offs[sci];
+                sec_by = sec_bytes[sci];
+                break;
+            }
+            sci += 1;
+        }
+        if !sec_found {
+            m193_write_str(mut err, "tensor $name names a missing section $section");
+            return 1u64;
+        }
+        // STQ-PAIR1 rules
+        let rate_n = 0i64;
+        let stq_n = m200_stq_pair_type(type_id);
+        if stq_n != 0i64 {
+            if section != "stq" {
+                m193_write_str(mut err, "STQ_PAIR1 tensor $name must live in section stq, got $section");
+                return 1u64;
+            }
+            if shape.len() != 2u64 {
+                m193_write_str(mut err, "STQ_PAIR1 tensor $name needs a 2-D shape [K, rows]");
+                return 1u64;
+            }
+            let kk = shape[0];
+            let rows = shape[1];
+            if kk == 0u64 || rows == 0u64 || kk % 128u64 != 0u64 || rows % 128u64 != 0u64 {
+                m193_write_str(mut err, "STQ_PAIR1 tensor $name geometry is not divisible by 128");
+                return 1u64;
+            }
+            let want = m200_stq_pair_blob_bytes(rows, kk, stq_n.to_u64());
+            if bytes != want {
+                m193_write_str(mut err, "STQ_PAIR1 tensor $name has wrong bytes for rate n");
+                return 1u64;
+            }
+            let rn_opt = std.json.DocNode.get(v, "rate_n");
+            if rn_opt is .Some(rn) {
+                let rn_v = std.json.DocNode.as_i64(rn);
+                if rn_v is .Some(x) && x != stq_n {
+                    m193_write_str(mut err, "STQ_PAIR1 tensor $name rate_n does not match type_id rate");
+                    return 1u64;
+                }
+            }
+            if t_off % 256u64 != 0u64 {
+                m193_write_str(mut err, "STQ_PAIR1 tensor $name offset is not 256-byte aligned");
+                return 1u64;
+            }
+            if t_off > sec_by || bytes > sec_by - t_off {
+                m193_write_str(mut err, "STQ_PAIR1 tensor $name extends past section stq");
+                return 1u64;
+            }
+            rate_n = stq_n;
+            has_stq = 1u64;
+            if type_id >= 217i64 { stq_w18 = 1u64; } else { stq_w16 = 1u64; }
+        }
+        let abs_off = sec_off + t_off;
+        // write the tensor record
+        let rb = tensor_base + tidx * M200_TENSOR_SZ;
+        m200_write_name(mut out, rb, M200_NAME_SZ, name);
+        m193_store_u64(mut out, rb + 128u64, type_id.to_u64());
+        let shape_count = if shape.len() < 8u64 { shape.len() } else { 8u64 };
+        m193_store_u64(mut out, rb + 136u64, shape_count);
+        let shi = 0u64;
+        while shi < shape_count {
+            m193_store_u64(mut out, rb + 144u64 + shi * 8u64, shape[shi]);
+            shi += 1;
+        }
+        m193_store_u64(mut out, rb + 208u64, bytes);
+        m200_write_name(mut out, rb + 216u64, M200_SECTION_SZ, section);
+        m193_store_u64(mut out, rb + 248u64, abs_off);
+        m193_store_u64(mut out, rb + 256u64, rate_n.to_u64());
+        tidx += 1;
+        fld = std.json.DocFields.next(mut fit, tj);
+    }
+
+    // ---- stq meta validation (when the pack holds STQ tensors)
+    if has_stq == 1u64 {
+        let stq_opt = std.json.DocNode.get(root, "stq");
+        let .Some(stq) = stq_opt else { m193_write_str(mut err, "STQ pack has no meta.stq"); return 1u64; };
+        if !std.json.DocNode.is_object(stq) { m193_write_str(mut err, "meta.stq is not an object"); return 1u64; }
+        let want_cb = if stq_w16 == 1u64 && stq_w18 == 1u64 {
+            "pair1-w16+w18-v1"
+        } else if stq_w16 == 1u64 {
+            "pair1-w16-v1"
+        } else {
+            "pair1-w18-v1"
+        };
+        if m200_str_at(stq, "format") != "stq dense pair1 v1" {
+            m193_write_str(mut err, "meta.stq does not name dense pair1");
+            return 1u64;
+        }
+        if m200_str_at(stq, "codebook_digest") != "c089b4eb" {
+            m193_write_str(mut err, "meta.stq codebook_digest is not c089b4eb");
+            return 1u64;
+        }
+        if m200_str_at(stq, "tile_order") != "pair_major" {
+            m193_write_str(mut err, "meta.stq tile_order is not pair_major");
+            return 1u64;
+        }
+        if m200_str_at(stq, "codebook") != want_cb {
+            m193_write_str(mut err, "meta.stq codebook does not match the pack's STQ tensor windows");
+            return 1u64;
+        }
+        let had_opt = std.json.DocNode.get(stq, "hadamard");
+        let had_ok = false;
+        if had_opt is .Some(hn) {
+            if std.json.DocNode.as_i64(hn) is .Some(h) && h == 128i64 { had_ok = true; }
+        }
+        if !had_ok {
+            m193_write_str(mut err, "meta.stq.hadamard must be 128");
+            return 1u64;
+        }
+        m193_store_u64(mut out, 144u64, has_stq);
+        m193_store_u64(mut out, 152u64, stq_w16);
+        m193_store_u64(mut out, 160u64, stq_w18);
+    }
+    0u64
+}
+
+fn m200_missing_vocab(mut err: [u8]) -> u64 {
+    m193_write_str(mut err, "meta.gguf_kv lacks tokenizer.ggml.tokens");
+    1u64
+}

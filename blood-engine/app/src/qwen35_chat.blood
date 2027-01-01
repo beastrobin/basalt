@@ -1,0 +1,490 @@
+namespace bbm5a
+
+// M110: the Qwen3.8-27B (qwen35) native plain-text chat arm. The stock Qwen3.5-family dense adapter
+// (src/models/qwen35/adapter.cpp) declares tokenizer_spec {"tokenizer.ggml.tokens","qwen"} +
+// pretokenizer pretok_qwen35 + token_names qwen_token_names() - identical to qwen4exp's - so this arm
+// reuses the SAME bb_qwen_tok tokenizer (pretok_qwen35, ignore_merges, vocab 248320) and the SAME Qwen
+// stop parser (<|endoftext|>/<|im_end|>, m89_is_stop). The pack's own chat_template.jinja (the Qwen3.8
+// canonical template) is rendered here byte-for-byte on the plain path: the reasoning-instructions
+// system turn (xhigh default / low / medium-empty), the user/assistant message turns (assistant history
+// keeps the tight <think>block), and the generation prompt (<think>open when thinking, the empty
+//   block when not). The bridge is the generic route (bb88_run_generic, M109 registers qwen35): one-row
+// greedy decode windows, no drafter. Plain text only - tools, image/video parts, and any non-greedy
+// sampling fail closed, exactly as the qwen4exp/muse/gemma arms do.
+
+const QWEN35_CHAT_MODEL: str = "qwen35-nvfp4-blood-chat"
+const QWEN35_MAX_MESSAGES: u64 = 16u64
+const QWEN35_MAX_CONTENT: u64 = 4096u64
+
+// the pack chat_template.jinja's reasoning_instructions verbatim (enable_thinking defaults true,
+// reasoning_effort defaults xhigh; supported xhigh/medium/low, medium sets no instructions).
+const Q35_RI_XHIGH: str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+const Q35_RI_LOW: str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+
+struct Qwen35Request {
+    rendered: Vec<u8>,
+    max_new: u64,
+    stream: bool,
+    enable_thinking: bool,
+}
+
+fn qwen35_push(mut out: Vec<u8>, s: str) {
+    for b in std.bytes.of_str(s) { out.push_byte(b); }
+}
+
+fn qwen35_reasoning_instructions(enable_thinking: bool, effort: str) -> str {
+    if !enable_thinking { return ""; }
+    if effort == "low" { return Q35_RI_LOW; }
+    if effort == "medium" { return ""; }
+    return Q35_RI_XHIGH;   // xhigh is the template's default effort
+}
+
+// The rendered prompt as bytes (the template's plain path, no tools). system turn first (the
+// reasoning instructions + the system content, or the instructions alone), then each message turn,
+// then the generation prompt. assistant history keeps <think>reasoning\n</think>\n\ncontent
+// (preserve_thinking defaults true; a plain request carries no reasoning_content, so the block is
+// empty). Every literal is encoded through the chat encode (parse_special), the message bodies are
+// plain text.
+fn qwen35_render_prompt(messages: std.json.Value, enable_thinking: bool, effort: str) -> Option<Vec<u8>> {
+    if !messages.is_array() || messages.len() == 0u64 || messages.len() > QWEN35_MAX_MESSAGES { return .None; }
+    let ri = qwen35_reasoning_instructions(enable_thinking, effort);
+    let out: Vec<u8> = Vec.with_capacity(1024u64);
+    let first_v = messages.at_view(0u64);
+    let .Some(m0) = first_v else { return .None; };
+    if !m0.is_object() { return .None; }
+    let .Some(role0_v) = m0.get_view("role") else { return .None; };
+    let role0 = role0_v.as_str() ?? "";
+    let .Some(content0_v) = m0.get_view("content") else { return .None; };
+    let ct0 = content0_v.as_str();
+    let .Some(body0) = ct0 else { return .None; };
+    if body0.len() == 0u64 || body0.len() > QWEN35_MAX_CONTENT || body0.contains("\0") { return .None; }
+    // the system turn (the template's pre-loop block)
+    if role0 == "system" {
+        qwen35_push(mut out, "<|im_start|>system\n");
+        if ri.len() > 0u64 { qwen35_push(mut out, ri); qwen35_push(mut out, "\n\n"); }
+        qwen35_push(mut out, body0.trim());
+        qwen35_push(mut out, "<|im_end|>\n");
+    } else if ri.len() > 0u64 {
+        qwen35_push(mut out, "<|im_start|>system\n");
+        qwen35_push(mut out, ri);
+        qwen35_push(mut out, "<|im_end|>\n");
+    }
+    // the message turns
+    let i = 0u64;
+    while i < messages.len() {
+        let mv = messages.at_view(i);
+        let .Some(m) = mv else { return .None; };
+        if !m.is_object() { return .None; }
+        let .Some(role_v) = m.get_view("role") else { return .None; };
+        let role = role_v.as_str() ?? "";
+        let .Some(content_v) = m.get_view("content") else { return .None; };
+        let ct = content_v.as_str();
+        let .Some(body) = ct else { return .None; };
+        if body.len() == 0u64 || body.len() > QWEN35_MAX_CONTENT || body.contains("\0") { return .None; }
+        if role == "system" {
+            if i != 0u64 { return .None; }   // the template: a system message must be at the beginning
+        } else if role == "user" {
+            qwen35_push(mut out, "<|im_start|>user\n");
+            qwen35_push(mut out, body.trim());
+            qwen35_push(mut out, "<|im_end|>\n");
+        } else if role == "assistant" {
+            let reasoning: str = "";
+            let rc_v = m.get_view("reasoning_content");
+            if rc_v is .Some(rc) {
+                let rc_s = rc.as_str();
+                if rc_s is .Some(txt) { reasoning = txt.trim().clone(); }
+            }
+            qwen35_push(mut out, "<|im_start|>assistant\n");
+            qwen35_push(mut out, "<think>\n");
+            qwen35_push(mut out, reasoning);
+            qwen35_push(mut out, "\n</think>\n\n");
+            qwen35_push(mut out, body.trim());
+            qwen35_push(mut out, "<|im_end|>\n");
+        } else {
+            return .None;   // tool/other roles: the plain-text lane refuses them
+        }
+        i += 1u64;
+    }
+    // the generation prompt (add_generation_prompt)
+    qwen35_push(mut out, "<|im_start|>assistant\n");
+    if !enable_thinking { qwen35_push(mut out, "<think>\n\n</think>\n\n"); }
+    else { qwen35_push(mut out, "<think>\n"); }
+    .Some(out)
+}
+
+// The Qwen3.8 chat request: the model id, plain system/user/assistant text messages, greedy sampling
+// (temperature 0 if given), stream, max_tokens, enable_thinking and the optional reasoning_effort
+// (xhigh default / medium / low). tools / response_format / image-video parts / a non-zero temperature
+// are refused (the plain-text lane). The rendered prompt is the template's plain path.
+fn qwen35_parse_request(raw: str, max_new_cap: u64, model_name: str) -> Option<Qwen35Request> {
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !body.is_object() { return .None; }
+    let .Some(model) = body.get_view("model") else { return .None; };
+    if (model.as_str() ?? "") != model_name { return .None; }
+    let .Some(messages) = body.get_view("messages") else { return .None; };
+    let expected = 2u64;   // model + messages
+    let stream = false;
+    let enable_thinking = true;
+    let effort: str = "xhigh";
+    let max_new = 16u64;   // CHAT_DEFAULT_MAX_NEW
+    let has_max_tokens = false;
+    let has_max_completion = false;
+    if body.get_view("stream") is .Some(value) {
+        let .Some(enabled) = value.as_bool() else { return .None; };
+        stream = enabled;
+    }
+    if body.get_view("max_tokens") is .Some(value) {
+        max_new = value.as_u64() ?? 0u64;
+        has_max_tokens = true;
+    }
+    if body.get_view("max_completion_tokens") is .Some(value) {
+        max_new = value.as_u64() ?? 0u64;
+        has_max_completion = true;
+    }
+    if has_max_tokens && has_max_completion { return .None; }
+    if body.get_view("temperature") is .Some(value) {
+        if (value.as_f64() ?? -1.0f64) != 0.0f64 { return .None; }
+    }
+    if body.get_view("enable_thinking") is .Some(value) {
+        let .Some(th) = value.as_bool() else { return .None; };
+        enable_thinking = th;
+    }
+    if body.get_view("reasoning_effort") is .Some(value) {
+        let .Some(e) = value.as_str() else { return .None; };
+        if e != "xhigh" && e != "medium" && e != "low" { return .None; }
+        effort = e.clone();
+    }
+    // the plain-text lane refuses tools / response_format / image-video content parts
+    if body.get_view("tools") is .Some(_) { return .None; }
+    if body.get_view("response_format") is .Some(_) { return .None; }
+    if body.get_view("tool_choice") is .Some(_) { return .None; }
+    if body.len() != expected + count_optional(body) { return .None; }
+    if max_new == 0u64 || max_new > max_new_cap { return .None; }
+    let rendered = qwen35_render_prompt(messages, enable_thinking, effort);
+    let .Some(r) = rendered else { return .None; };
+    .Some(Qwen35Request { rendered: r, max_new, stream, enable_thinking })
+}
+
+// the count of optional keys present (so body.len() matches model+messages+the optional keys seen)
+fn count_optional(body: std.json.Value) -> u64 {
+    let n = 0u64;
+    if body.get_view("stream") is .Some(_) { n += 1u64; }
+    if body.get_view("max_tokens") is .Some(_) { n += 1u64; }
+    if body.get_view("max_completion_tokens") is .Some(_) { n += 1u64; }
+    if body.get_view("temperature") is .Some(_) { n += 1u64; }
+    if body.get_view("enable_thinking") is .Some(_) { n += 1u64; }
+    if body.get_view("reasoning_effort") is .Some(_) { n += 1u64; }
+    n
+}
+
+// One rendered prompt -> its ids: the whole template output through the chat encode (parse_special),
+// exactly as the stock serve tokenizes the rendered prompt. The framing literals (<|im_start|>,
+// <|im_end|>, <think>, </think>) become their single special ids; the message bodies are plain text.
+fn qwen35_encode_prompt(reg: [M180Slot], tok: u64, bytes: [u8]) -> (Vec<u64>, str) needs { TextTok, M135Reg, std.sys.Env } {
+    if bytes.len() == 0u64 || bytes.len() > 8192u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_prompt_size_or_character");
+    }
+    if m180_native() {
+        let (ids, err) = m180_encode(reg, tok, bytes, true);
+        if !err.is_empty() {
+            return (Vec.with_capacity<u64>(0u64), "tokenizer_encode");
+        }
+        if ids.len() > MAX_SESSION_TOKENS {
+            return (Vec.with_capacity<u64>(0u64), "tokenizer_encode");
+        }
+        return (ids, "");
+    }
+    let buffer = Vec.filled<u32>(MAX_SESSION_TOKENS, 0u32);
+    let len = TextTok.encode_chat(tok, bytes, mut buffer.items.slice_mut(0u64, MAX_SESSION_TOKENS));
+    if len <= 0 || len.to_u64() > MAX_SESSION_TOKENS {
+        return (Vec.with_capacity<u64>(0u64), "tokenizer_encode");
+    }
+    let ids: Vec<u64> = Vec.with_capacity(len.to_u64());
+    for i in 0u64..len.to_u64() { ids.push(buffer[i].to_u64()); }
+    (ids, "")
+}
+
+// The Qwen3.8 SSE chunk - the same wire format as m85_sse_chunk, but the model is the parameter
+// (m85_sse_chunk hardcodes the Qwen4 CHAT_MODEL). Every Qwen3.8 frame carries qwen35-nvfp4-blood-chat.
+fn qwen35_sse_chunk(client: u64, tag: u64, created: u64, delta: str, model: str) -> bool needs { ChatHttp } {
+    let line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$model\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}\n\n";
+    ChatHttp.send(client, std.bytes.of_str(line), M136_SEND_TIMEOUT_MS) == 1
+}
+
+// One generated token -> its raw bytes -> the pending UTF-8 buffer (the m85_emit_token_piece logic,
+// with the Qwen3.8 model on the wire). An empty piece (a control token like </think>) pushes nothing
+// and yields no delta - justified control suppression; the raw generated count still includes it.
+fn qwen35_emit_piece(client: u64, tag: u64, created: u64, piece: Vec<u8>, mut pending: std.bytes.Bytes, alias: str) -> (bool, u64)
+    needs { ChatHttp } {
+    for b in piece { pending.push_byte(b); }
+    if pending.len() > 24u64 {
+        let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+        let ok = qwen35_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias);
+        pending.clear();
+        return (ok, 1u64);
+    }
+    if !pending.is_empty() {
+        let complete = std.text.from_utf8_slice(pending.view_of()) ?? "";
+        if !complete.is_empty() {
+            let tj = std.json.encode(complete);
+            let ok = qwen35_sse_chunk(client, tag, created, "{\"content\":$tj}", alias);
+            pending.clear();
+            return (ok, 1u64);
+        }
+    }
+    (true, 0u64)
+}
+
+// One chat turn's generation through the bridge: enqueue the pre-tokenized prompt, drain the token
+// events into the SSE path (or the non-stream JSON). The Qwen4 arm's loop verbatim, with the Qwen3.8
+// model on every frame and arch=qwen35 in x_blood. Returns (prompt_len, gen_count, finish).
+fn m89_qwen35_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
+                       created: u64, stream: bool, eos: u64, load_ms: u64, alias: str) -> (u64, u64, str)
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
+    if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "m89_prompt_context" }; }
+    if ngen == 0u64 || ngen > M89_MAX_NEW { fail Invalid { reason: "m89_ngen" }; }
+    if stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        if !qwen35_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias) {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    let t_req = ChatHttp.monotonic_ms();
+    let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
+    for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
+    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
+    if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
+    let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
+    let pending = std.bytes.Bytes.new();
+    let gen_count = 0u64;
+    let hidden_count = 0u64;
+    let visible_count = 0u64;
+    let delta_count = 0u64;
+    let finish = "\"length\"";
+    // M148: resident decode state - one blob rebuild per request, zero-copy slice decode per token.
+    let ntok_m148 = if m180_native() {
+        let (t, e) = m180_get(reg, tok);
+        if !e.is_empty() { fail Invalid { reason: e }; }
+        t
+    } else {
+        m131_empty_tok()
+    };
+    let tokbuf = Vec.filled<u32>(64, 0u32);
+    // M135: resolve the stop ids once per request; the decode loop compares plain u64s.
+    let stop_ids = m89_stop_ids(reg, tok)?;
+    let settled = false;
+    while !settled {
+        let packed = BB88Bridge.poll(h, mut tokbuf.items.slice_mut(0u64, 64u64));
+        if packed < 0 { fail Invalid { reason: "m89_poll_rc=$packed" }; }
+        let packed_u = packed.to_u64();
+        let state = packed_u / 1000000u64;
+        let n = packed_u - state * 1000000u64;
+        let i = 0u64;
+        while i < n {
+            let tid = tokbuf[i].to_u64();
+            gen_ids.push(tid);
+            gen_count += 1u64;
+            let piece = if m180_native() {
+                let (p, pe) = m135_decode_one(ntok_m148.arena.view_of(), ntok_m148.starts.view_of(), ntok_m148.lens.view_of(), ntok_m148.types.view_of(), tid, 0i32);
+                if !pe.is_empty() { fail Invalid { reason: pe }; }
+                p
+            } else {
+                m85_token_bytes(reg, tok, tid)?
+            };
+            if piece.len() == 0u64 { hidden_count += 1u64; } else { visible_count += 1u64; }
+            if stream {
+                let (eok, edn) = qwen35_emit_piece(client, tag, created, piece, mut pending, alias);
+                delta_count += edn;
+                if !eok { fail Invalid { reason: "client_gone" }; }
+            }
+            i += 1u64;
+        }
+        if state == 3u64 {   // DONE
+            settled = true;
+            if gen_count > 0u64 && m89_is_stop(stop_ids, gen_ids[gen_count - 1u64]) { finish = "\"stop\""; }
+        } else if state == 4u64 {   // CANCELLED
+            settled = true;
+        } else if state == 5u64 {   // FAILED
+            let ebuf = Vec.filled<u8>(512, 0u8);
+            let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+            let reason = std.text.from_utf8_slice(ebuf.view_of()[0u64..512u64]) ?? "m89_bridge_failed";
+            fail Invalid { reason: "m89_bridge_failed: $reason" };
+        } else if stream && ChatHttp.connected(client) != 1 {
+            fail Invalid { reason: "client_gone" };
+        }
+    }
+    let request_ms = ChatHttp.monotonic_ms() - t_req;
+    let prompt_len = prompt.len();
+    let total = prompt_len + gen_count;
+    if stream {
+        if !pending.is_empty() {
+            let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+            let _flushed = qwen35_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias);
+            delta_count += 1u64;
+            pending.clear();
+        }
+        let model_j = std.json.encode(alias);
+        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"arch\":\"qwen35\"}}\n\n";
+        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+        return (prompt_len, gen_count, finish);
+    }
+    let content = decoded_text(reg, tok, gen_ids.view_of(), 0i32)?;
+    let cj = std.json.encode(content);
+    let prompt_ids_j = std.json.encode(prompt);
+    let gen_ids_j = std.json.encode(gen_ids);
+    let model_j = std.json.encode(alias);
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"arch\":\"qwen35\",\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms}}";
+    m85_json_response(client, "200 OK", body);
+    return (prompt_len, gen_count, finish);
+}
+
+// One chat turn: parse -> render the Qwen3.8 template -> encode -> enqueue -> drain. A failed request
+// never kills the service: the bridge is released and reopened; one that will not come back degrades
+// the service to 503.
+fn m89_qwen35_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
+                        eos: u64, load_ms: u64, alias: str) -> (u64, bool) needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } {
+    let parsed = qwen35_parse_request(body, M89_MAX_NEW, alias);
+    if parsed is .None {
+        m85_error(client, "400 Bad Request", "Qwen3.8 chat needs {model: qwen35-nvfp4-blood-chat, messages:[{role: system|user|assistant, content: string[, reasoning_content]}], max_tokens 1-256, stream, temperature 0, enable_thinking, reasoning_effort xhigh|medium|low}; tools/response_format/image parts unsupported (the plain-text lane)");
+        return (h, true);
+    }
+    let .Some(req) = parsed else { return (h, true); };
+    let (prompt_ids, enc_err) = qwen35_encode_prompt(reg, tok, req.rendered.view_of());
+    if enc_err != "" || prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > M89_MAX_CONTEXT {
+        m85_error(client, "400 Bad Request", "prompt encode failed or prompt plus max_tokens exceeds the M89 context (4096)");
+        return (h, true);
+    }
+    let created = ChatHttp.epoch();
+    let r = m89_qwen35_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, eos, load_ms, alias) catch {
+        Invalid { reason } => {
+            if reason == "client_gone" { return (h, true); }
+            if !req.stream { m85_error(client, "500 Internal Server Error", "candidate inference failed"); }
+            let _rel = BB88Bridge.release(h);
+            let (new_h, _new_load) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
+                Invalid { reason: _r2 } => { return (0u64, false); }
+            };
+            return (new_h, true);
+        }
+    };
+    let (_pt, _ct, _fin) = r;
+    return (h, true);
+}
+
+// The serial accept loop over the bridge (the qwen4exp arm's loop, with the Qwen3.8 model id).
+fn qwen35_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
+                     load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid } {
+    let h = h_in;
+    let tag = 0u64;
+    let bridge_dead = false;
+    let status = 0u8;
+    while true {
+        let client = ChatHttp.accept(listener, 0u32);
+        if client == 18446744073709551615u64 { status = 0u8; break; }
+        if client == 0u64 { status = 4u8; break; }
+        tag += 1u64;
+        let rbuf: Vec<u8> = Vec.new();
+        let (code, req, _rest) = nt_read_request(client, mut rbuf, port, 524288u64);
+        if code != 0 {
+            nt_send_status_error(client, code);
+            ChatHttp.close(client);
+        } else {
+                if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
+                    let alias_j = std.json.encode(alias);
+                    let rm_j = std.json.encode(reg_model);
+                    let rq_j = std.json.encode(reg_quant);
+                    let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"}}]}";
+                    m85_json_response(client, "200 OK", models_body);
+                    ChatHttp.close(client);
+                } else if req.method == "POST" && req.path == "/v1/chat/completions" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                    if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_qwen35_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias);
+                        let (new_h, alive) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        ChatHttp.close(client);
+                    }
+                } else if req.path == "/v1/models" || req.path == "/health" {
+                    nt_405(client, "GET", false);
+                    ChatHttp.close(client);
+                } else if req.path == "/v1/chat/completions" || req.path == "/bench/generate"
+                    || req.path == "/muse/parse" || req.path == "/gemma/parse" || req.path == "/gemma/render"
+                    || req.path == "/gemma/gen" || req.path == "/mistral/parse" || req.path == "/mistral/render"
+                    || req.path == "/mistral/gen" {
+                    nt_405(client, "POST", false);
+                    ChatHttp.close(client);
+                } else {
+                    m85_error(client, "404 Not Found", "route unavailable");
+                    ChatHttp.close(client);
+                }
+        }
+    }
+    return status;
+}
+
+// The Qwen3.8-27B chat service: the qwen35 tokenizer (bb_qwen_tok over the pack's own tables), the
+// pack metadata EOS, the bridge, and the serve loop. Installed via the m89_chat dispatch on the
+// pack's general.architecture == qwen35.
+fn m89_qwen35_serve_local(path: str, real: bool, alias: str) -> u8
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env, std.sys.Stdio, NatTransport } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    // M141: the CP1 registry identity of the served pack (the /v1/models row carries it)
+    let layout_text = "";
+    for entry in pack.sections {
+        if entry.name == "experts.layout" {
+            let lraw = if use_m175 { m175_read(id, entry.offset, entry.bytes)? } else { range(id, entry.offset, entry.bytes)? };
+            layout_text = utf8(lraw.view_of())?;
+            break;
+        }
+    }
+    let rid = mr_identify(pack.meta, layout_text);
+    let eff_alias = if alias.len() > 0u64 { alias.clone() } else { QWEN35_CHAT_MODEL };
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let tok = qwen35_tokenizer_for(mut reg, id, pack)?;
+    defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
+    let eos = EMBED_VOCAB;
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("tokenizer.ggml.eos_token_id") is .Some(stop) {
+            eos = stop.as_u64() ?? EMBED_VOCAB;
+        }
+    }
+    let (h, load_ms) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP)?;
+    let port = m136_resolve_port().to_u64();
+    if port == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    let listener = ChatHttp.listen(port.to_u32());
+    if listener == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    defer { ChatHttp.close(listener); }
+    let banner = if real {
+        "M110 Qwen3.8-27B native chat service (bb88_bridge.dll, REAL configured GPU) listening on http://127.0.0.1:18770\n"
+    } else {
+        "M110 Qwen3.8-27B native chat service (bb88_bridge.dll, MOCK pure host - synthetic tokens, no CUDA) listening on http://127.0.0.1:18770\n"
+    };
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed {
+        let _rel = BB88Bridge.release(h);
+        return 4u8;
+    }
+    let status = qwen35_serve_loop(reg.view_of(), listener, h, path, real, tok, eos, load_ms, port, eff_alias, rid.model.clone(), rid.quant.clone())?;
+    let _rel = BB88Bridge.release(h);
+    return status;
+}

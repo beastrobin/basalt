@@ -1,0 +1,143 @@
+namespace bbm5a
+
+// M292: the Qwen4 verify record's control-state open/join state machine in pure Blood
+// (decode/verify/record_layer.cpp pre() + record_moe.cpp post()). Blood plans the next control state
+// from the CURRENT state + each layer's ACTUAL record conditions (passed in, not a static fake plan);
+// C keeps the CUDA launches / events / streams / device buffers (the hc read, mid_chain, the PLE / GDN /
+// ring / prefetch copies + waits, cudaStreamWaitEvent, the combine) and applies the next state.
+//   0 pre_transition  - the pre(l) control-state transitions: flush_comb (the previous layer's deferred
+//                       combine), the pf join + open (the next QSA layer's prefetch), the ple join / fork
+//                       (l == 1 && ple_on), the comb form (the dec_hc read), the lz join (lazy_layer),
+//                       the mid chain's error guard + mid_ord increment, ring_fork = pk_ring, sh_gate_late.
+//   1 post_transition - the post(l) control-state transitions: the ring join, the lz open (the lazy GDN
+//                       fork), the comb defer (comb_next).
+//   2 comb_next       - comb_next(l) = T <= comb_columns(l+1) && l+1 < le && !steered(l) && dec_hc &&
+//                       K <= 16 (a narrow window whose next layer's first read forms the combine).
+
+fn m292_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m292_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m292_record_control_state")
+pub fn m292_record_control_state(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m292: input too short"); return 1u64; }
+    let mode = m292_rd(inp, 0u64);
+
+    if mode == 0u64 {   // pre_transition: the pre(l) control-state transitions.
+        if inp.len() < 176u64 { m193_write_str(mut err, "m292: pre input too short"); return 1u64; }
+        let l = m292_rd(inp, 8u64);
+        let comb_def = m292_rd(inp, 16u64) != 0u64;
+        let pf_open = m292_rd(inp, 24u64) != 0u64;
+        let ple_open = m292_rd(inp, 32u64) != 0u64;
+        let lz_open = m292_rd(inp, 40u64) != 0u64;
+        let mid_ord = m292_rd(inp, 56u64);
+        let pending = m292_rd(inp, 64u64) != 0u64;
+        let dec_hc = m292_rd(inp, 72u64) != 0u64;
+        let l_is_1 = m292_rd(inp, 80u64) != 0u64;
+        let ple_on = m292_rd(inp, 88u64) != 0u64;
+        let ple_side = m292_rd(inp, 96u64) != 0u64;
+        let lazy_layer = m292_rd(inp, 104u64) != 0u64;
+        let mid_ok = m292_rd(inp, 112u64) != 0u64;
+        let pk_ring = m292_rd(inp, 120u64) != 0u64;
+        let next_qsa_pf = m292_rd(inp, 128u64) != 0u64;
+        let sh_pair = m292_rd(inp, 136u64) != 0u64;
+        let dm = m292_rd(inp, 144u64) != 0u64;
+        let n_gt_1 = m292_rd(inp, 152u64) != 0u64;
+        let tp_sync_null = m292_rd(inp, 160u64) != 0u64;
+        let comb_next_l = m292_rd(inp, 168u64) != 0u64;
+        // step 2: flush_comb if comb_def && !(dec_hc && pending && !(l == 1 && ple_on)).
+        let keep_comb = dec_hc && pending && !(l_is_1 && ple_on);
+        let flush_comb = if comb_def && !keep_comb { 1u64 } else { 0u64 };
+        let comb_def1 = if flush_comb != 0u64 { false } else { comb_def };
+        // step 3: the pf join (the L-1.5 prefetch finished before PLE / GDN / hc read).
+        let pf_join = if pf_open { 1u64 } else { 0u64 };
+        let pf_open1 = if pf_join != 0u64 { false } else { pf_open };
+        // step 4: the ple join / fork (l == 1 && ple_on).
+        let ple_open2 = ple_open;
+        let ple_join_or_fork = 0u64;   // 0 none, 1 join (ple_side), 2 fork.
+        if l_is_1 && ple_on {
+            if ple_side { ple_open2 = false; ple_join_or_fork = 1u64; }
+            else { ple_open2 = true; ple_join_or_fork = 2u64; }
+        }
+        // step 5: the comb form (the dec_hc read forms the previous layer's combine where its write is read).
+        let comb_form = if dec_hc && comb_def1 { 1u64 } else { 0u64 };
+        let comb_def2 = if comb_form != 0u64 { false } else { comb_def1 };
+        // step 6: the lz join (the layer's commit, forked in the previous post).
+        let lz_join = if lazy_layer { 1u64 } else { 0u64 };
+        let lz_open2 = if lz_join != 0u64 { false } else { lz_open };
+        // step 7: the mid chain's error guard (no side branch may run beside it).
+        let mid_error = if mid_ok && (ple_open2 || lz_open2) { 1u64 } else { 0u64 };
+        // step 8: the mid chain's launch order.
+        let mid_ord2 = if mid_ok { mid_ord + 1u64 } else { mid_ord };
+        // step 9: ring_fork = pk_ring.
+        let ring_fork2 = if pk_ring { 1u64 } else { 0u64 };
+        // step 10: the pf open (the next QSA layer's async disk prefetch).
+        let pf_open2 = if next_qsa_pf { true } else { pf_open1 };
+        // sh_gate_late: the shared expert's gate applied late (post's one-launch combine).
+        let sh_gate_late = if sh_pair && !dm && tp_sync_null && n_gt_1 && !comb_next_l { 1u64 } else { 0u64 };
+        m292_wr(mut out, 0u64, if comb_def2 { 1u64 } else { 0u64 });
+        m292_wr(mut out, 8u64, if pf_open2 { 1u64 } else { 0u64 });
+        m292_wr(mut out, 16u64, if ple_open2 { 1u64 } else { 0u64 });
+        m292_wr(mut out, 24u64, if lz_open2 { 1u64 } else { 0u64 });
+        m292_wr(mut out, 32u64, ring_fork2);
+        m292_wr(mut out, 40u64, mid_ord2);
+        m292_wr(mut out, 48u64, mid_error);
+        m292_wr(mut out, 56u64, flush_comb);
+        m292_wr(mut out, 64u64, pf_join);
+        m292_wr(mut out, 72u64, ple_join_or_fork);
+        m292_wr(mut out, 80u64, lz_join);
+        m292_wr(mut out, 88u64, sh_gate_late);
+        m292_wr(mut out, 96u64, comb_form);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // post_transition: the post(l) control-state transitions.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m292: post input too short"); return 1u64; }
+        let ring_fork = m292_rd(inp, 8u64) != 0u64;
+        let comb_def = m292_rd(inp, 16u64) != 0u64;
+        let lz_open_cond = m292_rd(inp, 24u64) != 0u64;
+        let comb_next_l = m292_rd(inp, 32u64) != 0u64;
+        // the ring join (the ring's launch joined in post).
+        let ring_join = if ring_fork { 1u64 } else { 0u64 };
+        // the lz open (the lazy GDN fork, in the previous post's place).
+        let lz_open2 = if lz_open_cond { true } else { false };
+        // the comb defer (a narrow window: the next layer's first read forms it).
+        let comb_def2 = if comb_next_l { true } else { comb_def };
+        m292_wr(mut out, 0u64, ring_join);
+        m292_wr(mut out, 8u64, if lz_open2 { 1u64 } else { 0u64 });
+        m292_wr(mut out, 16u64, if comb_def2 { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // comb_next: comb_next(l).
+        if inp.len() < 64u64 { m193_write_str(mut err, "m292: comb_next input too short"); return 1u64; }
+        let T = m292_rd(inp, 8u64);
+        let comb_columns_next = m292_rd(inp, 16u64);
+        let le = m292_rd(inp, 24u64);
+        let steered_l = m292_rd(inp, 32u64) != 0u64;
+        let dec_hc = m292_rd(inp, 40u64) != 0u64;
+        let K = m292_rd(inp, 48u64);
+        let l = m292_rd(inp, 56u64);
+        // comb_next(l) = T <= comb_columns(l+1) && l + 1 < le && !steered(l) && dec_hc && K <= 16.
+        let comb_next = if T <= comb_columns_next && (l + 1u64) < le && !steered_l && dec_hc && K <= 16u64 { 1u64 } else { 0u64 };
+        m292_wr(mut out, 0u64, comb_next);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m292: unknown mode");
+    return 1u64;
+}

@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/core/mf41_ernie55_pack_loader_metadata.hpp"  // MF41: the ERNIE55 host-side loader / metadata operations in pure Blood
 
 #include <algorithm>
 #include <cstdlib>
@@ -111,13 +112,37 @@ bool check_dim(int got, int want, const char* name, const std::string& path, std
 }
 
 bool is_exl3_or_pair1(int t) noexcept {
-    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+    // MF41: the is_exl3_or_pair1 in pure Blood under BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA (mode 0): exl3_supported ||
+    // stq_pair_supported -> 1; else 0. When blood Ok, the blood result is used (pure Blood output actually consumed); else
+    // stock. exl3_supported / stq_pair_supported are kernel functions, the blood decides the OR.
+    bool ok = kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+#ifdef BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA
+    if (basalt::core::mf41::blood_mf41_enabled()) {
+        auto v = basalt::core::mf41::blood_is_exl3_or_pair1((uint64_t) kernels::cpu::exl3_supported(t), (uint64_t) kernels::cpu::stq_pair_supported(t));
+        if (basalt::core::mf41::last_status() == basalt::core::mf41::Mf41Status::Ok)
+            ok = v != 0;
+    }
+#endif
+    return ok;
 }
 
 bool valid_expert_pair(int gu, int d) noexcept {
-    if (gu == GGML_TYPE_MXFP4 && d == GGML_TYPE_MXFP4) return true;
-    return (kernels::cpu::exl3_supported(gu) && kernels::cpu::exl3_supported(d)) ||
-           (kernels::cpu::stq_pair_supported(gu) && kernels::cpu::stq_pair_supported(d));
+    // MF41: the valid_expert_pair in pure Blood under BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA (mode 4 total): mxfp4_pair ||
+    // exl3_pair || stq_pair -> 1 (valid); else 0 (the valid_expert_pair total: the MXFP4 pair OR the exl3 pair OR the stq
+    // pair). When blood Ok, the blood result is used (pure Blood output actually consumed); else stock.
+    const bool gu_mxfp4 = gu == GGML_TYPE_MXFP4, d_mxfp4 = d == GGML_TYPE_MXFP4;
+    const bool gu_exl3 = kernels::cpu::exl3_supported(gu), d_exl3 = kernels::cpu::exl3_supported(d);
+    const bool gu_stq = kernels::cpu::stq_pair_supported(gu), d_stq = kernels::cpu::stq_pair_supported(d);
+    bool ok = (gu_mxfp4 && d_mxfp4) || (gu_exl3 && d_exl3) || (gu_stq && d_stq);
+#ifdef BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA
+    if (basalt::core::mf41::blood_mf41_enabled()) {
+        auto total = basalt::core::mf41::blood_valid_expert_pair_total(
+                (uint64_t) (gu_mxfp4 && d_mxfp4), (uint64_t) (gu_exl3 && d_exl3), (uint64_t) (gu_stq && d_stq));
+        if (basalt::core::mf41::last_status() == basalt::core::mf41::Mf41Status::Ok)
+            ok = total != 0;
+    }
+#endif
+    return ok;
 }
 
 }  // namespace
@@ -264,10 +289,22 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
 
 bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err) {
     exact = false;
-    if (fd < 0 || bytes == 0 || (bytes % 4) != 0) return true;
+    // MF41: the f32_range_is_bf16 validate in pure Blood under BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA (mode 5): fd < 0 ||
+    // bytes == 0 || bytes % 4 != 0 -> 1 (skip, return true); else 0 (proceed to the bf16 check). When blood Ok, the blood
+    // validate is used (pure Blood output actually consumed); else stock.
+    bool skip = fd < 0 || bytes == 0 || (bytes % 4) != 0;
+#ifdef BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA
+    if (basalt::core::mf41::blood_mf41_enabled()) {
+        auto v = basalt::core::mf41::blood_f32_range_bf16_validate((int64_t) fd, bytes);
+        if (basalt::core::mf41::last_status() == basalt::core::mf41::Mf41Status::Ok)
+            skip = v != 0;
+    }
+#endif
+    if (skip) return true;
     constexpr size_t kChunk = 256 * 1024;
     std::vector<uint32_t> buf(kChunk / sizeof(uint32_t));
     uint64_t done = 0;
+    bool any_low_bits_nonzero = false;
     while (done < bytes) {
         const size_t want = (size_t) std::min<uint64_t>(kChunk, bytes - done);
         if (!basalt::platform::pread_all(fd, buf.data(), want, off + done)) {
@@ -277,13 +314,25 @@ bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::s
         const size_t n = want / sizeof(uint32_t);
         for (size_t i = 0; i < n; ++i) {
             if ((buf[i] & 0xFFFFu) != 0) {
-                exact = false;
-                return true;
+                any_low_bits_nonzero = true;
+                break;
             }
         }
+        if (any_low_bits_nonzero) break;
         done += want;
     }
-    exact = true;
+    // MF41: the f32_range_is_bf16 exact in pure Blood under BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA (mode 6):
+    // any_low_bits_nonzero -> 0 (not exact); else 1 (exact). When blood Ok, the blood exact is used (pure Blood output
+    // actually consumed); else stock.
+    bool exact_result = !any_low_bits_nonzero;
+#ifdef BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA
+    if (basalt::core::mf41::blood_mf41_enabled()) {
+        auto v = basalt::core::mf41::blood_f32_range_bf16_exact((uint64_t) (any_low_bits_nonzero ? 1 : 0));
+        if (basalt::core::mf41::last_status() == basalt::core::mf41::Mf41Status::Ok)
+            exact_result = v != 0;
+    }
+#endif
+    exact = exact_result;
     return true;
 }
 

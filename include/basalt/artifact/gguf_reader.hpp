@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,8 @@ public:
     }
     std::string str();
     size_t pos() const { return pos_; }
+    /// Borrow the unread bytes for an external metadata plan; does not move the cursor.
+    std::span<const uint8_t> remaining() const { return {base_ + pos_, size_ - pos_}; }
 
 private:
     const uint8_t* base_;

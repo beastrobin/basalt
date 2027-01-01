@@ -160,6 +160,15 @@ public:
 
     /// A new request in the slot: its drafter's length rule and draft share start over.
     void reset();
+    /// M113/M114 bridge-era (stage-local, restored): the verifier's cs_ for the device-timing
+    /// diagnostic (the bridge records its events on it), and the raw-prompt recorder the mailbox
+    /// loop's prompt feed calls per chunk.
+    cudaStream_t verify_stream_cs() const;
+    void note_prompt_raw(const int32_t* ids, int np);
+    /// M251 (stage-local, restored): the solo path's prompt-read width - the verifier's solo_max_t
+    /// (= min(max_t_, solo_max_t_) <= kVerifySegMaxT), so each tb read window fits the verify guard
+    /// (T <= solo_max_t); the slot reads across multiple passes (sl.pos/sl.remaining advance per pass).
+    int64_t solo_read_width() const;
 
 protected:
     const char* batch_name() const override { return "qwen4exp"; }

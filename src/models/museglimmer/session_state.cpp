@@ -1,10 +1,20 @@
 // src/models/museglimmer/session_state.cpp - a Muse Glimmer session's state out of the forward: the rings' checkpoints, the
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/core/mf14_museglimmer_session_state.hpp"
 
 namespace basalt::models::museglimmer {
 
 size_t Session::running_bytes() const {
+    // MF14: the rings' checkpoints in pure Blood under BLOOD_MF14_MUSEGLIMMER_SESSION_STATE (mode 0): running_bytes =
+    // n_cards * window * caches_cs (the first sliding-window layer per card).
+#ifdef BLOOD_MF14_MUSEGLIMMER_SESSION_STATE
+    if (basalt::core::mf14::blood_mf14_enabled()) {
+        uint64_t b = basalt::core::mf14::blood_running_bytes((uint64_t) g_.window, (uint64_t) caches_[0].cs,
+                (uint64_t) m_.cut().cards());
+        if (basalt::core::mf14::last_status() == basalt::core::mf14::Mf14Status::Ok) return (size_t) b;
+    }
+#endif
     size_t n = 0;
     for (int c = 0; c < m_.cut().cards(); ++c)   // a card's rings in one range
         for (int l = m_.cut().begin(c); l < m_.cut().end(c); ++l)
@@ -18,6 +28,15 @@ size_t Session::running_bytes() const {
 // A checkpoint is each card's rings as they lie, its layers side by side in a cell: over another cut the same number of bytes is
 // another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
 bool Session::disk_identity_extra(std::string& out) const {
+    // MF14: the disk identity extra in pure Blood under BLOOD_MF14_MUSEGLIMMER_SESSION_STATE (mode 2): "rings cut" +
+    // for c=1..n_cards-1 " " + cut.begin(c).
+#ifdef BLOOD_MF14_MUSEGLIMMER_SESSION_STATE
+    if (basalt::core::mf14::blood_mf14_enabled()) {
+        out = basalt::core::mf14::blood_disk_identity_extra((uint64_t) m_.cut().cards(),
+                (uint64_t) m_.cut().begin(1), (uint64_t) m_.cut().begin(2), (uint64_t) m_.cut().begin(3));
+        if (basalt::core::mf14::last_status() == basalt::core::mf14::Mf14Status::Ok) return true;
+    }
+#endif
     out = "rings cut";
     for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
     return true;
@@ -25,6 +44,18 @@ bool Session::disk_identity_extra(std::string& out) const {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
+    // MF14: the running state's ring checkpoint in pure Blood under BLOOD_MF14_MUSEGLIMMER_SESSION_STATE (mode 1): if
+    // save && hist_size - pos > kChunk -> error 1 "the rings have moved on more than kChunk positions past the
+    // checkpoint"; if save && pos > hist_size -> error 2 "a checkpoint past the session's position".
+#ifdef BLOOD_MF14_MUSEGLIMMER_SESSION_STATE
+    if (basalt::core::mf14::blood_mf14_enabled()) {
+        auto v = basalt::core::mf14::blood_running_state_ring_checkpoint(pos, (int64_t) g_.window, (int64_t) caches_[0].cap,
+                (uint64_t) caches_[0].cs, (int64_t) hist_.size(), (int64_t) kChunk, save);
+        if (basalt::core::mf14::last_status() == basalt::core::mf14::Mf14Status::Ok && !v.ok)
+            return {model::Status::Error, v.error_code == 1 ? "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"
+                                                            : "museglimmer: a checkpoint past the session's position"};
+    }
+#endif
     if (save && (int64_t) hist_.size() - pos > kChunk)
         return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
@@ -83,6 +114,17 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
+    // MF14: the global layers' cells in pure Blood under BLOOD_MF14_MUSEGLIMMER_SESSION_STATE (mode 3): cells_bytes =
+    // (n_layers - n_swa) * 2 * positions * cell_bytes.
+#ifdef BLOOD_MF14_MUSEGLIMMER_SESSION_STATE
+    if (basalt::core::mf14::blood_mf14_enabled()) {
+        uint64_t n_swa = 0;
+        for (int l = 0; l < g_.n_layers; ++l) if (g_.swa[(size_t) l]) ++n_swa;
+        uint64_t b = basalt::core::mf14::blood_cells_bytes((uint64_t) positions, (uint64_t) cell_bytes(),
+                (uint64_t) g_.n_layers, n_swa);
+        if (basalt::core::mf14::last_status() == basalt::core::mf14::Mf14Status::Ok) return (size_t) b;
+    }
+#endif
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
         if (!g_.swa[(size_t) l]) n += 2 * (size_t) positions * cell_bytes();
@@ -91,6 +133,20 @@ size_t Session::cells_bytes(int64_t positions) const {
 
 // A global layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
 int64_t Session::reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const {
+    // MF14: the reusable prefix in pure Blood under BLOOD_MF14_MUSEGLIMMER_SESSION_STATE (mode 4): 0 if positions <= 0
+    // || positions > context || restored_tokens <= 0 || unchanged_tokens <= 0 || unchanged_tokens > captured_tokens ||
+    // captured_tokens > context || n_stages > 0 || !has_kv || !restored_image_match; else min(positions, restored_tokens,
+    // unchanged_tokens).
+#ifdef BLOOD_MF14_MUSEGLIMMER_SESSION_STATE
+    if (basalt::core::mf14::blood_mf14_enabled()) {
+        int64_t p = basalt::core::mf14::blood_reusable_prefix(positions, (int64_t) m_.context(),
+                (int64_t) restored_tokens_, (int64_t) reuse.unchanged_tokens, (int64_t) reuse.captured_tokens,
+                (uint64_t) reuse.stages.size(), !reuse.kv.empty(),
+                restored_image_ == reinterpret_cast<uintptr_t>(reuse.kv.data()));
+        if (basalt::core::mf14::last_status() == basalt::core::mf14::Mf14Status::Ok && p > 0)
+            return std::min({positions, (int64_t) restored_tokens_, (int64_t) reuse.unchanged_tokens});
+    }
+#endif
     if (!reuses_restored_cells() || positions <= 0 || positions > m_.context() || restored_tokens_ <= 0 ||
         reuse.unchanged_tokens <= 0 || reuse.unchanged_tokens > reuse.captured_tokens ||
         reuse.captured_tokens > m_.context() || !reuse.stages.empty() || reuse.kv.empty() ||
@@ -296,6 +352,17 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
     const auto* other = dynamic_cast<const Session*>(&freed);
     if (!other || &other->m_ != &m_) return -1;
     const int64_t want = std::min<int64_t>(positions, m_.context());
+    // MF14: the per-card need vs the pool's free and the freed slot's held in pure Blood under
+    // BLOOD_MF14_MUSEGLIMMER_SESSION_STATE (mode 5): want = min(positions, context); need = want > backed ? growth : 0;
+    // fits = need <= pool_free + pool_held.
+#ifdef BLOOD_MF14_MUSEGLIMMER_SESSION_STATE
+    if (basalt::core::mf14::blood_mf14_enabled()) {
+        auto v = basalt::core::mf14::blood_kv_fits_after(positions, (int64_t) m_.context(), (int64_t) pooled_[0].backed(),
+                pooled_[0].growth(want), m_.kv_pool(0).pool.free(), other->pooled_[0].pool_held());
+        if (basalt::core::mf14::last_status() == basalt::core::mf14::Mf14Status::Ok)
+            return v.fits ? 1 : 0;
+    }
+#endif
     std::vector<core::KvCardNeed> cards;
     cards.reserve((size_t) m_.cut().cards());
     for (int c = 0; c < m_.cut().cards(); ++c) {

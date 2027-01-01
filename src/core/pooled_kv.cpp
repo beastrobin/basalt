@@ -3,6 +3,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/m220_blood_kv_admission.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 
@@ -52,7 +53,16 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shap
     size_t free_b = 0, total_b = 0;
     gpu_mem_info(&free_b, &total_b);
     // pages the reservoir already has (a model that opened it and backed cells while loading) are part of the floor
+#ifdef _WIN32
+    // M220: the room a floor may take (the pool budget or the card's free less what the start still
+    // places, the reservoir's owned pages counted in) is the pure Blood decision; C keeps the actual
+    // VMM floor hold (hold_floor) and the plan / card state.
+    const uint64_t room = m220::blood_kv_admission_enabled()
+        ? m220::blood_hold_room(floor_bytes, budget, (uint64_t) free_b, shared.reservoir.owned_bytes(), shape.after).room
+        : kv_floor_room(budget, (uint64_t) free_b + shared.reservoir.owned_bytes(), shape.after);
+#else
     const uint64_t room = kv_floor_room(budget, (uint64_t) free_b + shared.reservoir.owned_bytes(), shape.after);
+#endif
     shared.floor_asked = floor;
     shared.floor_card = {label, plan, room};
     if (floor_bytes > room) {
@@ -139,6 +149,58 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
+#ifdef _WIN32
+    // M220: the slot admission (the bytes each cache wants for `positions`, the growth the pool must
+    // take, whether the pool has the room) is the pure Blood decision; C keeps the actual pool
+    // reservation (take / give), the caches' VMM maps (ensure) and the ElasticArray growth arithmetic.
+    if (m220::blood_kv_admission_enabled()) {
+        std::vector<uint64_t> per_cell, fixed, capacity, growth;
+        std::vector<uint8_t> host_vmm;
+        per_cell.reserve(arrays_.size()); fixed.reserve(arrays_.size()); capacity.reserve(arrays_.size());
+        growth.reserve(arrays_.size()); host_vmm.reserve(arrays_.size());
+        for (size_t i = 0; i < arrays_.size(); ++i) {
+            per_cell.push_back(cell_[i]);
+            fixed.push_back(fixed_[i]);
+            capacity.push_back(arrays_[i]->capacity());
+            growth.push_back(arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity())));
+            host_vmm.push_back(arrays_[i]->host_vmm() ? 1 : 0);
+        }
+        const auto adm = m220::blood_back_admit(backed_, positions, unmapped_, shared.pool.free(), per_cell, fixed,
+                                                capacity, growth, host_vmm);
+        const uint64_t extra = backed_ == 0 ? unmapped_ : 0;
+        if (adm.rejected || !shared.pool.take(adm.grow)) {
+            refused = true;
+            err = "the KV pool has no room for " + std::to_string((long long) positions) + " positions (" +
+                  std::to_string(shared.pool.free() >> 20) + " MiB free, " + std::to_string(adm.grow >> 20) + " MiB needed)";
+            return false;
+        }
+        uint64_t got = 0;
+        bool ok = true;
+        size_t done = 0;   // the caches this call grew whole
+        for (; done < arrays_.size(); ++done) {
+            const uint64_t before = arrays_[done]->backed();
+            ok = arrays_[done]->ensure(adm.want_bytes[done], keep_free, err, stream, &shared.reservoir);
+            if (!arrays_[done]->host_vmm()) got += arrays_[done]->backed() - before;
+            if (!ok) break;
+        }
+        if (got + extra < adm.grow) shared.pool.give(adm.grow - got - extra);
+        if (!ok) {
+            uint64_t undone = 0;
+            for (size_t i = 0; i < done; ++i) {
+                const uint64_t had = arrays_[i]->backed();
+                arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
+                if (!arrays_[i]->host_vmm()) undone += had - arrays_[i]->backed();
+            }
+            shared.pool.give(undone);
+            if (backed_ == 0) shared.pool.give(extra);
+            refused = true;
+            err = "the KV cells could not be mapped (" + err + ")";
+            return false;
+        }
+        backed_ = positions;
+        return true;
+    }
+#endif
     uint64_t grow = backed_ == 0 ? unmapped_ : 0;
     const uint64_t extra = grow;
     for (size_t i = 0; i < arrays_.size(); ++i)
@@ -189,6 +251,15 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
         arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
         if (!arrays_[i]->host_vmm()) freed += before - arrays_[i]->backed();
     }
+#ifdef _WIN32
+    // M220: the bytes given back to the pool (the freed bytes plus the unmapped bytes when trimming to
+    // nothing) are the pure Blood decision; C keeps the actual pool reservation.
+    if (m220::blood_kv_admission_enabled()) {
+        shared.pool.give(m220::blood_trim_give(freed, positions, unmapped_));
+        backed_ = positions;
+        return;
+    }
+#endif
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
     backed_ = positions;
 }

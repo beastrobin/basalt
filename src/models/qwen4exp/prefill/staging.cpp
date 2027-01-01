@@ -1,5 +1,6 @@
 // src/models/qwen4exp/prefill/staging.cpp - the prompt's expert stager: its reader threads and its jobs (staging.hpp).
 #include "staging.hpp"
+#include "basalt/core/m264_blood_qwen4_stage_plan.hpp"
 
 namespace basalt::prefill {
 
@@ -90,6 +91,21 @@ bool Stager::read_file(const Job& jb, uint8_t* dst) {
 int Stager::claim(uint32_t g) {
     uint64_t cur = head.load(std::memory_order_acquire);
     for (;;) {
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+        if (basalt::core::m264::blood_qwen4_stage_plan_enabled() && basalt::core::m264::dll_ok()) {   // M278: dll health gate
+            const auto sp = basalt::core::m264::blood_stager_plan(0, (uint64_t) kRing, 0, 0, 0, 0, cur);
+            if (basalt::core::m264::m264_last_status() == basalt::core::m264::M264Status::Ok) {   // M281: a real blood plan
+                if ((uint32_t) sp.dec_gen != g) return -1;
+                const int n = (int) sp.dec_n, j = (int) sp.dec_j;
+                if (j >= n) return -1;
+                if (head.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                    return j;
+                continue;
+            }
+            // M281: a blood infra failure (BloodErr/Truncated/Exc) is NOT a valid zero plan - fall through
+            // to the stock decode below (a live Stager), don't return -1 on the zero default's dec_gen=0.
+        }
+#endif
         if ((uint32_t) (cur >> 32) != g) return -1;
         const int n = (int) ((cur >> 16) & 0xffff), j = (int) (cur & 0xffff);
         if (j >= n) return -1;
@@ -115,17 +131,45 @@ void Stager::start(std::vector<Job>&& js) {
     abort.store(false, std::memory_order_relaxed);
     issued.store(0);
     ++gen;
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled() && basalt::core::m264::dll_ok()) {   // M278: dll health gate
+        const auto sp = basalt::core::m264::blood_stager_plan(0, (uint64_t) kRing, (uint64_t) gen,
+                                                              (uint64_t) jobs.size(), 0, 0, 0);
+        // M281: a real blood plan's claim; on a blood infra failure fall back to the stock encoding
+        // (gen<<32 | n<<16), not the zero default's claim=0 (a dead Stager).
+        head.store(basalt::core::m264::m264_last_status() == basalt::core::m264::M264Status::Ok
+                       ? sp.claim
+                       : ((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16), std::memory_order_release);
+    } else {
+        head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
+    }
+#else
     head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
+#endif
     cv.notify_all();
 }
 
 const uint8_t* Stager::wait(int j) {
     while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    if (basalt::core::m264::blood_qwen4_stage_plan_enabled()) {
+        const auto sp = basalt::core::m264::blood_stager_plan(0, (uint64_t) kRing, 0, 0, 0, (uint64_t) j, 0);
+        return buf[(size_t) sp.buf_index];
+    }
+#endif
     return buf[j % kRing];
 }
 
 cudaError_t Stager::issued_one(int j, cudaStream_t copy) {
-    const cudaError_t e = cudaEventRecord(dma_done[j % kRing], copy);
+#ifdef BLOOD_M264_QWEN4_STAGE_PLAN
+    const size_t bidx = basalt::core::m264::blood_qwen4_stage_plan_enabled()
+                            ? (size_t) basalt::core::m264::blood_stager_plan(0, (uint64_t) kRing, 0, 0, 0,
+                                                                             (uint64_t) j, 0).buf_index
+                            : (size_t) (j % kRing);
+#else
+    const size_t bidx = (size_t) (j % kRing);
+#endif
+    const cudaError_t e = cudaEventRecord(dma_done[bidx], copy);
     if (e == cudaSuccess) issued.store(j + 1, std::memory_order_release);
     return e;
 }

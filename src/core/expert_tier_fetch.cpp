@@ -1,6 +1,7 @@
 // src/core/expert_tier_fetch.cpp - victim selection, slot claims, grouped background copy issue,
 // and per-layer PCIe fetches.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/m233_blood_tier.hpp"
 
 #include "basalt/log.hpp"
 
@@ -41,7 +42,15 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (vram_by_use()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
-                const uint16_t lk = empty ? 0 : core::policy::look_score(looks_[base + o], st, tick_, recent_span);
+                const uint16_t lk = empty ? 0 : (
+#ifdef _WIN32
+                    // M233: the look score (a recent hit is worth two extra lookups) is the pure Blood
+                    // decision under opt-in.
+                    m233::blood_tier_policy_enabled()
+                        ? (uint16_t) m233::blood_look_score(looks_[base + o], st, tick_, recent_span)
+                        :
+#endif
+                        core::policy::look_score(looks_[base + o], st, tick_, recent_span));
                 bool take = false;
                 if (slot < 0) take = true;
                 else if (empty != best_empty) take = empty;
@@ -507,7 +516,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             if (!direct_ext && admit) {
                 // With one card and read-ahead these copies are also the way new experts enter the cache.
                 // Give a burst of hits in the last eight windows a short lead over stale counts.
-                const uint64_t recent_span = warm && !pc ? core::policy::recent_look_span(n_layers_) : 0;
+                const uint64_t recent_span = warm && !pc ? (
+#ifdef _WIN32
+                    // M233: the recent-look span is the pure Blood decision under opt-in.
+                    m233::blood_tier_policy_enabled() ? m233::blood_recent_look_span(n_layers_)
+                                                      :
+#endif
+                    core::policy::recent_look_span(n_layers_))
+                                                         : 0;
                 slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, false, /*whole=*/true, /*later=*/false, recent_span);
             }
             if (slot >= 0) {

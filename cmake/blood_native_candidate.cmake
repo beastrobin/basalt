@@ -1,0 +1,80 @@
+# Opt-in build registration for source-proven Windows native candidate.
+# New runtime decisions still require exact environment value 1.
+if(NOT WIN32)
+  message(FATAL_ERROR "BLOOD_NATIVE_CANDIDATE is Windows-only")
+endif()
+foreach(_target IN ITEMS core_host tiers expert_tier model_deepseek41 model_mistral5
+    model_glm5next model_ernie55 model_inkling2 model_qwen35 museglimmer_vision_prep
+    models serve_shared engine_session spec)
+  if(NOT TARGET ${_target})
+    message(FATAL_ERROR "BLOOD_NATIVE_CANDIDATE requires all default model targets; missing ${_target}")
+  endif()
+endforeach()
+set(_blood_candidate_sources
+  src/core/m306_blood_restore.cpp
+  src/core/m309_blood_expert_cache.cpp
+  src/core/m310_blood_tier_reclaim.cpp
+  src/core/m311_blood_fetch_scratch.cpp
+  src/core/mf35_deepseek41_session_host_orchestration.cpp
+  src/core/mf36_mistral5_session_host_lifecycle.cpp
+  src/core/mf37_glm5next_host_scheduling_metadata.cpp
+  src/core/mf38_deepseek41_session_step_host_lifecycle.cpp
+  src/core/mf41_ernie55_pack_loader_metadata.cpp
+  src/core/mf42_inkling2_cpu_experts_adapter_lifecycle.cpp
+  src/core/mf43_qwen35_block_drafter_meta.cpp
+  src/core/mf44_ernie55_session_ring_lifecycle.cpp
+  src/core/mf45_inkling2_dflash2_dspark_host_planning.cpp)
+get_target_property(_blood_prior core_host SOURCES)
+foreach(_src IN LISTS _blood_candidate_sources)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" OR _src IN_LIST _blood_prior)
+    message(FATAL_ERROR "Missing or duplicate native Blood unit: ${_src}")
+  endif()
+endforeach()
+target_sources(core_host PRIVATE ${_blood_candidate_sources})
+# Header inline decisions require consistent macro across linked consumers.
+target_compile_definitions(core_host PUBLIC BLOOD_M306_RESTORE_PREDICATES=1)
+target_compile_definitions(core_host PRIVATE BLOOD_M311_FETCH_SCRATCH=1
+  BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META=1 BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
+target_compile_definitions(tiers PRIVATE BLOOD_M309_EXPERT_CACHE=1)
+target_compile_definitions(expert_tier PRIVATE BLOOD_M310_TIER_RECLAIM=1 BLOOD_M311_FETCH_SCRATCH=1)
+target_compile_definitions(model_deepseek41 PRIVATE BLOOD_MF35_DEEPSEEK41_SESSION_HOST_ORCHESTRATION=1
+  BLOOD_MF38_DEEPSEEK41_SESSION_STEP_HOST_LIFECYCLE=1)
+target_compile_definitions(model_mistral5 PRIVATE BLOOD_MF36_MISTRAL5_SESSION_HOST_LIFECYCLE=1)
+target_compile_definitions(model_glm5next PRIVATE BLOOD_MF37_GLM5NEXT_HOST_SCHEDULING_METADATA=1)
+target_compile_definitions(model_ernie55 PRIVATE BLOOD_MF41_ERNIE55_PACK_LOADER_METADATA=1
+  BLOOD_MF44_ERNIE55_SESSION_RING_LIFECYCLE=1)
+target_compile_definitions(model_inkling2 PRIVATE BLOOD_MF42_INKLING2_CPU_EXPERTS_ADAPTER_LIFECYCLE=1
+  BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING=1)
+target_compile_definitions(model_qwen35 PRIVATE BLOOD_MF43_QWEN35_BLOCK_DRAFTER_META=1)
+# Fresh build-local sidecars must exist at link; configure need not build them.
+cmake_path(ABSOLUTE_PATH BLOOD_NATIVE_SIDECAR_DIR NORMALIZE OUTPUT_VARIABLE _sidecar)
+cmake_path(ABSOLUTE_PATH CMAKE_BINARY_DIR NORMALIZE OUTPUT_VARIABLE _build)
+cmake_path(IS_PREFIX _build "${_sidecar}" NORMALIZE _inside_build)
+if(NOT _inside_build OR _sidecar STREQUAL _build)
+  message(FATAL_ERROR "BLOOD_NATIVE_SIDECAR_DIR must be dedicated subdirectory of this build")
+endif()
+target_link_libraries(museglimmer_vision_prep PUBLIC "${_sidecar}/m299_video.lib")
+# Source-built M139 target: native libraries from this configure only.
+add_library(bb88_bridge SHARED
+  blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp
+  blood-engine/m139-shared-engine/v012-bridge-m139.def)
+target_include_directories(bb88_bridge PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/blood-engine/m88/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  ${_gpu_include_directories} "${CMAKE_BINARY_DIR}/generated")
+target_compile_definitions(bb88_bridge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(bb88_bridge PRIVATE models serve_shared engine_session spec ${_gpu_runtime_target} advapi32 dxgi)
+set_target_properties(bb88_bridge PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin"
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin")
+# Declared target manifest; separately verify actual generator compile graph.
+set(_manifest "native-candidate=ON\nsource-root=${CMAKE_CURRENT_SOURCE_DIR}\nsidecar-root=${_sidecar}\n")
+foreach(_target IN ITEMS core_host tiers expert_tier model_deepseek41 model_mistral5
+    model_glm5next model_ernie55 model_inkling2 model_qwen35 bb88_bridge)
+  get_target_property(_sources ${_target} SOURCES)
+  get_target_property(_defs ${_target} COMPILE_DEFINITIONS)
+  get_target_property(_public ${_target} INTERFACE_COMPILE_DEFINITIONS)
+  string(APPEND _manifest "${_target}|sources=${_sources}|definitions=${_defs}|interface=${_public}\n")
+endforeach()
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/blood-native-targets-$<CONFIG>.txt" CONTENT "${_manifest}")

@@ -1,0 +1,18 @@
+namespace bbm5a
+// M133 CP2: the Blood face of the minimal Winsock residual (app/src/nt_transport.c). Raw socket
+// operations only - listen/accept/recv/send/close/epoch. Every HTTP semantic (request line, headers,
+// Content-Length accounting, routing, 400/404/405/413/415/417/431, keep-alive, SSE framing, the
+// byte-level UTF-8 chunk splits) lives in Blood: m133-transport/m133_main.blood.
+
+extern service NatTransport {
+    fn listen(port: u32) -> u64 = "nt_listen";
+    fn port(server: u64) -> u64 = "nt_port";
+    fn accept(server: u64, timeout_ms: u32) -> u64 = "nt_accept";
+    fn recv(client: u64, mut data: [u8], timeout_ms: u32) -> i64 = "nt_recv";
+    fn send(client: u64, data: [u8], timeout_ms: u32) -> i32 = "nt_send";
+    fn close(client: u64) = "nt_close";
+    fn now_ms() -> u64 = "nt_now_ms";
+    fn epoch() -> u64 = "nt_epoch";
+    fn set_env(key: [u8], value: [u8]) -> i32 = "nt_set_env";
+    fn get_env(key: [u8], mut out: [u8]) -> i64 = "nt_get_env";
+}

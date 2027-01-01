@@ -1,6 +1,7 @@
 // src/core/expert_tier_places.cpp - the places of a layer's RAM experts: where each one is, and the free ones that the homes
 // leaving a card go to.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/m233_blood_tier.hpp"
 #include "basalt/core/ram_classes.hpp"
 #include "basalt/log.hpp"
 
@@ -170,9 +171,33 @@ int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_byt
     const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const auto evictable = [&](int v) { return v != incoming_e && ram_evictable(layer, v); };
-    const int best = core::policy::pick_fitting_victim_by_use(
-        &ram_idx_[base], &used[base], ram_looks(base), n_expert_, tick_, core::policy::recent_look_span(n_layers_),
-        need_bytes, cap_of, evictable);
+    int best;
+#ifdef _WIN32
+    // M233: the victim pick (the fewest lookups, the longest ago among equals, the tightest place among
+    // equals) is the pure Blood decision under opt-in; C keeps the actual ExpertTier state (ram_idx_ /
+    // stamp_ / visited_ / looks_ / tick_) and the place capacities.
+    if (m233::blood_tier_policy_enabled()) {
+        std::vector<int32_t> idx((size_t) n_expert_);
+        std::vector<uint64_t> stamp_v((size_t) n_expert_), looks_v((size_t) n_expert_), evict_v((size_t) n_expert_, 0);
+        const uint16_t* looks_ptr = ram_looks(base);
+        int32_t max_place = 0;
+        for (int e = 0; e < n_expert_; ++e) {
+            idx[(size_t) e] = ram_idx_[base + e];
+            stamp_v[(size_t) e] = used[base + e];
+            looks_v[(size_t) e] = looks_ptr ? looks_ptr[e] : 0;
+            evict_v[(size_t) e] = evictable(e) ? 1 : 0;
+            if (idx[(size_t) e] > max_place) max_place = idx[(size_t) e];
+        }
+        std::vector<uint64_t> caps_table((size_t) max_place + 1, 0);
+        for (int32_t p = 0; p <= max_place; ++p) caps_table[(size_t) p] = place_cap(layer, p);
+        best = m233::blood_pick_fitting_victim_by_use(idx, stamp_v, looks_v, (uint64_t) tick_,
+                                                      core::policy::recent_look_span(n_layers_), need_bytes,
+                                                      caps_table, evict_v);
+    } else
+#endif
+        best = core::policy::pick_fitting_victim_by_use(
+            &ram_idx_[base], &used[base], ram_looks(base), n_expert_, tick_, core::policy::recent_look_span(n_layers_),
+            need_bytes, cap_of, evictable);
     return best < 0 ? -1 : std::exchange(ram_idx_[base + best], -1);
 }
 

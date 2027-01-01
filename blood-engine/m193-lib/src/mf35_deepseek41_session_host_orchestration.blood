@@ -1,0 +1,180 @@
+namespace bbm5a
+
+// MF35: the DeepSeek41 session.cpp host orchestration decisions in pure Blood (the deepseek41 session -- session.cpp
+// session_rows_bytes / hand_off bytes xb/czb / hand_off pf / init card setup nc_/split_/drafter_card_ / init_card graphs
+// adapted/head_g_/tail_g_ / init_drafter card choice / carry_feature any). Blood is the decision-maker for the DeepSeek41
+// session host orchestration (the CPU-only scheduling / validation / shape of the session construction, card setup, the
+// drafter, the split hand-offs and the carried feature slots; BEYOND MF21's session lifecycle (session_state /
+// session_decode / session_prompt), MF28's prefill scheduling (prefill.cpp / prefill_ffn.cpp / prefill_plan.hpp), MF29's
+// dspark drafter (dspark.cpp / dspark_load.cpp), CP or TK). The host orchestration decisions (the session_rows_bytes,
+// the hand_off bytes xb/czb, the hand_off pf, the init card setup, the init_card graphs, the init_drafter card choice,
+// the carry_feature any). The stock consumer is src/models/deepseek41/session.cpp (session_rows_bytes, hand_off_out,
+// hand_off_in, hand_off_rows, init, init_card, init_drafter, carry_feature_slots). Blood decides the session host
+// orchestration; C keeps the actual device launches / OS IO (the cudaMalloc / cudaFree / cudaStreamCreate / cudaEventCreate
+// / cudaHostAlloc / cudaHostGetDevicePointer / cudaSetDevice / cudaMemcpyAsync / cudaMemcpyPeerAsync / the window rows /
+// the Engram pieces / the graphs / the layer state / the drafter / the feature rows). This is the DeepSeek41 session host
+// orchestration (the deepseek41 session, BEYOND MF21 / MF28 / MF29, CP or TK). Pure Blood decision with verified
+// returned values used (not decorative wrappers). Varied stub test, independent stock formulas, actual macro-enabled
+// Source provenance comment omitted.
+// scope. The decisions:
+//   session_rows_bytes   - session.cpp:473-476: logits = card == head_card ? ((n_vocab * kMaxWindow * sizeof(float) + 255)
+//                         & ~255) : 0; return logits + (logits_only || !draft ? 0 : dspark_feature_bytes) (the session's
+//                         own rows that live with its conversation: the logits on the head card (aligned to 256), the
+//                         drafter's feature rows on every card whose target layers tap them).
+//   hand_off_bytes       - session.cpp:339-340: xb = R * kHcMult * n_embd * sizeof(float); czb = R * kHcCoef *
+//                         sizeof(float) (the split hand-off bytes: the window's R rows x kHcMult x n_embd floats; the
+//                         last FFN's pre-mix cross R x kHcCoef floats; kHcMult = 4, kHcCoef = 24).
+//   hand_off_pf          - session.cpp:341: pf = (xcut - 1) & 1 (the pre-mix cross parity: the layer before the cut,
+//                         alternated).
+//   init_card_setup      - session.cpp:72-82: nc_ = cards > 1 ? 2 : 1; split_ = nc_ > 1; drafter_card_ = split_ ?
+//                         drafter_card : 0 (the session init's card setup: the number of cards, the split, the drafter's
+//                         card).
+//   init_card_graphs     - session.cpp:172-174: adapted = adapters ? 2 : 1; head_g = adapted * n_layers * 2 * kMaxWindow *
+//                         2; tail_g = adapted * n_layers * kMaxWindow (the init_card graph counts: [adapted][lossy][T - 1]
+//                         [layer][with previous tail] for the head, [adapted][T - 1][layer] for the tail; kMaxWindow = 8).
+//   init_drafter_card    - session.cpp:271-278: drafter_card_ = split && drafter_dev == dev1 ? 1 : split && drafter_dev
+//                         == dev0 ? 0 : head_card (the init_drafter card choice: the split's own choice from the model, or
+//                         the device --drafter-device names when it gives one).
+//   carry_feature_any    - session.cpp:409-416: any = any feat_layers_[sl] >= 0 && card_of(feat_layers_[sl]) == src_card
+//                         (the carry_feature_slots any check: does any tapped feature layer live on src_card).
+// Constants: kHcMult (4), kHcCoef (24 = pre(4) + post(4) + comb(16)), kDsparkBlock (5), kMaxWindow (8 = kMaxT). Sizes use
+// mf35_wide_mul (shift-add, exact mod 2^64, proven in MF3) since R * kHcMult * n_embd * 4 / R * kHcCoef * 4 / n_vocab *
+// kMaxWindow * 4 / adapted * n_layers * 2 * kMaxWindow * 2 / adapted * n_layers * kMaxWindow cross 2^31 / 2^32 (long
+// context + multi-slot multi-GiB).
+
+fn mf35_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf35_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf35_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). R * kHcMult * n_embd * 4 / R *
+// kHcCoef * 4 / n_vocab * kMaxWindow * 4 / adapted * n_layers * 2 * kMaxWindow * 2 / adapted * n_layers * kMaxWindow cross
+// 2^31 / 2^32 (long context + multi-slot multi-GiB).
+fn mf35_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+@export("mf35_deepseek41_session_host_orchestration")
+pub fn mf35_deepseek41_session_host_orchestration(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf35: input too short"); return 1u64; }
+    let mode = mf35_rd(inp, 0u64);
+
+    if mode == 0u64 {   // session_rows_bytes(card, head_card, logits_only, draft, n_vocab, kMaxWindow, dspark_feature_bytes).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf35: session_rows_bytes input too short"); return 1u64; }
+        let card = mf35_rd(inp, 8u64);
+        let head_card = mf35_rd(inp, 16u64);
+        let logits_only = mf35_rd(inp, 24u64) != 0u64;
+        let draft = mf35_rd(inp, 32u64) != 0u64;
+        let n_vocab = mf35_rd(inp, 40u64);
+        let kMaxWindow = mf35_rd(inp, 48u64);
+        let dspark_feature_bytes = mf35_rd(inp, 56u64);
+        // logits = card == head_card ? ((n_vocab * kMaxWindow * sizeof(float) + 255) & ~255) : 0;
+        // return logits + (logits_only || !draft ? 0 : dspark_feature_bytes).
+        let logits = if card == head_card { (mf35_wide_mul(mf35_wide_mul(n_vocab, kMaxWindow), 4u64) + 255u64) & ~255u64 } else { 0u64 };
+        let feat = if logits_only || !draft { 0u64 } else { dspark_feature_bytes };
+        let bytes = logits + feat;
+        mf35_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // hand_off_bytes(R, kHcMult, n_embd, kHcCoef).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf35: hand_off_bytes input too short"); return 1u64; }
+        let R = mf35_rd(inp, 8u64);
+        let kHcMult = mf35_rd(inp, 16u64);
+        let n_embd = mf35_rd(inp, 24u64);
+        let kHcCoef = mf35_rd(inp, 32u64);
+        // xb = R * kHcMult * n_embd * sizeof(float); czb = R * kHcCoef * sizeof(float) (kHcMult = 4, kHcCoef = 24).
+        let xb = mf35_wide_mul(mf35_wide_mul(mf35_wide_mul(R, kHcMult), n_embd), 4u64);
+        let czb = mf35_wide_mul(mf35_wide_mul(R, kHcCoef), 4u64);
+        mf35_wr(mut out, 0u64, xb);
+        mf35_wr(mut out, 8u64, czb);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // hand_off_pf(xcut).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf35: hand_off_pf input too short"); return 1u64; }
+        let xcut = mf35_rd(inp, 8u64);
+        // pf = (xcut - 1) & 1 (the pre-mix cross parity: the layer before the cut, alternated).
+        let pf = (xcut - 1u64) & 1u64;
+        mf35_wr(mut out, 0u64, pf);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // init_card_setup(cards, drafter_card).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf35: init_card_setup input too short"); return 1u64; }
+        let cards = mf35_rd(inp, 8u64);
+        let drafter_card = mf35_rd(inp, 16u64);
+        // nc_ = cards > 1 ? 2 : 1; split_ = nc_ > 1; drafter_card_ = split_ ? drafter_card : 0.
+        let nc = if cards > 1u64 { 2u64 } else { 1u64 };
+        let split = if nc > 1u64 { 1u64 } else { 0u64 };
+        let drafter_card_out = if split != 0u64 { drafter_card } else { 0u64 };
+        mf35_wr(mut out, 0u64, nc);
+        mf35_wr(mut out, 8u64, split);
+        mf35_wr(mut out, 16u64, drafter_card_out);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // init_card_graphs(adapters, n_layers, kMaxWindow).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf35: init_card_graphs input too short"); return 1u64; }
+        let adapters = mf35_rd(inp, 8u64) != 0u64;
+        let n_layers = mf35_rd(inp, 16u64);
+        let kMaxWindow = mf35_rd(inp, 24u64);
+        // adapted = adapters ? 2 : 1; head_g = adapted * n_layers * 2 * kMaxWindow * 2; tail_g = adapted * n_layers *
+        // kMaxWindow (kMaxWindow = 8).
+        let adapted = if adapters { 2u64 } else { 1u64 };
+        let head_g = mf35_wide_mul(mf35_wide_mul(mf35_wide_mul(adapted, n_layers), 2u64 * kMaxWindow), 2u64);
+        let tail_g = mf35_wide_mul(mf35_wide_mul(adapted, n_layers), kMaxWindow);
+        mf35_wr(mut out, 0u64, head_g);
+        mf35_wr(mut out, 8u64, tail_g);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // init_drafter_card(split, drafter_dev, dev0, dev1, head_card).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf35: init_drafter_card input too short"); return 1u64; }
+        let split = mf35_rd(inp, 8u64) != 0u64;
+        let drafter_dev = mf35_rd(inp, 16u64);
+        let dev0 = mf35_rd(inp, 24u64);
+        let dev1 = mf35_rd(inp, 32u64);
+        let head_card = mf35_rd(inp, 40u64);
+        // drafter_card_ = split && drafter_dev == dev1 ? 1 : split && drafter_dev == dev0 ? 0 : head_card.
+        let drafter_card_out = if split && drafter_dev == dev1 { 1u64 }
+                             else if split && drafter_dev == dev0 { 0u64 }
+                             else { head_card };
+        mf35_wr(mut out, 0u64, drafter_card_out);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // carry_feature_any(any_feat_on_src, src_card).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf35: carry_feature_any input too short"); return 1u64; }
+        let any_feat_on_src = mf35_rd(inp, 8u64) != 0u64;
+        // any = any feat_layers_[sl] >= 0 && card_of(feat_layers_[sl]) == src_card (the carry_feature_slots any check:
+        // does any tapped feature layer live on src_card).
+        let any = if any_feat_on_src { 1u64 } else { 0u64 };
+        mf35_wr(mut out, 0u64, any);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf35: unknown mode");
+    return 1u64;
+}

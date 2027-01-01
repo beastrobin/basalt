@@ -1,0 +1,213 @@
+namespace bbm5a
+
+// MF14: the Muse Glimmer session state / continuation / cache lifecycle in pure Blood (museglimmer session_state.cpp
+// running_bytes / running_state ring checkpoint / disk_identity_extra / cells_bytes / reusable_prefix / kv_fits_after are
+// the consumers). Blood is the decision-maker for the Muse Glimmer session's state / continuation / cache lifecycle --
+// the rings' checkpoints (the running bytes: a card's rings in one range, the first sliding-window layer per card), the
+// running state's ring checkpoint (the rings as they lie: cells pos - window .. pos - 1 in ring order, a run to the
+// ring's end then its start; the ring maps only the positions held), the disk identity extra ("rings cut" + the cut's
+// begin per later card), the global layers' cells bytes (2 * positions * cell_bytes per non-swa layer), the reusable
+// prefix (the conditions for reusing a parked conversation's cells) and the KV pool's fits-after (the per-card need vs
+// the pool's free and the freed slot's held) -- C keeps the GPU kernel / launch and the OS IO. This is the Muse
+// Glimmer session state / continuation / cache lifecycle (the museglimmer session, NOT the MF4 shared Gemma/Muse
+// session lifecycle's 7 modes -- checkpoint_validate / ring_checkpoint wrap / restore_reset / cells_copy_plan /
+// cell_bytes / cell_format / decode_window_validate); MF4 did the shared Gemma/Muse session lifecycle, this is the
+// Muse Glimmer's own session state / continuation / cache lifecycle. The decisions:
+//   running_bytes               - session_state.cpp:7-16: for each card c, for each layer l in [begin(c), end(c)), if
+//                                g_.swa[l] -> n += g_.window * caches_[l].cs; break (the first sliding-window layer per
+//                                card). running_bytes = n_cards * window * caches_cs.
+//   running_state_ring_checkpoint - session_state.cpp:26-72: if save && hist_size - pos > kChunk -> error 1 "the rings
+//                                have moved on more than kChunk positions past the checkpoint"; if save && pos >
+//                                hist_size -> error 2 "a checkpoint past the session's position"; if pos < window ->
+//                                regions = pos * cs; else w = window, first = ((pos - w) % cap + cap) % cap; run = min(w,
+//                                cap - first); regions = {first * cs, run * cs}, {(w - run) * cs}.
+//   disk_identity_extra         - session_state.cpp:20-24: out = "rings cut" + for c=1..n_cards-1 " " + cut.begin(c).
+//   cells_bytes                 - session_state.cpp:85-90: for each layer l, if !g_.swa[l] -> n += 2 * positions *
+//                                cell_bytes(). cells_bytes = (n_layers - n_swa) * 2 * positions * cell_bytes.
+//   reusable_prefix             - session_state.cpp:93-110: if positions <= 0 || positions > context || restored_tokens
+//                                <= 0 || unchanged_tokens <= 0 || unchanged_tokens > captured_tokens || captured_tokens
+//                                > context || n_stages > 0 || !has_kv || !restored_image_match -> 0; else min(positions,
+//                                restored_tokens, unchanged_tokens).
+//   kv_fits_after               - session_state.cpp:294-308: want = min(positions, context); need = want > backed ?
+//                                growth : 0; fits = need <= pool_free + pool_held (the per-card need vs the pool's free
+//                                and the freed slot's held; core::kv_pool_fits_after is not re-migrated -- already in
+//                                Blood as m248_kv_admission / m228_pool_policy).
+// Constants: kChunk (the rings' checkpoint slack), g_.window (the sliding-window layer's window), c.cap (the ring's
+// capacity), c.cs (the cache's cell stride). Sizes use mf14_wide_mul (shift-add, exact mod 2^64, proven in MF3) since
+// n_cards * window * caches_cs / (n_layers - n_swa) * 2 * positions * cell_bytes / first * cs / run * cs cross 2^31 /
+// 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf14_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf14_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf14_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n_cards * window * caches_cs /
+// (n_layers - n_swa) * 2 * positions * cell_bytes / first * cs / run * cs cross 2^31 / 2^32 (long-context + multi-slot
+// multi-GiB).
+fn mf14_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf14_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf14_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf14_museglimmer_session_state")
+pub fn mf14_museglimmer_session_state(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf14: input too short"); return 1u64; }
+    let mode = mf14_rd(inp, 0u64);
+
+    if mode == 0u64 {   // running_bytes(window, caches_cs, n_cards).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf14: running_bytes input too short"); return 1u64; }
+        let window = mf14_rd(inp, 8u64);
+        let caches_cs = mf14_rd(inp, 16u64);
+        let n_cards = mf14_rd(inp, 24u64);
+        // running_bytes = n_cards * window * caches_cs (the first sliding-window layer per card).
+        mf14_wr(mut out, 0u64, mf14_wide_mul(mf14_wide_mul(n_cards, window), caches_cs));
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // running_state_ring_checkpoint(pos, window, cap, cs, hist_size, kChunk, save).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf14: running_state_ring_checkpoint input too short"); return 1u64; }
+        let pos = mf14_rd(inp, 8u64).to_i64();
+        let window = mf14_rd(inp, 16u64).to_i64();
+        let cap = mf14_rd(inp, 24u64).to_i64();
+        let cs = mf14_rd(inp, 32u64);
+        let hist_size = mf14_rd(inp, 40u64).to_i64();
+        let kChunk = mf14_rd(inp, 48u64).to_i64();
+        let save = mf14_rd(inp, 56u64) != 0u64;
+        // if save && hist_size - pos > kChunk -> error 1; if save && pos > hist_size -> error 2.
+        if save && hist_size - pos > kChunk {
+            mf14_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf14_wr(mut out, 8u64, 1u64);   // error_code = 1
+            mf14_wr(mut out, 16u64, 0u64);  // first = 0
+            mf14_wr(mut out, 24u64, 0u64);  // run = 0
+            mf14_wr(mut out, 32u64, 0u64);  // w_minus_run = 0
+            mf14_wr(mut out, 40u64, 0u64);  // regions_bytes = 0
+            return 0u64;
+        }
+        if save && pos > hist_size {
+            mf14_wr(mut out, 0u64, 0u64);   // ok = 0
+            mf14_wr(mut out, 8u64, 2u64);   // error_code = 2
+            mf14_wr(mut out, 16u64, 0u64);  // first = 0
+            mf14_wr(mut out, 24u64, 0u64);  // run = 0
+            mf14_wr(mut out, 32u64, 0u64);  // w_minus_run = 0
+            mf14_wr(mut out, 40u64, 0u64);  // regions_bytes = 0
+            return 0u64;
+        }
+        // if pos < window -> regions = pos * cs; else w = window, first = ((pos - w) % cap + cap) % cap; run = min(w, cap - first);
+        // regions = {first * cs, run * cs}, {(w - run) * cs}.
+        let first = 0i64;
+        let run = 0i64;
+        let w_minus_run = 0i64;
+        let regions_bytes = 0u64;
+        if pos < window {
+            first = 0i64; run = 0i64; w_minus_run = 0i64;
+            regions_bytes = mf14_wide_mul(pos.to_u64(), cs);
+        } else {
+            first = ((pos - window) % cap + cap) % cap;
+            run = mf14_min_i(window, cap - first);
+            w_minus_run = window - run;
+            regions_bytes = mf14_wide_mul(mf14_wide_mul(run.to_u64(), cs) + mf14_wide_mul(w_minus_run.to_u64(), cs), 1u64);
+        }
+        mf14_wr(mut out, 0u64, 1u64);   // ok = 1
+        mf14_wr(mut out, 8u64, 0u64);   // error_code = 0
+        mf14_wr(mut out, 16u64, first.to_u64());
+        mf14_wr(mut out, 24u64, run.to_u64());
+        mf14_wr(mut out, 32u64, w_minus_run.to_u64());
+        mf14_wr(mut out, 40u64, regions_bytes);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // disk_identity_extra(n_cards, cut_begin_1, cut_begin_2, cut_begin_3) -> out[0]=n_cards, out[8]=cut_begin(1), out[16]=cut_begin(2), out[24]=cut_begin(3).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf14: disk_identity_extra input too short"); return 1u64; }
+        let n_cards = mf14_rd(inp, 8u64);
+        let cut_begin_1 = mf14_rd(inp, 16u64);
+        let cut_begin_2 = mf14_rd(inp, 24u64);
+        let cut_begin_3 = mf14_rd(inp, 32u64);
+        mf14_wr(mut out, 0u64, n_cards);
+        mf14_wr(mut out, 8u64, cut_begin_1);
+        mf14_wr(mut out, 16u64, cut_begin_2);
+        mf14_wr(mut out, 24u64, cut_begin_3);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // cells_bytes(positions, cell_bytes, n_layers, n_swa).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf14: cells_bytes input too short"); return 1u64; }
+        let positions = mf14_rd(inp, 8u64);
+        let cell_bytes = mf14_rd(inp, 16u64);
+        let n_layers = mf14_rd(inp, 24u64);
+        let n_swa = mf14_rd(inp, 32u64);
+        // cells_bytes = (n_layers - n_swa) * 2 * positions * cell_bytes (the global layers' cells).
+        let n_global = n_layers - n_swa;
+        mf14_wr(mut out, 0u64, mf14_wide_mul(mf14_wide_mul(n_global, 2u64), mf14_wide_mul(positions, cell_bytes)));
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // reusable_prefix(positions, context, restored_tokens, unchanged_tokens, captured_tokens, n_stages, has_kv, restored_image_match).
+        if inp.len() < 72u64 { m193_write_str(mut err, "mf14: reusable_prefix input too short"); return 1u64; }
+        let positions = mf14_rd(inp, 8u64).to_i64();
+        let context = mf14_rd(inp, 16u64).to_i64();
+        let restored_tokens = mf14_rd(inp, 24u64).to_i64();
+        let unchanged_tokens = mf14_rd(inp, 32u64).to_i64();
+        let captured_tokens = mf14_rd(inp, 40u64).to_i64();
+        let n_stages = mf14_rd(inp, 48u64);
+        let has_kv = mf14_rd(inp, 56u64) != 0u64;
+        let restored_image_match = mf14_rd(inp, 64u64) != 0u64;
+        // if positions <= 0 || positions > context || restored_tokens <= 0 || unchanged_tokens <= 0 || unchanged_tokens > captured_tokens
+        // || captured_tokens > context || n_stages > 0 || !has_kv || !restored_image_match -> 0; else min(positions, restored_tokens, unchanged_tokens).
+        let prefix = 0i64;
+        if positions <= 0i64 || positions > context || restored_tokens <= 0i64 || unchanged_tokens <= 0i64 ||
+           unchanged_tokens > captured_tokens || captured_tokens > context || n_stages > 0u64 || !has_kv || !restored_image_match {
+            prefix = 0i64;
+        } else {
+            prefix = mf14_min_i(mf14_min_i(positions, restored_tokens), unchanged_tokens);
+        }
+        mf14_wr(mut out, 0u64, prefix.to_u64());
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // kv_fits_after(positions, context, backed, growth, pool_free, pool_held).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf14: kv_fits_after input too short"); return 1u64; }
+        let positions = mf14_rd(inp, 8u64).to_i64();
+        let context = mf14_rd(inp, 16u64).to_i64();
+        let backed = mf14_rd(inp, 24u64).to_i64();
+        let growth = mf14_rd(inp, 32u64);
+        let pool_free = mf14_rd(inp, 40u64);
+        let pool_held = mf14_rd(inp, 48u64);
+        // want = min(positions, context); need = want > backed ? growth : 0; fits = need <= pool_free + pool_held.
+        let want = mf14_min_i(positions, context);
+        let need = if want > backed { growth } else { 0u64 };
+        let fits = if need <= pool_free + pool_held { 1i64 } else { 0i64 };
+        mf14_wr(mut out, 0u64, want.to_u64());   // want
+        mf14_wr(mut out, 8u64, need);            // need
+        mf14_wr(mut out, 16u64, fits.to_u64());  // fits
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf14: unknown mode");
+    return 1u64;
+}

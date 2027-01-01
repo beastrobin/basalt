@@ -1,0 +1,1126 @@
+namespace bbm5a
+
+// M267: the Qwen4exp (production Qwen4) decode-side KV capacity / slot / window / stride host planning in
+// pure Blood (decode/layer.cpp's QSA state + decode/layout.cpp's shape checks). Blood is the decision-maker
+// for the KV plan (mode / pages / slots / pooled rows), the elastic layout + page bytes, the K/V pool bytes,
+// the streamed-resident minimum, the elastic floor bytes (with the session's grouped range), the state host
+// ring bytes, the whole state bytes, the prompt-state bytes, the QSA buffer bytes and the state-copy cell /
+// page / row planning. C keeps the CUDA handles, the device memory, the kernel sizing internals
+// (kv_block_bytes / kv_q4 / kv_k8v5 / kv_q8 / q8k / KvArena::array_bytes granule) and the actual allocs.
+//   0 kv_plan            - mode / pages / slots / pooled_rows from max_cells + ring_cells + kv_resident
+//   1 kv_elastic_layout - whether a state's K/V pool arrays can page (mode 0/1, idx_block, page_size)
+//   2 kv_page_bytes     - the per-format page row bytes (hybrid / k8v5 / q4 / int8 / f16)
+//   3 kv_pool_bytes     - the K/V pool bytes for `pages` slots in a format
+//   4 kv_resident_min   - the streamed-resident minimum cells for a window width (floor 20480)
+//   5 kv_floor_bytes    - the elastic floor bytes (grouped session range + pooled keys + rope)
+//   6 state_host_bytes  - the state's pinned host ring bytes (disk ring or whole)
+//   7 state_bytes       - the whole QSA state bytes (pools + page table + map + tail + pooled + rope + counts)
+//   8 prompt_state_bytes- the prompt-time state bytes (whole-in-VRAM layout take sequence)
+//   9 buffers_bytes     - the QSA decode buffer bytes (q8k + q + k/v cur + idx + scores + ids + scratch + attn)
+//  10 copy_cells_plan   - the state-copy cell / page / row planning (p0 / p1 / r0 / r1 / pitches / path)
+
+const M267_KKV_DISK_RING_BLOCKS: u64 = 512u64
+const M267_KV_Q8_GROUP: u64 = 64u64
+const M267_QK4_0: u64 = 32u64
+const M267_BLOCK_Q4_0: u64 = 18u64
+const M267_K8V5_BLOCK: u64 = 32u64
+const M267_BLOCK_Q8_0_KV: u64 = 34u64
+const M267_BLOCK_Q5_1_KV: u64 = 24u64
+const M267_QSA_STEP_BYTES: u64 = 16u64          // sizeof(int32_t) * kStepCount(4)
+const M267_KV_CTL_INTS: u64 = 16u64
+const M267_Q8K_BYTES_PER_BLOCK: u64 = 292u64
+const M267_Q8K_ELEMS_PER_BLOCK: u64 = 256u64
+const M267_RESIDENT_MIN_FLOOR: u64 = 20480u64   // main's 8-row figure stays the floor
+
+fn m267_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m267_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn m267_align16(n: u64) -> u64 { let t = n + 15u64; t - (t % 16u64) }
+fn m267_take(used: u64, bytes: u64) -> u64 { m267_align16(used + bytes) }
+fn m267_u64_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+fn m267_u64_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn m267_i64_min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+// KvArena::array_bytes: whole pages + whole granules of `gran`, at most the array.
+fn m267_whole(b: u64, gran: u64) -> u64 { (b + gran - 1u64) / gran * gran }
+fn m267_array_bytes(page_bytes: u64, tail_bytes: u64, pages: u64, page_cells: u64, margin_cells: u64,
+                    gran: u64, cells: i64) -> u64 {
+    let want = if cells > 0i64 { (cells.to_u64()) + margin_cells } else { 0u64 };
+    let n = m267_u64_min(pages, (want + page_cells - 1u64) / page_cells);
+    if n == 0u64 { return 0u64; }
+    m267_u64_min(m267_whole(page_bytes * pages + tail_bytes, gran), m267_whole(n * page_bytes + tail_bytes, gran))
+}
+// kv_q4_bytes_per_head / kv_k8v5 key / value / both per head.
+fn m267_q4_per_head(head_dim: u64) -> u64 { (head_dim / M267_QK4_0) * M267_BLOCK_Q4_0 }
+fn m267_k8v5_key_per_head(head_dim: u64) -> u64 { (head_dim / M267_K8V5_BLOCK) * M267_BLOCK_Q8_0_KV }
+fn m267_k8v5_value_per_head(head_dim: u64) -> u64 { (head_dim / M267_K8V5_BLOCK) * M267_BLOCK_Q5_1_KV }
+fn m267_q8k_bytes(n: u64) -> u64 { (n / M267_Q8K_ELEMS_PER_BLOCK) * M267_Q8K_BYTES_PER_BLOCK }
+// kv_stream_map_bytes(n_slots) = n_slots * 4 * 5 + kKvCtlInts * 4.
+fn m267_stream_map_bytes(n_slots: u64) -> u64 { n_slots * 4u64 * 5u64 + M267_KV_CTL_INTS * 4u64 }
+// kv_stream_window_blocks(s, rows) = (rows>1?rows:1) * ((idx_top_k + idx_block - 1)/page_size + 2).
+fn m267_window_blocks(idx_top_k: u64, idx_block: u64, page_size: u64, rows: i64) -> u64 {
+    let per_query = (idx_top_k + idx_block - 1u64) / page_size + 2u64;
+    let r = if rows > 1i64 { rows.to_u64() } else { 1u64 };
+    r * per_query
+}
+// kv_block_bytes(s, fmt): rows = n_head_kv * page_size; fmt 0 f16 / 1 int8 / 2 q4 / 3 k8v5.
+fn m267_block_bytes(n_head_kv: u64, page_size: u64, head_dim: u64, fmt: u64) -> u64 {
+    let rows = n_head_kv * page_size;
+    if fmt == 3u64 { return rows * (m267_k8v5_key_per_head(head_dim) + m267_k8v5_value_per_head(head_dim)); }
+    if fmt == 2u64 { return rows * m267_q4_per_head(head_dim) * 2u64; }
+    if fmt == 1u64 { return rows * head_dim * 2u64 + rows * (head_dim / M267_KV_Q8_GROUP) * 2u64 * 2u64; }
+    rows * head_dim * 2u64 * 2u64
+}
+
+@export("m267_qwen4_decode_kv")
+pub fn m267_qwen4_decode_kv(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m267: input too short"); return 1u64; }
+    let mode = m267_rd(inp, 0u64);
+
+    if mode == 0u64 {   // kv_plan: mode / pages / slots / pooled_rows.
+        if inp.len() < 56u64 { m193_write_str(mut err, "m267: kv_plan input too short"); return 1u64; }
+        let max_cells = m267_rd(inp, 8u64).to_i64();
+        let ring_cells = m267_rd(inp, 16u64).to_i64();
+        let page_size = m267_rd(inp, 24u64);
+        let idx_block = m267_rd(inp, 32u64);
+        let kv_resident = m267_rd(inp, 40u64).to_i64();
+        let resident_min = m267_rd(inp, 48u64);
+        let pages = (max_cells + page_size.to_i64() - 1i64) / page_size.to_i64();
+        let slots = pages;
+        let pooled_rows = max_cells / idx_block.to_i64() + 2i64;
+        let pmode = 0i64;
+        if ring_cells >= 0i64 {
+            if ring_cells > 0i64 {
+                let r = (ring_cells + page_size.to_i64() - 1i64) / page_size.to_i64();
+                if r < pages { pmode = 2i64; slots = r; pooled_rows = 2i64; }
+            } else if kv_resident > 0i64 {
+                let base = m267_u64_max(kv_resident.to_u64(), resident_min).to_i64();
+                let r = (base + page_size.to_i64() - 1i64) / page_size.to_i64();
+                if r < pages { pmode = 1i64; slots = r; }
+            }
+        }
+        m267_wr(mut out, 0u64, pmode.to_u64());
+        m267_wr(mut out, 8u64, pages.to_u64());
+        m267_wr(mut out, 16u64, slots.to_u64());
+        m267_wr(mut out, 24u64, pooled_rows.to_u64());
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // kv_elastic_layout.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m267: elastic_layout input too short"); return 1u64; }
+        let idx_block = m267_rd(inp, 8u64).to_i64();
+        let page_size = m267_rd(inp, 16u64);
+        let pmode = m267_rd(inp, 24u64).to_i64();
+        let ok = (pmode == 0i64 || pmode == 1i64) && idx_block > 0i64 && page_size % (idx_block.to_u64()) == 0u64;
+        m267_wr(mut out, 0u64, if ok { 1u64 } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // kv_page_bytes: per-format page row bytes.
+        if inp.len() < 72u64 { m193_write_str(mut err, "m267: page_bytes input too short"); return 1u64; }
+        let n_head_kv = m267_rd(inp, 8u64);
+        let page_size = m267_rd(inp, 16u64);
+        let head_dim = m267_rd(inp, 24u64);
+        let hybrid = m267_rd(inp, 32u64) != 0u64;
+        let k8v5 = m267_rd(inp, 40u64) != 0u64;
+        let q4 = m267_rd(inp, 48u64) != 0u64;
+        let int8 = m267_rd(inp, 56u64) != 0u64;
+        let pmode = m267_rd(inp, 64u64).to_i64();
+        let count = 0u64;
+        if pmode != 0i64 {
+            m267_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        let pr = n_head_kv * page_size;
+        let code = pr * head_dim;
+        let scale = pr * (head_dim / M267_KV_Q8_GROUP) * 2u64;
+        let q4_row = m267_q4_per_head(head_dim);
+        if hybrid {
+            m267_wr(mut out, 8u64, code); m267_wr(mut out, 16u64, scale); m267_wr(mut out, 24u64, pr * q4_row);
+            count = 3u64;
+        } else if k8v5 {
+            m267_wr(mut out, 8u64, pr * m267_k8v5_key_per_head(head_dim));
+            m267_wr(mut out, 16u64, pr * m267_k8v5_value_per_head(head_dim));
+            count = 2u64;
+        } else if q4 {
+            m267_wr(mut out, 8u64, pr * q4_row); m267_wr(mut out, 16u64, pr * q4_row);
+            count = 2u64;
+        } else if int8 {
+            m267_wr(mut out, 8u64, code); m267_wr(mut out, 16u64, code);
+            m267_wr(mut out, 24u64, scale); m267_wr(mut out, 32u64, scale);
+            count = 4u64;
+        } else {
+            m267_wr(mut out, 8u64, code * 2u64); m267_wr(mut out, 16u64, code * 2u64);
+            count = 2u64;
+        }
+        m267_wr(mut out, 0u64, count);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // kv_pool_bytes.
+        if inp.len() < 72u64 { m193_write_str(mut err, "m267: pool_bytes input too short"); return 1u64; }
+        let n_head_kv = m267_rd(inp, 8u64);
+        let page_size = m267_rd(inp, 16u64);
+        let head_dim = m267_rd(inp, 24u64);
+        let pages = m267_rd(inp, 32u64);
+        let k8v5 = m267_rd(inp, 40u64) != 0u64;
+        let hybrid = m267_rd(inp, 48u64) != 0u64;
+        let int8 = m267_rd(inp, 56u64) != 0u64;
+        let q4 = m267_rd(inp, 64u64) != 0u64;
+        let rows = pages * page_size * n_head_kv;
+        let bytes = 0u64;
+        if k8v5 {
+            bytes = rows * (m267_k8v5_key_per_head(head_dim) + m267_k8v5_value_per_head(head_dim)) + 64u64;
+        } else if hybrid {
+            bytes = rows * head_dim + rows * (head_dim / M267_KV_Q8_GROUP) * 2u64
+                    + rows * m267_q4_per_head(head_dim) + 64u64;
+        } else if q4 {
+            // kv_q4_bytes_per_cell(s) = n_head_kv * q4_per_head * 2; pages * page_size * that + 64.
+            bytes = pages * page_size * (n_head_kv * m267_q4_per_head(head_dim) * 2u64) + 64u64;
+        } else if int8 {
+            // kv_q8_bytes_per_cell(s) = n_head_kv*head_dim*2 + n_head_kv*(head_dim/64)*2*2.
+            let per_cell = n_head_kv * head_dim * 2u64 + n_head_kv * (head_dim / M267_KV_Q8_GROUP) * 2u64 * 2u64;
+            bytes = pages * page_size * per_cell + 64u64;
+        } else {
+            bytes = pages * n_head_kv * page_size * head_dim * 2u64 * 2u64;
+        }
+        m267_wr(mut out, 0u64, bytes);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // kv_resident_min_for_rows.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m267: resident_min input too short"); return 1u64; }
+        let idx_top_k = m267_rd(inp, 8u64);
+        let idx_block = m267_rd(inp, 16u64);
+        let page_size = m267_rd(inp, 24u64);
+        let rows = m267_rd(inp, 32u64).to_i64();
+        let need = m267_window_blocks(idx_top_k, idx_block, page_size, rows) * page_size;
+        m267_wr(mut out, 0u64, m267_u64_max(need, M267_RESIDENT_MIN_FLOOR));
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // kv_floor_bytes (elastic floor, grouped session range + pooled keys + rope).
+        if inp.len() < 136u64 { m193_write_str(mut err, "m267: floor_bytes input too short"); return 1u64; }
+        let max_cells = m267_rd(inp, 8u64).to_i64();
+        let ring_cells = m267_rd(inp, 16u64).to_i64();
+        let states = m267_rd(inp, 24u64).to_i64();
+        let owns_rope = m267_rd(inp, 32u64) != 0u64;
+        let gran = m267_rd(inp, 40u64);
+        let cells = m267_rd(inp, 48u64).to_i64();
+        let draft = m267_rd(inp, 56u64) != 0u64;
+        let n_head_kv = m267_rd(inp, 64u64);
+        let page_size = m267_rd(inp, 72u64);
+        let idx_block = m267_rd(inp, 80u64);
+        let idx_dim = m267_rd(inp, 88u64);
+        let n_rot = m267_rd(inp, 96u64);
+        let head_dim = m267_rd(inp, 104u64);
+        let kv_resident = m267_rd(inp, 112u64).to_i64();
+        let resident_min = m267_rd(inp, 120u64);
+        // kv_plan.
+        let pages = (max_cells + page_size.to_i64() - 1i64) / page_size.to_i64();
+        // the KV format globals packed at inp[128]: bit0 hybrid, bit1 k8v5, bit2 q4, bit3 int8.
+        let gbits = m267_rd(inp, 128u64);
+        let g_hyb = (gbits & 1u64) != 0u64;
+        let g_k8v5 = (gbits & 2u64) != 0u64;
+        let g_q4 = (gbits & 4u64) != 0u64;
+        let g_int8 = (gbits & 8u64) != 0u64;
+        let pmode = 0i64;
+        if ring_cells >= 0i64 {
+            if ring_cells > 0i64 {
+                let r = (ring_cells + page_size.to_i64() - 1i64) / page_size.to_i64();
+                if r < pages { pmode = 2i64; }
+            } else if kv_resident > 0i64 {
+                let base = m267_u64_max(kv_resident.to_u64(), resident_min).to_i64();
+                let r = (base + page_size.to_i64() - 1i64) / page_size.to_i64();
+                if r < pages { pmode = 1i64; }
+            }
+        }
+        // kv_elastic_layout.
+        let elastic_layout = (pmode == 0i64 || pmode == 1i64) && idx_block > 0u64
+                && page_size % idx_block == 0u64;
+        if states <= 0i64 || !elastic_layout {
+            m267_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        // format as qsa_state_init sets it (main layers ring_cells 0, or the drafter's).
+        let hybrid_f = !draft && g_hyb;
+        let k8v5_f = !draft && !hybrid_f && g_k8v5;
+        let q4_f = !hybrid_f && !k8v5_f && g_q4;
+        let int8_f = !hybrid_f && !k8v5_f && !g_q4 && (g_int8 || (draft && (g_hyb || g_k8v5)));
+        // kv_page_bytes (mode 0 only).
+        let kv = [0u64; 4];
+        let nkv = 0u64;
+        if pmode == 0i64 {
+            let pr = n_head_kv * page_size;
+            let code = pr * head_dim;
+            let scale = pr * (head_dim / M267_KV_Q8_GROUP) * 2u64;
+            let q4_row = m267_q4_per_head(head_dim);
+            if hybrid_f {
+                kv[0] = code; kv[1] = scale; kv[2] = pr * q4_row; nkv = 3u64;
+            } else if k8v5_f {
+                kv[0] = pr * m267_k8v5_key_per_head(head_dim); kv[1] = pr * m267_k8v5_value_per_head(head_dim); nkv = 2u64;
+            } else if q4_f {
+                kv[0] = pr * q4_row; kv[1] = pr * q4_row; nkv = 2u64;
+            } else if int8_f {
+                kv[0] = code; kv[1] = code; kv[2] = scale; kv[3] = scale; nkv = 4u64;
+            } else {
+                kv[0] = code * 2u64; kv[1] = code * 2u64; nkv = 2u64;
+            }
+        }
+        // grouping: sizes / per.
+        let sizes = [0u64; 4];
+        let per = [0u64; 4];
+        let nsizes = 0u64;
+        let i = 0u64;
+        while i < nkv {
+            let gi = 0u64;
+            while gi < nsizes && sizes[gi] != kv[i] { gi += 1; }
+            if gi == nsizes { sizes[gi] = kv[i]; per[gi] = 0u64; nsizes += 1; }
+            per[gi] += 1u64;
+            i += 1;
+        }
+        let grouped = !draft && nkv > 0u64;
+        if grouped {
+            let j = 0u64;
+            while j < nsizes { grouped = grouped && per[j] == per[0]; j += 1; }
+        }
+        let row = idx_dim * 4u64;
+        let rope_row = (n_rot / 2u64) * 4u64;
+        let pooled_grouped = grouped && page_size == idx_block;
+        let b = 0u64;
+        if grouped {
+            let s2 = 0u64;
+            while s2 < nsizes {
+                b += m267_array_bytes(sizes[s2] * (states.to_u64() * per[0]), 0u64, pages.to_u64(), page_size, 0u64, gran, cells);
+                s2 += 1;
+            }
+            if pooled_grouped {
+                b += m267_array_bytes(row * states.to_u64(), 2u64 * row * states.to_u64(), pages.to_u64(), page_size, 0u64, gran, cells);
+            }
+        } else {
+            let s2 = 0u64;
+            while s2 < nkv {
+                b += states.to_u64() * m267_array_bytes(kv[s2], 0u64, pages.to_u64(), page_size, 0u64, gran, cells);
+                s2 += 1;
+            }
+        }
+        if !pooled_grouped {
+            b += states.to_u64() * m267_array_bytes((page_size / idx_block) * row, 2u64 * row, pages.to_u64(), page_size, 0u64, gran, cells);
+        }
+        if owns_rope {
+            b += 2u64 * m267_array_bytes(page_size * rope_row, 0u64, pages.to_u64(), page_size, 0u64, gran, cells);
+        }
+        m267_wr(mut out, 0u64, b);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // state_host_bytes (pinned host ring: disk ring or whole).
+        if inp.len() < 56u64 { m193_write_str(mut err, "m267: state_host_bytes input too short"); return 1u64; }
+        let pages = m267_rd(inp, 8u64);
+        let pmode = m267_rd(inp, 16u64).to_i64();
+        let ring_cells = m267_rd(inp, 24u64).to_i64();
+        let disk = m267_rd(inp, 32u64) != 0u64;
+        let kvbb = m267_rd(inp, 40u64);
+        if pmode == 0i64 {
+            m267_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        if disk && pmode == 1i64 && ring_cells == 0i64 {
+            m267_wr(mut out, 0u64, M267_KKV_DISK_RING_BLOCKS * kvbb + 4u64 * 256u64);
+        } else {
+            m267_wr(mut out, 0u64, pages * kvbb + 4u64 * 256u64);
+        }
+        return 0u64;
+    }
+
+    if mode == 7u64 {   // state_bytes (the whole QSA state).
+        if inp.len() < 96u64 { m193_write_str(mut err, "m267: state_bytes input too short"); return 1u64; }
+        let pages = m267_rd(inp, 8u64);
+        let slots = m267_rd(inp, 16u64);
+        let pooled_rows = m267_rd(inp, 24u64);
+        let pmode = m267_rd(inp, 32u64).to_i64();
+        let with_rope = m267_rd(inp, 40u64) != 0u64;
+        let max_cells = m267_rd(inp, 48u64);
+        let elastic = m267_rd(inp, 56u64) != 0u64;
+        let external = m267_rd(inp, 64u64) != 0u64;
+        let k8v5 = m267_rd(inp, 72u64) != 0u64;
+        let hybrid = m267_rd(inp, 80u64) != 0u64;
+        let int8 = m267_rd(inp, 88u64) != 0u64;
+        let q4 = m267_rd(inp, 96u64);
+        let ring_cells = m267_rd(inp, 104u64).to_i64();
+        let n_head_kv = m267_rd(inp, 112u64);
+        let page_size = m267_rd(inp, 120u64);
+        let head_dim = m267_rd(inp, 128u64);
+        let idx_block = m267_rd(inp, 136u64);
+        let idx_dim = m267_rd(inp, 144u64);
+        let n_rot = m267_rd(inp, 152u64);
+        let n_head = m267_rd(inp, 160u64);
+        // elastic = elastic_kv && kv_elastic_layout(s, p); elastic_pools = elastic && p.mode == 0.
+        let elastic_layout = (pmode == 0i64 || pmode == 1i64) && idx_block > 0u64 && page_size % idx_block == 0u64;
+        let el = elastic && elastic_layout;
+        let elastic_pools = el && pmode == 0i64;
+        let n = 0u64;
+        if !elastic_pools && !(external && pmode == 0i64) {
+            // kv_pool_bytes(s, p.slots, k8v5 && ring<=0, hybrid && ring<=0, int8 || hybrid).
+            let kv8 = k8v5 && ring_cells <= 0i64;
+            let hv = hybrid && ring_cells <= 0i64;
+            let i8 = int8 || hybrid;
+            let rows = slots * page_size * n_head_kv;
+            let pool = 0u64;
+            if kv8 {
+                pool = rows * (m267_k8v5_key_per_head(head_dim) + m267_k8v5_value_per_head(head_dim)) + 64u64;
+            } else if hv {
+                pool = rows * head_dim + rows * (head_dim / M267_KV_Q8_GROUP) * 2u64
+                        + rows * m267_q4_per_head(head_dim) + 64u64;
+            } else if q4 != 0u64 {
+                pool = slots * page_size * (n_head_kv * m267_q4_per_head(head_dim) * 2u64) + 64u64;
+            } else if i8 {
+                let per_cell = n_head_kv * head_dim * 2u64 + n_head_kv * (head_dim / M267_KV_Q8_GROUP) * 2u64 * 2u64;
+                pool = slots * page_size * per_cell + 64u64;
+            } else {
+                pool = slots * n_head_kv * page_size * head_dim * 2u64 * 2u64;
+            }
+            n += pool + 4u64 * 16u64;
+        }
+        if pmode != 0i64 { n += pages * 4u64; }
+        if pmode == 1i64 { n += m267_stream_map_bytes(slots) + 6u64 * 16u64; }
+        n += (idx_block - 1u64) * idx_dim * 4u64;
+        n += idx_dim * 4u64;
+        if !el { n += pooled_rows * idx_dim * 4u64; }
+        n += 16u64;
+        if with_rope && !el { n += max_cells * (n_rot / 2u64) * 4u64 * 2u64; }
+        n += M267_QSA_STEP_BYTES;
+        n += n_head * 4u64;
+        m267_wr(mut out, 0u64, m267_align16(n) + 256u64);
+        return 0u64;
+    }
+
+    if mode == 8u64 {   // prompt_state_bytes (whole-in-VRAM prompt layout take sequence).
+        if inp.len() < 88u64 { m193_write_str(mut err, "m267: prompt_state_bytes input too short"); return 1u64; }
+        let max_cells = m267_rd(inp, 8u64);
+        let page_size = m267_rd(inp, 16u64);
+        let n_head_kv = m267_rd(inp, 24u64);
+        let head_dim = m267_rd(inp, 32u64);
+        let idx_block = m267_rd(inp, 40u64);
+        let idx_dim = m267_rd(inp, 48u64);
+        let hybrid = m267_rd(inp, 56u64) != 0u64;
+        let k8v5 = m267_rd(inp, 64u64) != 0u64;
+        let q4 = m267_rd(inp, 72u64) != 0u64;
+        let int8 = m267_rd(inp, 80u64) != 0u64;
+        let pages = (max_cells + page_size - 1u64) / page_size;
+        let rows = pages * n_head_kv * page_size;
+        let q4_row = m267_q4_per_head(head_dim);
+        let k80_row = m267_k8v5_key_per_head(head_dim);
+        let q51_row = m267_k8v5_value_per_head(head_dim);
+        let scales = rows * (head_dim / M267_KV_Q8_GROUP);
+        // Cursor::take aligns each take to 16: used = align16(used + bytes).
+        let used = 0u64;
+        if hybrid {
+            used = m267_take(used, rows * head_dim);          // k_q int8
+            used = m267_take(used, scales * 2u64);            // k_scale uint16
+            used = m267_take(used, rows * q4_row);            // v_q4 uint8
+        } else if k8v5 {
+            used = m267_take(used, rows * k80_row);
+            used = m267_take(used, rows * q51_row);
+        } else if q4 {
+            used = m267_take(used, rows * q4_row);
+            used = m267_take(used, rows * q4_row);
+        } else if int8 {
+            used = m267_take(used, rows * head_dim);          // k_q
+            used = m267_take(used, rows * head_dim);          // v_q
+            used = m267_take(used, scales * 2u64);            // k_scale
+            used = m267_take(used, scales * 2u64);            // v_scale
+        } else {
+            used = m267_take(used, rows * head_dim * 2u64);   // k_pool uint16
+            used = m267_take(used, rows * head_dim * 2u64);   // v_pool uint16
+        }
+        used = m267_take(used, pages * 4u64);                                  // page_table int32
+        used = m267_take(used, (idx_block - 1u64) * idx_dim * 4u64);           // idx_tail float
+        used = m267_take(used, idx_dim * 4u64);                                // idx_dead float
+        let idx_pooled_rows = max_cells / idx_block + 2u64;
+        used = m267_take(used, idx_pooled_rows * idx_dim * 4u64);              // idx_pooled float
+        used = m267_take(used, 4u64);                                          // idx_block_pos int32
+        m267_wr(mut out, 0u64, m267_align16(used) + 256u64);
+        return 0u64;
+    }
+
+    if mode == 9u64 {   // buffers_bytes (QSA decode buffers).
+        if inp.len() < 80u64 { m193_write_str(mut err, "m267: buffers_bytes input too short"); return 1u64; }
+        let n_embd = m267_rd(inp, 8u64);
+        let n_head = m267_rd(inp, 16u64);
+        let head_dim = m267_rd(inp, 24u64);
+        let n_head_kv = m267_rd(inp, 32u64);
+        let idx_key_dim = m267_rd(inp, 40u64);
+        let idx_q_heads = m267_rd(inp, 48u64);
+        let max_blocks = m267_rd(inp, 56u64);
+        let cap = m267_rd(inp, 64u64);
+        let attn_scratch_bytes = m267_rd(inp, 72u64);   // qsa_decode_attn_scratch_floats(cap, s) * 4 + 16
+        let n = 0u64;
+        n += m267_q8k_bytes(n_embd);
+        n += (n_embd / 32u64) * 34u64;                  // x_q8_0
+        n += n_embd * 2u64;                             // x_bf16
+        n += n_head * 2u64 * head_dim * 4u64;           // q_full
+        n += n_head * head_dim * 4u64;                  // qcur
+        n += n_head_kv * head_dim * 4u64;               // kcur
+        n += n_head_kv * head_dim * 4u64;               // vcur
+        n += idx_key_dim * 4u64;                        // idx_raw
+        n += idx_q_heads * idx_key_dim * 4u64;          // q_idx
+        n += max_blocks * 4u64;                         // cell_scores
+        n += cap * 4u64;                                // ids
+        n += cap * n_head_kv * head_dim * 2u64 * 2u64;  // k_scratch + v_scratch (uint16)
+        n += n_head * head_dim * 4u64;                  // attn
+        n += n_head * head_dim * 2u64;                  // attn16
+        n += n_head * head_dim * 4u64;                  // attn32
+        n += m267_q8k_bytes(n_head * head_dim);         // attn_q8k
+        n += attn_scratch_bytes;                        // attn_scratch
+        m267_wr(mut out, 0u64, m267_align16(n) + 256u64);
+        return 0u64;
+    }
+
+    if mode == 10u64 {  // copy_cells_plan (the state-copy cell / page / row planning).
+        if inp.len() < 104u64 { m193_write_str(mut err, "m267: copy_cells_plan input too short"); return 1u64; }
+        let cell0 = m267_rd(inp, 8u64).to_i64();
+        let cell1 = m267_rd(inp, 16u64).to_i64();
+        let page_size = m267_rd(inp, 24u64);
+        let idx_block = m267_rd(inp, 32u64);
+        let dst_max = m267_rd(inp, 40u64).to_i64();
+        let src_max = m267_rd(inp, 48u64).to_i64();
+        let dst_mode = m267_rd(inp, 56u64).to_i64();
+        let src_mode = m267_rd(inp, 64u64).to_i64();
+        let dst_mul = m267_rd(inp, 72u64);
+        let src_mul = m267_rd(inp, 80u64);
+        let dst_pooled = m267_rd(inp, 88u64).to_i64();
+        let src_pooled = m267_rd(inp, 96u64).to_i64();
+        // format compatibility: both whole (mode 0) or both streamed (mode 1) with a host copy, same format.
+        let fmt_ok = dst_mode == src_mode;
+        let range_ok = cell0 >= 0i64 && cell1 >= cell0 && cell1 <= dst_max && cell1 <= src_max;
+        let p0 = cell0 / page_size.to_i64();
+        let p1 = (cell1 + page_size.to_i64() - 1i64) / page_size.to_i64();
+        let r0 = cell0 / idx_block.to_i64();
+        let r1 = m267_i64_min(m267_i64_min(cell1 / idx_block.to_i64() + 2i64, dst_pooled), src_pooled);
+        // copy path: 0 contiguous (both mul 1), 1 2D, 2 per-page loop.
+        let path = if dst_mul == 1u64 && src_mul == 1u64 { 0u64 } else { 1u64 };
+        m267_wr(mut out, 0u64, if fmt_ok && range_ok { 1u64 } else { 0u64 });   // ok
+        m267_wr(mut out, 8u64, p0.to_u64());
+        m267_wr(mut out, 16u64, p1.to_u64());
+        m267_wr(mut out, 24u64, if r1 > r0 { r1.to_u64() } else { 0u64 });        // r1 (0 if none)
+        m267_wr(mut out, 32u64, r0.to_u64());
+        m267_wr(mut out, 40u64, path);
+        m267_wr(mut out, 48u64, (p1 - p0).to_u64());                              // n_pages
+        m267_wr(mut out, 56u64, if r1 > r0 { (r1 - r0).to_u64() } else { 0u64 }); // n_rows
+        return 0u64;
+    }
+
+    if mode == 11u64 {  // state_init tenant/group assignment (the elastic grouped range's host planning).
+        if inp.len() < 120u64 { m193_write_str(mut err, "m267: tenant_assign input too short"); return 1u64; }
+        let n_head_kv = m267_rd(inp, 8u64);
+        let page_size = m267_rd(inp, 16u64);
+        let head_dim = m267_rd(inp, 24u64);
+        let idx_block = m267_rd(inp, 32u64);
+        let idx_dim = m267_rd(inp, 40u64);
+        let n_rot = m267_rd(inp, 48u64);
+        let pmode = m267_rd(inp, 56u64).to_i64();
+        let layers = m267_rd(inp, 64u64).to_i64();
+        let ring_cells = m267_rd(inp, 72u64).to_i64();
+        let draft = m267_rd(inp, 80u64) != 0u64;
+        let gbits = m267_rd(inp, 88u64);
+        let grp_has_arena = m267_rd(inp, 96u64) != 0u64;
+        let grp_refused = m267_rd(inp, 104u64) != 0u64;
+        let grp_pooled = m267_rd(inp, 112u64).to_i64();   // -1: each state keeps its own pooled keys.
+        // kv_page_bytes (mode 0 only), from the format flags.
+        let g_hyb = (gbits & 1u64) != 0u64;
+        let g_k8v5 = (gbits & 2u64) != 0u64;
+        let g_q4 = (gbits & 4u64) != 0u64;
+        let g_int8 = (gbits & 8u64) != 0u64;
+        let hybrid = !draft && g_hyb;
+        let k8v5 = !draft && !hybrid && g_k8v5;
+        let q4 = !hybrid && !k8v5 && g_q4;
+        let int8 = !hybrid && !k8v5 && !g_q4 && (g_int8 || (draft && (g_hyb || g_k8v5)));
+        let kv = [0u64; 4];
+        let nkv = 0u64;
+        if pmode == 0i64 {
+            let pr = n_head_kv * page_size;
+            let code = pr * head_dim;
+            let scale = pr * (head_dim / M267_KV_Q8_GROUP) * 2u64;
+            let q4_row = m267_q4_per_head(head_dim);
+            if hybrid { kv[0] = code; kv[1] = scale; kv[2] = pr * q4_row; nkv = 3u64; }
+            else if k8v5 { kv[0] = pr * m267_k8v5_key_per_head(head_dim); kv[1] = pr * m267_k8v5_value_per_head(head_dim); nkv = 2u64; }
+            else if q4 { kv[0] = pr * q4_row; kv[1] = pr * q4_row; nkv = 2u64; }
+            else if int8 { kv[0] = code; kv[1] = code; kv[2] = scale; kv[3] = scale; nkv = 4u64; }
+            else { kv[0] = code * 2u64; kv[1] = code * 2u64; nkv = 2u64; }
+        }
+        // grouping: sizes / per / even.
+        let sizes = [0u64; 4];
+        let per = [0u64; 4];
+        let nsizes = 0u64;
+        let i = 0u64;
+        while i < nkv {
+            let gi = 0u64;
+            while gi < nsizes && sizes[gi] != kv[i] { gi += 1; }
+            if gi == nsizes { sizes[gi] = kv[i]; per[gi] = 0u64; nsizes += 1; }
+            per[gi] += 1u64;
+            i += 1;
+        }
+        let even = nkv > 0u64;
+        if even { let j = 0u64; while j < nsizes { even = even && per[j] == per[0]; j += 1; } }
+        // the group is usable when it exists, is not refused, has layers, and this is not a drafter ring.
+        let grp_ok = grp_has_arena && !grp_refused && layers > 0i64 && ring_cells <= 0i64;
+        // tenant assignment: each kv array takes a tenant of its size's group.
+        let tenant = [0u64; 4];
+        let tenant_at = [0u64; 4];
+        let fits = if grp_ok { 1u64 } else { 0u64 };
+        let grouped = 0u64;
+        if grp_ok && even {
+            // mul = layers * per[0] (the page table's multiplier); taken counts per group.
+            let mul = layers.to_u64() * per[0];
+            let taken = [0u64; 4];
+            i = 0u64;
+            while i < nkv {
+                let gi = 0u64;
+                while gi < nsizes && sizes[gi] != kv[i] { gi += 1; }
+                if gi == nsizes || taken[gi] >= mul { fits = 0u64; tenant[i] = gi; tenant_at[i] = taken[gi]; }
+                else { tenant[i] = gi; tenant_at[i] = taken[gi]; taken[gi] += 1u64; }
+                i += 1;
+            }
+            if fits != 0u64 { grouped = 1u64; }
+        }
+        let pooled_grouped = grouped != 0u64 && grp_pooled >= 0i64;
+        let pooled_tenant = if pooled_grouped { 0u64 } else { 18446744073709551615u64 };   // -1; the caller passes grp->pooled_taken.
+        let n_own = if grouped != 0u64 { 0u64 } else { nkv };
+        let idx_pooled_stride = if pooled_grouped { idx_dim * layers.to_u64() } else { idx_dim };
+        // the state's own arrays when not grouped (pooled keys) + the rope cos/sin when it owns the table.
+        let row = idx_dim * 4u64;
+        let rope_row = (n_rot / 2u64) * 4u64;
+        m267_wr(mut out, 0u64, grouped);
+        m267_wr(mut out, 8u64, if even { 1u64 } else { 0u64 });
+        m267_wr(mut out, 16u64, fits);
+        m267_wr(mut out, 24u64, n_own);
+        m267_wr(mut out, 32u64, if pooled_grouped { 1u64 } else { 0u64 });
+        m267_wr(mut out, 40u64, pooled_tenant);
+        m267_wr(mut out, 48u64, idx_pooled_stride);
+        i = 0u64;
+        while i < 4u64 { m267_wr(mut out, 56u64 + i * 8u64, tenant[i]); m267_wr(mut out, 88u64 + i * 8u64, tenant_at[i]); i += 1; }
+        // own page bytes / tails: pooled (when !pooled_grouped) then rope cos/sin (the caller decides rope by share_rope).
+        let own_n = 0u64;
+        let own_pb = [0u64; 4];
+        let own_tail = [0u64; 4];
+        if !pooled_grouped && nkv > 0u64 || !pooled_grouped && nkv == 0u64 && grouped == 0u64 {
+            // a non-grouped state keeps its pooled keys in its own range.
+            own_pb[own_n] = (page_size / idx_block) * row; own_tail[own_n] = 2u64 * row; own_n += 1u64;
+        }
+        m267_wr(mut out, 120u64, own_n);
+        i = 0u64;
+        while i < 4u64 { m267_wr(mut out, 128u64 + i * 8u64, own_pb[i]); m267_wr(mut out, 160u64 + i * 8u64, own_tail[i]); i += 1; }
+        return 0u64;
+    }
+
+    if mode == 12u64 {  // state_zero clear plan.
+        if inp.len() < 104u64 { m193_write_str(mut err, "m267: state_zero_plan input too short"); return 1u64; }
+        let kv_mode = m267_rd(inp, 8u64).to_i64();
+        let n_slots = m267_rd(inp, 16u64);
+        let kv_group_cells = m267_rd(inp, 24u64).to_i64();
+        let kv_arena_cells = m267_rd(inp, 32u64).to_i64();
+        let n_head_kv = m267_rd(inp, 40u64);
+        let page_size = m267_rd(inp, 48u64);
+        let head_dim = m267_rd(inp, 56u64);
+        let idx_block = m267_rd(inp, 64u64);
+        let idx_dim = m267_rd(inp, 72u64);
+        let page_mul = m267_rd(inp, 80u64);
+        let has_kv_group = m267_rd(inp, 88u64) != 0u64;
+        let idx_pooled_rows = m267_rd(inp, 96u64).to_i64();
+        let pooled_arena_cells = m267_rd(inp, 104u64).to_i64();   // -1: no arena.
+        // pages: a streamed state holds n_slots; an elastic one the backed cells of its group / arena.
+        let pages = if kv_mode != 0i64 {
+            n_slots.to_i64()
+        } else if has_kv_group {
+            kv_group_cells / page_size.to_i64()
+        } else if kv_arena_cells > 0i64 {
+            kv_arena_cells / page_size.to_i64()
+        } else {
+            n_slots.to_i64()
+        };
+        let rows = pages.to_u64() * n_head_kv * page_size;
+        // pooled_rows: the backed pages' pooled rows, clamped.
+        let pooled_rows = if pooled_arena_cells >= 0i64 {
+            if pooled_arena_cells > 0i64 { m267_i64_min(idx_pooled_rows, pooled_arena_cells / idx_block.to_i64() + 2i64) } else { 0i64 }
+        } else {
+            idx_pooled_rows
+        };
+        // clear path: a tenant of the group's range strides page_mul pages; else contiguous.
+        let clear_path = if page_mul > 1u64 && has_kv_group { 1u64 } else { 0u64 };
+        // per-array clear row bytes (the format).
+        let gbits = m267_rd(inp, 112u64);
+        let hybrid = (gbits & 1u64) != 0u64;
+        let k8v5 = (gbits & 2u64) != 0u64;
+        let q4 = (gbits & 4u64) != 0u64;
+        let int8 = (gbits & 8u64) != 0u64;
+        let q4_row = m267_q4_per_head(head_dim);
+        let n_arr = 0u64;
+        let row_b = [0u64; 4];
+        if hybrid {
+            row_b[0] = head_dim; row_b[1] = head_dim / M267_KV_Q8_GROUP * 2u64; row_b[2] = q4_row; n_arr = 3u64;
+        } else if k8v5 {
+            row_b[0] = m267_k8v5_key_per_head(head_dim); row_b[1] = m267_k8v5_value_per_head(head_dim); n_arr = 2u64;
+        } else if q4 {
+            row_b[0] = q4_row; row_b[1] = q4_row; n_arr = 2u64;
+        } else if int8 {
+            row_b[0] = head_dim; row_b[1] = head_dim; row_b[2] = head_dim / M267_KV_Q8_GROUP * 2u64;
+            row_b[3] = head_dim / M267_KV_Q8_GROUP * 2u64; n_arr = 4u64;
+        } else {
+            row_b[0] = head_dim * 2u64; row_b[1] = head_dim * 2u64; n_arr = 2u64;
+        }
+        m267_wr(mut out, 0u64, pages.to_u64());
+        m267_wr(mut out, 8u64, rows);
+        m267_wr(mut out, 16u64, pooled_rows.to_u64());
+        m267_wr(mut out, 24u64, clear_path);
+        m267_wr(mut out, 32u64, n_arr);
+        let i = 0u64;
+        while i < 4u64 { m267_wr(mut out, 40u64 + i * 8u64, row_b[i]); i += 1; }
+        // the tail / dead / pooled-row clears.
+        m267_wr(mut out, 72u64, (idx_block - 1u64) * idx_dim * 4u64);   // idx_tail
+        m267_wr(mut out, 80u64, idx_dim * 4u64);                         // idx_dead
+        m267_wr(mut out, 88u64, idx_dim * 4u64);                         // idx_pooled row bytes
+        m267_wr(mut out, 96u64, if pooled_rows > 0i64 { pooled_rows.to_u64() } else { 0u64 });
+        return 0u64;
+    }
+
+    if mode == 13u64 {  // copy_cells host copy descriptors (per-array page bytes / pitches / path).
+        if inp.len() < 128u64 { m193_write_str(mut err, "m267: copy_desc input too short"); return 1u64; }
+        let cell0 = m267_rd(inp, 8u64).to_i64();
+        let cell1 = m267_rd(inp, 16u64).to_i64();
+        let page_size = m267_rd(inp, 24u64);
+        let idx_block = m267_rd(inp, 32u64);
+        let idx_dim = m267_rd(inp, 40u64);
+        let n_head_kv = m267_rd(inp, 48u64);
+        let head_dim = m267_rd(inp, 56u64);
+        let dst_mul = m267_rd(inp, 64u64);
+        let src_mul = m267_rd(inp, 72u64);
+        let gbits = m267_rd(inp, 80u64);
+        let dst_pooled_stride = m267_rd(inp, 88u64);
+        let src_pooled_stride = m267_rd(inp, 96u64);
+        let has_copy_2d = m267_rd(inp, 104u64) != 0u64;
+        let dst_pooled_rows = m267_rd(inp, 112u64).to_i64();
+        let src_pooled_rows = m267_rd(inp, 120u64).to_i64();
+        let hybrid = (gbits & 1u64) != 0u64;
+        let k8v5 = (gbits & 2u64) != 0u64;
+        let q4 = (gbits & 4u64) != 0u64;
+        let int8 = (gbits & 8u64) != 0u64;
+        let pr = n_head_kv * page_size;
+        let code = pr * head_dim;
+        let scale = pr * (head_dim / M267_KV_Q8_GROUP) * 2u64;
+        let q4_row = m267_q4_per_head(head_dim);
+        let k80 = pr * m267_k8v5_key_per_head(head_dim);
+        let q51 = pr * m267_k8v5_value_per_head(head_dim);
+        let p0 = cell0 / page_size.to_i64();
+        let p1 = (cell1 + page_size.to_i64() - 1i64) / page_size.to_i64();
+        let n_pages = (p1 - p0).to_u64();
+        // per-array descriptors: page bytes, dst/src pitches, copy path.
+        let n_arr = 0u64;
+        let arr_page = [0u64; 4];
+        let arr_dstp = [0u64; 4];
+        let arr_srcp = [0u64; 4];
+        let arr_path = [0u64; 4];
+        let cpath = if dst_mul == 1u64 && src_mul == 1u64 { 0u64 } else if has_copy_2d { 1u64 } else { 2u64 };
+        if hybrid {
+            arr_page[0] = code; arr_page[1] = scale; arr_page[2] = pr * q4_row; n_arr = 3u64;
+        } else if k8v5 {
+            arr_page[0] = k80; arr_page[1] = q51; n_arr = 2u64;
+        } else if q4 {
+            arr_page[0] = pr * q4_row; arr_page[1] = pr * q4_row; n_arr = 2u64;
+        } else if int8 {
+            arr_page[0] = code; arr_page[1] = code; arr_page[2] = scale; arr_page[3] = scale; n_arr = 4u64;
+        } else {
+            arr_page[0] = code * 2u64; arr_page[1] = code * 2u64; n_arr = 2u64;
+        }
+        let i = 0u64;
+        while i < 4u64 {
+            arr_dstp[i] = arr_page[i] * dst_mul; arr_srcp[i] = arr_page[i] * src_mul; arr_path[i] = cpath; i += 1;
+        }
+        // the pooled keys: rows r0..r1, pitched by each state's idx_pooled_stride.
+        let row = idx_dim * 4u64;
+        let r0 = cell0 / idx_block.to_i64();
+        let r1 = m267_i64_min(m267_i64_min(cell1 / idx_block.to_i64() + 2i64, dst_pooled_rows), src_pooled_rows);
+        let dpitch = dst_pooled_stride * 4u64;
+        let spitch = src_pooled_stride * 4u64;
+        let ppath = if dpitch == row && spitch == row { 0u64 } else if has_copy_2d { 1u64 } else { 2u64 };
+        m267_wr(mut out, 0u64, p0.to_u64());
+        m267_wr(mut out, 8u64, p1.to_u64());
+        m267_wr(mut out, 16u64, n_pages);
+        m267_wr(mut out, 24u64, n_arr);
+        i = 0u64;
+        while i < 4u64 {
+            m267_wr(mut out, 32u64 + i * 8u64, arr_page[i]);
+            m267_wr(mut out, 64u64 + i * 8u64, arr_dstp[i]);
+            m267_wr(mut out, 96u64 + i * 8u64, arr_srcp[i]);
+            m267_wr(mut out, 128u64 + i * 8u64, arr_path[i]);
+            i += 1;
+        }
+        m267_wr(mut out, 160u64, r0.to_u64());
+        m267_wr(mut out, 168u64, r1.to_u64());
+        m267_wr(mut out, 176u64, dpitch);
+        m267_wr(mut out, 184u64, spitch);
+        m267_wr(mut out, 192u64, ppath);
+        m267_wr(mut out, 200u64, row);
+        m267_wr(mut out, 208u64, (idx_block - 1u64) * row);   // idx_tail
+        m267_wr(mut out, 216u64, row);                          // idx_dead
+        return 0u64;
+    }
+
+    if mode == 14u64 {  // prompt_layout flag/offset planning.
+        if inp.len() < 96u64 { m193_write_str(mut err, "m267: prompt_layout input too short"); return 1u64; }
+        let max_cells = m267_rd(inp, 8u64);
+        let page_size = m267_rd(inp, 16u64);
+        let n_head_kv = m267_rd(inp, 24u64);
+        let head_dim = m267_rd(inp, 32u64);
+        let idx_block = m267_rd(inp, 40u64);
+        let idx_dim = m267_rd(inp, 48u64);
+        let g_int8 = m267_rd(inp, 56u64) != 0u64;
+        let g_q4 = m267_rd(inp, 64u64) != 0u64;
+        let g_fp4 = m267_rd(inp, 72u64) != 0u64;
+        let g_hybrid = m267_rd(inp, 80u64) != 0u64;
+        let g_k8v5 = m267_rd(inp, 88u64) != 0u64;
+        // the state's flags as qsa_prompt_layout sets them.
+        let kv_int8 = g_int8 && !g_q4;
+        let kv_q4 = g_q4;
+        let kv_fp4 = g_q4 && g_fp4;
+        let kv_hybrid = 0u64;
+        let kv_k8v5 = 0u64;
+        if g_hybrid { kv_hybrid = 1u64; kv_int8 = false; kv_q4 = false; }
+        if g_k8v5 { kv_k8v5 = 1u64; kv_int8 = false; kv_q4 = false; }
+        let kv_rot = if kv_q4 || kv_k8v5 != 0u64 { 1u64 } else { 0u64 };
+        let pages = (max_cells + page_size - 1u64) / page_size;
+        let rows = pages * n_head_kv * page_size;
+        let q4_row = m267_q4_per_head(head_dim);
+        let k80_row = m267_k8v5_key_per_head(head_dim);
+        let q51_row = m267_k8v5_value_per_head(head_dim);
+        let scales = rows * (head_dim / M267_KV_Q8_GROUP);
+        // the take sequence (each take aligns used up to 16): per-array offset + size.
+        let used = 0u64;
+        let n_arr = 0u64;
+        let arr_off = [0u64; 9];
+        let arr_sz = [0u64; 9];
+        if kv_hybrid != 0u64 {
+            arr_off[0] = used; arr_sz[0] = rows * head_dim; used = m267_take(used, rows * head_dim);
+            arr_off[1] = used; arr_sz[1] = scales * 2u64; used = m267_take(used, scales * 2u64);
+            arr_off[2] = used; arr_sz[2] = rows * q4_row; used = m267_take(used, rows * q4_row);
+            n_arr = 3u64;
+        } else if kv_k8v5 != 0u64 {
+            arr_off[0] = used; arr_sz[0] = rows * k80_row; used = m267_take(used, rows * k80_row);
+            arr_off[1] = used; arr_sz[1] = rows * q51_row; used = m267_take(used, rows * q51_row);
+            n_arr = 2u64;
+        } else if kv_q4 {
+            arr_off[0] = used; arr_sz[0] = rows * q4_row; used = m267_take(used, rows * q4_row);
+            arr_off[1] = used; arr_sz[1] = rows * q4_row; used = m267_take(used, rows * q4_row);
+            n_arr = 2u64;
+        } else if kv_int8 {
+            arr_off[0] = used; arr_sz[0] = rows * head_dim; used = m267_take(used, rows * head_dim);
+            arr_off[1] = used; arr_sz[1] = rows * head_dim; used = m267_take(used, rows * head_dim);
+            arr_off[2] = used; arr_sz[2] = scales * 2u64; used = m267_take(used, scales * 2u64);
+            arr_off[3] = used; arr_sz[3] = scales * 2u64; used = m267_take(used, scales * 2u64);
+            n_arr = 4u64;
+        } else {
+            arr_off[0] = used; arr_sz[0] = rows * head_dim * 2u64; used = m267_take(used, rows * head_dim * 2u64);
+            arr_off[1] = used; arr_sz[1] = rows * head_dim * 2u64; used = m267_take(used, rows * head_dim * 2u64);
+            n_arr = 2u64;
+        }
+        // page_table, idx_tail, idx_dead, idx_pooled, idx_block_pos.
+        arr_off[n_arr] = used; arr_sz[n_arr] = pages * 4u64; used = m267_take(used, pages * 4u64); n_arr += 1u64;
+        arr_off[n_arr] = used; arr_sz[n_arr] = (idx_block - 1u64) * idx_dim * 4u64; used = m267_take(used, (idx_block - 1u64) * idx_dim * 4u64); n_arr += 1u64;
+        arr_off[n_arr] = used; arr_sz[n_arr] = idx_dim * 4u64; used = m267_take(used, idx_dim * 4u64); n_arr += 1u64;
+        let idx_pooled_rows = max_cells / idx_block + 2u64;
+        arr_off[n_arr] = used; arr_sz[n_arr] = idx_pooled_rows * idx_dim * 4u64; used = m267_take(used, idx_pooled_rows * idx_dim * 4u64); n_arr += 1u64;
+        arr_off[n_arr] = used; arr_sz[n_arr] = 4u64; used = m267_take(used, 4u64); n_arr += 1u64;
+        m267_wr(mut out, 0u64, if kv_int8 { 1u64 } else { 0u64 });
+        m267_wr(mut out, 8u64, if kv_q4 { 1u64 } else { 0u64 });
+        m267_wr(mut out, 16u64, if kv_fp4 { 1u64 } else { 0u64 });
+        m267_wr(mut out, 24u64, kv_hybrid);
+        m267_wr(mut out, 32u64, kv_k8v5);
+        m267_wr(mut out, 40u64, kv_rot);
+        m267_wr(mut out, 48u64, 0u64);          // kv_mode (whole in VRAM).
+        m267_wr(mut out, 56u64, pages);          // n_slots.
+        m267_wr(mut out, 64u64, pages);
+        m267_wr(mut out, 72u64, rows);
+        m267_wr(mut out, 80u64, n_arr);
+        let i = 0u64;
+        while i < 9u64 { m267_wr(mut out, 88u64 + i * 8u64, arr_off[i]); m267_wr(mut out, 160u64 + i * 8u64, arr_sz[i]); i += 1; }
+        m267_wr(mut out, 232u64, idx_pooled_rows);
+        m267_wr(mut out, 240u64, idx_dim);       // idx_pooled_stride.
+        m267_wr(mut out, 248u64, m267_align16(used) + 256u64);
+        return 0u64;
+    }
+
+    if mode == 15u64 {  // shape validator check_one (the per-layer tensor shape constraints).
+        if inp.len() < 168u64 { m193_write_str(mut err, "m267: shape_check input too short"); return 1u64; }
+        let n_embd = m267_rd(inp, 8u64).to_i64();
+        let n_ff = m267_rd(inp, 16u64).to_i64();
+        let n_expert = m267_rd(inp, 24u64).to_i64();
+        let shared_ff = m267_rd(inp, 32u64).to_i64();
+        let hc = m267_rd(inp, 40u64).to_i64();
+        let hc_lr = m267_rd(inp, 48u64).to_i64();
+        let ssm_state_size = m267_rd(inp, 56u64).to_i64();
+        let ssm_v_heads = m267_rd(inp, 64u64).to_i64();
+        let ssm_d_conv = m267_rd(inp, 72u64).to_i64();
+        let ssm_conv_channels = m267_rd(inp, 80u64).to_i64();
+        let ssm_value_dim = m267_rd(inp, 88u64).to_i64();
+        let n_head = m267_rd(inp, 96u64).to_i64();
+        let n_head_kv = m267_rd(inp, 104u64).to_i64();
+        let head_dim = m267_rd(inp, 112u64).to_i64();
+        let idx_q_heads = m267_rd(inp, 120u64).to_i64();
+        let idx_key_dim = m267_rd(inp, 128u64).to_i64();
+        let dense = m267_rd(inp, 136u64) != 0u64;
+        let qsa = m267_rd(inp, 144u64) != 0u64;
+        let n_tensors = m267_rd(inp, 152u64);
+        let tensor_base = m267_rd(inp, 160u64);
+        let hc_dim = hc * n_embd;
+        let ffn_width = if shared_ff > 0i64 { shared_ff } else { n_ff };
+        // the tensor list: n x {suffix_id, ne0, ne1, elements, kind} (40 B each).
+        // want2 expected (ne0, ne1) per suffix_id; want1 (elements, kind). filter: 0 all, 1 dense_only,
+        // 2 routed_only, 3 gdn_only, 4 qsa_only.
+        // iterate suffix_id 0..34, compute expected, apply filter, look up the tensor, check.
+        let fail_code = 0u64;
+        let fail_suffix = 0u64;
+        let sid = 0u64;
+        while sid < 35u64 && fail_code == 0u64 {
+            // expected (e0, e1) for want2 (sid 0..24) or (elements, kind) for want1 (sid 25..34).
+            let e0 = 0i64;
+            let e1 = 0i64;
+            let filter = 0u64;
+            let is_want1 = 0u64;
+            let kind = 0u64;
+            if sid == 0u64 { e0 = hc_dim; e1 = hc_lr; }
+            else if sid == 1u64 { e0 = hc_lr; e1 = hc_dim; }
+            else if sid == 2u64 { e0 = hc_dim; e1 = hc; }
+            else if sid == 3u64 { e0 = hc_dim; e1 = hc_lr; }
+            else if sid == 4u64 { e0 = hc_lr; e1 = hc_dim; }
+            else if sid == 5u64 { e0 = hc_dim; e1 = hc; }
+            else if sid == 6u64 { e0 = n_embd; e1 = n_ff; filter = 1u64; }
+            else if sid == 7u64 { e0 = n_embd; e1 = n_ff; filter = 1u64; }
+            else if sid == 8u64 { e0 = n_ff; e1 = n_embd; filter = 1u64; }
+            else if sid == 9u64 { e0 = n_embd; e1 = n_expert; filter = 2u64; }
+            else if sid == 10u64 { e0 = n_embd; e1 = ffn_width; filter = 2u64; }
+            else if sid == 11u64 { e0 = n_embd; e1 = ffn_width; filter = 2u64; }
+            else if sid == 12u64 { e0 = ffn_width; e1 = n_embd; filter = 2u64; }
+            else if sid == 13u64 { e0 = n_embd; e1 = ssm_conv_channels; filter = 3u64; }
+            else if sid == 14u64 { e0 = n_embd; e1 = ssm_value_dim; filter = 3u64; }
+            else if sid == 15u64 { e0 = ssm_value_dim; e1 = n_embd; filter = 3u64; }
+            else if sid == 16u64 { e0 = ssm_d_conv; e1 = ssm_conv_channels; filter = 3u64; }
+            else if sid == 17u64 { e0 = n_embd; e1 = ssm_v_heads; filter = 3u64; }
+            else if sid == 18u64 { e0 = n_embd; e1 = ssm_v_heads; filter = 3u64; }
+            else if sid == 19u64 { e0 = n_embd; e1 = 2 * n_head * head_dim; filter = 4u64; }
+            else if sid == 20u64 { e0 = n_embd; e1 = n_head_kv * head_dim; filter = 4u64; }
+            else if sid == 21u64 { e0 = n_embd; e1 = n_head_kv * head_dim; filter = 4u64; }
+            else if sid == 22u64 { e0 = n_head * head_dim; e1 = n_embd; filter = 4u64; }
+            else if sid == 23u64 { e0 = n_embd; e1 = idx_q_heads * idx_key_dim; filter = 4u64; }
+            else if sid == 24u64 { e0 = n_embd; e1 = idx_key_dim; filter = 4u64; }
+            else {
+                is_want1 = 1u64;
+                if sid == 25u64 { e0 = hc_dim; kind = 2u64; }
+                else if sid == 26u64 { e0 = hc_dim; kind = 2u64; }
+                else if sid == 27u64 { e0 = n_embd; kind = 1u64; filter = 2u64; }
+                else if sid == 28u64 { e0 = ssm_v_heads; kind = 2u64; filter = 3u64; }
+                else if sid == 29u64 { e0 = ssm_v_heads; kind = 2u64; filter = 3u64; }
+                else if sid == 30u64 { e0 = ssm_state_size; kind = 2u64; filter = 3u64; }
+                else if sid == 31u64 { e0 = head_dim; kind = 2u64; filter = 4u64; }
+                else if sid == 32u64 { e0 = head_dim; kind = 2u64; filter = 4u64; }
+                else if sid == 33u64 { e0 = idx_key_dim; kind = 2u64; filter = 4u64; }
+                else { e0 = idx_key_dim; kind = 2u64; filter = 4u64; }
+            }
+            // filter: dense_only (1) checked only for a dense model; routed_only (2) only for MoE;
+            // gdn_only (3) only for a GDN layer (!qsa); qsa_only (4) only for a QSA layer.
+            let skip = 0u64;
+            if filter == 1u64 && !dense { skip = 1u64; }
+            if filter == 2u64 && dense { skip = 1u64; }
+            if filter == 3u64 && qsa { skip = 1u64; }
+            if filter == 4u64 && !qsa { skip = 1u64; }
+            if skip != 0u64 { sid += 1u64; continue; }
+            // look up the tensor by suffix_id.
+            let found = 0u64;
+            let t_ne0 = 0i64;
+            let t_ne1 = 0i64;
+            let t_elem = 0i64;
+            let t_kind = 0i64;
+            let ti = 0u64;
+            while ti < n_tensors {
+                let at = tensor_base + ti * 40u64;
+                if m267_rd(inp, at) == sid {
+                    found = 1u64;
+                    t_ne0 = m267_rd(inp, at + 8u64).to_i64();
+                    t_ne1 = m267_rd(inp, at + 16u64).to_i64();
+                    t_elem = m267_rd(inp, at + 24u64).to_i64();
+                    t_kind = m267_rd(inp, at + 32u64).to_i64();
+                }
+                ti += 1u64;
+            }
+            if found == 0u64 { fail_code = 1u64; fail_suffix = sid; }
+            else if is_want1 == 0u64 {
+                if t_ne0 != e0 { fail_code = 2u64; fail_suffix = sid; }
+                else if t_ne1 != e1 { fail_code = 3u64; fail_suffix = sid; }
+            } else {
+                if t_elem != e0 { fail_code = 4u64; fail_suffix = sid; }
+                else if t_kind != kind.to_i64() { fail_code = 5u64; fail_suffix = sid; }
+            }
+            sid += 1u64;
+        }
+        m267_wr(mut out, 0u64, if fail_code == 0u64 { 1u64 } else { 0u64 });   // ok
+        m267_wr(mut out, 8u64, fail_code);
+        m267_wr(mut out, 16u64, fail_suffix);
+        return 0u64;
+    }
+
+    if mode == 16u64 {  // stateful tenant-slot planning: the cross-state grouped-range assignment.
+        if inp.len() < 232u64 { m193_write_str(mut err, "m267: tenant_slot input too short"); return 1u64; }
+        let nkv = m267_rd(inp, 8u64);
+        let kv0 = m267_rd(inp, 16u64); let kv1 = m267_rd(inp, 24u64);
+        let kv2 = m267_rd(inp, 32u64); let kv3 = m267_rd(inp, 40u64);
+        // the group's CURRENT state (taken / page_bytes / nsizes / mul / pooled / pooled_taken); nsizes 0 =
+        // not opened yet (this state opens it).
+        let taken = [m267_rd(inp, 48u64), m267_rd(inp, 56u64), m267_rd(inp, 64u64), m267_rd(inp, 72u64)];
+        let gpb = [m267_rd(inp, 80u64), m267_rd(inp, 88u64), m267_rd(inp, 96u64), m267_rd(inp, 104u64)];
+        let gnsizes = m267_rd(inp, 112u64);
+        let gmul = m267_rd(inp, 120u64);
+        let gpooled = m267_rd(inp, 128u64).to_i64();
+        let gpooled_taken = m267_rd(inp, 136u64);
+        let page_size = m267_rd(inp, 152u64);
+        let idx_block = m267_rd(inp, 168u64);
+        let idx_dim = m267_rd(inp, 176u64);
+        let n_rot = m267_rd(inp, 184u64);
+        let layers = m267_rd(inp, 192u64).to_i64();
+        let ring_cells = m267_rd(inp, 200u64).to_i64();
+        let max_cells = m267_rd(inp, 224u64);
+        let row = idx_dim * 4u64;
+        let rope_row = (n_rot / 2u64) * 4u64;
+        let fits = 1u64;
+        let grouped = 0u64;
+        let even = 0u64;
+        let pooled_grouped = 0u64;
+        let pooled_tenant = 18446744073709551615u64;   // -1.
+        let n_own = nkv;
+        let idx_pooled_stride = idx_dim;
+        let own_n = 0u64;
+        let own_pb = [0u64; 4];
+        let own_tail = [0u64; 4];
+        let tenant = [0u64; 4];
+        let tenant_at = [0u64; 4];
+        let arena_stride = [0u64; 4];
+        let arena_tail = [0u64; 4];
+        let sizes = [0u64; 4];
+        let per = [0u64; 4];
+        let i = 0u64;
+        let gi = 0u64;
+        let j = 0u64;
+        let cur = 0u64;
+        // the group is usable when it has layers and this is not a drafter ring.
+        let grp_ok = layers > 0i64 && ring_cells <= 0i64;
+        if !grp_ok {
+            n_own = nkv;
+        } else if gnsizes == 0u64 {
+            // the first state opens the group: size the grouped range from this state's kv page bytes.
+            let nsizes = 0u64;
+            i = 0u64;
+            while i < nkv {
+                cur = if i == 0u64 { kv0 } else if i == 1u64 { kv1 } else if i == 2u64 { kv2 } else { kv3 };
+                gi = 0u64;
+                while gi < nsizes && sizes[gi] != cur { gi += 1; }
+                if gi == nsizes { sizes[gi] = cur; per[gi] = 0u64; nsizes += 1; }
+                per[gi] += 1u64;
+                i += 1;
+            }
+            even = if nkv > 0u64 { 1u64 } else { 0u64 };
+            j = 0u64;
+            while j < nsizes { even = if even != 0u64 && per[j] == per[0] { 1u64 } else { 0u64 }; j += 1; }
+            if even == 0u64 {
+                fits = 0u64;   // refused: the sizes do not interleave evenly.
+            } else {
+                let mul = layers.to_u64() * per[0];
+                i = 0u64;
+                while i < nsizes { arena_stride[i] = sizes[i] * mul; arena_tail[i] = 0u64; i += 1; }
+                if page_size == idx_block {
+                    let prow = row * layers.to_u64();
+                    arena_stride[nsizes] = prow;
+                    arena_tail[nsizes] = 2u64 * prow;
+                    gpooled = nsizes.to_i64();
+                    nsizes += 1u64;
+                } else {
+                    gpooled = -1;
+                }
+                gnsizes = nsizes;
+                gpb[0] = sizes[0]; gpb[1] = sizes[1]; gpb[2] = sizes[2]; gpb[3] = sizes[3];
+                gmul = mul;
+                taken[0] = 0u64; taken[1] = 0u64; taken[2] = 0u64; taken[3] = 0u64;
+                gpooled_taken = 0u64;
+            }
+        }
+        // the tenant assignment: each kv array takes a tenant slot of its size's group.
+        if fits != 0u64 && grp_ok && gnsizes > 0u64 {
+            i = 0u64;
+            while i < nkv {
+                cur = if i == 0u64 { kv0 } else if i == 1u64 { kv1 } else if i == 2u64 { kv2 } else { kv3 };
+                gi = 0u64;
+                while gi < gnsizes && gpb[gi] != cur { gi += 1; }
+                if gi == gnsizes || taken[gi] >= gmul {
+                    fits = 0u64;
+                    tenant[i] = gi;
+                    tenant_at[i] = taken[gi];
+                } else {
+                    tenant[i] = gi;
+                    tenant_at[i] = taken[gi];
+                    taken[gi] += 1u64;
+                }
+                i += 1;
+            }
+            if fits != 0u64 { grouped = 1u64; }
+        }
+        // the pooled indexer keys: a tenant of the group's range, or this state's own.
+        if grouped != 0u64 && gpooled >= 0i64 {
+            pooled_grouped = 1u64;
+            pooled_tenant = gpooled_taken;
+            gpooled_taken += 1u64;
+        }
+        n_own = if grouped != 0u64 { 0u64 } else { nkv };
+        idx_pooled_stride = if pooled_grouped != 0u64 { idx_dim * layers.to_u64() } else { idx_dim };
+        if pooled_grouped == 0u64 {
+            own_pb[own_n] = (page_size / idx_block) * row; own_tail[own_n] = 2u64 * row; own_n += 1u64;
+        }
+        let rope_host = max_cells * rope_row;
+        m267_wr(mut out, 0u64, fits);
+        m267_wr(mut out, 8u64, grouped);
+        m267_wr(mut out, 16u64, even);
+        m267_wr(mut out, 24u64, pooled_grouped);
+        m267_wr(mut out, 32u64, pooled_tenant);
+        m267_wr(mut out, 40u64, n_own);
+        m267_wr(mut out, 48u64, idx_pooled_stride);
+        i = 0u64;
+        while i < 4u64 { m267_wr(mut out, 56u64 + i * 8u64, taken[i]); m267_wr(mut out, 88u64 + i * 8u64, gpb[i]); i += 1; }
+        m267_wr(mut out, 120u64, gnsizes);
+        m267_wr(mut out, 128u64, gmul);
+        m267_wr(mut out, 136u64, gpooled.to_u64());
+        m267_wr(mut out, 144u64, gpooled_taken);
+        i = 0u64;
+        while i < 4u64 { m267_wr(mut out, 152u64 + i * 8u64, tenant[i]); m267_wr(mut out, 184u64 + i * 8u64, tenant_at[i]); i += 1; }
+        m267_wr(mut out, 216u64, own_n);
+        i = 0u64;
+        while i < 4u64 { m267_wr(mut out, 224u64 + i * 8u64, own_pb[i]); m267_wr(mut out, 256u64 + i * 8u64, own_tail[i]); i += 1; }
+        i = 0u64;
+        while i < 4u64 { m267_wr(mut out, 288u64 + i * 8u64, arena_stride[i]); m267_wr(mut out, 320u64 + i * 8u64, arena_tail[i]); i += 1; }
+        m267_wr(mut out, 352u64, rope_host);   // cos.
+        m267_wr(mut out, 360u64, rope_host);   // sin.
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m267: unknown mode");
+    return 1u64;
+}

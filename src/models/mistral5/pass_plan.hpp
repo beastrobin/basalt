@@ -1,6 +1,8 @@
 // src/models/mistral5/pass_plan.hpp - how many chunks a pass of prompt rows takes (no GPU types, so a CPU test can read it).
 #pragma once
 
+#include "basalt/core/mf12_mistral5_execution_host.hpp"
+
 #include <algorithm>
 #include <cstdint>
 
@@ -17,6 +19,13 @@ inline constexpr int kPromptPeerMinHomesPercent = 25;
 /// Whether a peer placement holds enough on the cards for the longer windows: at least kPromptPeerMinGpuPercent of all experts on
 /// the cards and at least kPromptPeerMinHomesPercent of a layer's experts homed on the peers.
 inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_homes, int layer_experts) {
+    // MF12: the peer resident check in pure Blood under BLOOD_MF12_MISTRAL5_EXECUTION_HOST (mode 3).
+#ifdef BLOOD_MF12_MISTRAL5_EXECUTION_HOST
+    if (basalt::core::mf12::blood_mf12_enabled()) {
+        bool ok = basalt::core::mf12::blood_prompt_peer_resident(gpu_slots, experts, peer_homes, layer_experts);
+        if (basalt::core::mf12::last_status() == basalt::core::mf12::Mf12Status::Ok) return ok;
+    }
+#endif
     return experts > 0 && layer_experts > 0 &&
            gpu_slots * 100 >= experts * kPromptPeerMinGpuPercent &&
            (int64_t) peer_homes * 100 >= (int64_t) layer_experts * kPromptPeerMinHomesPercent;
@@ -24,6 +33,13 @@ inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_ho
 
 /// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from two windows on.
 inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows) {
+    // MF12: the chunk-from threshold in pure Blood under BLOOD_MF12_MISTRAL5_EXECUTION_HOST (mode 1).
+#ifdef BLOOD_MF12_MISTRAL5_EXECUTION_HOST
+    if (basalt::core::mf12::blood_mf12_enabled()) {
+        int c = basalt::core::mf12::blood_prompt_chunk_from(tensor_resident, peer_windows, window_rows);
+        if (basalt::core::mf12::last_status() == basalt::core::mf12::Mf12Status::Ok) return c;
+    }
+#endif
     if (tensor_resident) return 2 * window_rows;
     return peer_windows ? kPromptChunkFromPeer : kPromptChunkFrom;
 }
@@ -31,6 +47,13 @@ inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
 /// the tier lent) above `held`, at most `chunks` (those the rows take) and `most`.
 inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {
+    // MF12: the room chunks in pure Blood under BLOOD_MF12_MISTRAL5_EXECUTION_HOST (mode 2).
+#ifdef BLOOD_MF12_MISTRAL5_EXECUTION_HOST
+    if (basalt::core::mf12::blood_mf12_enabled()) {
+        int c = basalt::core::mf12::blood_room_chunks(free, held, stream, chunks, most);
+        if (basalt::core::mf12::last_status() == basalt::core::mf12::Mf12Status::Ok) return c;
+    }
+#endif
     const uint64_t spare = free > held ? free - held : 0;
     return (int) std::min<uint64_t>({(uint64_t) std::max(1, most), 1 + spare / std::max<uint64_t>(stream, 1),
                                      (uint64_t) std::max(1, chunks)});
@@ -40,6 +63,13 @@ inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks
 /// (`tail_rows` > 0), one more, short chunk of at most `tail_rows` rows after them. A last chunk of at most `window_rows` rows is left
 /// to the window kernels. The pass then takes min(rows, chunks * chunk) rows; the rest is the next pass's.
 inline int pass_chunks(int rows, int chunk, int cap, int tail_rows, int window_rows) {
+    // MF12: the chunks of a pass in pure Blood under BLOOD_MF12_MISTRAL5_EXECUTION_HOST (mode 0).
+#ifdef BLOOD_MF12_MISTRAL5_EXECUTION_HOST
+    if (basalt::core::mf12::blood_mf12_enabled()) {
+        int c = basalt::core::mf12::blood_pass_chunks(rows, chunk, cap, tail_rows, window_rows);
+        if (basalt::core::mf12::last_status() == basalt::core::mf12::Mf12Status::Ok) return c;
+    }
+#endif
     const int slots = cap + (tail_rows > 0 ? 1 : 0);
     int chunks = std::max(1, std::min(slots, (rows + chunk - 1) / chunk));
     if (chunks > 1 && rows - (chunks - 1) * chunk <= window_rows) --chunks;
@@ -112,6 +142,13 @@ inline uint64_t staging_need(uint64_t need, uint64_t avail, uint64_t loan, uint6
 /// single-block staging fallback against the free memory strictly above `floor` (`beside >= stage_room`).
 inline uint64_t prompt_need(uint64_t own, uint64_t savings, uint64_t extra, uint64_t staging, uint64_t stage_room,
                             uint64_t avail, uint64_t loan, uint64_t floor, bool direct_staging) {
+    // MF12: the prompt need in pure Blood under BLOOD_MF12_MISTRAL5_EXECUTION_HOST (mode 4).
+#ifdef BLOOD_MF12_MISTRAL5_EXECUTION_HOST
+    if (basalt::core::mf12::blood_mf12_enabled()) {
+        uint64_t n = basalt::core::mf12::blood_prompt_need(own, savings, extra, staging, stage_room, avail, loan, floor, direct_staging);
+        if (basalt::core::mf12::last_status() == basalt::core::mf12::Mf12Status::Ok) return n;
+    }
+#endif
     if (direct_staging) {
         const uint64_t base = (own > savings ? own - savings : 0) + extra + staging;
         return staging_need(base, avail, loan, 0, stage_room);
@@ -134,6 +171,13 @@ inline uint64_t prompt_room_shortfall(uint64_t own_bytes, uint64_t staging_bytes
                                       uint64_t free_above, uint64_t floor, uint64_t ext_bytes,
                                       uint64_t arena_bytes, uint64_t kv_grow_bytes = 0,
                                       bool direct_staging = false, uint64_t savings = 0) {
+    // MF12: the prompt room shortfall in pure Blood under BLOOD_MF12_MISTRAL5_EXECUTION_HOST (mode 5).
+#ifdef BLOOD_MF12_MISTRAL5_EXECUTION_HOST
+    if (basalt::core::mf12::blood_mf12_enabled()) {
+        uint64_t s = basalt::core::mf12::blood_prompt_room_shortfall(own_bytes, staging_bytes, stage_room, free_above, floor, ext_bytes, arena_bytes, kv_grow_bytes, direct_staging, savings);
+        if (basalt::core::mf12::last_status() == basalt::core::mf12::Mf12Status::Ok) return s;
+    }
+#endif
     // Match prompt_need: only direct copies credit sharing and keep the floor out of staging.
     const uint64_t total_need = prompt_need(own_bytes, savings, 0, staging_bytes, 0, 0, 0, floor, direct_staging);
     if (direct_staging) floor = 0;

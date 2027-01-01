@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/mf5_deepseek41_pack.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 
 #include <cstdint>
@@ -47,13 +48,63 @@ struct ExpertLayer {
     std::vector<uint64_t> expert_off, expert_bytes;
 
     bool has_per_expert() const { return !expert_bytes.empty(); }
-    int gu_type_of(int e) const { return has_per_expert() ? expert_gu_type[(size_t) e] : gu_type; }
-    int d_type_of(int e) const { return has_per_expert() ? expert_d_type[(size_t) e] : d_type; }
-    uint64_t blob_size(int e) const { return has_per_expert() ? expert_bytes[(size_t) e] : blob_bytes; }
+    int gu_type_of(int e) const {
+        // MF5: the per-expert vs uniform type in pure Blood under BLOOD_MF5_DEEPSEEK41_PACK (mode 3 / mode 4).
+#ifdef BLOOD_MF5_DEEPSEEK41_PACK
+        if (basalt::core::mf5::blood_mf5_enabled()) {
+            if (has_per_expert()) {
+                int g = basalt::core::mf5::blood_expert_gu_type(true, expert_gu_type[(size_t) e], gu_type);
+                if (basalt::core::mf5::last_status() == basalt::core::mf5::Mf5Status::Ok) return g;
+            }
+        }
+#endif
+        return has_per_expert() ? expert_gu_type[(size_t) e] : gu_type;
+    }
+    int d_type_of(int e) const {
+#ifdef BLOOD_MF5_DEEPSEEK41_PACK
+        if (basalt::core::mf5::blood_mf5_enabled()) {
+            if (has_per_expert()) {
+                int d = basalt::core::mf5::blood_expert_d_type(true, expert_d_type[(size_t) e], d_type);
+                if (basalt::core::mf5::last_status() == basalt::core::mf5::Mf5Status::Ok) return d;
+            }
+        }
+#endif
+        return has_per_expert() ? expert_d_type[(size_t) e] : d_type;
+    }
+    uint64_t blob_size(int e) const {
+        // MF5: the per-expert vs uniform blob size in pure Blood under BLOOD_MF5_DEEPSEEK41_PACK (mode 2).
+#ifdef BLOOD_MF5_DEEPSEEK41_PACK
+        if (basalt::core::mf5::blood_mf5_enabled()) {
+            uint64_t sz = basalt::core::mf5::blood_expert_blob_size(has_per_expert(),
+                has_per_expert() ? expert_bytes[(size_t) e] : 0, blob_bytes);
+            if (basalt::core::mf5::last_status() == basalt::core::mf5::Mf5Status::Ok) return sz;
+        }
+#endif
+        return has_per_expert() ? expert_bytes[(size_t) e] : blob_bytes;
+    }
     uint64_t blob_offset(int e) const {
+        // MF5: the per-expert vs uniform blob offset in pure Blood under BLOOD_MF5_DEEPSEEK41_PACK (mode 1).
+        // e * blob_bytes crosses 2^31 (a 26B/31B pack's experts section is multi-GiB), so the Blood uses wide mul.
+#ifdef BLOOD_MF5_DEEPSEEK41_PACK
+        if (basalt::core::mf5::blood_mf5_enabled()) {
+            uint64_t off = basalt::core::mf5::blood_expert_blob_offset(offset, has_per_expert(),
+                has_per_expert() ? expert_off[(size_t) e] : 0, e, blob_bytes);
+            if (basalt::core::mf5::last_status() == basalt::core::mf5::Mf5Status::Ok) return off;
+        }
+#endif
         return offset + (has_per_expert() ? expert_off[(size_t) e] : (uint64_t) e * blob_bytes);
     }
     uint64_t total_bytes(int n_expert) const {
+        // MF5: the experts-section total bytes in pure Blood under BLOOD_MF5_DEEPSEEK41_PACK (mode 0); the uniform
+        // blob_bytes * n_expert crosses 2^31, so the Blood uses wide mul.
+#ifdef BLOOD_MF5_DEEPSEEK41_PACK
+        if (basalt::core::mf5::blood_mf5_enabled()) {
+            uint64_t s = 0;
+            if (has_per_expert()) { for (uint64_t b : expert_bytes) s += b; }
+            uint64_t r = basalt::core::mf5::blood_expert_total_bytes(blob_bytes, has_per_expert(), s, n_expert);
+            if (basalt::core::mf5::last_status() == basalt::core::mf5::Mf5Status::Ok) return r;
+        }
+#endif
         if (!has_per_expert()) return blob_bytes * (uint64_t) n_expert;
         uint64_t s = 0;
         for (uint64_t b : expert_bytes) s += b;
@@ -72,6 +123,17 @@ struct EngramInfo {
     int row_values = 256;
     std::vector<int> layers;       ///< model layers with an Engram
     EngramHashParams hash;
+    /// The Engram table bytes: row_bytes * rows. MF5: in pure Blood under BLOOD_MF5_DEEPSEEK41_PACK (mode 5);
+    /// row_bytes * rows crosses 2^31 (a large Engram table is multi-GiB), so the Blood uses wide mul.
+    uint64_t table_bytes() const {
+#ifdef BLOOD_MF5_DEEPSEEK41_PACK
+        if (basalt::core::mf5::blood_mf5_enabled()) {
+            uint64_t b = basalt::core::mf5::blood_engram_table_bytes(row_bytes, rows);
+            if (basalt::core::mf5::last_status() == basalt::core::mf5::Mf5Status::Ok) return b;
+        }
+#endif
+        return (uint64_t) row_bytes * rows;
+    }
 };
 
 struct Pack {
@@ -96,6 +158,13 @@ struct Pack {
 
 /// True when `name` is a layer router weight (`*.ffn_gate_inp.weight`).
 inline bool is_router_weight(const std::string& name) {
+    // MF5: the router-weight suffix check in pure Blood under BLOOD_MF5_DEEPSEEK41_PACK (mode 6).
+#ifdef BLOOD_MF5_DEEPSEEK41_PACK
+    if (basalt::core::mf5::blood_mf5_enabled()) {
+        bool r = basalt::core::mf5::blood_is_router_weight(name);
+        if (basalt::core::mf5::last_status() == basalt::core::mf5::Mf5Status::Ok) return r;
+    }
+#endif
     constexpr std::string_view kSuf = "ffn_gate_inp.weight";
     return name.size() > kSuf.size() && name.compare(name.size() - kSuf.size(), kSuf.size(), kSuf) == 0;
 }

@@ -1,7 +1,9 @@
 // src/models/ernie55/session_ring.cpp - ERNIE-5.5-Flash session: the prompt expert ring and the split share layers.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/core/mf44_ernie55_session_ring_lifecycle.hpp"  // MF44: the ERNIE55 session ring lifecycle in pure Blood
 
 namespace basalt::models::ernie55 {
+namespace mf44 = basalt::core::mf44;
 
 // ---- Packed adaptive prefill expert ring (ring_stream_, long chunks only) ----
 
@@ -30,6 +32,7 @@ size_t ErnieSession::expert_past() const {
 // so this card never starves its peer.
 int ErnieSession::ring_target_cap(uint64_t lend_bytes) const {
     core::ExpertTier* tier = m_.shared_tier(card_).tier.get();
+    if (g_.n_expert < kRingMinExperts) return 0;
     if (!tier) return g_.n_expert;
     if (!tier->share_for(0)) {
         int ram_only = 0;
@@ -37,15 +40,23 @@ int ErnieSession::ring_target_cap(uint64_t lend_bytes) const {
             const core::ExpertTier::Source src = tier->locate(0, e);
             if (!src.dev && src.pinned) ++ram_only;
         }
-        const int n_moe = std::max(1, g_.n_layers - g_.n_dense);
-        const int extra =
-            (lend_bytes > 0 && stride_ > 0)
-                ? (int) ((lend_bytes + (uint64_t) n_moe * stride_ - 1) / ((uint64_t) n_moe * stride_))
-                : 0;
-        const int want = ram_only + extra;
+        const uint64_t n_moe = (uint64_t) std::max(1, g_.n_layers - g_.n_dense);
+        // Ceil the lend bound without overflow or narrowing before its clamp.
+        uint64_t extra = 0;
+        if (lend_bytes > 0 && stride_ > 0) {
+            if (stride_ > UINT64_MAX / n_moe) extra = 1; // mathematical denominator > any lend_bytes
+            else {
+                const uint64_t denom = n_moe * stride_;
+                extra = lend_bytes / denom + (lend_bytes % denom != 0);
+            }
+        }
+        const uint64_t want = (uint64_t) ram_only + std::min(extra, (uint64_t) g_.n_expert - ram_only);
         if (want == 0) return 0;
-        const int rounded = ((want + kStageExperts - 1) / kStageExperts + 1) * kStageExperts;
-        return std::clamp(rounded, kRingMinExperts, g_.n_expert);
+        uint64_t cap = 0;
+        if (!mf44::stock_target(want, kRingMinExperts, g_.n_expert, kStageExperts, cap)) return 0;
+        return (int) mf44::consume(cap, [&] {
+            return mf44::blood_ring_target_cap_ram_only(want, kRingMinExperts, g_.n_expert, kStageExperts);
+        });
     }
     int peer_res = 0;
     for (int e = 0; e < g_.n_expert; ++e)
@@ -61,10 +72,20 @@ bool ErnieSession::ring_open(int want_cap, bool allow_shrink) {
     size_t free_b = 0, total_b = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
     const uint64_t floor = kMmqHeadroom + (64ull << 20);
-    if (stride_ == 0 || free_b <= floor + past) return false;
-    int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
-    int fit = (int) ((free_b - floor - past) / (2 * stride_));
-    fit = std::min(fit, cap) / kStageExperts * kStageExperts;   // whole staging groups, rounded down
+    if (g_.n_expert < kRingMinExperts) return false;
+    uint64_t fit_u = 0, cap_u = 0;
+    if (!mf44::stock_fit(free_b, floor, past, stride_, fit_u) || free_b - floor == past) return false;
+    const uint64_t want = want_cap > 0 ? (uint64_t) want_cap : 0;
+    if (!mf44::stock_clamp(want, g_.n_expert, kRingMinExperts, cap_u)) return false;
+    int cap = (int) mf44::consume(cap_u, [&] {
+        return mf44::blood_ring_open_cap_clamp(want, g_.n_expert, kRingMinExperts);
+    });
+    fit_u = mf44::consume(fit_u, [&] {
+        return mf44::blood_ring_open_fit(free_b, floor, past, stride_);
+    });
+    // Narrow only after clamping to the model's int-sized capacity. The checked
+    // fit also guarantees the ring allocation is within available bytes.
+    int fit = (int) std::min(fit_u, (uint64_t) cap) / kStageExperts * kStageExperts;
     if (cap > fit) {
         if (!allow_shrink) return false;
         cap = fit;
@@ -131,10 +152,19 @@ void ErnieSession::ring_close() {
 // ring shrunk below the layer's local experts the RAM ones go FIRST: their slow PCIe copies then overlap the
 // attention, and the card-resident ones (a fast D2D) may fall back to staging.
 bool ErnieSession::ring_copy(int moe_l) {
-    const int slot = moe_l & 1;
-    const int l = moe_l + m_.tier_lo(card_);
+    if (!ring_ || ring_cap_ <= 0 || !mf44::stock_start(moe_l, m_.tier_n(card_))) return false;
+    // All readers, events and the launcher use this exact parity. A Blood
+    // candidate is accepted only when it equals the stock slot, never narrowed
+    // unchecked or allowed to select the opposite (also in-range) slot.
+    const uint64_t parity = mf44::stock_slot((uint64_t) moe_l);
+    const int slot = (int) mf44::consume(parity, [&] { return mf44::blood_ring_copy_slot((uint64_t) moe_l); });
+    const int lo = m_.tier_lo(card_);
+    if (lo < 0 || moe_l > std::numeric_limits<int>::max() - lo) return false;
+    const int l = moe_l + lo;
+    if ((size_t) l >= m_.pack().experts.size()) return false;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     core::ExpertTier* tier = m_.shared_tier(card_).tier.get();
+    if (!tier) return false;
     uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
     std::vector<int32_t>& pos = ring_pos_[slot];
     pos.assign((size_t) g_.n_expert, -1);
@@ -145,7 +175,9 @@ bool ErnieSession::ring_copy(int moe_l) {
         const core::ExpertTier::Source src = tier->locate(moe_l, e);
         local += (!src.peer && (src.dev || src.pinned)) ? 1 : 0;
     }
-    const bool ram_first = local > ring_cap_;
+    const bool ram_first = mf44::consume(mf44::stock_ram_first(local, ring_cap_), [&] {
+        return mf44::blood_ring_copy_ram_first(local, ring_cap_);
+    }) != 0;
     int p = 0;
     for (int pass = 0; pass < (ram_first ? 2 : 1) && p < ring_cap_; ++pass) {
         for (int e = 0; e < g_.n_expert && p < ring_cap_; ++e) {
@@ -196,7 +228,10 @@ bool ErnieSession::ring_copy(int moe_l) {
 // Joining both slots before launching ensures only one host thread queues onto ring_stream_ at a time, preserving
 // strict FIFO order between layer moe_l-1's ring_copied_ event and layer moe_l's copies.
 void ErnieSession::ring_start(int moe_l) {
-    if (moe_l < 0 || moe_l >= m_.tier_n(card_)) return;   // one card's ring holds only that card's tier layers
+    const bool valid = mf44::consume(mf44::stock_start(moe_l, m_.tier_n(card_)), [&] {
+        return mf44::blood_ring_start_valid(moe_l, m_.tier_n(card_));
+    }) != 0;
+    if (!valid || !ring_) return; // no invalid layer or missing ring can launch a worker
     const int slot = moe_l & 1;
     ring_join();
     ring_layer_[slot] = moe_l;
@@ -212,6 +247,7 @@ void ErnieSession::ring_start(int moe_l) {
 
 // Layer `moe_l`'s experts are in their slot (waits for the thread that issued the copy); false when they are not.
 bool ErnieSession::ring_ready(int moe_l) {
+    if (!ring_ || !mf44::stock_start(moe_l, m_.tier_n(card_))) return false;
     const int slot = moe_l & 1;
     if (ring_layer_[slot] != moe_l) ring_start(moe_l);
     if (ring_thr_[slot].joinable()) ring_thr_[slot].join();
@@ -222,7 +258,12 @@ bool ErnieSession::ring_ready(int moe_l) {
 // the dense layer 0 and layer 1's attention, on the head card through its first layer's attention (its cut layer
 // is a MoE layer, so the lead is shorter); later layers are kicked from moe_prompt() right after ring_ready.
 void ErnieSession::ring_ahead(int T) {
-    if (!ring_ || T < kRingRows) return;
+    const uint64_t rows = T >= 0 ? (uint64_t) T : 0;
+    const uint64_t ring = ring_ ? 1 : 0;
+    const bool valid = mf44::consume(mf44::stock_ahead(ring, rows, kRingRows), [&] {
+        return mf44::blood_ring_ahead_valid(ring, rows, kRingRows);
+    }) != 0;
+    if (!valid) return;
     if (ring_layer_[0] != 0) ring_start(0);
 }
 

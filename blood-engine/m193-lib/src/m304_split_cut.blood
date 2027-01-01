@@ -1,0 +1,256 @@
+namespace bbm5a
+
+// M304: the gpu-mode split placement in pure Blood (src/model/multi_gpu.cpp split_cut + nearest_fit).
+// Blood cuts the model's layers over the cards of a gpu-mode split: the per-layer bytes' cumulative sum,
+// the --diag-gpu-cut override, the main-first greedy cut (each card in turn takes the layers its room
+// holds), the share-based cut (card i ends where cards 0..i come nearest their shares of every card's
+// bytes, fixed included), the nearest-fit repair when a part does not fit (the DP over cards x layers
+// minimising the distance to the preferred cut), the per-card need and the refusals (a card that would
+// hold nothing, a part that does not fit). C keeps the model's split_spec (per-layer bytes), the
+// split_place device placement, the shares_for reading (gpu-share / bandwidth / free VRAM), the error
+// text (card labels, shares, gib) and the device memory. This is the split lifecycle, distinct from the
+// M298 expert tier orchestration and the M301 peer deal.
+//
+// Flat `out` layout (all little-endian u64; signed as two's complement; f64 as IEEE bits):
+//   [0] error (0 none, 1 layers over cards, 2 --diag-gpu-cut invalid, 3 a card would hold nothing,
+//   4 a part does not fit)  [8] error_card  then first[n] at 16, need[n] at 16 + n * 8.
+//
+// mode 0 in: [8] n  [16] L  [24] diag_cut  [32] main_first  [40] sh_gpu_share (1: shares are gpu-share)
+//   [48] layer_at  [56] fixed_at  [64] room_at  [72] sh_at.  layer[] is L entries, fixed[] / room[] /
+//   sh.of[] are n entries (sh.of as f64 bits).
+
+fn m304_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m304_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8();
+        i += 1;
+    }
+}
+
+fn m304_f(bits: u64) -> f64 { return f64.from_bits(bits); }
+fn m304_abs(x: f64) -> f64 { if x < 0.0f64 { -x } else { x } }
+fn m304_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@export("m304_split_cut")
+pub fn m304_split_cut(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m304: input too short"); return 1u64; }
+    let mode = m304_rd(inp, 0u64);
+    if mode != 0u64 { m193_write_str(mut err, "m304: unknown mode"); return 1u64; }
+    if inp.len() < 80u64 { m193_write_str(mut err, "m304: split_cut input too short"); return 1u64; }
+    let n = m304_rd(inp, 8u64);
+    let L = m304_rd(inp, 16u64);
+    let diag_cut = m304_rd(inp, 24u64);
+    let main_first = m304_rd(inp, 32u64);
+    let sh_gpu_share = m304_rd(inp, 40u64);
+    let layer_at = m304_rd(inp, 48u64);
+    let fixed_at = m304_rd(inp, 56u64);
+    let room_at = m304_rd(inp, 64u64);
+    let sh_at = m304_rd(inp, 72u64);
+    // Fixed-size scratch arrays: reject unsupported shapes to the exact stock planner.
+    if n > 16u64 || L > 255u64 { return 2u64; }
+    if layer_at != 80u64 || fixed_at != layer_at+L*8u64 ||
+       room_at != fixed_at+n*8u64 || sh_at != room_at+n*8u64 ||
+       sh_at+n*8u64 > inp.len() || out.len()<16u64+n*16u64 { return 1u64; }
+    let first_at = 16u64;
+    let need_at = first_at + n * 8u64;
+    // the per-layer cumulative bytes.
+    let below = [0u64; 256];
+    {
+        let l = 0u64;
+        while l < L {
+            let v=m304_rd(inp,layer_at+l*8u64);
+            if v>0xFFFFFFFFFFFFFFFFu64-below[l] { return 2u64; }
+            below[(l + 1u64)] = below[l] + v;
+            l += 1;
+        }
+    }
+    let fixed = [0u64; 16];
+    let room = [0u64; 16];
+    let sh = [0.0f64; 16];
+    {
+        let i = 0u64;
+        while i < n {
+            fixed[i] = m304_rd(inp, fixed_at + i * 8u64);
+            room[i] = m304_rd(inp, room_at + i * 8u64);
+            sh[i] = m304_f(m304_rd(inp, sh_at + i * 8u64));
+            i += 1;
+        }
+    }
+    let sum=below[L]; let f=0u64;
+    while f<n { if fixed[f]>0xFFFFFFFFFFFFFFFFu64-sum { return 2u64; }
+                sum=sum+fixed[f];f+=1u64; }
+    let first = [0i64; 16];
+    let error = 0u64;
+    let error_card = 0u64;
+    if n < 2u64 || L < n {
+        error = 1u64;
+        m304_wr(mut out, 0u64, error); m304_wr(mut out, 8u64, error_card);
+        return 0u64;
+    }
+    if diag_cut.to_i64() > 0i64 {
+        if n != 2u64 || diag_cut >= L {
+            error = 2u64;
+            m304_wr(mut out, 0u64, error); m304_wr(mut out, 8u64, error_card);
+            return 0u64;
+        }
+        first[1] = diag_cut.to_i64();
+    } else if main_first != 0u64 && sh_gpu_share == 0u64 {
+        // each card in turn takes the layers its room holds, leaving every card after it one at least.
+        let i = 0u64;
+        while i + 1u64 < n {
+            let e = first[i] + 1i64;
+            while e < L.to_i64() - (n.to_i64() - 1i64 - i.to_i64())
+                && fixed[i] + below[(e + 1i64).to_u64()] - below[first[i].to_u64()]
+                    <= room[i] {
+                e += 1i64;
+            }
+            first[(i + 1u64)] = e;
+            i += 1u64;
+        }
+    } else {
+        // the share-based cut: card i ends where cards 0..i come nearest their shares of every card's bytes.
+        let total = below[L];
+        {
+            let i = 0u64;
+            while i < n { total = total + fixed[i]; i += 1; }
+        }
+        let want = 0.0f64;
+        let fixed_upto = 0u64;
+        let i = 0u64;
+        while i + 1u64 < n {
+            want = want + sh[i] * total.to_f64();
+            fixed_upto = fixed_upto + fixed[i];
+            let best = first[i];
+            let best_off = -1.0f64;
+            let b = first[i];
+            while b <= L.to_i64() {
+                let off = m304_abs((fixed_upto + below[b.to_u64()]).to_f64() - want);
+                if best_off < 0.0f64 || off < best_off { best_off = off; best = b; }
+                b += 1i64;
+            }
+            if best == first[i] {
+                error = 3u64; error_card = i;
+                let w=0u64; while w<n { m304_wr(mut out,first_at+w*8u64,first[w].to_u64()); w+=1u64; }
+                m304_wr(mut out, 0u64, error); m304_wr(mut out, 8u64, error_card);
+                return 0u64;
+            }
+            if best == L.to_i64() {
+                error = 3u64; error_card = i + 1u64;
+                let w=0u64; while w<n { m304_wr(mut out,first_at+w*8u64,first[w].to_u64()); w+=1u64; }
+                m304_wr(mut out, 0u64, error); m304_wr(mut out, 8u64, error_card);
+                return 0u64;
+            }
+            first[(i + 1u64)] = best;
+            i += 1u64;
+        }
+        // the share's cut; when a part does not fit, take the nearest cut that does (gpu-share asked for
+        // its own division: a part that does not fit stays refused).
+        if sh_gpu_share == 0u64 {
+            let fits_now = true;
+            let ii = 0u64;
+            while (ii < n) && fits_now {
+                let e = if ii + 1u64 < n { first[(ii + 1u64)] } else { L.to_i64() };
+                if fixed[ii] + below[e.to_u64()] - below[first[ii].to_u64()] > room[ii] {
+                    fits_now = false;
+                }
+                ii += 1u64;
+            }
+            if !fits_now {
+                // nearest_fit: the DP over cards x layers minimising the distance to the preferred cut.
+                if (n+1u64)*(L+1u64)>2048u64 { return 2u64; }
+                let inf = 0x1FFFFFFFFFFFFFFFi64;   // int64 max / 4.
+                let dp = [inf; 2048];
+                let prev = [-1i64; 2048];
+                let W = L + 1u64;
+                // dp[1][end] = 0 for end in 1..L-n+1 where card 0 fits [0, end).
+                let end = 1i64;
+                while end <= L.to_i64() - n.to_i64() + 1i64 {
+                    if fixed[0] + below[end.to_u64()] - below[0] <= room[0] { dp[(1u64 * W + end.to_u64())] = 0i64; }
+                    end += 1i64;
+                }
+                let k = 2u64;
+                while k <= n {
+                    let end_hi = if k == n { L } else { L - (n - k) };
+                    let e = k.to_i64();
+                    while e <= end_hi.to_i64() {
+                        if !(k == n && e != L.to_i64()) {
+                            let start = k.to_i64() - 1i64;
+                            while start < e {
+                                if dp[((k - 1u64) * W + start.to_u64())] >= inf
+                                    || !(fixed[(k - 1u64)] + below[e.to_u64()]
+                                        - below[start.to_u64()] <= room[(k - 1u64)]) {
+                                    start += 1i64;
+                                    continue;
+                                }
+                                let d = start - first[(k - 1u64)];
+                                let cost = dp[((k - 1u64) * W + start.to_u64())]
+                                    + (if d < 0i64 { -d } else { d });
+                                if cost < dp[(k * W + e.to_u64())] {
+                                    dp[(k * W + e.to_u64())] = cost;
+                                    prev[(k * W + e.to_u64())] = start;
+                                }
+                                start += 1i64;
+                            }
+                        }
+                        e += 1i64;
+                    }
+                    k += 1u64;
+                }
+                if dp[(n * W + L)] < inf {
+                    // backtrack.
+                    let kk = n;
+                    let ee = L;
+                    let gi = 0u64;
+                    while gi < n { first[gi] = 0i64; gi += 1; }
+                    while kk >= 2u64 {
+                        let start = prev[(kk * W + ee)];
+                        first[(kk - 1u64)] = start;
+                        ee = start.to_u64();
+                        kk -= 1u64;
+                    }
+                }
+            }
+        }
+    }
+    // the per-card need; a part that does not fit its room is refused.
+    {
+        let i = 0u64;
+        while i < n {
+            let e = if i + 1u64 < n { first[(i + 1u64)] } else { L.to_i64() };
+            let need = fixed[i] + below[e.to_u64()] - below[first[i].to_u64()];
+            m304_wr(mut out, need_at + i * 8u64, need);
+            i += 1u64;
+        }
+    }
+    {
+        let i = 0u64;
+        while i < n {
+            let e = if i + 1u64 < n { first[(i + 1u64)] } else { L.to_i64() };
+            let need = fixed[i] + below[e.to_u64()] - below[first[i].to_u64()];
+            if need > room[i] {
+                error = 4u64; error_card = i;
+                break;
+            }
+            i += 1u64;
+        }
+    }
+    {
+        let i = 0u64;
+        while i < n {
+            m304_wr(mut out, first_at + i * 8u64, first[i].to_u64());
+            i += 1u64;
+        }
+    }
+    m304_wr(mut out, 0u64, error); m304_wr(mut out, 8u64, error_card);
+    return 0u64;
+}

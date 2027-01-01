@@ -116,6 +116,11 @@ public:
     /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion and
     /// part, extends it.
     void add(LoadItem item);
+    /// Merges the queued items in place with the adjacent-merge rule add() used to apply inline: a host
+    /// item adjacent to the last in the file and in memory, with the same conversion, part, span and
+    /// completion, extends it. Only host items join. The default Loader::run calls this (the Blood
+    /// plan performs the same merge under BLOOD_M210_BLOOD_PLAN=1).
+    void merge_in_place();
     /// Appends every item of `other`, its files taken into this plan's.
     void append(const LoadPlan& other);
     /// Appends every item of `other` as append() does, except that one whose file range and conversion a device item of

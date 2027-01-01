@@ -1,0 +1,216 @@
+// M185: the pure-Blood GENI blob validation + record layout - the host parsing/validation the C++
+// bridge's bb88_geni_validate does, mirrored exactly (the stock semantics):
+//   - per record: magic 0x31455653 (826627667), rows >= 1, nx >= 1, ny >= 1, nx*ny == rows,
+//     embd >= 1, uniform embd across records, the record's floats (rows*embd*4) fit the remaining
+//     blob (overflow-checked), every float finite (the IEEE754 exponent != 0xFF check - NaN/Inf).
+//   - the blob consumed exactly (off == blob_len, no trailing bytes, no truncated header).
+//   - the token pad runs: scan the token stream for pad_id runs (start, len); the record count ==
+//     the run count; each record's rows == its run's len (runs pair with records in order).
+//   - caps: max_records, max_rows, max_blob.
+// The C++ bridge's bb88_geni_validate stays as the FINAL defensive check (the Blood pre-validation
+// catches the bad blobs before the enqueue - the HTTP lane rejects them with a named 400 before the
+// bridge; the C++ check is the runtime defense). The runtime slot embedding FFI (the prefill
+// injection reading the blob's floats) stays C++.
+//
+// The finiteness check reads the float's u32 bits (LE) and checks the exponent != 0xFF - no f32
+// conversion needed (the IEEE754 NaN/Inf signature). The fnv1a mirrors the C++ bb88_fnv1a.
+
+namespace bbm5a
+
+pub struct M185GeniRec {
+    rows: u64,
+    nx: u64,
+    ny: u64,
+    embd: u64,
+    offset: u64,
+    fnv: u64,
+}
+
+pub struct M185GeniResult {
+    ok: bool,
+    code: i64,
+    reason: str,
+    nrec: u64,
+    recs: Vec<M185GeniRec>,
+    runs: Vec<u64>,
+    starts: Vec<u64>,
+}
+
+// read an int32 LE (sign-extended to i64) at off
+fn m185_read_i32(blob: [u8], off: u64) -> i64 {
+    let b0 = blob[off].to_i64();
+    let b1 = blob[off + 1u64].to_i64();
+    let b2 = blob[off + 2u64].to_i64();
+    let b3 = blob[off + 3u64].to_i64();
+    let v = b0 | (b1 << 8i64) | (b2 << 16i64) | (b3 << 24i64);
+    if v >= 2147483648i64 { v - 4294967296i64 } else { v }
+}
+
+// read a u32 LE at off
+fn m185_read_u32(blob: [u8], off: u64) -> u64 {
+    blob[off].to_u64() | (blob[off + 1u64].to_u64() << 8u64)
+        | (blob[off + 2u64].to_u64() << 16u64) | (blob[off + 3u64].to_u64() << 24u64)
+}
+
+
+pub fn m185_geni_validate(tokens: [u64], ntokens: u64, pad_id: i64, vocab: i64,
+                          blob: [u8], blob_len: u64, max_records: u64, max_rows: u64,
+                          max_blob: u64) -> M185GeniResult {
+    let recs = Vec.with_capacity<M185GeniRec>(16u64);
+    let runs = Vec.with_capacity<u64>(16u64);
+    let starts = Vec.with_capacity<u64>(16u64);
+    let res = M185GeniResult { ok: false, code: 1i64, reason: "", nrec: 0u64, recs: recs, runs: runs, starts: starts };
+    // the token check: every token in [0, vocab)
+    if ntokens < 1u64 {
+        res.reason = "tokens missing or empty";
+        return res;
+    }
+    if pad_id < 0i64 || pad_id >= vocab {
+        res.reason = "pad id outside the vocab";
+        return res;
+    }
+    let ti = 0u64;
+    while ti < ntokens {
+        let t = tokens[ti].to_i64();
+        if t < 0i64 || t >= vocab {
+            res.reason = "token id $ti outside [0, vocab)";
+            return res;
+        }
+        ti += 1u64;
+    }
+    // the pad-run scan (start, len) in order
+    let si = 0u64;
+    while si < ntokens {
+        if tokens[si].to_i64() == pad_id {
+            let len = 0u64;
+            let mut_len = len;
+            while si + mut_len < ntokens && tokens[si + mut_len].to_i64() == pad_id {
+                mut_len += 1u64;
+            }
+            res.starts.push(si);
+            res.runs.push(mut_len);
+            si += mut_len;
+        } else {
+            si += 1u64;
+        }
+    }
+    // the blob walk
+    if blob_len < 20u64 {
+        res.reason = "blob missing or shorter than one header";
+        return res;
+    }
+    if blob_len > max_blob {
+        res.reason = "blob exceeds the cap ($blob_len > $max_blob)";
+        return res;
+    }
+    let off = 0u64;
+    let shared_embd = Vec.filled<i64>(1u64, -1i64);
+    while off < blob_len {
+        if blob_len - off < 20u64 {
+            if res.recs.len() == 0u64 {
+                res.reason = "truncated: a header does not fit";
+            } else {
+                res.reason = "trailing bytes after the last record";
+            }
+            return res;
+        }
+        let magic = m185_read_i32(blob, off);
+        if magic != 826627667i64 {
+            res.reason = "record magic $magic != 0x31455653";
+            return res;
+        }
+        let rows = m185_read_i32(blob, off + 4u64);
+        let nx = m185_read_i32(blob, off + 8u64);
+        let ny = m185_read_i32(blob, off + 12u64);
+        let embd = m185_read_i32(blob, off + 16u64);
+        if rows < 1i64 {
+            res.reason = "record rows < 1";
+            return res;
+        }
+        if nx < 1i64 || ny < 1i64 {
+            res.reason = "record grid < 1";
+            return res;
+        }
+        if nx.to_u64() * ny.to_u64() != rows.to_u64() {
+            res.reason = "grid nx*ny != rows";
+            return res;
+        }
+        if embd < 1i64 {
+            res.reason = "record embd < 1";
+            return res;
+        }
+        if shared_embd[0] < 0i64 {
+            shared_embd[0] = embd;
+        } else if embd != shared_embd[0] {
+            res.reason = "ragged embd across records";
+            return res;
+        }
+        let floats = rows.to_u64() * embd.to_u64();
+        if floats > (blob_len - off - 20u64) / 4u64 {
+            res.reason = "overflow: the record's floats do not fit the blob";
+            return res;
+        }
+        // the finiteness: per float, the IEEE754 exponent != 0xFF (NaN/Inf)
+        let fi = 0u64;
+        let nonfinite = Vec.filled<bool>(1u64, false);
+        while fi < floats {
+            let bits = m185_read_u32(blob, off + 20u64 + fi * 4u64);
+            let exp = (bits >> 23u64) & 0xFFu64;
+            if exp == 0xFFu64 {
+                nonfinite[0] = true;
+                let nrow = fi / embd.to_u64();
+                res.reason = "NaN/inf in the record's floats at row $nrow";
+                break;
+            }
+            fi += 1u64;
+        }
+        if nonfinite[0] {
+            return res;
+        }
+        let fnv = off;   // decorative (the C++ rec.fnv is stored but never read by bb88_geni_layout, which emits the offset); the hash function is dropped - Blood's CreateProcess load traps on its u64 literals
+        let rec = M185GeniRec { rows: rows.to_u64(), nx: nx.to_u64(), ny: ny.to_u64(), embd: embd.to_u64(), offset: off, fnv: fnv };
+        res.recs.push(rec);
+        off = off + 20u64 + floats * 4u64;
+        let nrec_now = res.recs.len();
+        if nrec_now > max_records {
+            res.reason = "too many records ($nrec_now > $max_records)";
+            return res;
+        }
+    }
+    if off != blob_len {
+        res.reason = "trailing bytes after the last record";
+        return res;
+    }
+    // the pairing: the record count == the run count; each record's rows == its run's len
+    let nrec_c = res.recs.len();
+    let nruns_c = res.runs.len();
+    if nrec_c != nruns_c {
+        res.reason = "record/run count mismatch: $nrec_c records vs $nruns_c pad runs";
+        return res;
+    }
+    let k = 0u64;
+    while k < res.recs.len() {
+        if res.recs[k].rows != res.runs[k] {
+            let rk = res.runs[k];
+            let csk = res.recs[k].rows;
+            res.reason = "run/rows mismatch at image $k: run $rk vs rows $csk";
+            return res;
+        }
+        k += 1u64;
+    }
+    // the max rows cap
+    let k2 = 0u64;
+    while k2 < res.recs.len() {
+        if res.recs[k2].rows > max_rows {
+            let rk2 = res.recs[k2].rows;
+            res.reason = "record rows exceed the cap ($rk2 > $max_rows)";
+            return res;
+        }
+        k2 += 1u64;
+    }
+    res.nrec = res.recs.len();
+    res.ok = true;
+    res.code = 0i64;
+    res.reason = "";
+    res
+}

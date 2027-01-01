@@ -1,10 +1,29 @@
 // src/models/museglimmer/session_decode.cpp - a Muse Glimmer session's decode windows (its own and a batch's) and the sampling
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/core/mf22_museglimmer_decode_forward_prompt.hpp"
 
 namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    // MF22: the decode window validate in pure Blood under BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT (mode 0):
+    // n_tokens < 1 -> Error "museglimmer: an empty window"; stale && pos > 0 -> stale(); pos + n_tokens > context ->
+    // Refused "museglimmer: the window runs past the context".
+#ifdef BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf22::blood_mf22_enabled()) {
+        // M316 fix: Main's MuseGlimmer Session has no kv_valid_ member (that is the DeepSeek41
+        // Session's valid-KV-cells bound); the MuseGlimmer equivalent is hist_.size() (the valid KV
+        // entries). blood_decode_window_validate reads kv_valid but its decision uses only n_tokens /
+        // pos / stale / context, so the substitution is value-transparent.
+        auto v = basalt::core::mf22::blood_decode_window_validate((int64_t) r.n_tokens, (int64_t) r.pos, stale_,
+                (int64_t) m_.context(), (int64_t) hist_.size());
+        if (basalt::core::mf22::last_status() == basalt::core::mf22::Mf22Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "museglimmer: an empty window"};
+            if (v.error_code == 2) return stale();
+            if (v.error_code == 3) return {model::Status::Refused, "museglimmer: the window runs past the context"};
+        }
+    }
+#endif
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
     keep_before(r.pos);
     if (stale_ && r.pos > 0) return stale();
@@ -14,11 +33,46 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
-    for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
-        const int n = std::min(cap, r.n_tokens - t0);
-        const bool last = t0 + n == r.n_tokens;
-        const bool want = r.row_tokens || (last && (r.next_token || r.logits));
-        const int head = !want ? 0 : r.row_tokens ? n : 1;
+    // MF22: the decode window chunks in pure Blood under BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT (mode 1):
+    // n_chunks = (n_tokens + cap - 1) / cap; last_chunk_rows = n_tokens - (n_chunks - 1) * cap (the stock keeps the
+    // for t0 step cap loop).
+    // M322: consume the Blood decode window chunks (n_chunks / last_chunk_rows) on a clean result; the stock
+    // ceil-div recompute is the typed fallback (the Blood chunks used to be discarded).
+    int n_chunks = 0, last_rows = 0;
+    bool chunks_ok = false;
+#ifdef BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf22::blood_mf22_enabled()) {
+        auto v = basalt::core::mf22::blood_decode_window_chunks((int64_t) r.n_tokens, (int64_t) cap);
+        if (basalt::core::mf22::last_status() == basalt::core::mf22::Mf22Status::Ok) {
+            n_chunks = (int) v.n_chunks; last_rows = (int) v.last_chunk_rows; chunks_ok = true;
+        }
+    }
+#endif
+    if (!chunks_ok) {
+        n_chunks = (r.n_tokens + cap - 1) / cap;
+        last_rows = r.n_tokens - (n_chunks - 1) * cap;
+    }
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int t0 = ci * cap;
+        const int n = (ci == n_chunks - 1) ? last_rows : cap;
+        const bool last = (ci == n_chunks - 1);
+        // MF22: the decode window head in pure Blood under BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT (mode 2):
+        // want = row_tokens || (last && (next_token || logits)); head = !want ? 0 : row_tokens ? n : 1.
+        // M322: consume the Blood want/head on a clean result; the stock computation is the typed fallback.
+        bool want = false; int head = 0; bool head_ok = false;
+#ifdef BLOOD_MF22_MUSEGLIMMER_DECODE_FORWARD_PROMPT
+        if (basalt::core::mf22::blood_mf22_enabled()) {
+            auto h = basalt::core::mf22::blood_decode_window_head((int64_t) n, r.row_tokens != nullptr, last,
+                    r.next_token != nullptr, r.logits != nullptr);
+            if (basalt::core::mf22::last_status() == basalt::core::mf22::Mf22Status::Ok) {
+                want = h.want; head = (int) h.head; head_ok = true;
+            }
+        }
+#endif
+        if (!head_ok) {
+            want = r.row_tokens || (last && (r.next_token || r.logits));
+            head = !want ? 0 : r.row_tokens ? n : 1;
+        }
         const int64_t left = std::min<int64_t>(r.output_remaining, m_.context() - r.pos);
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, left > t0 ? left - t0 : 0))
             return {model::Status::Error, "museglimmer: " + err};

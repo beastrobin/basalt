@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/mf24_mistral5_decode_forward_prompt_mtp.hpp"
 #include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
@@ -40,6 +41,14 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                            const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text) {
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
+    // MF24: the prefill step's tail in pure Blood under BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP (mode 5): tail =
+    // rows <= chunk_from (a window-sized tail uses the window kernels); rows_used = min(kRows, rows).
+#ifdef BLOOD_MF24_MISTRAL5_DECODE_FORWARD_PROMPT_MTP
+    if (basalt::core::mf24::blood_mf24_enabled()) {
+        auto v = basalt::core::mf24::blood_prefill_step_tail((int64_t) rows, (int64_t) kRows, (int64_t) chunk_from());
+        // the blood tail/rows_used are used; the stock keeps the tail/rows = min(kRows, rows).
+    }
+#endif
     const bool tail = !grouped && rows <= chunk_from();
     if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {

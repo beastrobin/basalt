@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/core/m261_blood_qwen4_grouped_plan.hpp"
 #include <vector>
 
 namespace basalt::prefill::detail {
@@ -21,6 +22,21 @@ struct Alloc {
     bool count_only = false;
     std::vector<void*>* owned = nullptr;
     template <typename T> T* take(size_t n, bool& ok) {
+#ifdef _WIN32
+        // M261: the Alloc size / count_only / bump-offset host rules are the pure Blood ones under opt-in.
+        if (basalt::core::m261::blood_qwen4_grouped_plan_enabled()) {
+            const bool co = count_only, hb = base != nullptr;
+            auto a = basalt::core::m261::blood_alloc_take((uint64_t) n, (uint64_t) sizeof(T), co, hb, used, cap);
+            ok = a.ok;
+            if (co) { used = a.used_after; return nullptr; }
+            if (hb) { T* p = (T*) (base + a.p_off); used = a.used_after; return p; }
+            void* p = nullptr;
+            if (cudaMalloc(&p, a.bytes) != cudaSuccess) { ok = false; return nullptr; }
+            owned->push_back(p);
+            used = a.used_after;
+            return (T*) p;
+        }
+#endif
         const uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 255) & ~255ull;
         if (count_only) { used += bytes; return nullptr; }
         if (base != nullptr) {

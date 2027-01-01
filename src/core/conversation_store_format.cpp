@@ -1,6 +1,8 @@
 // src/core/conversation_store_format.cpp - the conversation store container format: file names and keys, the section table, writing a container, reading its index and parts.
 #include "conversation_store_format.hpp"
 
+#include "basalt/core/m214_blood_conv.hpp"
+#include "basalt/core/m222_blood_conv.hpp"   // M222: the container header / section boundary layout
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
@@ -398,20 +400,48 @@ bool place(const std::string& tmp, const std::string& path, std::string& error) 
 // `file_bytes`.
 bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<uint64_t>* known, Aligned& stage,
                      uint64_t& file_bytes, std::string& error) {
+#ifdef _WIN32
+    // M214: under opt-in the container hash is the pure Blood XXH64; ensure the DLL first so a
+    // missing blood_m193.dll fails closed (named) here, before any container byte is written.
+    if (m214::blood_conv_meta_enabled()) {
+        std::string e214;
+        if (!m214::ensure(e214)) { error = e214; return false; }
+    }
+#endif
     std::memcpy(h.magic, kMagic, sizeof kMagic);
     h.version = kConversationFormat;
     h.one = 1;
     h.header_bytes = kAlign;
     h.n_sections = (uint32_t) srcs.size();
-    h.table_offset = kAlign;
     h.table_bytes = (uint64_t) srcs.size() * sizeof(Section);
-    h.hash_offset = align_up(h.table_offset + h.table_bytes, kAlign);
     h.hash_count = number_blocks(srcs);
-    uint64_t at = align_up(h.hash_offset + h.hash_count * 8, kAlign);
-    const uint64_t payload_at = at;
-    for (auto& s : srcs) { s.s.offset = at; at = align_up(at + s.s.bytes, kAlign); }
-    h.file_bytes = at;
-    file_bytes = at;
+    uint64_t payload_at = 0;
+#ifdef _WIN32
+    if (m222::blood_conv_layout_enabled()) {
+        // M222: the write-side offset layout in pure Blood (the container hash stays the M214 native XXH64).
+        std::string e222;
+        std::vector<uint64_t> sbytes(srcs.size()), soff(srcs.size());
+        for (size_t i = 0; i < srcs.size(); ++i) sbytes[i] = srcs[i].s.bytes;
+        uint64_t file_bytes2 = 0;
+        if (!m222::blood_conv_plan((uint64_t) srcs.size(), sbytes.data(), kAlign, h.hash_count,
+                                   (uint64_t) sizeof(Section), h.table_offset, h.hash_offset, soff.data(), file_bytes2, payload_at, e222)) {
+            error = e222;
+            return false;
+        }
+        for (size_t i = 0; i < srcs.size(); ++i) srcs[i].s.offset = soff[i];
+        h.file_bytes = file_bytes2;
+        file_bytes = file_bytes2;
+    } else
+#endif
+    {
+        h.table_offset = kAlign;
+        h.hash_offset = align_up(h.table_offset + h.table_bytes, kAlign);
+        uint64_t at = align_up(h.hash_offset + h.hash_count * 8, kAlign);
+        payload_at = at;
+        for (auto& s : srcs) { s.s.offset = at; at = align_up(at + s.s.bytes, kAlign); }
+        h.file_bytes = at;
+        file_bytes = at;
+    }
     struct File {   // closed, and removed unless it was written whole, whichever way this ends
         int fd = -1;
         const std::string& path;
@@ -468,6 +498,14 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
 // header, table and hashes of an open file; false when any check fails
 bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& table, std::vector<uint64_t>& hashes,
                 std::string& error) {
+#ifdef _WIN32
+    // M214: under opt-in the index validation uses the pure Blood XXH64; ensure the DLL first so a
+    // missing blood_m193.dll fails closed (named) here, before any header check.
+    if (m214::blood_conv_meta_enabled()) {
+        std::string e214;
+        if (!m214::ensure(e214)) { error = e214; return false; }
+    }
+#endif
     Aligned buf(kAlign);
     if (!buf.p || !read_exact(fd, buf.data(), kAlign, 0)) { error = "unreadable header"; return false; }
     std::memcpy(&h, buf.data(), sizeof h);
@@ -476,27 +514,49 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
     if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kConversationFormat || h.header_bytes != kAlign || h.one != 1 ||
         conversation_store_hash(&z, sizeof z, 7) != h.header_hash) { error = "not a conversation file"; return false; }
     const bool conv = h.file_kind == kConversationFile;
+#ifdef _WIN32
+    const bool m222_on = m222::blood_conv_layout_enabled();
+#else
+    const bool m222_on = false;
+#endif
     const uint64_t max_imgs = file_bytes / sizeof(ConversationImageKey);
     const uint64_t max_blocks = file_bytes / 8;
-    if (h.file_bytes != file_bytes || h.n_sections == 0 || h.n_sections > 100000 || h.file_kind > kStateFile ||
-        h.table_offset != kAlign || h.table_bytes != (uint64_t) h.n_sections * sizeof(Section) ||
-        h.hash_offset != align_up(h.table_offset + h.table_bytes, kAlign) || h.hash_count > file_bytes / 8 ||
-        (conv && (h.n_ids <= 0 || (uint64_t) h.n_ids > file_bytes / 4)) ||
+    // C keeps the file_bytes match, the file_kind and the conversation count sanity (not boundary arithmetic).
+    if (h.file_bytes != file_bytes || h.file_kind > kStateFile ||
         h.n_imgs < 0 || (uint64_t) h.n_imgs > max_imgs ||
         h.n_checks < 0 || (uint64_t) h.n_checks > h.n_sections ||
         h.n_kv < 0 || (uint64_t) h.n_kv > h.n_sections ||
-        h.n_blocks < 0 || (uint64_t) h.n_blocks > max_blocks || h.block_cells < 0) {
+        h.n_blocks < 0 || (uint64_t) h.n_blocks > max_blocks || h.block_cells < 0 ||
+        (conv && (h.n_ids <= 0 || (uint64_t) h.n_ids > file_bytes / 4))) {
         error = "inconsistent header";
         return false;
     }
-    uint64_t hash_end = 0;
-    if (!add_u64(h.hash_offset, h.hash_count * 8, hash_end) || hash_end > file_bytes ||
-        hash_end > std::numeric_limits<uint64_t>::max() - (kAlign - 1)) {
-        error = "truncated file";
-        return false;
+    uint64_t hash_end = 0, meta_end = 0;
+    if (m222_on) {
+        // M222: the header boundary consistency (n_sections range / table_offset / table_bytes /
+        // hash_offset / hash_count) + hash_end / meta_end in pure Blood (the container hash stays M214).
+        int ecode = 0;
+        std::string e222;
+        if (!m222::blood_conv_parse_header(file_bytes, (uint64_t) h.n_sections, kAlign, h.table_offset,
+                                           h.table_bytes, h.hash_offset, h.hash_count, (uint64_t) sizeof(Section), hash_end, meta_end, ecode, e222)) {
+            error = e222;   // "inconsistent header" / "truncated file"
+            return false;
+        }
+    } else {
+        if (h.n_sections == 0 || h.n_sections > 100000 || h.table_offset != kAlign ||
+            h.table_bytes != (uint64_t) h.n_sections * sizeof(Section) ||
+            h.hash_offset != align_up(h.table_offset + h.table_bytes, kAlign) || h.hash_count > file_bytes / 8) {
+            error = "inconsistent header";
+            return false;
+        }
+        if (!add_u64(h.hash_offset, h.hash_count * 8, hash_end) || hash_end > file_bytes ||
+            hash_end > std::numeric_limits<uint64_t>::max() - (kAlign - 1)) {
+            error = "truncated file";
+            return false;
+        }
+        meta_end = align_up(hash_end, kAlign);
+        if (meta_end > file_bytes) { error = "truncated file"; return false; }
     }
-    const uint64_t meta_end = align_up(hash_end, kAlign);
-    if (meta_end > file_bytes) { error = "truncated file"; return false; }
     const uint64_t span = meta_end - kAlign;
     Aligned meta(span);
     if (!meta.p || !read_exact(fd, meta.data(), span, kAlign)) { error = "unreadable section table"; return false; }
@@ -509,19 +569,35 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
         error = "section table hash mismatch";
         return false;
     }
-    uint64_t at = meta_end, next_hash = 0;
-    for (const Section& s : table) {
-        if (s.offset % kAlign || s.offset < at || s.bytes > file_bytes || s.offset > file_bytes - s.bytes ||
-            s.offset + s.bytes > std::numeric_limits<uint64_t>::max() - (kAlign - 1) ||
-            s.first_hash != next_hash || blocks_of(s.bytes) > h.hash_count - next_hash) {
-            error = "inconsistent section table";
+    if (m222_on) {
+        // M222: the per-section boundary run + the next_hash == hash_count check in pure Blood.
+        std::vector<uint64_t> soff(table.size()), sbytes(table.size()), sfh(table.size());
+        for (size_t i = 0; i < table.size(); ++i) {
+            soff[i] = table[i].offset; sbytes[i] = table[i].bytes; sfh[i] = table[i].first_hash;
+        }
+        uint64_t next_hash = 0;
+        int ecode = 0;
+        std::string e222;
+        if (!m222::blood_conv_parse_sections(file_bytes, (uint64_t) table.size(), kAlign, kBlock, h.hash_count,
+                                             meta_end, soff.data(), sbytes.data(), sfh.data(), next_hash, ecode, e222)) {
+            error = e222;
             return false;
         }
-        next_hash += blocks_of(s.bytes);
-        at = align_up(s.offset + s.bytes, kAlign);
-        if (at > file_bytes) { error = "truncated payload"; return false; }
+    } else {
+        uint64_t at = meta_end, next_hash = 0;
+        for (const Section& s : table) {
+            if (s.offset % kAlign || s.offset < at || s.bytes > file_bytes || s.offset > file_bytes - s.bytes ||
+                s.offset + s.bytes > std::numeric_limits<uint64_t>::max() - (kAlign - 1) ||
+                s.first_hash != next_hash || blocks_of(s.bytes) > h.hash_count - next_hash) {
+                error = "inconsistent section table";
+                return false;
+            }
+            next_hash += blocks_of(s.bytes);
+            at = align_up(s.offset + s.bytes, kAlign);
+            if (at > file_bytes) { error = "truncated payload"; return false; }
+        }
+        if (next_hash != h.hash_count) { error = "inconsistent block hashes"; return false; }
     }
-    if (next_hash != h.hash_count) { error = "inconsistent block hashes"; return false; }
     return true;
 }
 
@@ -601,6 +677,13 @@ NameKind name_kind(const std::string& name, const std::string& prefix) {
 }  // namespace conversation_store_format
 
 uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed) {
+#ifdef _WIN32
+    // M214: under BLOOD_M214_BLOOD_CONV_META=1 the container hash is the pure Blood XXH64
+    // (m214_conv_hash across the thin ABI bridge); the stock C++ XXH64 below stays the default.
+    if (m214::blood_conv_meta_enabled()) {
+        return m214::conv_hash(data, n, seed);
+    }
+#endif
     const uint8_t* p = static_cast<const uint8_t*>(data);
     size_t rem = n;
     uint64_t h;

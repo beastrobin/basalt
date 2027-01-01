@@ -1,0 +1,237 @@
+// m214_conv_hash.blood - the pure Blood conversation-store container hash (M214).
+//
+// The stock C++ conversation_store_format.cpp hashes every persistent conversation / KV container
+// with XXH64: the header_hash (seed 7), table_hash (seed 11), hashes_hash (seed 13), the per-block
+// hashes (seed kind*131 + index), content_key, adapter_seed and key_of are all built on the one
+// XXH64 below (the same algorithm the stock xxh64 reference implements: 4-lane 2x-unrolled 64-byte
+// stripes, then the finalize avalanche). This is the whole container metadata checksum layer in
+// pure Blood - no weights, no GPU, no KV payload, just the bytes' hashes.
+//
+// The stock call boundary (conversation_store_hash in conversation_store_format.cpp) delegates here
+// under BLOOD_M214_BLOOD_CONV_META=1 across a thin C ABI (m214_blood_conv.cpp LoadLibrarys this
+// cdylib and calls m214_conv_hash); the platform file IO stays in C++. The default (flag unset) is
+// the stock C++ XXH64, byte-for-byte.
+//
+// Blood u64 arithmetic: native `+` returns 0 on overflow (not wrapping), so every addition that can
+// overflow goes through m214_add (32-bit-half split, wrapping). Native `*` traps on overflow, so the
+// XXH64 prime products go through m214_mul (32-bit-half split, the m194 pattern). Subtractions here
+// are all guarded (rem >= the subtrahend), so native `-` is safe.
+
+const M214_P1: u64 = 11400714785074694791u64
+const M214_P2: u64 = 14029467366897019727u64
+const M214_P3: u64 = 1609587929392839161u64
+const M214_P4: u64 = 9650029242287828579u64
+const M214_P5: u64 = 2870177450012600261u64
+const M214_LO32: u64 = 4294967295u64
+const M214_MAX: u64 = 18446744073709551615u64
+
+// wrapping u64 add via 32-bit halves (native + returns 0 on overflow). a0+b0 and a1+b1+carry each
+// fit u64 (< 2^33), so the halves never overflow; the result is (a + b) mod 2^64.
+fn m214_add(a: u64, b: u64) -> u64 {
+    let a0 = a & M214_LO32;
+    let a1 = a >> 32u64;
+    let b0 = b & M214_LO32;
+    let b1 = b >> 32u64;
+    let lo = a0 + b0;
+    let carry = lo >> 32u64;
+    let hi = a1 + b1 + carry;
+    return (lo & M214_LO32) | ((hi & M214_LO32) << 32u64);
+}
+
+// wrapping u64 mul via 32-bit halves (the m194 pattern): native * traps on overflow.
+fn m214_mul(a: u64, b: u64) -> u64 {
+    let a0 = a & M214_LO32;
+    let a1 = a >> 32u64;
+    let b0 = b & M214_LO32;
+    let b1 = b >> 32u64;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let mid = (p00 >> 32u64) + (p01 & M214_LO32) + (p10 & M214_LO32);
+    return (p00 & M214_LO32) | (mid << 32u64);
+}
+
+fn m214_rotl(x: u64, n: u64) -> u64 {
+    return (x << n) | (x >> (64u64 - n));
+}
+
+// little-endian loads.
+fn m214_load64(p: [u8], o: u64) -> u64 {
+    return std.bytes.load_u32_le(p, o).to_u64() | (std.bytes.load_u32_le(p, o + 4u64).to_u64() << 32u64);
+}
+
+fn m214_load32(p: [u8], o: u64) -> u64 {
+    return std.bytes.load_u32_le(p, o).to_u64();
+}
+
+fn m214_round1(acc: u64, inp: u64) -> u64 {
+    return m214_mul(m214_rotl(m214_add(acc, m214_mul(inp, M214_P2)), 31u64), M214_P1);
+}
+
+fn m214_merge(acc: u64, v: u64) -> u64 {
+    return m214_add(m214_mul(acc ^ m214_round1(0u64, v), M214_P1), M214_P4);
+}
+
+// one 64-byte stripe: 8 round1 into the 4 lanes (v1..v4), 2x unrolled (the stock consume_stripes
+// 64-byte body).
+fn m214_consume_stripe64(v1: u64, v2: u64, v3: u64, v4: u64, p: [u8], off: u64) -> (u64, u64, u64, u64) {
+    let a = v1;
+    let b = v2;
+    let c = v3;
+    let d = v4;
+    let o = off;
+    a = m214_round1(a, m214_load64(p, o));
+    b = m214_round1(b, m214_load64(p, o + 8u64));
+    c = m214_round1(c, m214_load64(p, o + 16u64));
+    d = m214_round1(d, m214_load64(p, o + 24u64));
+    a = m214_round1(a, m214_load64(p, o + 32u64));
+    b = m214_round1(b, m214_load64(p, o + 40u64));
+    c = m214_round1(c, m214_load64(p, o + 48u64));
+    d = m214_round1(d, m214_load64(p, o + 56u64));
+    return (a, b, c, d);
+}
+
+// the final 32-byte stripe: 4 round1 into the 4 lanes (the stock consume_stripes 32-byte tail).
+fn m214_consume_stripe32(v1: u64, v2: u64, v3: u64, v4: u64, p: [u8], off: u64) -> (u64, u64, u64, u64) {
+    let a = v1;
+    let b = v2;
+    let c = v3;
+    let d = v4;
+    let o = off;
+    a = m214_round1(a, m214_load64(p, o));
+    b = m214_round1(b, m214_load64(p, o + 8u64));
+    c = m214_round1(c, m214_load64(p, o + 16u64));
+    d = m214_round1(d, m214_load64(p, o + 24u64));
+    return (a, b, c, d);
+}
+
+// the stock finalize: the <32-byte tail (load32 / byte loop) then the avalanche. rem is the tail
+// length (0..31); off is where the tail starts in p.
+fn m214_finalize(h0: u64, p: [u8], off0: u64, rem0: u64) -> u64 {
+    let h = h0;
+    let off = off0;
+    let rem = rem0;
+    while rem >= 8u64 {
+        h = m214_add(m214_mul(m214_rotl(h ^ m214_round1(0u64, m214_load64(p, off)), 27u64), M214_P1), M214_P4);
+        off = off + 8u64;
+        rem = rem - 8u64;
+    }
+    if rem >= 4u64 {
+        h = m214_add(m214_mul(m214_rotl(h ^ m214_mul(m214_load32(p, off), M214_P1), 23u64), M214_P2), M214_P3);
+        off = off + 4u64;
+        rem = rem - 4u64;
+    }
+    while rem > 0u64 {
+        h = m214_mul(m214_rotl(h ^ m214_mul(p[off].to_u64(), M214_P5), 11u64), M214_P1);
+        off = off + 1u64;
+        rem = rem - 1u64;
+    }
+    h = h ^ (h >> 33u64);
+    h = m214_mul(h, M214_P2);
+    h = h ^ (h >> 29u64);
+    h = m214_mul(h, M214_P3);
+    h = h ^ (h >> 32u64);
+    return h;
+}
+
+// the stock conversation_store_hash XXH64: 4-lane 2x-unrolled 64-byte stripes over the whole input,
+// then finalize over the <32-byte tail. seed is the XXH64 seed (the stock container hashes use 7 for
+// the header, 11 for the table, 13 for the hashes array, kind*131+index per block, and the stored
+// seed for content keys).
+pub fn m214_conv_hash_raw(data: [u8], seed: u64) -> u64 {
+    let n = data.len();
+    let rem = n;
+    let off = 0u64;
+    let h = 0u64;
+    if rem >= 32u64 {
+        let a = m214_add(seed, m214_add(M214_P1, M214_P2));
+        let b = m214_add(seed, M214_P2);
+        let c = seed;
+        let d = m214_add(seed, m214_add(M214_MAX - M214_P1, 1u64));
+        let v1 = a;
+        let v2 = b;
+        let v3 = c;
+        let v4 = d;
+        let end = m214_add(off, rem);
+        if rem >= 64u64 {
+            let limit64 = end - 64u64;
+            while off <= limit64 {
+                let (n1, n2, n3, n4) = m214_consume_stripe64(v1, v2, v3, v4, data, off);
+                v1 = n1;
+                v2 = n2;
+                v3 = n3;
+                v4 = n4;
+                off = off + 64u64;
+            }
+            rem = end - off;
+        }
+        if rem >= 32u64 {
+            let (n1, n2, n3, n4) = m214_consume_stripe32(v1, v2, v3, v4, data, off);
+            v1 = n1;
+            v2 = n2;
+            v3 = n3;
+            v4 = n4;
+            off = off + 32u64;
+            rem = rem - 32u64;
+        }
+        h = m214_rotl(v1, 1u64);
+        h = m214_add(h, m214_rotl(v2, 7u64));
+        h = m214_add(h, m214_rotl(v3, 12u64));
+        h = m214_add(h, m214_rotl(v4, 18u64));
+        h = m214_merge(h, v1);
+        h = m214_merge(h, v2);
+        h = m214_merge(h, v3);
+        h = m214_merge(h, v4);
+    } else {
+        h = m214_add(seed, M214_P5);
+    }
+    h = m214_add(h, n);
+    return m214_finalize(h, data, off, rem);
+}
+
+// ---- the container-metadata hashes the stock conversation_store_hash composes (pure Blood). ----
+
+// header_hash: XXH64 over the 256-byte header region, seed 7.
+pub fn m214_header_hash(header_bytes: [u8]) -> u64 {
+    return m214_conv_hash_raw(header_bytes, 7u64);
+}
+
+// table_hash: XXH64 over the section table, seed 11.
+pub fn m214_table_hash(table_bytes: [u8]) -> u64 {
+    return m214_conv_hash_raw(table_bytes, 11u64);
+}
+
+// hashes_hash: XXH64 over the block-hash array, seed 13.
+pub fn m214_hashes_hash(hashes: [u8]) -> u64 {
+    return m214_conv_hash_raw(hashes, 13u64);
+}
+
+// the per-block hash seed: kind*131 + index (the stock block seed).
+pub fn m214_block_seed(kind: u64, index: u64) -> u64 {
+    return m214_add(m214_mul(kind, 131u64), index);
+}
+
+// content_key: the file key from the table + the block hashes + the prefix key (the stock
+// conversation_store content key, seed 0). table/hashes are the raw bytes.
+pub fn m214_content_key(table_bytes: [u8], hashes: [u8], prefix_key: u64) -> u64 {
+    let th = m214_table_hash(table_bytes);
+    let hh = m214_hashes_hash(hashes);
+    return m214_conv_hash_raw(table_bytes, th ^ hh ^ m214_add(prefix_key, 1u64));
+}
+
+// adapter_seed: the XXH64-seed derivation the stock uses for the KV adapter (seed 0 over the key).
+pub fn m214_adapter_seed(key: u64) -> u64 {
+    let kb: [u8; 8] = [0u8; 8];
+    return m214_conv_hash_raw(kb, key);
+}
+
+// key_of: the stock key_of (a 64-bit mix of the seed).
+pub fn m214_key_of(seed: u64) -> u64 {
+    let z = m214_mul(seed, 0x9E3779B97F4A7C15u64);
+    let a = m214_add(z, seed);
+    let b = m214_add(a, 0xBD9CD4C1C1CA386Du64);
+    return a ^ b;
+}
+
+@export("m214_conv_hash")
+pub fn m214_conv_hash(data: [u8], seed: u64) -> u64 { m214_conv_hash_raw(data, seed) }

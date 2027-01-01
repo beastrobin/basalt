@@ -1,5 +1,6 @@
 // src/models/inkling2/dflash2.cpp - Inkling 2's embedded DFlash 2 block-diffusion drafter (see dflash2.hpp).
 #include "models/inkling2/dflash2.hpp"
+#include "basalt/core/mf45_inkling2_dflash2_dspark_host_planning.hpp"  // MF45: the Inkling2 dflash2/dspark host planning + effective metadata in pure Blood
 #include "models/inkling2/dflash2_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -88,7 +89,18 @@ model::Result load_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
     ids.clear();
     std::string path = dflash2_vocab_file();
     const bool given = !path.empty();
-    if (path == "none") return {};
+    // MF45: the load_draft_vocab validate in pure Blood under BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING (mode 4):
+    // path == "none" -> 0 (empty); else 1 (load). When blood Ok, the blood load validate is used (pure Blood output actually
+    // consumed); else stock.
+    bool load = path != "none";
+#ifdef BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING
+    if (basalt::core::mf45::blood_mf45_enabled()) {
+        auto v = basalt::core::mf45::blood_load_draft_vocab_validate((uint64_t) (path == "none" ? 1 : 0));
+        if (basalt::core::mf45::last_status() == basalt::core::mf45::Mf45Status::Ok)
+            load = v != 0;
+    }
+#endif
+    if (!load) return {};
     if (!given) path = basalt::platform::install_root() + "/data/draft-vocab/inkling2-dflash2.txt";
     std::string note;
     const std::string err = basalt::spec::read_draft_vocab(path, given, n_vocab, kDf2TopChunk, kDf2Rescore, ids, note);
@@ -114,19 +126,52 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
     const Geometry& g = pack.geo;
     auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "inkling2: dflash2 drafter: " + e}; };
 
-    if (d.n_layers < 1 || d.n_layers > kDf2MaxLayers || d.block != kDf2Block || d.n_head != kDf2Heads ||
+    // MF45: the dflash2_plan validate in pure Blood under BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING (mode 0): the
+    // DFlash 2 layout validation. When blood Ok, the blood validate is used (pure Blood output actually consumed); else
+    // stock.
+    bool plan_fail = d.n_layers < 1 || d.n_layers > kDf2MaxLayers || d.block != kDf2Block || d.n_head != kDf2Heads ||
         d.n_head_kv != kDf2KvHeads || d.head_dim != kDf2HeadDim || d.conv_kernel != 2 || d.conv_group != kDf2ConvGroup ||
         d.selector_rank != kDf2Rank || d.selector_top_k != kDf2TopK || d.n_ff <= 0 || d.n_ff % 256 || d.window <= 0 ||
-        d.mask_id < 0 || d.mask_id >= g.n_vocab || (int) d.targets.size() != kDf2Targets || g.n_embd != kE) {
+        d.mask_id < 0 || d.mask_id >= g.n_vocab || (int) d.targets.size() != kDf2Targets || g.n_embd != kE;
+#ifdef BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING
+    if (basalt::core::mf45::blood_mf45_enabled()) {
+        auto v = basalt::core::mf45::blood_dflash2_plan_validate((int64_t) d.n_layers, (int64_t) kDf2MaxLayers,
+                (int64_t) d.block, (int64_t) kDf2Block, (int64_t) d.n_head, (int64_t) kDf2Heads, (int64_t) d.n_head_kv,
+                (int64_t) kDf2KvHeads, (int64_t) d.head_dim, (int64_t) kDf2HeadDim, (int64_t) d.conv_kernel,
+                (int64_t) d.conv_group, (int64_t) kDf2ConvGroup, (int64_t) d.selector_rank, (int64_t) kDf2Rank,
+                (int64_t) d.selector_top_k, (int64_t) kDf2TopK, (int64_t) d.n_ff, (int64_t) d.window, (int64_t) d.mask_id,
+                (int64_t) g.n_vocab, (int64_t) d.targets.size(), (int64_t) kDf2Targets, (int64_t) g.n_embd, (int64_t) kE);
+        if (basalt::core::mf45::last_status() == basalt::core::mf45::Mf45Status::Ok)
+            plan_fail = v != 0;
+    }
+#endif
+    if (plan_fail) {
         return fail("a DFlash 2 layout this engine does not run (width 2304, 1..8 layers of 32 query and 8 KV heads of 128, "
                     "block 8, 2-tap group-16 convs, rank-256 top-16 selector, 4 target features)");
     }
+    // MF45: the dflash2_plan targets validate in pure Blood under BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING (mode 1):
+    // targets_in_order && last_target_is_final -> 1 (ok); else 0. When blood Ok, the blood targets validate is used (pure
+    // Blood output actually consumed); else stock.
+    bool targets_in_order = true;
     for (int k = 0; k + 1 < kDf2Targets; ++k)
         if (d.targets[(size_t) k] < 0 || d.targets[(size_t) k] >= (int) g.visits.size() ||
             (k > 0 && d.targets[(size_t) k] <= d.targets[(size_t) k - 1]))
+            targets_in_order = false;
+    bool last_target_is_final = d.targets.back() == (int) g.visits.size();
+    bool targets_ok = targets_in_order && last_target_is_final;
+#ifdef BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING
+    if (basalt::core::mf45::blood_mf45_enabled()) {
+        auto v = basalt::core::mf45::blood_dflash2_targets_validate((uint64_t) (targets_in_order ? 1 : 0),
+                (uint64_t) (last_target_is_final ? 1 : 0));
+        if (basalt::core::mf45::last_status() == basalt::core::mf45::Mf45Status::Ok)
+            targets_ok = v != 0;
+    }
+#endif
+    if (!targets_ok) {
+        if (!targets_in_order)
             return fail("its target visits are not in order within the target's visits");
-    if (d.targets.back() != (int) g.visits.size())
         return fail("its last target is not the target's final normed state");
+    }
 
     auto w = std::make_unique<Dflash2Weights>();
     w->geo = d;
@@ -378,13 +423,37 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
     return {};
 }
 
-uint64_t dflash2_session_bytes(const Pack& pack) { return pack.dflash2.present ? 4096 : 0; }
+uint64_t dflash2_session_bytes(const Pack& pack) {
+    // MF45: the dflash2_session_bytes in pure Blood under BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING (mode 2): present
+    // -> 4096; else 0. When blood Ok, the blood session bytes is used (pure Blood output actually consumed); else stock.
+    uint64_t bytes = pack.dflash2.present ? 4096 : 0;
+#ifdef BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING
+    if (basalt::core::mf45::blood_mf45_enabled()) {
+        auto v = basalt::core::mf45::blood_dflash2_session_bytes((uint64_t) (pack.dflash2.present ? 1 : 0));
+        if (basalt::core::mf45::last_status() == basalt::core::mf45::Mf45Status::Ok)
+            bytes = v;
+    }
+#endif
+    return bytes;
+}
 
 uint64_t dflash2_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran) {
     const Dflash2Geometry& d = pack.dflash2;
     if (!d.present) return 0;
+    // MF45: the dflash2_pool_bytes in pure Blood under BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING (mode 3): b =
+    // min(ring_cells, positions + kDf2Block) * kDf2KV * 2; return n_layers * 2 * ((b + gran - 1) / gran * gran). When blood
+    // Ok, the blood pool bytes is used (pure Blood output actually consumed); else stock.
     const uint64_t b = (uint64_t) std::min<int64_t>(ring_cells(d), positions + kDf2Block) * kDf2KV * 2;
-    return (uint64_t) d.n_layers * 2ull * ((b + gran - 1) / gran * gran);
+    uint64_t pool = (uint64_t) d.n_layers * 2ull * ((b + gran - 1) / gran * gran);
+#ifdef BLOOD_MF45_INKLING2_DFLASH2_DSPARK_HOST_PLANNING
+    if (basalt::core::mf45::blood_mf45_enabled()) {
+        auto v = basalt::core::mf45::blood_dflash2_pool_bytes((uint64_t) ring_cells(d), (uint64_t) positions,
+                (uint64_t) kDf2Block, (uint64_t) kDf2KV, (uint64_t) d.n_layers, gran);
+        if (basalt::core::mf45::last_status() == basalt::core::mf45::Mf45Status::Ok)
+            pool = v;
+    }
+#endif
+    return pool;
 }
 
 const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::string& err) const {

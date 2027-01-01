@@ -1,0 +1,172 @@
+namespace bbm5a
+
+// MF7: the Hy4-flash session state machine / KV pool planning in pure Blood (hy4flash session_state.cpp is the
+// consumer). Blood is the decision-maker for the multi-slot / multi-card session control/planning -- the KV fit
+// grow (the growth + the drafter bytes), the KV trim state (backed / cells_valid), the running-checkpoint
+// validation, the cells bytes, the save-cells sizing (the pooled keys) and the cells-copy compatibility; C keeps
+// the device memory, the CUDA streams and the model state. This is the Hy4-flash session control/planning (the
+// session state machine), not covered by M265 (DeepSeek v4) and not the tier rules. The decisions:
+//   kv_fits_grow              - session_state.cpp:48-50 kv_fits_after: grow = positions > backed_ ? pk.growth : 0;
+//                               + (positions > backed_ && backed_ == 0 && dfly && is_head_card && unmapped == 0 ?
+//                               drafter_bytes : 0).
+//   kv_trim_state             - session_state.cpp:27-28 kv_trim: backed = max(positions, 0); cells_valid =
+//                               min(cells_valid, backed).
+//   running_checkpoint_validate - session_state.cpp:174-185 running_state: pos < 0 || pos > context -> 1; save &&
+//                               !active_state -> 2; save && hist_size - pos > kSwaStep -> 3; save && pos >
+//                               hist_size -> 4; save && pos > cells_valid -> 5; else 0.
+//   cells_bytes               - session_state.cpp:219-223 cells_bytes + context_policy.hpp:45 cache_bytes:
+//                               sparse_layers * (positions * kv_row_bytes + (positions / kPoolSize + 1) *
+//                               kPoolRowBytes).
+//   save_cells_sizing         - session_state.cpp:285-298 save_cells: pools = positions / idx_pool + 1; k_bytes =
+//                               positions * sparse_row_bytes; p_bytes = pools * idx_dim * 2; pooled_backed =
+//                               min(p_bytes, positions * pool_cell).
+//   can_copy_cells            - session_state.cpp:225-235 can_copy_cells_from: positions < 0 || positions > context
+//                               || positions > backed || positions > cells_valid || !split_match || !cut_match ->
+//                               false; else true.
+// Constants mirror hy4flash session_bufs.hpp (kSwaStep 256), context_policy.hpp (cache_bytes), pack.hpp (idx_dim /
+// idx_pool). Sizes use mf7_wide_mul (shift-add, exact mod 2^64, proven in MF3) since positions * sparse_row_bytes /
+// (positions / kPoolSize + 1) * kPoolRowBytes / positions * kv_row_bytes cross 2^31 / 2^32 (long-context 512K +
+// multi-card multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+const MF7_K_SWA_STEP: i64 = 256i64   // session_bufs.hpp kSwaStep (a ring's rows written, then read, at a time)
+
+fn mf7_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf7_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf7_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). positions * sparse_row_bytes /
+// (positions / kPoolSize + 1) * kPoolRowBytes / positions * kv_row_bytes cross 2^31 / 2^32 (long-context 512K +
+// multi-card multi-GiB).
+fn mf7_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf7_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn mf7_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf7_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@export("mf7_hy4flash_session")
+pub fn mf7_hy4flash_session(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf7: input too short"); return 1u64; }
+    let mode = mf7_rd(inp, 0u64);
+
+    if mode == 0u64 {   // kv_fits_grow(positions, backed, dfly, is_head_card, unmapped, drafter_bytes, growth).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf7: kv_fits_grow input too short"); return 1u64; }
+        let positions = mf7_rd(inp, 8u64).to_i64();
+        let backed = mf7_rd(inp, 16u64).to_i64();
+        let dfly = mf7_rd(inp, 24u64) != 0u64;
+        let is_head_card = mf7_rd(inp, 32u64) != 0u64;
+        let unmapped = mf7_rd(inp, 40u64);
+        let drafter_bytes = mf7_rd(inp, 48u64);
+        let growth = mf7_rd(inp, 56u64);
+        let grow = if positions > backed { growth } else { 0u64 };
+        if positions > backed && backed == 0i64 && dfly && is_head_card && unmapped == 0u64 {
+            grow += drafter_bytes;
+        }
+        mf7_wr(mut out, 0u64, grow);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // kv_trim_state(positions, backed, cells_valid) -> {backed = max(positions, 0), cells_valid = min(cells_valid, backed)}.
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf7: kv_trim_state input too short"); return 1u64; }
+        let positions = mf7_rd(inp, 8u64).to_i64();
+        let backed = mf7_rd(inp, 16u64).to_i64();
+        let cells_valid = mf7_rd(inp, 24u64).to_i64();
+        let new_backed = mf7_max_i(positions, 0i64);
+        let new_cells_valid = mf7_min_i(cells_valid, new_backed);
+        mf7_wr(mut out, 0u64, new_backed.to_u64());
+        mf7_wr(mut out, 8u64, new_cells_valid.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // running_checkpoint_validate(pos, context, hist_size, k_swa_step, cells_valid, save, active_state) -> error.
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf7: running_checkpoint_validate input too short"); return 1u64; }
+        let pos = mf7_rd(inp, 8u64).to_i64();
+        let context = mf7_rd(inp, 16u64).to_i64();
+        let hist_size = mf7_rd(inp, 24u64).to_i64();
+        let k_swa_step = mf7_rd(inp, 32u64).to_i64();
+        let cells_valid = mf7_rd(inp, 40u64).to_i64();
+        let save = mf7_rd(inp, 48u64) != 0u64;
+        let active_state = mf7_rd(inp, 56u64) != 0u64;
+        let e = 0i64;
+        if pos < 0i64 || pos > context { e = 1i64; }
+        else if save && !active_state { e = 2i64; }
+        else if save && hist_size - pos > k_swa_step { e = 3i64; }
+        else if save && pos > hist_size { e = 4i64; }
+        else if save && pos > cells_valid { e = 5i64; }
+        mf7_wr(mut out, 0u64, e.to_u64());
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // cells_bytes(positions, sparse_layers, kv_row_bytes, k_pool_size, k_pool_row_bytes).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf7: cells_bytes input too short"); return 1u64; }
+        let positions = mf7_rd(inp, 8u64);
+        let sparse_layers = mf7_rd(inp, 16u64);
+        let kv_row_bytes = mf7_rd(inp, 24u64);
+        let k_pool_size = mf7_rd(inp, 32u64);
+        let k_pool_row_bytes = mf7_rd(inp, 40u64);
+        // sparse_layers * (positions * kv_row_bytes + (positions / kPoolSize + 1) * kPoolRowBytes).
+        let per_layer = mf7_wide_mul(positions, kv_row_bytes) + mf7_wide_mul(positions / k_pool_size + 1u64, k_pool_row_bytes);
+        mf7_wr(mut out, 0u64, mf7_wide_mul(sparse_layers, per_layer));
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // save_cells_sizing(positions, sparse_row_bytes, idx_pool, idx_dim, pool_backed) -> {pools, k_bytes, p_bytes, pooled_backed}.
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf7: save_cells_sizing input too short"); return 1u64; }
+        let positions = mf7_rd(inp, 8u64);
+        let sparse_row_bytes = mf7_rd(inp, 16u64);
+        let idx_pool = mf7_rd(inp, 24u64);
+        let idx_dim = mf7_rd(inp, 32u64);
+        let pool_backed = mf7_rd(inp, 40u64);   // pool_backed_bytes(backed_) = backed_ * pool_cell.
+        let pools = positions / idx_pool + 1u64;
+        let k_bytes = mf7_wide_mul(positions, sparse_row_bytes);
+        let p_bytes = mf7_wide_mul(pools * idx_dim, 2u64);
+        let pooled_backed = mf7_min_u(p_bytes, pool_backed);
+        mf7_wr(mut out, 0u64, pools);
+        mf7_wr(mut out, 8u64, k_bytes);
+        mf7_wr(mut out, 16u64, p_bytes);
+        mf7_wr(mut out, 24u64, pooled_backed);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // can_copy_cells(positions, context, backed, cells_valid, split_match, cut_match) -> ok.
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf7: can_copy_cells input too short"); return 1u64; }
+        let positions = mf7_rd(inp, 8u64).to_i64();
+        let context = mf7_rd(inp, 16u64).to_i64();
+        let backed = mf7_rd(inp, 24u64).to_i64();
+        let cells_valid = mf7_rd(inp, 32u64).to_i64();
+        let split_match = mf7_rd(inp, 40u64) != 0u64;
+        let cut_match = mf7_rd(inp, 48u64) != 0u64;
+        let ok = 1i64;
+        if positions < 0i64 || positions > context || positions > backed || positions > cells_valid || !split_match || !cut_match { ok = 0i64; }
+        mf7_wr(mut out, 0u64, ok.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf7: unknown mode");
+    return 1u64;
+}

@@ -1,0 +1,72 @@
+namespace bbm5a
+
+// M319: the qwen4exp prompt path's loan chunk sizing in pure Blood (loans.cpp request_chunk is the consumer). Blood is
+// the decision-maker for the prompt path's chunk request sizing -- one card's chunk request rounded up to the
+// 256-token grid the prompt path works on, capped at max_chunk, with the int64 overflow guard. C keeps the GPU kernel /
+// launch and the OS IO (the cudaMalloc / cudaMemcpy / the prefill engine / the expert cache slot layout / the loan
+// return). This is the qwen4exp prompt path's loan chunk sizing (the loans.cpp request_chunk, BEYOND the MF24 Mistral5
+// decode/forward/prompt/mtp host + the MF25 GLM5Next forward host + the M253 prefill plan / M272 prefill ahead handoff
+// / M275 prefill lifecycle); the loans cluster's cache_slots_for / lend_slots / plan_lend stay stock (they read the
+// expert cache slot layout -- TK's territory, avoided here), request_chunk is the pure token-arithmetic chunk sizing
+// Blood decides. Coordinate with TK: the expert cache (PfPart.cache / cache_slots_for / lend_slots) is left to TK;
+// M292 (record control state) is untouched (OFF both arms). The decisions:
+//   request_chunk - loans.cpp:38-44: tokens <= 0 || max_chunk <= 0 -> 0; else rounded = tokens > INT64_MAX - 255
+//                   ? tokens : ((tokens + 255) / 256) * 256 (round up to the 256-token grid, with the int64 overflow
+//                   guard so tokens + 255 never wraps); chunk = min(max_chunk, rounded).
+// The real caller is load/prefill.cpp:42 (request_sized = serve_loans::request_chunk(n_batched, chunk)) + :50
+// (request_chunk(n_batched, 1024)); under BLOOD_M319_LOAN_CHUNK_HOST=1 the Blood chunk flows through (the consumer
+// returns it when last_status() == Ok), and a missing DLL / a Blood error / a typed unsupported falls back to the stock
+// request_chunk (safe). Source / CPU only. No CUDA kernel / GPU0/1 / production / 8085 / BF16 / download / push /
+// Source provenance comment omitted.
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn m319_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m319_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+@export("m319_loan_chunk_host")
+pub fn m319_loan_chunk_host(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m319: input too short"); return 1u64; }
+    let mode = m319_rd(inp, 0u64);
+
+    if mode == 0u64 {   // request_chunk(tokens, max_chunk).
+        if inp.len() < 24u64 { m193_write_str(mut err, "m319: request_chunk input too short"); return 1u64; }
+        let tokens = m319_rd(inp, 8u64).to_i64();
+        let max_chunk = m319_rd(inp, 16u64).to_i64();
+        // tokens <= 0 || max_chunk <= 0 -> 0; else rounded = tokens > INT64_MAX - 255 ? tokens : ((tokens + 255) /
+        // 256) * 256 (round up to the 256-token grid, overflow-guarded); chunk = min(max_chunk, rounded).
+        if tokens <= 0i64 || max_chunk <= 0i64 {
+            m319_wr(mut out, 0u64, 0u64);
+            return 0u64;
+        }
+        // INT64_MAX = 9223372036854775807; INT64_MAX - 255 = 9223372036854775552. tokens > that -> tokens + 255 would
+        // wrap, so rounded = tokens (the stock's guard).
+        let int64_max_minus_255 = 9223372036854775552i64;
+        let rounded: i64 = if tokens > int64_max_minus_255 {
+            tokens
+        } else {
+            ((tokens + 255i64) / 256i64) * 256i64
+        };
+        let chunk: i64 = if rounded < max_chunk { rounded } else { max_chunk };
+        m319_wr(mut out, 0u64, chunk.to_u64());
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m319: unknown mode");
+    return 1u64;
+}

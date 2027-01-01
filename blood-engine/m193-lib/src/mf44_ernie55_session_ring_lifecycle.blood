@@ -1,0 +1,193 @@
+namespace bbm5a
+
+// MF44: the ERNIE55 session ring lifecycle in pure Blood (session_ring.cpp ring_target_cap / ring_open fit / ring_open cap
+// clamp / ring_copy slot / ring_copy ram_first / ring_start valid / ring_ahead valid). Blood is the decision-maker for the
+// ERNIE55 session ring lifecycle (BEYOND MF9's ERNIE55 session context_policy.hpp DSA bytes per position / bytes per position
+// / elastic base positions / startup positions / startup KV bytes, MF15's ERNIE55 session_state (444 lines), MF18's ERNIE55
+// session_decode / session_forward / session_prompt (decode_window / draft_end / prefill_chunk), MF41's ERNIE55 pack.cpp
+// is_exl3_or_pair1 / valid_expert_pair / f32_range_is_bf16). The session ring lifecycle (the ring_target_cap: the experts
+// this card needs in the prefill ring; the ring_open fit: (free_b - floor - past) / (2 * stride_); the ring_open cap clamp:
+// want_cap > 0 ? clamp(want_cap, kRingMinExperts, n_expert) : clamp(n_expert, kRingMinExperts, n_expert); the ring_copy slot:
+// moe_l & 1; the ring_copy ram_first: local > ring_cap_; the ring_start valid: moe_l >= 0 && moe_l < tier_n; the ring_ahead
+// valid: ring_ && T >= kRingRows). The stock consumer is src/models/ernie55/session_ring.cpp (ring_target_cap, ring_open,
+// ring_copy, ring_start, ring_ahead). Blood decides the session ring lifecycle; C keeps the actual device launches / OS IO
+// (the cudaMalloc / the cudaFree / the cudaMemset / the cudaEventCreate / the cudaEventRecord / the cudaStreamWaitEvent /
+// the cudaMemcpyAsync / the gpu_mem_info / the expert_ring_bytes / the expert_past / the mmq::read_past_bytes / the
+// tier->locate / the tier->share_for). This is the ERNIE55 session ring lifecycle (BEYOND MF9 / MF15 / MF18 / MF41). Pure
+// Blood output actually consumed (the blood result is used when Ok; else stock). Exact fallback per field, checked
+// arithmetic, independent CPU comparison and legal varied sentinel/mixed-enabled failure, actual macro ON/OFF/ZERO syntax.
+// Source provenance comment omitted.
+//   ring_target_cap_ram_only - session_ring.cpp:31-55: want == 0 -> 0; else rounded = ((want + kStageExperts - 1) /
+//                         kStageExperts + 1) * kStageExperts; return clamp(rounded, kRingMinExperts, n_expert) (the
+//                         ring_target_cap single-GPU path: the RAM-resident experts + slack for slots that lend_bytes will
+//                         evict from VRAM, rounded to whole kStageExperts steps, clamped to kRingMinExperts..n_expert).
+//   ring_open_fit           - session_ring.cpp:66: (free_b - floor - past) / (2 * stride_) (the ring_open fit: how many
+//                         experts fit above the MMQ headroom).
+//   ring_open_cap_clamp     - session_ring.cpp:65: want_cap > 0 ? clamp(want_cap, kRingMinExperts, n_expert) : clamp(n_expert,
+//                         kRingMinExperts, n_expert) (the ring_open cap clamp).
+//   ring_copy_slot          - session_ring.cpp:134: moe_l & 1 (the ring_copy slot: two ring slots, the layer's slot is
+//                         moe_l & 1).
+//   ring_copy_ram_first     - session_ring.cpp:148: local > ring_cap_ -> 1 (ram_first); else 0 (the ring_copy ram_first:
+//                         when the ring shrunk below the layer's local experts the RAM ones go FIRST).
+//   ring_start_valid        - session_ring.cpp:199: moe_l >= 0 && moe_l < tier_n -> 1 (valid); else 0 (the ring_start valid:
+//                         one card's ring holds only that card's tier layers).
+//   ring_ahead_valid        - session_ring.cpp:225: ring_ && T >= kRingRows -> 1 (valid); else 0 (the ring_ahead valid: the
+//                         ring is open and the part is long enough to route to (almost) every expert).
+// Constants: kStageExperts (8), kRingMinExperts (4), kRingRows (1024), kMmqHeadroom (64 << 20). Sizes use mf44_wide_mul
+// (shift-add, exact mod 2^64, proven in MF3) since free_b - floor - past / (2 * stride_) / ((want + kStageExperts - 1) /
+// kStageExperts + 1) * kStageExperts cross 2^31 / 2^32 (large rings).
+
+fn mf44_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf44_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf44_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). free_b - floor - past / (2 * stride_) /
+// ((want + kStageExperts - 1) / kStageExperts + 1) * kStageExperts cross 2^31 / 2^32 (large rings).
+fn mf44_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf44_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn mf44_max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+// Unlike the shared legacy writer, this message routine accepts arbitrary
+// caller-provided error-buffer lengths without an out-of-bounds store.
+fn mf44_error(mut err: [u8], msg: str) {
+    if err.len() == 0u64 { return; }
+    let n = mf44_min_u(msg.len(), err.len() - 1u64);
+    let i = 0u64;
+    while i < n { err[i] = msg.byte(i); i += 1u64; }
+    err[n] = 0u8;
+}
+
+@export("mf44_ernie55_session_ring_lifecycle")
+pub fn mf44_ernie55_session_ring_lifecycle(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { mf44_error(mut err, "mf44: input too short"); return 1u64; }
+    if out.len() < 8u64 { mf44_error(mut err, "mf44: output too short"); return 1u64; }
+    let mode = mf44_rd(inp, 0u64);
+
+    if mode == 0u64 {   // ring_target_cap_ram_only(want, kRingMinExperts, n_expert, kStageExperts).
+        if inp.len() < 40u64 { mf44_error(mut err, "mf44: ring_target_cap_ram_only input too short"); return 1u64; }
+        let want = mf44_rd(inp, 8u64);
+        let kRingMinExperts = mf44_rd(inp, 16u64);
+        let n_expert = mf44_rd(inp, 24u64);
+        let kStageExperts = mf44_rd(inp, 32u64);
+        // want == 0 -> 0; else rounded = ((want + kStageExperts - 1) / kStageExperts + 1) * kStageExperts; return clamp(
+        // rounded, kRingMinExperts, n_expert) (the ring_target_cap single-GPU path).
+        if kStageExperts == 0u64 || kRingMinExperts > n_expert {
+            mf44_error(mut err, "mf44: invalid target domain"); return 2u64;
+        }
+        let cap = if want == 0u64 {
+            0u64
+        } else if want >= n_expert {
+            n_expert
+        } else {
+            // Ceil without addition overflow; the extra stage is saturated at n_expert.
+            let groups = want / kStageExperts + (if want % kStageExperts != 0u64 { 1u64 } else { 0u64 });
+            let rounded = if groups >= 18446744073709551615u64 / kStageExperts {
+                n_expert
+            } else { mf44_wide_mul(groups + 1u64, kStageExperts) };
+            mf44_max_u(kRingMinExperts, mf44_min_u(rounded, n_expert))
+        };
+        mf44_wr(mut out, 0u64, cap);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // ring_open_fit(free_b, floor, past, stride_).
+        if inp.len() < 40u64 { mf44_error(mut err, "mf44: ring_open_fit input too short"); return 1u64; }
+        let free_b = mf44_rd(inp, 8u64);
+        let floor = mf44_rd(inp, 16u64);
+        let past = mf44_rd(inp, 24u64);
+        let stride_ = mf44_rd(inp, 32u64);
+        // (free_b - floor - past) / (2 * stride_) (the ring_open fit: how many experts fit above the MMQ headroom).
+        if stride_ == 0u64 || stride_ > 9223372036854775807u64 || free_b < floor || free_b - floor < past {
+            mf44_error(mut err, "mf44: invalid fit domain"); return 2u64;
+        }
+        let fit = (free_b - floor - past) / mf44_wide_mul(2u64, stride_);
+        mf44_wr(mut out, 0u64, fit);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // ring_open_cap_clamp(want_cap, n_expert, kRingMinExperts).
+        if inp.len() < 32u64 { mf44_error(mut err, "mf44: ring_open_cap_clamp input too short"); return 1u64; }
+        let want_cap = mf44_rd(inp, 8u64);
+        let n_expert = mf44_rd(inp, 16u64);
+        let kRingMinExperts = mf44_rd(inp, 24u64);
+        // want_cap > 0 ? clamp(want_cap, kRingMinExperts, n_expert) : clamp(n_expert, kRingMinExperts, n_expert) (the
+        // ring_open cap clamp).
+        if kRingMinExperts > n_expert { mf44_error(mut err, "mf44: invalid clamp domain"); return 2u64; }
+        let w = if want_cap > 0u64 { want_cap } else { n_expert };
+        let cap = mf44_max_u(kRingMinExperts, mf44_min_u(w, n_expert));
+        mf44_wr(mut out, 0u64, cap);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // ring_copy_slot(moe_l).
+        if inp.len() < 16u64 { mf44_error(mut err, "mf44: ring_copy_slot input too short"); return 1u64; }
+        let moe_l = mf44_rd(inp, 8u64);
+        // moe_l & 1 (the ring_copy slot: two ring slots, the layer's slot is moe_l & 1).
+        let slot = moe_l & 1u64;
+        mf44_wr(mut out, 0u64, slot);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // ring_copy_ram_first(local, ring_cap_).
+        if inp.len() < 24u64 { mf44_error(mut err, "mf44: ring_copy_ram_first input too short"); return 1u64; }
+        let local = mf44_rd(inp, 8u64);
+        let ring_cap_ = mf44_rd(inp, 16u64);
+        // local > ring_cap_ -> 1 (ram_first); else 0 (the ring_copy ram_first: when the ring shrunk below the layer's local
+        // experts the RAM ones go FIRST).
+        let rf = if local > ring_cap_ { 1u64 } else { 0u64 };
+        mf44_wr(mut out, 0u64, rf);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // ring_start_valid(moe_l, tier_n).
+        if inp.len() < 24u64 { mf44_error(mut err, "mf44: ring_start_valid input too short"); return 1u64; }
+        let moe_l = mf44_rd(inp, 8u64).to_i64();
+        let tier_n = mf44_rd(inp, 16u64).to_i64();
+        // moe_l >= 0 && moe_l < tier_n -> 1 (valid); else 0 (the ring_start valid: one card's ring holds only that card's
+        // tier layers).
+        let valid = if moe_l >= 0i64 && moe_l < tier_n { 1u64 } else { 0u64 };
+        mf44_wr(mut out, 0u64, valid);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // ring_ahead_valid(ring_, T, kRingRows).
+        if inp.len() < 32u64 { mf44_error(mut err, "mf44: ring_ahead_valid input too short"); return 1u64; }
+        let ring_ = mf44_rd(inp, 8u64);
+        let T = mf44_rd(inp, 16u64);
+        let kRingRows = mf44_rd(inp, 24u64);
+        // ring_ && T >= kRingRows -> 1 (valid); else 0 (the ring_ahead valid: the ring is open and the part is long enough
+        // to route to (almost) every expert).
+        if ring_ > 1u64 { mf44_error(mut err, "mf44: invalid ring flag"); return 2u64; }
+        let valid = if ring_ != 0u64 && T >= kRingRows { 1u64 } else { 0u64 };
+        mf44_wr(mut out, 0u64, valid);
+        return 0u64;
+    }
+
+    mf44_error(mut err, "mf44: unknown mode");
+    return 1u64;
+}

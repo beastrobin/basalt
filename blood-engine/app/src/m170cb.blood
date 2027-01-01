@@ -1,0 +1,705 @@
+namespace bbm5a
+
+// M170: the TENSOR-LEVEL batched HTTP lane. ONE bb88 bridge with BLOOD_M170_TENSOR_BATCH=N sessions
+// (slots) over ONE Engine - the stock o.batch slot contract (session_engine.cpp: one serve::Session
+// per slot, own KV/GDN/PLE). Each HTTP connection binds ONE slot for its lifetime (the role tracks
+// slot_busy); bb_m170tb_enqueue binds the request to that slot, bb_m170tb_poll drains THAT slot's
+// own ring (poll ownership), bb_m170tb_cancel cancels THAT slot only.
+// THE TENSOR-LEVEL PASS (M170): the bridge's tb loop collects EVERY decode-ready busy slot's
+// one-row greedy window per pass and runs them through stock's mature batch path in ONE call -
+// decode_batch(peers, reqs, n) (batch_driver.hpp:68, the same call batch_round.cpp makes for its
+// groups) - then commits every slot's row in ONE decode_kept(peers, kept, n) (session.cpp:301).
+// That is the tensor-level batched decode: one batch through the model across N sessions' rows.
+// PROMPT READS stay per-slot prefill_chunk in this increment (stock batches prompt reads inside
+// its rounds via the SlotWin machinery - the next increment).
+// Relation to the frozen lanes: M164's m170cb is the per-session decode_window INTERLEAVING lane
+// (token-level cooperative scheduling); M162's m157shared is the sequential shared lane (one
+// exclusive owner at a time). Both are untouched; this role is the tensor-level batched decode.
+// batch_n==1 (BLOOD_M170_TENSOR_BATCH unset) refuses; the serial mailbox is m89chat.
+
+// M195: the layer_norm callback stats (the m195 pipeline dll's m195_vision_stats via the app's
+// bb_m195_stats shim in m195_app.c): the cumulative Blood layer_norm callback count + the last
+// named callback error (0 ok). The /v1/m170cb/debug endpoint reads these to prove the Blood
+// layer_norm ran on the HTTP vision path + fail closed on a callback error.
+extern service M195Stats {
+    fn stats(mut calls: [u64], mut err: [u64]) -> i32 = "bb_m195_stats";
+}
+extern service M263Stats {
+    fn stats(mut ln_calls: [u64], mut gelu_calls: [u64], mut sm_calls: [u64], mut table_calls: [u64], mut rot_calls: [u64], mut pos_calls: [u64], mut residual_calls: [u64], mut merge_calls: [u64], mut layout_calls: [u64], mut head_scatter_calls: [u64], mut q_gather_calls: [u64], mut qkv_bias_calls: [u64], mut graph_entry_calls: [u64], mut prep_patchify_calls: [u64], mut err: [u64]) -> i32 = "bb_m263_stats";
+}
+
+struct M170Client {
+    sock: u64,
+    slot: u64,
+    tag: u64,
+    created: u64,
+    stream: bool,
+    gen_sent: u64,
+    active: bool,
+    prompt_tokens: u64,
+    prompt_ids: Vec<u64>,
+    gen: Vec<u64>,
+    pending: std.bytes.Bytes,
+    t_req_ns: u64,
+    t_first_ns: u64,
+}
+
+fn m170_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>, str) needs { TextTok, M135Reg, std.sys.Env } {
+    let prompt_ids: Vec<u64> = Vec.with_capacity(256u64);
+    let prefix_err = "";
+    if !qreq.has_tools {
+        let effort_text = if qreq.enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
+        let effort_turn: Vec<(str, bool)> = Vec.with_capacity(3u64);
+        effort_turn.push(("<|im_start|>system\n", true));
+        effort_turn.push((effort_text, false));
+        effort_turn.push(("<|im_end|>\n", true));
+        let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+        for id in pids { prompt_ids.push(id); }
+        prefix_err = perr;
+    }
+    let (content_ids, enc_err) = m85_try_encode_segments(reg, tok, qreq.segments);
+    for id in content_ids { prompt_ids.push(id); }
+    (prompt_ids, if prefix_err != "" { prefix_err } else { enc_err })
+}
+
+fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u64, eos: u64,
+                   load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
+                   h: u64, batch_n: u64, move metrics: NmMetrics) -> u8
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    let chat_context = m126_chat_context();
+    let stop_ids = m89_stop_ids(reg, tok)?;
+    let clients: Vec<M170Client> = Vec.new();
+    let slot_busy: Vec<bool> = Vec.with_capacity(batch_n);
+    let bi = 0u64;
+    while bi < batch_n { slot_busy.push(false); bi += 1u64; }
+    let tag_ctr = 0u64;
+    let status = 0u8;
+    while true {
+        // ---- accept phase: non-blocking drain (1 ms granularity). Each chat POST binds a free slot. ----
+        let ac = ChatHttp.accept(listener, 1u32);
+        while ac != 18446744073709551615u64 && ac != 0u64 {
+            tag_ctr += 1u64;
+            let tag = tag_ctr;
+            let rbuf: Vec<u8> = Vec.new();
+            let (code, req, _rest) = nt_read_request(ac, mut rbuf, port, 524288u64);
+            if code != 0 {
+                nt_send_status_error(ac, code);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
+                let alias_j = std.json.encode(alias);
+                let rm_j = std.json.encode(reg_model);
+                let rq_j = std.json.encode(reg_quant);
+                let n_busy = 0u64;
+                let si = 0u64;
+                while si < batch_n {
+    if slot_busy[si] { n_busy += 1u64; }
+    si += 1u64;
+}
+                let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"},\"status\":{\"value\":\"loaded\"},\"x_m170\":{\"batch_n\":$batch_n,\"busy\":$n_busy}}]}";
+                m85_json_response(ac, "200 OK", models_body);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path == "/health" && req.body.len() == 0u64 {
+                let n_busy = 0u64;
+                let si = 0u64;
+                while si < batch_n {
+    if slot_busy[si] { n_busy += 1u64; }
+    si += 1u64;
+}
+                let tbstats: Vec<u64> = Vec.filled<u64>(3u64, 0u64);
+                let _tsr = BB88Bridge.m170tb_stats(h, mut tbstats.items.slice_mut(0u64, 3u64));
+                let tb_passes = tbstats[0];
+                let tb_width_sum = tbstats[1];
+                let tb_width_max = tbstats[2];
+                // M323: the per-call-site m248 admission diagnostics - why a real run's m248 counter is
+                // what it is (the skip_* count the stock guard that short-circuited the site before any
+                // Blood call; floor/preempt/shortfall count the Blood dispatches that ran).
+                let m248d: Vec<u64> = Vec.filled<u64>(29u64, 0u64);
+                let _m248r = BB88Bridge.m248_diag(h, mut m248d.items.slice_mut(0u64, 29u64));
+                // M323: the report astra-m248-final §2 distinction - scheduler entries vs wrapper reached
+                // vs enabled vs mode dispatch vs the typed status breakdown (dispatch thread) vs the
+                // success-only count vs the skip reasons.
+                let m248_kvside_ent = m248d[0];
+                let m248_preent_ent = m248d[1];
+                let m248_kfaft_ent = m248d[2];
+                let m248_w_floor = m248d[3];
+                let m248_w_preempt = m248d[4];
+                let m248_w_short = m248d[5];
+                let m248_enabled = m248d[6];
+                let m248_m0 = m248d[7];
+                let m248_m1 = m248d[8];
+                let m248_m2 = m248d[9];
+                let m248_st_ok = m248d[10];
+                let m248_st_dll = m248d[11];
+                let m248_st_berr = m248d[12];
+                let m248_st_trunc = m248d[13];
+                let m248_st_exc = m248d[14];
+                let m248_st_unsup = m248d[15];
+                let m248_st_trap = m248d[16];
+                let m248_st_thread = m248d[17];
+                let m248_floor = m248d[18];
+                let m248_preempt = m248d[19];
+                let m248_shortfall = m248d[20];
+                let m248_skip_not_seg = m248d[21];
+                let m248_skip_floor0 = m248d[22];
+                let m248_skip_noroom = m248d[23];
+                let m248_skip_noent = m248d[24];
+                let m248_calls = m248d[25];
+                let m248_status = m248d[26];
+                // M325 (Astra P0): the round_begin phased host scheduling call counter - proves Blood's round
+                // scheduling actually ran on the real lane.
+                let m325_round_calls = m248d[27];
+                let m325_round_status = m248d[28];
+                let health_body = "{\"status\":\"ok\",\"service\":\"m170cb\",\"mock\":true,\"model_state\":\"loaded\",\"batch_n\":$batch_n,\"busy\":$n_busy,\"tb_passes\":$tb_passes,\"tb_width_sum\":$tb_width_sum,\"tb_width_max\":$tb_width_max,\"m248_kvside_entries\":$m248_kvside_ent,\"m248_preempt_room_entries\":$m248_preent_ent,\"m248_kv_fits_after_entries\":$m248_kfaft_ent,\"m248_wrapper_floor\":$m248_w_floor,\"m248_wrapper_preempt\":$m248_w_preempt,\"m248_wrapper_shortfall\":$m248_w_short,\"m248_enabled\":$m248_enabled,\"m248_mode0\":$m248_m0,\"m248_mode1\":$m248_m1,\"m248_mode2\":$m248_m2,\"m248_st_ok\":$m248_st_ok,\"m248_st_dllfail\":$m248_st_dll,\"m248_st_blooderr\":$m248_st_berr,\"m248_st_truncated\":$m248_st_trunc,\"m248_st_exc\":$m248_st_exc,\"m248_st_unsupported\":$m248_st_unsup,\"m248_st_trap\":$m248_st_trap,\"m248_st_threadfail\":$m248_st_thread,\"m248_floor\":$m248_floor,\"m248_preempt\":$m248_preempt,\"m248_shortfall\":$m248_shortfall,\"m248_skip_not_segmented\":$m248_skip_not_seg,\"m248_skip_kv_floor0\":$m248_skip_floor0,\"m248_skip_no_room_pressure\":$m248_skip_noroom,\"m248_skip_no_entry\":$m248_skip_noent,\"m248_calls\":$m248_calls,\"m248_status\":$m248_status,\"m325_round_calls\":$m325_round_calls,\"m325_round_status\":$m325_round_status}";
+                nt_json(ac, "200 OK", health_body, false);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path.starts_with("/metrics") && req.body.len() == 0u64 {
+                let is_prom = req.path.contains("format=prometheus") || req.path.contains("format=prom") || req.path.contains("format=openmetrics");
+                if is_prom {
+                    let prom = nm_render_prometheus(metrics);
+                    let plen = prom.len();
+                    let conn = if req.keep_alive { "keep-alive" } else { "close" };
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: $plen\r\nConnection: $conn\r\nCache-Control: no-store\r\n\r\n";
+                    let _h1 = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                    let _h2 = ChatHttp.send(ac, std.bytes.of_str(prom), M136_SEND_TIMEOUT_MS);
+                } else {
+                    let json_body = nm_render_json(metrics);
+                    nt_json(ac, "200 OK", json_body, req.keep_alive);
+                }
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path.starts_with("/v1/m170cb/debug") && req.body.len() == 0u64 {
+                // M205/M176: the per-slot readback - EVERY slot's OWN GENI inbox (the layout's record
+                // count + the owned blob's length + the first record's run start/len). The dual-request
+                // evidence: slot A red-first, slot B blue-first, each its OWN inbox (never a shared
+                // global - the per-slot owner isolation). Plus M195's Blood layer_norm callback stats
+                // (the cumulative count + the last named callback error).
+                let s0n: Vec<u64> = Vec.filled<u64>(1u64, 0u64); let s0b: Vec<u64> = Vec.filled<u64>(1u64, 0u64); let l0: Vec<u64> = Vec.filled<u64>(64u64, 0u64); let e0: Vec<u8> = Vec.filled<u8>(2097152u64, 0u8);
+                let _l0 = BB88Bridge.m170tb_geni_layout(h, 0u64, mut l0.items.slice_mut(0u64, 64u64), 64u64, mut s0n.items.slice_mut(0u64, 1u64));
+                let _e0 = BB88Bridge.m170tb_embeds_of(h, 0u64, mut e0.items.slice_mut(0u64, 2097152u64), 2097152u64, mut s0b.items.slice_mut(0u64, 1u64));
+                let s1n: Vec<u64> = Vec.filled<u64>(1u64, 0u64); let s1b: Vec<u64> = Vec.filled<u64>(1u64, 0u64); let l1: Vec<u64> = Vec.filled<u64>(64u64, 0u64); let e1: Vec<u8> = Vec.filled<u8>(2097152u64, 0u8);
+                let _l1 = BB88Bridge.m170tb_geni_layout(h, 1u64, mut l1.items.slice_mut(0u64, 64u64), 64u64, mut s1n.items.slice_mut(0u64, 1u64));
+                let _e1 = BB88Bridge.m170tb_embeds_of(h, 1u64, mut e1.items.slice_mut(0u64, 2097152u64), 2097152u64, mut s1b.items.slice_mut(0u64, 1u64));
+                let s2n: Vec<u64> = Vec.filled<u64>(1u64, 0u64); let s2b: Vec<u64> = Vec.filled<u64>(1u64, 0u64); let l2: Vec<u64> = Vec.filled<u64>(64u64, 0u64); let e2: Vec<u8> = Vec.filled<u8>(2097152u64, 0u8);
+                let _l2 = BB88Bridge.m170tb_geni_layout(h, 2u64, mut l2.items.slice_mut(0u64, 64u64), 64u64, mut s2n.items.slice_mut(0u64, 1u64));
+                let _e2 = BB88Bridge.m170tb_embeds_of(h, 2u64, mut e2.items.slice_mut(0u64, 2097152u64), 2097152u64, mut s2b.items.slice_mut(0u64, 1u64));
+                let s3n: Vec<u64> = Vec.filled<u64>(1u64, 0u64); let s3b: Vec<u64> = Vec.filled<u64>(1u64, 0u64); let l3: Vec<u64> = Vec.filled<u64>(64u64, 0u64); let e3: Vec<u8> = Vec.filled<u8>(2097152u64, 0u8);
+                let _l3 = BB88Bridge.m170tb_geni_layout(h, 3u64, mut l3.items.slice_mut(0u64, 64u64), 64u64, mut s3n.items.slice_mut(0u64, 1u64));
+                let _e3 = BB88Bridge.m170tb_embeds_of(h, 3u64, mut e3.items.slice_mut(0u64, 2097152u64), 2097152u64, mut s3b.items.slice_mut(0u64, 1u64));
+                let s0n_v = s0n.items[0]; let s0b_v = s0b.items[0]; let s0r0 = l0.items[0]; let s0r1 = l0.items[1];
+                let s1n_v = s1n.items[0]; let s1b_v = s1b.items[0]; let s1r0 = l1.items[0]; let s1r1 = l1.items[1];
+                let s2n_v = s2n.items[0]; let s2b_v = s2b.items[0]; let s2r0 = l2.items[0]; let s2r1 = l2.items[1];
+                let s3n_v = s3n.items[0]; let s3b_v = s3b.items[0]; let s3r0 = l3.items[0]; let s3r1 = l3.items[1];
+                let m195_calls_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m195_err_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let _m195_rc = M195Stats.stats(mut m195_calls_buf.items.slice_mut(0u64, 1u64), mut m195_err_buf.items.slice_mut(0u64, 1u64));
+                let m195_calls = m195_calls_buf.items[0];
+let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_gelu_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_sm_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_table_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_rot_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_pos_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_residual_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_merge_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_layout_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_head_scatter_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_err_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_q_gather_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_qkv_bias_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_graph_entry_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let m263_prep_patchify_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                let _m263_rc = M263Stats.stats(mut m263_ln_buf.items.slice_mut(0u64, 1u64), mut m263_gelu_buf.items.slice_mut(0u64, 1u64), mut m263_sm_buf.items.slice_mut(0u64, 1u64), mut m263_table_buf.items.slice_mut(0u64, 1u64), mut m263_rot_buf.items.slice_mut(0u64, 1u64), mut m263_pos_buf.items.slice_mut(0u64, 1u64), mut m263_residual_buf.items.slice_mut(0u64, 1u64), mut m263_merge_buf.items.slice_mut(0u64, 1u64), mut m263_layout_buf.items.slice_mut(0u64, 1u64), mut m263_head_scatter_buf.items.slice_mut(0u64, 1u64), mut m263_q_gather_buf.items.slice_mut(0u64, 1u64), mut m263_qkv_bias_buf.items.slice_mut(0u64, 1u64), mut m263_graph_entry_buf.items.slice_mut(0u64, 1u64), mut m263_prep_patchify_buf.items.slice_mut(0u64, 1u64), mut m263_err_buf.items.slice_mut(0u64, 1u64));
+                let m263_ln_calls = m263_ln_buf.items[0];
+                let m263_gelu_calls = m263_gelu_buf.items[0];
+                let m263_sm_calls = m263_sm_buf.items[0];
+                let m263_table_calls = m263_table_buf.items[0];
+                let m263_rot_calls = m263_rot_buf.items[0];
+                let m263_pos_calls = m263_pos_buf.items[0];
+                let m263_residual_calls = m263_residual_buf.items[0];
+                let m263_merge_calls = m263_merge_buf.items[0];
+                let m263_layout_calls = m263_layout_buf.items[0];
+                let m263_head_scatter_calls = m263_head_scatter_buf.items[0];
+                let m263_q_gather_calls = m263_q_gather_buf.items[0];
+                let m263_qkv_bias_calls = m263_qkv_bias_buf.items[0];
+                let m263_graph_entry_calls = m263_graph_entry_buf.items[0];
+                let m263_prep_patchify_calls = m263_prep_patchify_buf.items[0];
+                let m263_err = m263_err_buf.items[0];
+                let m195_err = m195_err_buf.items[0];
+                // M219: the load-path Blood call counters - the ACTUAL runtime invocations
+                // (read-only debug), so the real-load A/B can prove Blood ran (not a deterministic
+                // expectation). Layout (M276 Qwen4exp prefill: 30 fields, the m272 ahead/handoff
+                // host-decision counter appended at the END; the M269 29 before them keep their meaning):
+                // [m204, m203, m193, m197, m200, m210, m213_blood, m213_stock, m216, m218, m222,
+                //  m220, m225, m228, m248, m230, m233, m236, m237, m241, m243, m245, m247, m249, m253,
+                //  m258, m261, m264, m267, m272].
+                let load_stats: Vec<u64> = Vec.filled<u64>(30u64, 0u64);
+                let _ls_rc = BB88Bridge.blood_load_stats(h, mut load_stats.items.slice_mut(0u64, 30u64), 30u64);
+                let ls_m204 = load_stats.items[0]; let ls_m203 = load_stats.items[1]; let ls_m193 = load_stats.items[2];
+                let ls_m197 = load_stats.items[3]; let ls_m200 = load_stats.items[4]; let ls_m210 = load_stats.items[5];
+                let ls_m213b = load_stats.items[6]; let ls_m213s = load_stats.items[7]; let ls_m216 = load_stats.items[8];
+                let ls_m218 = load_stats.items[9]; let ls_m222 = load_stats.items[10];   // M222
+                let ls_m220 = load_stats.items[11]; let ls_m225 = load_stats.items[12]; let ls_m228 = load_stats.items[13];   // M242
+                let ls_m248 = load_stats.items[14];   // M254: the host admission (floor/preempt/shortfall) call counter
+                let ls_m230 = load_stats.items[15];   // M254 TK tier: the expert-cache RAM tier policy call counter
+                let ls_m233 = load_stats.items[16];   // M254 TK tier: the expert-cache host replacement/admission policy call counter
+                let ls_m236 = load_stats.items[17];   // M259 TK tier batch 2: the tier placement/RAM budget policy call counter
+                let ls_m237 = load_stats.items[18];   // M259 TK tier batch 2: the dual-card bus split/peer placement policy call counter
+                let ls_m241 = load_stats.items[19];   // M259 TK tier batch 2: the peer block sizing policy call counter
+                let ls_m243 = load_stats.items[20];   // M262 TK tier batch 3: the peer promotion policy call counter
+                let ls_m245 = load_stats.items[21];   // M262 TK tier batch 3: the slot/home capacity sizing policy call counter
+                let ls_m247 = load_stats.items[22];   // M262 TK tier batch 3: the remaining non-CUDA tier policy call counter
+                let ls_m249 = load_stats.items[23];   // M265 DeepSeek41: the deepseek41 context policy call counter
+                let ls_m253 = load_stats.items[24];   // M265 DeepSeek41: the deepseek41 prefill plan call counter
+                let ls_m258 = load_stats.items[25];   // M266 Qwen4exp: the prefill peer-balance call counter
+                let ls_m261 = load_stats.items[26];   // M266 Qwen4exp: the prefill grouped-plan call counter
+                let ls_m264 = load_stats.items[27];   // M269 Qwen4exp: the staging/MMQ/STQ/scratch-sizing call counter
+                let ls_m267 = load_stats.items[28];   // M269 Qwen4exp: the decode KV capacity/slot/window/stride call counter
+                let ls_m272 = load_stats.items[29];   // M276 Qwen4exp prefill: the ahead/handoff host-decision call counter
+                // M226: the bridge's named reason (b->err) - the smoking gun for a prepare/init failure
+                // the serve hook swallows (it is a string, never flushed to stderr). Read it here so a
+                // dead engine's cause is visible over HTTP, not only in the runner's log tail.
+                let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8);
+                let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
+                let elen = if _el > 0 { _el.to_u64() } else { 0u64 };
+                let bridge_err = if elen > 0 { std.text.from_utf8_slice(ebuf.view_of()[0u64..elen]) ?? "" } else { "" };
+                let resp = "{\"object\":\"m170cb.debug\",\"m195_calls\":$m195_calls,\"m195_err\":$m195_err,\"m263_ln_calls\":$m263_ln_calls,\"m263_gelu_calls\":$m263_gelu_calls,\"m263_sm_calls\":$m263_sm_calls,\"m263_table_calls\":$m263_table_calls,\"m263_rot_calls\":$m263_rot_calls,\"m263_pos_calls\":$m263_pos_calls,\"m263_residual_calls\":$m263_residual_calls,\"m263_merge_calls\":$m263_merge_calls,\"m263_layout_calls\":$m263_layout_calls,\"m263_head_scatter_calls\":$m263_head_scatter_calls,\"m263_q_gather_calls\":$m263_q_gather_calls,\"m263_qkv_bias_calls\":$m263_qkv_bias_calls,\"m263_graph_entry_calls\":$m263_graph_entry_calls,\"m263_prep_patchify_calls\":$m263_prep_patchify_calls,\"m263_err\":$m263_err,\"bridge_err\":\"$bridge_err\",\"load_blood\":{\"m204\":$ls_m204,\"m203\":$ls_m203,\"m193\":$ls_m193,\"m197\":$ls_m197,\"m200\":$ls_m200,\"m210\":$ls_m210,\"m213_blood\":$ls_m213b,\"m213_stock\":$ls_m213s,\"m216\":$ls_m216,\"m218\":$ls_m218,\"m222\":$ls_m222,\"m220\":$ls_m220,\"m225\":$ls_m225,\"m228\":$ls_m228,\"m248\":$ls_m248,\"m230\":$ls_m230,\"m233\":$ls_m233,\"m236\":$ls_m236,\"m237\":$ls_m237,\"m241\":$ls_m241,\"m243\":$ls_m243,\"m245\":$ls_m245,\"m247\":$ls_m247,\"m249\":$ls_m249,\"m253\":$ls_m253,\"m258\":$ls_m258,\"m261\":$ls_m261,\"m264\":$ls_m264,\"m267\":$ls_m267,\"m272\":$ls_m272},\"slots\":[{\"slot\":0,\"nrec\":$s0n_v,\"blob_len\":$s0b_v,\"r0start\":$s0r0,\"r0len\":$s0r1},{\"slot\":1,\"nrec\":$s1n_v,\"blob_len\":$s1b_v,\"r0start\":$s1r0,\"r0len\":$s1r1},{\"slot\":2,\"nrec\":$s2n_v,\"blob_len\":$s2b_v,\"r0start\":$s2r0,\"r0len\":$s2r1},{\"slot\":3,\"nrec\":$s3n_v,\"blob_len\":$s3b_v,\"r0start\":$s3r0,\"r0len\":$s3r1}]}";
+                nt_json(ac, "200 OK", resp, req.keep_alive);
+                ChatHttp.close(ac);
+            } else if req.method == "POST" && req.path == "/v1/chat/completions" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                // M201/M195: the vision branch - image parts in the body ride the bound slot's GENI
+                // inbox (m170tb_enqueue_embeds); a body without image parts rides the text path
+                // (m170tb_enqueue). The vision request's JSON is parsed directly (the tb lane's
+                // m85_parse_request requires plain system/user/assistant text messages).
+                // M303: the video arm - a "video" part rides the video path (the real m299 frame
+                // sampling via m303_sample_frames -> m299v_sample_frames_c + the real m161
+                // image-pipeline encode of the selected frames + the two-frame groups prompt with the
+                // <|video_pad|> 248057 runs between their timestamps). A body with a video part takes
+                // this arm before the image arm; a body without one falls through to the image arm /
+                // the text path. The video request's GENI blob rides the bound slot's inbox
+                // (m170tb_enqueue_embeds) with the video_pad id.
+                let (vishas, viscode, viframes, vifps_bits, visrcfps_bits, vismaxf, vistemp, vireason) = m303_scan_video(body);
+                let (vhas, vcode, vimages, vreason) = m161_scan_images(body);
+                if viscode != 0 || vcode != 0 {
+                    let vscan_err = if viscode != 0 { vireason } else { vreason };
+                    m85_error(ac, "400 Bad Request", vscan_err);
+                    ChatHttp.close(ac);
+                } else {
+                    let prompt_ids_init = Vec.with_capacity<u64>(256u64);
+                    let vis_blob_init = Vec.with_capacity<u8>(0u64);
+                    let prompt_ids_m = prompt_ids_init;
+                    let vis_blob_m = vis_blob_init;
+                    let enc_err = "";
+                    let qmax_new = 32u64;
+                    let qstream = false;
+                    let qenable = true;
+                    let vis_pad_id = 248056u64;   // image_pad; the video arm switches to 248057 (video_pad)
+                    let video_gate_bad = false;   // M307: the model capability gate failed (no <|video_pad|> in the vocab)
+                    if vishas {
+                        let vbody_val = std.json.Value.parse(body) ?? std.json.Value.Null;
+                        let model_v = vbody_val.get_view("model");
+                        let model_ok = model_v is .Some(mv) && (mv.as_str() ?? "") == alias;
+                        if !model_ok {
+                            enc_err = M85_BAD_REQUEST_HINT;
+                        } else {
+                            if vbody_val.get_view("max_tokens") is .Some(mv) { qmax_new = mv.as_u64() ?? 0u64; }
+                            if vbody_val.get_view("max_completion_tokens") is .Some(mv) { qmax_new = mv.as_u64() ?? 0u64; }
+                            if vbody_val.get_view("stream") is .Some(sv) {
+                                if sv.as_bool() is .Some(b) { qstream = b; } else { enc_err = M85_BAD_REQUEST_HINT; }
+                            }
+                            if vbody_val.get_view("enable_thinking") is .Some(ev) {
+                                if ev.as_bool() is .Some(th) { qenable = th; } else { enc_err = M85_BAD_REQUEST_HINT; }
+                            }
+                            // M307: the model capability gate - refuse video for a model whose
+                            // vocabulary carries no <|video_pad|> token (248057), BEFORE the frame
+                            // sampling / the encode / the prompt. A named 400 (not the 500 encode lane).
+                            if !m303_model_supports_video(path) {
+                                video_gate_bad = true;
+                            } else {
+                                // the real frame sampling (the m299 sample_frames)
+                                let (scode, sidx, sreason) = m303_video_sample(viframes.len().to_i64(), visrcfps_bits, vifps_bits, vismaxf, vistemp);
+                                if scode != 0 { enc_err = sreason; }
+                                else if sidx.len() == 0u64 { enc_err = "the video frame sampling selected no frames"; }
+                                else {
+                                    // the real m161 image-pipeline encode of the selected frames
+                                    let (vec_, vblob2, vrows2, ereason2) = m303_video_encode(path, viframes.clone(), sidx);
+                                    if vec_ != 0 { enc_err = ereason2; }
+                                    else {
+                                        vis_blob_m = vblob2;
+                                        vis_pad_id = 248057u64;   // video_pad
+                                        // the video prompt (the two-frame groups with their timestamps)
+                                        let (vpc, vpids2, vpreason) = m303_video_prompt(reg, tok, vbody_val, vrows2, sidx.len().to_i64(), visrcfps_bits, qenable);
+                                        if vpc != 0 { enc_err = vpreason; }
+                                        else { prompt_ids_m = vpids2; }
+                                    }
+                                }
+                            }
+                        }
+                    } else if vhas {
+                        let vbody_val = std.json.Value.parse(body) ?? std.json.Value.Null;
+                        let model_v = vbody_val.get_view("model");
+                        let model_ok = model_v is .Some(mv) && (mv.as_str() ?? "") == alias;
+                        if !model_ok {
+                            enc_err = M85_BAD_REQUEST_HINT;
+                        } else {
+                            if vbody_val.get_view("max_tokens") is .Some(mv) { qmax_new = mv.as_u64() ?? 0u64; }
+                            if vbody_val.get_view("max_completion_tokens") is .Some(mv) { qmax_new = mv.as_u64() ?? 0u64; }
+                            if vbody_val.get_view("stream") is .Some(sv) {
+                                if sv.as_bool() is .Some(b) { qstream = b; } else { enc_err = M85_BAD_REQUEST_HINT; }
+                            }
+                            if vbody_val.get_view("enable_thinking") is .Some(ev) {
+                                if ev.as_bool() is .Some(th) { qenable = th; } else { enc_err = M85_BAD_REQUEST_HINT; }
+                            }
+                            // the encode runs the m195 pipeline's hooked encoder -> the Blood layer_norm
+                            // (m195_calls grows by 2*layers+1 per vision encode when BLOOD_M195_LAYERNORM=1).
+                            let (ecode, vblob, vrows, _embd, ereason) = m161_encode_images(path, vimages);
+                            vis_blob_m = vblob;
+                            if ecode != 0 {
+                                enc_err = ereason;
+                            } else {
+                                let (pcode, vpids, preason) = m161_vision_prompt(reg, tok, vbody_val, vrows, qenable);
+                                if pcode != 0 { enc_err = preason; }
+                                else { prompt_ids_m = vpids; }
+                            }
+                        }
+                    } else {
+                        let parsed = m85_parse_request(body, M126_CHAT_MAX_NEW, alias);
+                        if parsed is .None {
+                            enc_err = M85_BAD_REQUEST_HINT;
+                        } else {
+                            let .Some(qreq) = parsed else { ChatHttp.close(ac); continue; };
+                            qmax_new = qreq.max_new; qstream = qreq.stream; qenable = qreq.enable_thinking;
+                            let (tpids, terr) = m170_encode_prompt(reg, tok, qreq);
+                            prompt_ids_m = tpids; enc_err = terr;
+                        }
+                    }
+                    // M205: the malformed/oversize blob injection (video + image) - corrupts the encoded
+                    // GENI blob before the enqueue, exercising the bridge's bb88_geni_validate rejection
+                    // inside bb88_tb_enqueue_embeds -> a named 503, NOT a silent text inference.
+                    let inj = std.sys.Env.var("BLOOD_M205_INJECT_BAD").unwrap_or("");
+                    if (vishas || vhas) && inj == "trunc" && vis_blob_m.len() > 120u64 {
+                        let tl = vis_blob_m.len() - 100u64;
+                        let nb = Vec.with_capacity<u8>(tl);
+                        let ti = 0u64;
+                        while ti < tl { nb.push(vis_blob_m[ti]); ti += 1u64; }
+                        vis_blob_m = nb;
+                    } else if (vishas || vhas) && inj == "magic" && vis_blob_m.len() > 4u64 {
+                        vis_blob_m[0u64] = 0x78u8; vis_blob_m[1u64] = 0x56u8; vis_blob_m[2u64] = 0x34u8; vis_blob_m[3u64] = 0x12u8;
+                    } else if (vishas || vhas) && inj == "oversize" && vis_blob_m.len() > 24u64 {
+                        let oi = 0u64;
+                        while oi < 4096u64 { vis_blob_m.push(0xABu8); oi += 1u64; }
+                    }
+                    let vis_any = vishas || vhas;
+                    let prompt_ids = prompt_ids_m;
+                    let vis_blob = vis_blob_m;
+                    // M185/M279: the pure-Blood GENI pre-validation (the C++ bridge's bb88_geni_validate
+                    // mirror) - a bad blob is rejected with a named 400 BEFORE the bridge's C++ final
+                    // check (bb88_tb_enqueue_embeds). The C++ check stays (the runtime defense); the
+                    // Blood pre-validation catches the bad blobs at the HTTP layer. The BLOOD_M185_INJECT_BAD
+                    // test hook corrupts the encoded blob (nan/trunc/magic) to exercise the rejection over
+                    // HTTP. Per-slot isolation: the pre-validation runs on THIS request's encoded blob +
+                    // the vision prompt (the bound slot's GENI inbox).
+                    let m185_blob = vis_blob.clone();
+                    let m185_inject = std.sys.Env.var("BLOOD_M185_INJECT_BAD").unwrap_or("");
+                    if vis_any && m185_inject == "nan" && m185_blob.len() > 24u64 {
+                        m185_blob[20u64] = 0xFFu8; m185_blob[21u64] = 0xFFu8; m185_blob[22u64] = 0xFFu8; m185_blob[23u64] = 0xFFu8;
+                    } else if vis_any && m185_inject == "trunc" && m185_blob.len() > 120u64 {
+                        let trunc_len = m185_blob.len() - 100u64;
+                        let nb = Vec.with_capacity<u8>(trunc_len);
+                        let tbi = 0u64;
+                        while tbi < trunc_len { nb.push(m185_blob[tbi]); tbi += 1u64; }
+                        m185_blob = nb;
+                    } else if vis_any && m185_inject == "magic" && m185_blob.len() > 4u64 {
+                        m185_blob[0u64] = 0x78u8; m185_blob[1u64] = 0x56u8; m185_blob[2u64] = 0x34u8; m185_blob[3u64] = 0x12u8;
+                    }
+                    let m185_bad = false;
+                    let m185_reason = "";
+                    if vis_any && enc_err == "" && prompt_ids.len() > 0u64 {
+                        let m185_res = m185_geni_validate(prompt_ids.view_of(), prompt_ids.len(), vis_pad_id.to_i64(), 248320i64,
+                                                          m185_blob.view_of(), m185_blob.len(), 64u64, 4096u64, 67108864u64);
+                        if !m185_res.ok { m185_bad = true; m185_reason = m185_res.reason; }
+                    }
+                    if m185_bad {
+                        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        metrics = m;
+                        m85_error(ac, "400 Bad Request", "m185 pre-validation: $m185_reason");
+                        ChatHttp.close(ac);
+                    } else if video_gate_bad {
+                        // M307: the model capability gate failed - a named 400 (the model's vocabulary
+                        // carries no <|video_pad|> token), not the 500 encode lane.
+                        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        metrics = m;
+                        m85_error(ac, "400 Bad Request", "the model does not support video (its vocabulary has no <|video_pad|> token)");
+                        ChatHttp.close(ac);
+                    } else if enc_err != "" {
+                        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        metrics = m;
+                        m85_error(ac, "500 Internal Server Error", "encode/prompt failed: $enc_err");
+                        ChatHttp.close(ac);
+                    } else if prompt_ids.len() == 0u64 || prompt_ids.len() + qmax_new > chat_context {
+                        let m2 = nm_kv_refused_admit(metrics);
+                        metrics = nm_finish(m2, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        m85_error(ac, "400 Bad Request", "prompt plus max_tokens exceeds the chat context ($chat_context)");
+                        ChatHttp.close(ac);
+                    } else {
+                        let created = ChatHttp.epoch();
+                        let t_req = ChatHttp.monotonic_ms();
+                        let prompt_u32: Vec<u32> = Vec.with_capacity(prompt_ids.len());
+                        let pi = 0u64;
+                        while pi < prompt_ids.len() { prompt_u32.push(prompt_ids[pi].to_u32()); pi += 1u64; }
+                        // bind a free slot (role-tracked occupancy); the vision request enqueues to the
+                        // slot's GENI inbox (m170tb_enqueue_embeds), the text request the bare enqueue.
+                        let bound_slot = 18446744073709551615u64;
+                        let si2 = 0u64;
+                        while si2 < batch_n && bound_slot == 18446744073709551615u64 {
+                            if !slot_busy[si2] {
+                                let erc = if vis_any {
+                                    BB88Bridge.m170tb_enqueue_embeds(h, si2, prompt_u32.view_of(), vis_pad_id, vis_blob.view_of()[0..vis_blob.len()], qmax_new)
+                                } else {
+                                    BB88Bridge.m170tb_enqueue(h, si2, prompt_u32.view_of(), qmax_new)
+                                };
+                                if erc == 0 {
+                                    slot_busy[si2] = true;
+                                    bound_slot = si2;
+                                }
+                            }
+                            si2 += 1u64;
+                        }
+                        if bound_slot == 18446744073709551615u64 {
+                            let m2 = nm_queue_refused_full(metrics);
+                            metrics = nm_finish(m2, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                            m85_error(ac, "503 Service Unavailable", "all $batch_n tb slots are busy; retry after one frees");
+                            ChatHttp.close(ac);
+                        } else {
+                            metrics = nm_submit(metrics, tag, t_req * 1_000_000u64);
+                            if qstream {
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+                                let _s = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                                let _r = m85_sse_chunk(ac, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias);
+                            }
+                            let cl = M170Client { sock: ac, slot: bound_slot, tag: tag, created: created, stream: qstream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64 };
+                            clients.push(cl);
+                        }
+                    }
+                }
+            } else if req.method == "GET" {
+                m85_error(ac, "404 Not Found", "route unavailable");
+                ChatHttp.close(ac);
+            } else {
+                nt_405(ac, "GET", false);
+                ChatHttp.close(ac);
+            }
+            let ac2 = ChatHttp.accept(listener, 1u32);
+            if ac2 == 18446744073709551615u64 || ac2 == 0u64 { break; }
+            ac = ac2;
+        }
+        // ---- the step pass: ONE pass over EVERY active client. Poll THAT client's slot ring (its own
+        // poll ownership), append the new tokens, forward the delta as SSE. The bridge's tb loop has
+        // already run this pass's decode-ready slots through ONE stock decode_batch + ONE decode_kept
+        // - the tensor-level batched decode pass. ----
+        let clients2: Vec<M170Client> = Vec.new();
+        let i = 0u64;
+        while i < clients.len() {
+            let .Some(cl) = clients.get_cloned(i) else { i += 1u64; continue; };
+            i += 1u64;
+            if !cl.active { continue; }
+            let cl_sock = cl.sock;
+            let cl_tag = cl.tag;
+            let cl_created = cl.created;
+            let cl_stream = cl.stream;
+            let cl_slot = cl.slot;
+            let cl_prompt_tokens = cl.prompt_tokens;
+            // a gone client: cancel ONLY this slot; the other slots keep running.
+            if cl_stream && ChatHttp.connected(cl_sock) != 1 {
+                let _crc = BB88Bridge.m170tb_cancel(h, cl_slot);
+                slot_busy[cl_slot] = false;
+                let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                metrics = nm_finish(metrics, cl_tag, now, cl.gen.len(), "cancel");
+                metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
+                ChatHttp.close(cl_sock);
+                continue;
+            }
+            // poll this slot's own ring: packed = n + state*1000000 (state 0 idle/1 busy/2 done/3 cancelled)
+            let tokbuf: Vec<u32> = Vec.filled<u32>(256u64, 0u32);
+            let packed = BB88Bridge.m170tb_poll(h, cl_slot, mut tokbuf.items.slice_mut(0u64, 256u64));
+            let gone = false;
+            if packed >= 0 {
+                let state = packed / 1000000;
+                let n = (packed % 1000000).to_u64();
+                let j = 0u64;
+                while j < n && !gone {
+                    let tid = tokbuf.items[j].to_u64();
+                    cl.gen.push(tid);
+                    let piece = m85_token_bytes(reg, tok, tid)?;
+                    if cl_stream {
+                        let (eok, _edn) = m85_emit_token_piece(cl_sock, cl_tag, cl_created, piece, mut cl.pending, alias);
+                        if !eok { gone = true; }
+                    }
+                    j += 1u64;
+                }
+                if j > 0 { cl.gen_sent = cl.gen.len(); }
+                if cl.t_first_ns == 0u64 && cl.gen.len() > 0 { cl.t_first_ns = ChatHttp.monotonic_ms() * 1_000_000u64; }
+                // a gone client mid-stream: cancel this slot only
+                if gone {
+                    let _crc = BB88Bridge.m170tb_cancel(h, cl_slot);
+                    slot_busy[cl_slot] = false;
+                    let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                    metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                    metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                    metrics = nm_finish(metrics, cl_tag, now, cl.gen.len(), "cancel");
+                    metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
+                    ChatHttp.close(cl_sock);
+                    continue;
+                }
+                // done (state 2) or cancelled (state 3): finish this request, free the slot
+                if state == 2 || state == 3 {
+                    let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                    let gen_count = cl.gen.len();
+                    let prompt_len = cl_prompt_tokens;
+                    let total = prompt_len + gen_count;
+                    let gen64: Vec<u64> = Vec.with_capacity(gen_count);
+                    let gi = 0u64;
+                    while gi < cl.gen.len() { gen64.push(cl.gen[gi]); gi += 1u64; }
+                    let is_stop = gen_count > 0u64 && m89_is_stop(stop_ids, gen64[gen_count - 1u64]);
+                    let cancelled = state == 3;
+                    let finish_s = if cancelled { "\"cancel\"" } else if is_stop { "\"stop\"" } else { "\"length\"" };
+                    let reason = if cancelled { "cancel" } else if is_stop { "stop" } else { "length" };
+                    let model_j = std.json.encode(alias);
+                    if cl_stream {
+                        if !cl.pending.is_empty() {
+                            let lossy = std.json.encode(std.text.from_utf8_lossy(cl.pending.view_of()));
+                            let _f = m85_sse_chunk(cl_sock, cl_tag, cl_created, "{\"content\":$lossy}", alias);
+                            cl.pending.clear();
+                        }
+                        let fin_line = "data: {\"id\":\"chatcmpl-m85-$cl_tag\",\"object\":\"chat.completion.chunk\",\"created\":$cl_created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish_s}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+                        let _s = ChatHttp.send(cl_sock, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+                        let _d = ChatHttp.send(cl_sock, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+                    } else {
+                        let content = decoded_text(reg, tok, gen64.view_of(), 0i32)?;
+                        let content_j = std.json.encode(content);
+                        let prompt_ids_j = std.json.encode(cl.prompt_ids);
+                        let gen_ids_j = std.json.encode(gen64);
+                        let request_ms = (now - cl.t_req_ns) / 1_000_000u64;
+                        let body = "{\"id\":\"chatcmpl-m85-$cl_tag\",\"object\":\"chat.completion\",\"created\":$cl_created,\"model\":$model_j,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content_j},\"finish_reason\":$finish_s}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish_s,\"load_ms\":$load_ms,\"request_ms\":$request_ms}}";
+                        m85_json_response(cl_sock, "200 OK", body);
+                    }
+                    metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                    metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                    metrics = nm_finish(metrics, cl_tag, now, gen_count, reason);
+                    metrics = nm_add_prompt_tokens(metrics, prompt_len);
+                    ChatHttp.close(cl_sock);
+                    slot_busy[cl_slot] = false;
+                    cl.active = false;
+                }
+                // M337: state4 admission ROOM (kv_back refused, no room) / state5 admission ERROR. state2 (done)
+                // is the normal HTTP200 length finish (even zero IDs), so the admission refusal/error use
+                // state4/state5, NOT state2 (Luna M337). state4 -> HTTP503 (room) / SSE error event (not a
+                // normal finish_reason length + [DONE]). state5 -> HTTP500 (error) / SSE error event. The slot's
+                // ring is empty at admission refusal/error (no tokens generated), so drain-before-reuse is a
+                // no-op; the active count is decremented once; the metrics finish reason is the admission error.
+                else if state == 4 || state == 5 {
+                    let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                    let gen_count = cl.gen.len();
+                    let prompt_len = cl_prompt_tokens;
+                    let is_room = state == 4;
+                    let reason = if is_room { "admission_room" } else { "admission_error" };
+                    let err_msg = if is_room { "admission refused: no KV room (the tb_loop admission could not back this slot's KV; a progressing peer has not freed room yet)" } else { "admission error: kv_back failed" };
+                    if cl_stream {
+                        // SSE error event (not a normal finish_reason length + [DONE]).
+                        let err_line = "data: {\"error\":{\"message\":\"$err_msg\",\"type\":\"admission\",\"code\":$state}}\n\n";
+                        let _s = ChatHttp.send(cl_sock, std.bytes.of_str(err_line), M136_SEND_TIMEOUT_MS);
+                    } else {
+                        let status_s = if is_room { "503 Service Unavailable" } else { "500 Internal Server Error" };
+                        m85_error(cl_sock, status_s, err_msg);
+                    }
+                    metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                    metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                    metrics = nm_finish(metrics, cl_tag, now, gen_count, reason);
+                    metrics = nm_add_prompt_tokens(metrics, prompt_len);
+                    ChatHttp.close(cl_sock);
+                    slot_busy[cl_slot] = false;
+                    cl.active = false;
+                }
+            }
+            if cl.active { clients2.push(cl); }
+        }
+        clients = clients2;
+        let n_busy = 0u64;
+        let si3 = 0u64;
+        while si3 < batch_n {
+    if slot_busy[si3] { n_busy += 1u64; }
+    si3 += 1u64;
+}
+        metrics = nm_set_live(metrics, n_busy, 0u64);
+    }
+    return status;
+}
+
+fn m170_serve_local(path: str, real: bool, alias: str) -> u8
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, MuseTok, GemmaTok, MistralTok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    let layout_text = "";
+    for entry in pack.sections {
+        if entry.name == "experts.layout" {
+            let lraw = if use_m175 { m175_read(id, entry.offset, entry.bytes)? } else { range(id, entry.offset, entry.bytes)? };
+            layout_text = utf8(lraw.view_of())?;
+            break;
+        }
+    }
+    let rid = mr_identify(pack.meta, layout_text);
+    let eff_alias = if alias.len() > 0u64 { alias.clone() } else { CHAT_MODEL };
+    let chat_arch = "";
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(a) { chat_arch = a.as_str() ?? ""; }
+    }
+    if chat_arch != "qwen4exp" {
+        fail Invalid { reason: "m170cb: the continuous-batching lane serves qwen4exp (this pack names '$chat_arch')" };
+    }
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let tok = tokenizer_for(mut reg, id, pack)?;
+    defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
+    let eos = EMBED_VOCAB;
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("tokenizer.ggml.eos_token_id") is .Some(stop) {
+            eos = stop.as_u64() ?? EMBED_VOCAB;
+        }
+    }
+    let chat_context = m126_chat_context();
+    // ONE bridge, BLOOD_M170_TENSOR_BATCH=N sessions (the DLL reads the env at open). N must be > 1.
+    let lr = BB88Bridge.load(if real { 1u64 } else { 0u64 });
+    if lr != 0 { fail Invalid { reason: "m170_bridge_load_rc=$lr" }; }
+    let orc = if real {
+        BB88Bridge.open_real(std.bytes.of_str(path), chat_context, M126_CHAT_MAX_NEW_CAP, 22000u64, 5u64, 1024u64, 0u64)
+    } else {
+        BB88Bridge.open_mock(chat_context, M126_CHAT_MAX_NEW_CAP)
+    };
+    if orc != 0 { fail Invalid { reason: "m170_open_rc=$orc" }; }
+    let h = BB88Bridge.handle();
+    let _wi = wait_idle(h);
+    let batch_n = BB88Bridge.m170tb_batch_n(h).to_u64();
+    if batch_n < 2u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "m170cb needs BLOOD_M170_TENSOR_BATCH=N with N>1 (got $batch_n); the serial lane is m89chat" };
+    }
+    let metrics = nm_new(eff_alias.clone(), chat_context, batch_n);
+    let port = m136_resolve_port().to_u64();
+    if port == 0u64 { let _rel = BB88Bridge.release(h); fail Invalid { reason: "loopback_listen" }; }
+    let listener = ChatHttp.listen(port.to_u32());
+    if listener == 0u64 { let _rel = BB88Bridge.release(h); fail Invalid { reason: "loopback_listen" }; }
+    defer { ChatHttp.close(listener); }
+    let arm = if real { "REAL single NVFP4 Engine, weights loaded once, N slots in ONE tensor-level batch decode per pass" } else { "CPU mock, synthetic tokens no CUDA, N slots in ONE synthetic batch round per pass" };
+    let banner = "M170 tensor-level batched lane (ONE bridge, BLOOD_M170_TENSOR_BATCH=$batch_n independent sessions/slots over ONE Engine - own KV/GDN/PLE, own ring, own cancel; the tb loop runs every pass's decode-ready slots through ONE stock decode_batch + ONE decode_kept - the tensor-level batched decode pass; prompt reads stay per-slot prefill_chunk (stock's batched prompt-read rounds = the next increment); M164's per-session interleaving (m164cb) and M162's sequential lane (m157shared) untouched; $arm) listening on http://127.0.0.1:$port\n";
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed { let _rel = BB88Bridge.release(h); return 4u8; }
+    let status = m170_serve_loop(reg.view_of(), listener, path, real, tok, eos, 0u64, port, eff_alias, rid.model.clone(), rid.quant.clone(), h, batch_n, metrics)?;
+    return status;
+}

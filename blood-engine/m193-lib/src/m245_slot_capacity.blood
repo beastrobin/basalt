@@ -1,0 +1,188 @@
+namespace bbm5a
+
+// M245: the expert tiers' slot / home capacity sizing in pure Blood - the host sizing / scaling /
+// capacity decisions the stock ExpertTier open / plan / lend / peer / split and the memory_plan consume.
+// Blood is the decision-maker; C keeps the irreplaceable device memory, the file reads, the CUDA
+// handles and the ExpertTier state. The functions:
+//   split_ram_share   - the host RAM room a tier of n_layers of total_layers MoE layers counts toward
+//                       plan_homes's ram_cap (the whole machine's expert RAM shared by layer count);
+//   peer_stripe_share - the target fraction of top GPU-resident ranks a peer card gets by memory
+//                       bandwidth for uniform-blob layers (0 when the blobs vary, the bandwidth is
+//                       unknown, or the peer is under 40% of the main card);
+//   slots_beside      - slots per layer that fit in free_bytes with keep left free, at most most;
+//   homes_beside      - homes per layer fitting free_bytes with keep left and per_off more for each of
+//                       the most experts a layer leaves off the card;
+//   grow_slots        - extra slots per layer beside per_layer open ones, within the expert count and cap;
+//   kv_floor_credit   - the bytes of a KV floor held before the tier opens that an arrangement counts free;
+//   reclaim_slots     - slots per layer a lent arena opens again with;
+//   split_counts      - what each card holds of every layer when the block deal gave it homes slots;
+//   slot_state_room   - the bytes of slot state a start keeps free beside the tier.
+// Constants: peer_stripe_share's 40% peer-bandwidth floor.
+//
+// Input `in` (little-endian), `in[0]` = mode. Floats are IEEE bits (f64 in a u64).
+//   mode 0 (split_ram_share): [8] whole_room, [16] n_layers, [24] total_layers. out [0] share.
+//   mode 1 (peer_stripe_share): [8] main_gbps (f64), [16] peer_gbps (f64), [24] uniform. out [0] share (f64).
+//   mode 2 (slots_beside): [8] free_bytes, [16] keep, [24] one_each, [32] most (i64). out [0] slots.
+//   mode 3 (homes_beside): [8] free_bytes, [16] keep, [24] one_each, [32] per_off, [40] most (i64). out [0] homes.
+//   mode 4 (grow_slots): [8] free_bytes, [16] room, [24] floor, [32] one_each, [40] per_layer (i64),
+//        [48] n_expert (i64), [56] cap (i64). out [0] slots.
+//   mode 5 (kv_floor_credit): [8] floor_bytes, [16] one_conv, [24] caches, [32] beside, [40] modules. out [0] credit.
+//   mode 6 (reclaim_slots): [8] free_bytes, [16] room, [24] floor, [32] one_each, [40] lent (i64). out [0] slots.
+//   mode 7 (split_counts): [8] homes (i64), [16] n (cards), [24] all_unit, [32+ n*8] block_unit[n].
+//        out [0+ n*8] per[n].
+//   mode 8 (slot_state_room): [8] slot, [16] slots, [24] frozen. out [0] room.
+
+const M245_PEER_MIN_FRAC: f64 = 0.4f64
+
+fn m245_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m245_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn m245_f64(bits: u64) -> f64 { return f64.from_bits(bits); }
+fn m245_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn m245_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+// slots_beside: slots per layer fitting free_bytes with keep left free, at most most.
+fn m245_slots_beside(free_bytes: u64, keep: u64, one_each: u64, most: i64) -> i64 {
+    if free_bytes <= keep || one_each == 0u64 || most <= 0i64 { return 0i64; }
+    let n = (free_bytes - keep) / one_each;
+    if n < (most).to_u64() { n.to_i64() } else { most }
+}
+
+@export("m245_slot_capacity")
+pub fn m245_slot_capacity(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m245: input too short"); return 1u64; }
+    let mode = m245_rd(inp, 0u64);
+
+    if mode == 0u64 {   // split_ram_share.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m245: split_ram_share input too short"); return 1u64; }
+        let whole_room = m245_rd(inp, 8u64);
+        let n_layers = m245_rd(inp, 16u64).to_i64();
+        let total_layers = m245_rd(inp, 24u64).to_i64();
+        if n_layers <= 0i64 || total_layers <= n_layers { m245_wr(mut out, 0u64, whole_room); return 0u64; }
+        let n = n_layers.to_u64();
+        let t = total_layers.to_u64();
+        m245_wr(mut out, 0u64, (whole_room / t) * n + (whole_room % t) * n / t);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // peer_stripe_share.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m245: peer_stripe_share input too short"); return 1u64; }
+        let main_gbps = m245_f64(m245_rd(inp, 8u64));
+        let peer_gbps = m245_f64(m245_rd(inp, 16u64));
+        let uniform = m245_rd(inp, 24u64) != 0u64;
+        if !uniform || main_gbps <= 0.0f64 || peer_gbps <= 0.0f64 { m245_wr(mut out, 0u64, 0u64); return 0u64; }
+        if peer_gbps < M245_PEER_MIN_FRAC * main_gbps { m245_wr(mut out, 0u64, 0u64); return 0u64; }
+        let share = peer_gbps / (main_gbps + peer_gbps);
+        m245_wr(mut out, 0u64, share.to_bits());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // slots_beside.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m245: slots_beside input too short"); return 1u64; }
+        let slots = m245_slots_beside(m245_rd(inp, 8u64), m245_rd(inp, 16u64), m245_rd(inp, 24u64), m245_rd(inp, 32u64).to_i64());
+        m245_wr(mut out, 0u64, slots.to_u64());
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // homes_beside.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m245: homes_beside input too short"); return 1u64; }
+        let free_bytes = m245_rd(inp, 8u64);
+        let keep = m245_rd(inp, 16u64);
+        let one_each = m245_rd(inp, 24u64);
+        let per_off = m245_rd(inp, 32u64);
+        let most = m245_rd(inp, 40u64).to_i64();
+        if most <= 0i64 || (per_off > 0u64 && per_off >= one_each) { m245_wr(mut out, 0u64, 0u64); return 0u64; }
+        let homes = m245_slots_beside(free_bytes, keep + most.to_u64() * per_off, one_each - per_off, most);
+        m245_wr(mut out, 0u64, homes.to_u64());
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // grow_slots.
+        if inp.len() < 64u64 { m193_write_str(mut err, "m245: grow_slots input too short"); return 1u64; }
+        let free_bytes = m245_rd(inp, 8u64);
+        let room = m245_rd(inp, 16u64);
+        let floor = m245_rd(inp, 24u64);
+        let one_each = m245_rd(inp, 32u64);
+        let per_layer = m245_rd(inp, 40u64).to_i64();
+        let n_expert = m245_rd(inp, 48u64).to_i64();
+        let cap = m245_rd(inp, 56u64).to_i64();
+        let limit = if cap >= 0i64 && cap < n_expert { cap } else { n_expert };
+        let slots = m245_slots_beside(free_bytes, room + floor, one_each, limit - per_layer);
+        m245_wr(mut out, 0u64, slots.to_u64());
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // kv_floor_credit.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m245: kv_floor_credit input too short"); return 1u64; }
+        let floor_bytes = m245_rd(inp, 8u64);
+        let one_conv = m245_rd(inp, 16u64);
+        let caches = m245_rd(inp, 24u64);
+        let beside = m245_rd(inp, 32u64);
+        let modules = m245_rd(inp, 40u64);
+        let room = if beside > modules { beside - modules } else { 0u64 };
+        m245_wr(mut out, 0u64, m245_min_u(m245_min_u(floor_bytes, one_conv), m245_min_u(caches, room)));
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // reclaim_slots.
+        if inp.len() < 48u64 { m193_write_str(mut err, "m245: reclaim_slots input too short"); return 1u64; }
+        let free_bytes = m245_rd(inp, 8u64);
+        let room = m245_rd(inp, 16u64);
+        let floor = m245_rd(inp, 24u64);
+        let one_each = m245_rd(inp, 32u64);
+        let lent = m245_rd(inp, 40u64).to_i64();
+        let whole = m245_slots_beside(free_bytes, floor, one_each, lent);
+        if whole == lent { m245_wr(mut out, 0u64, lent.to_u64()); return 0u64; }
+        let slots = m245_slots_beside(free_bytes, room + floor, one_each, lent);
+        m245_wr(mut out, 0u64, slots.to_u64());
+        return 0u64;
+    }
+
+    if mode == 7u64 {   // split_counts.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m245: split_counts input too short"); return 1u64; }
+        let homes = m245_rd(inp, 8u64).to_i64();
+        let n = m245_rd(inp, 16u64);
+        let all_unit = m245_rd(inp, 24u64);
+        let need = 32u64 + n * 8u64;
+        if inp.len() < need { m193_write_str(mut err, "m245: split_counts input too short"); return 1u64; }
+        let c = 0u64;
+        while c < n {
+            let bu = m245_rd(inp, 32u64 + c * 8u64);
+            let per = if homes <= 0i64 || all_unit == 0u64 {
+                0i64
+            } else {
+                m245_min_i(homes, (homes.to_u64() * bu / all_unit).to_i64())
+            };
+            m245_wr(mut out, c * 8u64, per.to_u64());
+            c += 1u64;
+        }
+        return 0u64;
+    }
+
+    if mode == 8u64 {   // slot_state_room.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m245: slot_state_room input too short"); return 1u64; }
+        let slot = m245_rd(inp, 8u64);
+        let slots = m245_rd(inp, 16u64);
+        let frozen = m245_rd(inp, 24u64) != 0u64;
+        m245_wr(mut out, 0u64, slot * (if frozen && slots > 1u64 { slots } else { 1u64 }));
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m245: unknown mode");
+    return 1u64;
+}

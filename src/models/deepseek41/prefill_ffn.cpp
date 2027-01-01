@@ -51,6 +51,17 @@ PrefillFfnImpl::~PrefillFfnImpl() {
 }
 
 bool PrefillFfnImpl::iq_layer(const ExpertLayer& el) const {
+    // MF28: the prefill_ffn iq layer gate in pure Blood under BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING (mode 2): has_iq
+    // && iq_allowed && iq_supported -> 1 (the layer runs the IQ path); else 0.
+#ifdef BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING
+    if (basalt::core::mf28::blood_mf28_enabled()) {
+        auto iq_layer_b = basalt::core::mf28::blood_prefill_ffn_iq_layer(has_iq_,
+                prefillp::iq_prefill_allowed(m_.cards(), layer_is_exl3(el), el.has_per_expert()),
+                basalt::prefill::iq::supported(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert));
+        if (basalt::core::mf28::last_status() == basalt::core::mf28::Mf28Status::Ok)
+            return iq_layer_b != 0;
+    }
+#endif
     return has_iq_ && prefillp::iq_prefill_allowed(m_.cards(), layer_is_exl3(el), el.has_per_expert()) &&
            basalt::prefill::iq::supported(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert);
 }
@@ -66,6 +77,17 @@ int PrefillFfnImpl::iq_vram_slice_tokens(int T) const {
 }
 
 bool PrefillFfnImpl::all_vram_iq(int il, int T) const {
+    // MF28: the prefill_ffn all-VRAM IQ gate in pure Blood under BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING (mode 5):
+    // !has_iq || !has_tier || has_share || il < tier_lo -> 0 (false, the layer is not all-VRAM IQ); else 1 (proceed to
+    // the per-expert check).
+#ifdef BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING
+    if (basalt::core::mf28::blood_mf28_enabled()) {
+        auto gate = basalt::core::mf28::blood_prefill_ffn_all_vram_iq_gate(has_iq_, tier_ != nullptr, has_share(),
+                (uint64_t) il, (uint64_t) tier_lo_);
+        if (basalt::core::mf28::last_status() == basalt::core::mf28::Mf28Status::Ok && gate == 0)
+            return false;
+    }
+#endif
     if (!tier_ || has_share() || il < tier_lo_) return false;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     if (!iq_layer(el) || iq_vram_slice_tokens(T) <= 0) return false;
@@ -131,6 +153,17 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
     max_rows_ = prefillp::stage_rows(K, cap_, g_.n_expert);
+    // MF28: the prefill stage rows in pure Blood under BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING (mode 3): experts ==
+    // 384 && n_used == 6 && chunk == kHomeChunk (8192) -> 3 * kHomeChunk / 2 = 12288; else rows = chunk * n_used, least
+    // = kShortChunk (1024) * n_used, rows < least ? least : rows > kStageRows (16384) ? kStageRows : rows ((token, slot)
+    // rows one expert launch of a chunk handles).
+#ifdef BLOOD_MF28_DEEPSEEK41_PREFILL_SCHEDULING
+    if (basalt::core::mf28::blood_mf28_enabled()) {
+        auto rows_b = basalt::core::mf28::blood_prefill_stage_rows((uint64_t) K, (uint64_t) cap_, (uint64_t) g_.n_expert);
+        if (basalt::core::mf28::last_status() == basalt::core::mf28::Mf28Status::Ok)
+            max_rows_ = (int64_t) rows_b;
+    }
+#endif
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.

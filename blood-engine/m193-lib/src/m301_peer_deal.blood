@@ -1,0 +1,381 @@
+namespace bbm5a
+
+// M301: the gpu-mode peer deal in pure Blood (src/model/peer_hooks.cpp deal_peers). Blood plans the deal
+// of what a model divides among its peers (the main card runs every layer, the others help): the block
+// deal (each peer a contiguous block of layers, the same experts in every layer of it, by split_by_bytes)
+// or the expert deal (one by one, hottest first, by deal_experts), the gpu-share cap on the peers' rooms,
+// the measured-link shares, the refusal of a peer that would hold nothing, and the prompt stages. C keeps
+// the peer_shares / shares_for reading (the GpuCards gpu-share / free-VRAM / bandwidth config), the
+// peer_holds_nothing refusal text and the device memory; the split_by_bytes DP (M241), split_layers
+// (M237), deal_experts and stage_cuts are inlined here so the deal is self-contained.
+//
+// Flat `out` layout (all little-endian u64; signed as two's complement; f64 as IEEE bits):
+//   [0] error (0 none, 1 a peer would hold nothing)  [8] refuse_card  [16] refuse_why (0 main holds all,
+//   1 no room)  [24] homes  then first[n] [32..], end[n], owner[unit_n], held[n], bytes[n],
+//   stage_first[n] at the offsets the caller computes from n / unit_n.
+//
+// mode 0 in: [8] n  [16] peers (n-1)  [24] deal (0 None, 1 Blocks, 2 Experts)  [32] unit_n  [40]
+//   block_most  [48] main_holds_all  [56] given  [64] stage_layers  [72] stage_lo  [80] n_layers
+//   [88] rooms_at  [96] reserves_at  [104] shares_at  [112] stage_shares_at  [120] link_gbps_at
+//   [128] unit_at.  rooms[]/shares[]/stage_shares[]/link_gbps[] are n entries; reserves[] is peers;
+//   unit[] is unit_n; shares[] is the peer_shares(Experts) result (peers' normalized shares),
+//   stage_shares[] is shares_for(Stages).of (per card), link_gbps[] is the measured links (0 main/unknown).
+
+fn m301_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m301_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8();
+        i += 1;
+    }
+}
+
+fn m301_f(bits: u64) -> f64 { return f64.from_bits(bits); }
+fn m301_bits(x: f64) -> u64 { return std.f64.to_bits(x); }
+fn m301_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn m301_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+fn m301_fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn m301_fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+// i64 as two's complement u64.
+fn m301_i64(x: u64) -> i64 { return x.to_i64(); }
+
+// normalized (multi_gpu.cpp): sum, known = all > 0; out[i] = known ? w[i] / sum : 1 / size.
+// writes n f64 bits to `o` at 0.
+fn m301_normalized(w: [f64; 16], n: u64, mut o: [u8; 128]) {
+    let sum = 0.0f64;
+    let known = n > 0u64;
+    let i = 0u64;
+    while i < n {
+        if w[i] <= 0.0f64 { known = false; }
+        sum = sum + w[i];
+        i += 1;
+    }
+    let eq = if n == 0u64 { 0.0f64 } else { 1.0f64 / n.to_f64() };
+    i = 0u64;
+    while i < n {
+        let v = if known && sum > 0.0f64 { w[i] / sum } else { eq };
+        m301_wr(mut o, i * 8u64, m301_bits(v));
+        i += 1;
+    }
+}
+
+@export("m301_peer_deal")
+pub fn m301_peer_deal(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m301: input too short"); return 1u64; }
+    let mode = m301_rd(inp, 0u64);
+    if mode != 0u64 { m193_write_str(mut err, "m301: unknown mode"); return 1u64; }
+    if inp.len() < 136u64 { m193_write_str(mut err, "m301: deal_peers input too short"); return 1u64; }
+    let n = m301_rd(inp, 8u64);
+    let peers = m301_rd(inp, 16u64);
+    let deal = m301_rd(inp, 24u64);
+    let unit_n = m301_rd(inp, 32u64);
+    let block_most = m301_rd(inp, 40u64);
+    let main_holds_all = m301_rd(inp, 48u64);
+    let given = m301_rd(inp, 56u64);
+    let stage_layers = m301_rd(inp, 64u64);
+    let stage_lo = m301_rd(inp, 72u64);
+    let n_layers = m301_rd(inp, 80u64);
+    let rooms_at = m301_rd(inp, 88u64);
+    let reserves_at = m301_rd(inp, 96u64);
+    let shares_at = m301_rd(inp, 104u64);
+    let stage_shares_at = m301_rd(inp, 112u64);
+    let link_gbps_at = m301_rd(inp, 120u64);
+    let unit_at = m301_rd(inp, 128u64);
+    // All arrays are bounded by the caller's slices. The unit list is borrowed directly:
+    // Qwen4 peer copies may contain every expert (e.g. 10,240), not just 2,560.
+    if n < 2u64 || n > 16u64 || peers != n-1u64 || deal > 2u64 ||
+       block_most > 2147483647u64 || stage_layers > 2147483647u64 || n_layers > 2147483647u64 {
+        return 2u64;
+    }
+    if rooms_at != 136u64 || reserves_at != rooms_at+n*8u64 ||
+       shares_at != reserves_at+peers*8u64 || stage_shares_at != shares_at+n*8u64 ||
+       link_gbps_at != stage_shares_at+n*8u64 || unit_at != link_gbps_at+n*8u64 ||
+       unit_at > inp.len() || unit_n > (inp.len()-unit_at)/8u64 {
+        return 1u64;
+    }
+    if out.len() < 32u64+n*40u64 || unit_n > (out.len()-32u64-n*40u64)/8u64 {
+        return 1u64;
+    }
+    // The block DP has 2048 entries; shape outside that domain must take the stock path.
+    if deal == 1u64 && unit_n >= 2048u64/(peers+1u64) { return 2u64; }
+    // out array offsets (computed from n / unit_n).
+    let first_at = 32u64;
+    let end_at = first_at + n * 8u64;
+    let owner_at = end_at + n * 8u64;
+    let held_at = owner_at + unit_n * 8u64;
+    let bytes_at = held_at + n * 8u64;
+    let stage_first_at = bytes_at + n * 8u64;
+    // n < 2: no peers, empty placement.
+    if n < 2u64 {
+        m301_wr(mut out, 0u64, 0u64); m301_wr(mut out, 8u64, 0u64); m301_wr(mut out, 16u64, 0u64);
+        m301_wr(mut out, 24u64, 0u64);
+        return 0u64;
+    }
+    // the peers' rooms + reserves (room[1..n], reserve_for(i-1)).
+    let rooms = [0u64; 16];
+    let reserves = [0u64; 16];
+    let i = 0u64;
+    while i < peers {
+        rooms[i] = m301_rd(inp, rooms_at + (i + 1u64) * 8u64);
+        reserves[i] = m301_rd(inp, reserves_at + i * 8u64);
+        i += 1;
+    }
+    // shares (peer_shares Experts, peers' normalized), link_gbps, stage_shares.
+    let shares = [0.0f64; 16];
+    i = 0u64;
+    while i < peers {
+        shares[i] = m301_f(m301_rd(inp, shares_at + i * 8u64));
+        i += 1;
+    }
+    let link = [0.0f64; 16];
+    i = 0u64;
+    while i < n {
+        link[i] = m301_f(m301_rd(inp, link_gbps_at + i * 8u64));
+        i += 1;
+    }
+    let stage_sh = [0.0f64; 16];
+    i = 0u64;
+    while i < n {
+        stage_sh[i] = m301_f(m301_rd(inp, stage_shares_at + i * 8u64));
+        i += 1;
+    }
+    let homes = 0u64;
+    let error = 0u64;
+    let refuse_card = 0u64;
+    let refuse_why = 0u64;
+
+    if deal == 1u64 {   // Blocks.
+        // with gpu-share, each peer's room is capped at its share of them all; without, the rooms are the shares.
+        if given != 0u64 && peers > 1u64 {
+            let all = 0u64;
+            i = 0u64;
+            while i < peers { all = all + rooms[i]; i += 1; }
+            i = 0u64;
+            while i < peers {
+                let prod = shares[i] * all.to_f64();
+                let capped_u = if prod > 1.8446744073709552e19f64 {
+                    0xFFFFFFFFFFFFFFFFu64
+                } else { prod.to_u64() };
+                rooms[i] = m301_min(rooms[i], capped_u);
+                i += 1;
+            }
+        }
+        // split_by_bytes: the contiguous split (DP + binary search for the most second-card homes).
+        let L = unit_n;
+        let np = peers;
+        // from[c * (L + 1) + i]: where card c's block starts when the first c cards hold the first i layers, -1 cannot.
+        let from = [-1i64; 2048];
+        // split_layers default (even split): each = L / np, extra = L % np.
+        let lo = [0i64; 16];
+        let hi = [0i64; 16];
+        let each = if np > 0u64 { L / np } else { 0u64 };
+        let extra = if np > 0u64 { L % np } else { 0u64 };
+        {
+            let at = 0i64;
+            let c = 0u64;
+            while c < np {
+                lo[c] = at;
+                at = at + (each.to_i64()) + (if c < extra { 1 } else { 0 });
+                hi[c] = at;
+                c += 1;
+            }
+        }
+        homes = 0u64;
+        if np >= 1u64 && np <= L {
+            let blo = 1u64;
+            let bhi = block_most;
+            while blo <= bhi {
+                let mid = blo + (bhi - blo) / 2u64;
+                // fill(mid): DP.
+                let m = mid.to_i64();
+                i = 0u64;
+                while i < (np + 1u64) * (L + 1u64) { from[i] = -1i64; i += 1; }
+                from[0] = 0i64;
+                let ok = false;
+                let c = 0u64;
+                while c < np {
+                    let reserve = reserves[c];
+                    let cap = if rooms[c] > reserve { rooms[c] - reserve } else { 0u64 };
+                    let ii = 0u64;
+                    while ii < L {
+                        if from[(c * (L + 1u64) + ii)] < 0i64 { ii += 1; continue; }
+                        let sum = 0u64;
+                        let j = ii;
+                        while j < L {
+                            sum = sum + m301_rd(inp, unit_at+j*8u64);
+                            if m.to_u64() * sum > cap { break; }
+                            let idx = (c + 1u64) * (L + 1u64) + j + 1u64;
+                            if from[idx] < 0i64 { from[idx] = ii.to_i64(); }
+                            j += 1;
+                        }
+                        ii += 1;
+                    }
+                    c += 1;
+                }
+                if from[(np * (L + 1u64) + L)] >= 0i64 {
+                    ok = true;
+                    // backtrack lo/hi.
+                    let cc = np;
+                    let iii = L;
+                    while cc > 0u64 {
+                        hi[(cc - 1u64)] = iii.to_i64();
+                        iii = from[(cc * (L + 1u64)) + iii].to_u64();
+                        lo[(cc - 1u64)] = iii.to_i64();
+                        cc -= 1u64;
+                    }
+                    homes = mid;
+                } else { ok = false; }
+                if ok { blo = mid + 1u64; } else { if mid == 0u64 { break; } else { bhi = mid - 1u64; } }
+            }
+        }
+        // first[i + 1] = lo[i], end[i + 1] = hi[i] for i in 0..peers.
+        i = 0u64;
+        while i < peers {
+            m301_wr(mut out, first_at + (i + 1u64) * 8u64, lo[i].to_u64());
+            m301_wr(mut out, end_at + (i + 1u64) * 8u64, hi[i].to_u64());
+            i += 1;
+        }
+        if homes == 0u64 {
+            // the first peer whose block does not take one expert a layer (the first peer when none).
+            let card = 1u64;
+            if main_holds_all == 0u64 {
+                let ii = n;
+                while ii > 1u64 {
+                    ii -= 1u64;
+                    let one = 0u64;
+                    let f = m301_rd(inp, 0u64); // placeholder; first/end read from out.
+                    let fb = m301_rd(out, first_at + ii * 8u64).to_i64();
+                    let eb = m301_rd(out, end_at + ii * 8u64).to_i64();
+                    let l = fb;
+                    while l < eb { one = one + m301_rd(inp, unit_at+l.to_u64()*8u64); l += 1; }
+                    if rooms[(ii - 1u64)] < reserves[(ii - 1u64)] + one { card = ii; }
+                }
+            }
+            error = 1u64;
+            refuse_card = card;
+            refuse_why = if main_holds_all != 0u64 { 1u64 } else { 0u64 };
+            m301_wr(mut out, 0u64, error); m301_wr(mut out, 8u64, refuse_card);
+            m301_wr(mut out, 16u64, refuse_why); m301_wr(mut out, 24u64, homes);
+            return 0u64;
+        }
+    } else if deal == 2u64 {   // Experts.
+        // net = rooms - reserves.
+        let net = [0u64; 16];
+        i = 0u64;
+        while i < peers {
+            net[i] = if rooms[i] > reserves[i] { rooms[i] - reserves[i] } else { 0u64 };
+            i += 1;
+        }
+        // no gpu-share, and a measured link on every peer: the experts follow the links.
+        let shares_f = shares;
+        if given == 0u64 {
+            let measured = true;
+            i = 1u64;
+            while i < n {
+                if link[i] <= 0.0f64 { measured = false; }
+                i += 1;
+            }
+            if measured {
+                let sum = 0.0f64;
+                i = 1u64;
+                while i < n { sum = sum + link[i]; i += 1; }
+                if sum > 0.0f64 {
+                    i = 1u64;
+                    while i < n { shares_f[(i - 1u64)] = link[i] / sum; i += 1; }
+                }
+            }
+        }
+        // deal_experts: the least loaded open peer for its share takes each expert; one it no longer fits closes.
+        let used = [0u64; 16];
+        let taken = [0i64; 16];
+        let open = [1u64; 16];
+        let e = 0u64;
+        while e < unit_n {
+            loop {
+                let best = -1i64;
+                let best_load = 0.0f64;
+                let t = 0u64;
+                while t < peers {
+                    if open[t] != 0u64 {
+                        let share = if t < peers && shares_f[t] > 0.0f64 { shares_f[t] } else { 1.0f64 / peers.to_f64() };
+                        let load = taken[t].to_f64() / share;
+                        if best < 0i64 || load < best_load { best = t.to_i64(); best_load = load; }
+                    }
+                    t += 1;
+                }
+                if best < 0i64 { break; }
+                let b = best.to_u64();
+                if used[b] + m301_rd(inp, unit_at+e*8u64) > net[b] {
+                    open[b] = 0u64;
+                    continue;
+                }
+                m301_wr(mut out, owner_at + e * 8u64, (b + 1u64));
+                used[b] = used[b] + m301_rd(inp, unit_at+e*8u64);
+                taken[b] = taken[b] + 1i64;
+                break;
+            }
+            e += 1;
+        }
+        // held / bytes per card; owner default -1 for unassigned.
+        i = 0u64;
+        while i < unit_n {
+            if m301_rd(out, owner_at + i * 8u64) == 0u64 { m301_wr(mut out, owner_at + i * 8u64, 0xFFFFFFFFFFFFFFFFu64); }
+            i += 1;
+        }
+        i = 0u64;
+        while i < n { m301_wr(mut out, held_at + i * 8u64, 0u64); m301_wr(mut out, bytes_at + i * 8u64, 0u64); i += 1; }
+        i = 0u64;
+        while i < unit_n {
+            let ow = m301_rd(out, owner_at + i * 8u64);
+            if ow != 0xFFFFFFFFFFFFFFFFu64 {
+                let card = ow;
+                m301_wr(mut out, held_at + card * 8u64, m301_rd(out, held_at + card * 8u64) + 1u64);
+                m301_wr(mut out, bytes_at + card * 8u64, m301_rd(out, bytes_at + card * 8u64) + m301_rd(inp, unit_at+i*8u64));
+            }
+            i += 1;
+        }
+        // a peer that would hold nothing is refused.
+        i = 1u64;
+        while i < n {
+            if m301_rd(out, held_at + i * 8u64) == 0u64 {
+                error = 1u64;
+                refuse_card = i;
+                refuse_why = if unit_n == 0u64 { 1u64 } else { 0u64 };
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    // the prompt stages (stage_cuts): cum shares -> first[i] = clamp(lround(cum * n_layers), floor, ceil).
+    if stage_layers > 0u64 && error == 0u64 {
+        let cum = 0.0f64;
+        let prev = 0i64;
+        i = 1u64;
+        while i < n {
+            cum = cum + stage_sh[(i - 1u64)];
+            let lo_bound = if i == 1u64 { m301_max(stage_lo, 1u64).to_i64() } else { 0i64 };
+            let floor = if prev + 1i64 > lo_bound { prev + 1i64 } else { lo_bound };
+            let ceil = n_layers.to_i64() - (n.to_i64() - i.to_i64());
+            let cmax = if floor > ceil { floor } else { ceil };
+            let rounded = (cum * n_layers.to_f64()).round().to_i64();
+            let cl = if rounded < floor { floor } else { if rounded > cmax { cmax } else { rounded } };
+            m301_wr(mut out, stage_first_at + i * 8u64, cl.to_u64());
+            prev = cl;
+            i += 1;
+        }
+    }
+
+    m301_wr(mut out, 0u64, error); m301_wr(mut out, 8u64, refuse_card);
+    m301_wr(mut out, 16u64, refuse_why); m301_wr(mut out, 24u64, homes);
+    return 0u64;
+}

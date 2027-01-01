@@ -1,0 +1,453 @@
+namespace bbm5a
+// M171: the vision pipeline with the M169 BLOOD preprocess - the host steps (fit_size, the cubic
+// taps, the fixed-point resample, to_canvas, normalize_planar, patchify, the GENI header fields)
+// run in pure Blood (the M169 chain, verbatim from m169-vision-blood/src/m169_vision.blood, over
+// the stock numeric contract src/vision/preprocess.cpp pinned 09a63c28966a); the minimal stb decode
+// FFI stays (the codec formats not rewritten); the M152 CpuEncoder on the pack's own mmproj weights
+// stays (m171_pipeline.dll: m171_vision_encode_patches takes the Blood patches [n][768] + the canvas
+// geometry and returns the GENI record unchanged).
+//
+// Opt-in: BLOOD_M171_BLOOD_PREPROCESS=1 routes the app's vision arm through m171_blood_encode_images;
+// the default (stock C++ preprocess via m161_vision_encode) stays until the real-GPU verification.
+
+extern service M171Vision {
+    fn open(pack: [u8], threads: u64) -> u64 = "bb_m171_open";
+    fn encode_patches(h: u64, patches: [f32], n_floats: i64, cw: i64, ch: i64, mut out: [u8], cap: u64, mut got: [u64]) -> i32 = "bb_m171_encode_patches";
+    fn info(h: u64, mut embd: [u64]) -> i32 = "bb_m171_info";
+    fn close(h: u64) -> i32 = "bb_m171_close";
+}
+
+extern service M169Stb {
+    fn decode(data: [u8], mut out: [u8], cap: u64, mut got: [u64]) -> i64 = "bb_m169_decode";
+}
+
+struct Invalid169 { reason: str }
+
+const M169_PATCH: i64 = 16i64
+const M169_MERGE: i64 = 2i64
+const M169_MIN_TOKENS: i64 = 64i64
+const M169_MAX_TOKENS: i64 = 4096i64
+const M169_BITS: i64 = 22i64
+const M169_MAX_PIXELS: i64 = 1048576i64   // the M165 per-image cap (1024x1024); rows = w*h/1024
+const M169_GENI_MAGIC: i64 = 0x31455653i64
+
+fn m169_i64_max(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn m169_i64_min(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+// nearbyint in the default rounding mode: round half to even.
+fn m169_round_half_even(x: f64) -> i64 {
+    let n = std.f64.floor(x);
+    let frac = x - n;
+    let ni = n.to_i64();
+    if frac > 0.5f64 { ni + 1i64 }
+    else if frac < 0.5f64 { ni }
+    else {
+        if ni % 2i64 == 0i64 { ni } else { ni + 1i64 }
+    }
+}
+
+fn m169_ceil_i64(x: f64) -> i64 {
+    let c = std.f64.floor(x);
+    let ci = c.to_i64();
+    if x > c { ci + 1i64 } else { ci }
+}
+
+fn m169_floor_i64(x: f64) -> i64 {
+    std.f64.floor(x).to_i64()
+}
+
+// the stock fit_size (preprocess.cpp:98-139): the canvas a multiple of 32 within [min_tokens,
+// max_tokens] merged tokens.
+fn m169_fit_size(w: i64, h: i64) -> (i64, i64) {
+    let f = M169_PATCH * M169_MERGE;
+    if w <= 0i64 || h <= 0i64 || f <= 0i64 { return (0i64, 0i64); }
+    let min_px = M169_MIN_TOKENS * f * f;
+    let max_px = M169_MAX_TOKENS * f * f;
+    let wb = m169_round_half_even(w.to_f64() / f.to_f64()) * f;
+    let hb = m169_round_half_even(h.to_f64() / f.to_f64()) * f;
+    if hb * wb > max_px {
+        let beta = std.f64.sqrt((h.to_f64() * w.to_f64()) / max_px.to_f64());
+        hb = m169_i64_max(f, m169_floor_i64(h.to_f64() / beta / f.to_f64()) * f);
+        wb = m169_i64_max(f, m169_floor_i64(w.to_f64() / beta / f.to_f64()) * f);
+    } else if hb * wb < min_px {
+        let beta = std.f64.sqrt(min_px.to_f64() / (h.to_f64() * w.to_f64()));
+        hb = m169_ceil_i64(h.to_f64() * beta / f.to_f64()) * f;
+        wb = m169_ceil_i64(w.to_f64() * beta / f.to_f64()) * f;
+    }
+    hb = m169_i64_max(f, hb);
+    wb = m169_i64_max(f, wb);
+    // the shrink loop: clamping one axis up to f can push the product past max_tokens
+    while (hb / f) * (wb / f) > M169_MAX_TOKENS {
+        if hb == f && wb == f { break; }
+        if hb == f {
+            wb = m169_i64_max(f, M169_MAX_TOKENS * f);
+        } else if wb == f {
+            hb = m169_i64_max(f, M169_MAX_TOKENS * f);
+        } else {
+            let beta = std.f64.sqrt((hb.to_f64() * wb.to_f64()) / max_px.to_f64());
+            let h2 = m169_i64_max(f, m169_floor_i64(hb.to_f64() / beta / f.to_f64()) * f);
+            let w2 = m169_i64_max(f, m169_floor_i64(wb.to_f64() / beta / f.to_f64()) * f);
+            if h2 == hb && w2 == wb {
+                if hb > wb { hb -= f; } else { wb -= f; }
+            } else {
+                hb = h2;
+                wb = w2;
+            }
+        }
+    }
+    (wb, hb)
+}
+
+// the stock cubic (preprocess.cpp:143-148): Catmull-Rom, a = -0.5.
+fn m169_cubic(x: f64) -> f64 {
+    let a = -0.5f64;
+    let ax = if x < 0.0f64 { -x } else { x };
+    if ax < 1.0f64 {
+        ((a + 2.0f64) * ax - (a + 3.0f64)) * ax * ax + 1.0f64
+    } else if ax < 2.0f64 {
+        (((ax - 5.0f64) * ax + 8.0f64) * ax - 4.0f64) * a
+    } else {
+        0.0f64
+    }
+}
+
+struct M169Taps {
+    ksize: i64,
+    start: Vec<i64>,
+    count: Vec<i64>,
+    w: Vec<i32>,
+}
+
+// the stock make_taps (preprocess.cpp:164-198): the fixed-point 2^-22 cubic weights.
+fn m169_make_taps(input: i64, output: i64) -> M169Taps {
+    let scale = input.to_f64() / output.to_f64();
+    let fscale = if scale > 1.0f64 { scale } else { 1.0f64 };
+    let support = 2.0f64 * fscale;
+    let ksize = m169_ceil_i64(support) * 2i64 + 1i64;
+    let start = Vec.filled<i64>(output.to_u64(), 0i64);
+    let count = Vec.filled<i64>(output.to_u64(), 0i64);
+    let w = Vec.filled<i32>((output.to_u64() * ksize.to_u64()), 0i32);
+    let tmp = Vec.filled<f64>(ksize.to_u64(), 0.0f64);
+    let max_cnt = 0i64;
+    let ss = 1.0f64 / fscale;
+    for o in 0i64..output {
+        let center = (o.to_f64() + 0.5f64) * scale;
+        let lo_raw = (center - support + 0.5f64).to_i64();   // the C (int) truncation
+        let lo = m169_i64_max(lo_raw, 0i64);
+        let hi_raw = (center + support + 0.5f64).to_i64();
+        let hi = m169_i64_min(hi_raw, input) - lo;
+        let sum = 0.0f64;
+        for i in 0i64..hi {
+            let v = m169_cubic((i.to_f64() + lo.to_f64() - center + 0.5f64) * ss);
+            tmp[i.to_u64()] = v;
+            sum += v;
+        }
+        for i in 0i64..hi {
+            let v = if sum != 0.0f64 { tmp[i.to_u64()] / sum } else { tmp[i.to_u64()] };
+            let s = v * (1i64 << M169_BITS).to_f64();
+            let rounded = s + (if v < 0.0f64 { -0.5f64 } else { 0.5f64 });
+            w[(o.to_u64() * ksize.to_u64() + i.to_u64())] = rounded.to_i32();
+        }
+        start[o.to_u64()] = lo;
+        count[o.to_u64()] = hi;
+        if hi > max_cnt { max_cnt = hi; }
+    }
+    M169Taps { ksize, start, count, w }
+}
+
+fn m169_clip8(v: i32) -> u8 {
+    if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+}
+
+// the arithmetic shift right (the C >> on a negative int32): floor(v / 2^bits).
+fn m169_shr(v: i32) -> i32 {
+    // the arithmetic shift right by 22 (the C >> on a negative int32): floor(v / 2^22)
+    if v >= 0 {
+        v >> 22i32
+    } else {
+        -((((-v).to_i64()) + 4194303i64) >> 22i64).to_i32()
+    }
+}
+
+// the stock resample_x (preprocess.cpp:200-219): the fixed-point horizontal pass.
+fn m169_resample_x(src: [u8], iw: i64, ih: i64, ow: i64, t: M169Taps) -> Vec<u8> {
+    let dst = Vec.filled<u8>((ow.to_u64() * ih.to_u64() * 3u64), 0u8);
+    let half = 2097152i32;   // 1 << 21
+    for y in 0i64..ih {
+        for x in 0i64..ow {
+            let start_x = t.start[x.to_u64()];
+            let cnt = t.count[x.to_u64()];
+            let s0 = half;
+            let s1 = half;
+            let s2 = half;
+            for i in 0i64..cnt {
+                let k = t.w[(x.to_u64() * t.ksize.to_u64() + i.to_u64())];
+                let pbase = (y.to_u64() * iw.to_u64() + (start_x + i).to_u64()) * 3u64;
+                let p0 = src[pbase].to_i32();
+                let p1 = src[pbase + 1u64].to_i32();
+                let p2 = src[pbase + 2u64].to_i32();
+                s0 += p0 * k;
+                s1 += p1 * k;
+                s2 += p2 * k;
+            }
+            let dbase = (y.to_u64() * ow.to_u64() + x.to_u64()) * 3u64;
+            dst[dbase] = m169_clip8(m169_shr(s0));
+            dst[dbase + 1u64] = m169_clip8(m169_shr(s1));
+            dst[dbase + 2u64] = m169_clip8(m169_shr(s2));
+        }
+    }
+    dst
+}
+
+// the stock resample_y (preprocess.cpp:254-261 + the row ring): the fixed-point vertical pass.
+fn m169_resample_y(src: [u8], iw: i64, oh: i64, t: M169Taps) -> Vec<u8> {
+    let row = iw * 3i64;
+    let dst = Vec.filled<u8>((row.to_u64() * oh.to_u64()), 0u8);
+    let half = 2097152i32;   // 1 << 21
+    for y in 0i64..oh {
+        let start_y = t.start[y.to_u64()];
+        let cnt = t.count[y.to_u64()];
+        for j in 0i64..row {
+            let acc = half;
+            for i in 0i64..cnt {
+                let k = t.w[(y.to_u64() * t.ksize.to_u64() + i.to_u64())];
+                let sbase = ((start_y + i).to_u64() * row.to_u64()) + j.to_u64();
+                acc += src[sbase].to_i32() * k;
+            }
+            dst[(y.to_u64() * row.to_u64()) + j.to_u64()] = m169_clip8(m169_shr(acc));
+        }
+    }
+    dst
+}
+
+// the stock to_canvas/resample (preprocess.cpp:294-338): the horizontal pass first (the ring buffer
+// keeps the same uint8 intermediate values byte for byte, so the materialised intermediate is
+// byte-identical), then the vertical pass.
+fn m169_to_canvas(src: [u8], iw: i64, ih: i64, ow: i64, oh: i64) -> Vec<u8> {
+    let hx = ow != iw;
+    let hy = oh != ih;
+    if hx && hy {
+        let tx = m169_make_taps(iw, ow);
+        let ty = m169_make_taps(ih, oh);
+        let mid = m169_resample_x(src, iw, ih, ow, tx);
+        return m169_resample_y(mid.view_of(), ow, oh, ty);
+    } else if hx {
+        let tx = m169_make_taps(iw, ow);
+        return m169_resample_x(src, iw, ih, ow, tx);
+    } else if hy {
+        let ty = m169_make_taps(ih, oh);
+        return m169_resample_y(src, iw, oh, ty);
+    }
+    let out = Vec.filled<u8>(src.len(), 0u8);
+    for i in 0u64..src.len() { out[i] = src[i]; }
+    out
+}
+
+// the stock normalize_planar (preprocess.cpp:340-345): (v - 127.5) / 127.5, planar f32.
+fn m169_normalize_planar(canvas: [u8], n: i64) -> Vec<f32> {
+    let out = Vec.filled<f32>((n.to_u64() * 3u64), 0.0f32);
+    for i in 0i64..n {
+        for ch in 0i64..3i64 {
+            let v = canvas[(i.to_u64() * 3u64) + ch.to_u64()].to_f32();
+            out[(ch.to_u64() * n.to_u64()) + i.to_u64()] = (v - 127.5f32) / 127.5f32;
+        }
+    }
+    out
+}
+
+// the stock patchify (preprocess.cpp:347-362): the 16x16 patches, 2x2 merge order, [n][768].
+fn m169_patchify(planar: [f32], cw: i64, ch: i64) -> Vec<f32> {
+    let p = M169_PATCH;
+    let m = M169_MERGE;
+    let gx = cw / p;
+    let gy = ch / p;
+    let plane = cw * ch;
+    let row = 3i64 * p * p;
+    let n_out = gx * gy * row;
+    let out = Vec.filled<f32>(n_out.to_u64(), 0.0f32);
+    let n = 0i64;
+    let yb = 0i64;
+    while yb < gy {
+        let xb = 0i64;
+        while xb < gx {
+            let dy = 0i64;
+            while dy < m {
+                let dx = 0i64;
+                while dx < m {
+                    for c in 0i64..3i64 {
+                        let ky = 0i64;
+                        while ky < p {
+                            let src_base = (c.to_u64() * plane.to_u64())
+                                + (((yb + dy) * p + ky).to_u64() * cw.to_u64())
+                                + ((xb + dx) * p).to_u64();
+                            let dst_base = (n.to_u64() * row.to_u64()) + ((c * p + ky).to_u64() * p.to_u64());
+                            let kx = 0i64;
+                            while kx < p {
+                                out[dst_base + kx.to_u64()] = planar[src_base + kx.to_u64()];
+                                kx += 1i64;
+                            }
+                            ky += 1i64;
+                        }
+                    }
+                    n += 1i64;
+                    dx += 1i64;
+                }
+                dy += 1i64;
+            }
+            xb += m;
+        }
+        yb += m;
+    }
+    out
+}
+
+// the GENI header fields (the M158 record): rows = the merged tokens (the image_pad run), nx/ny =
+// the merged grid (canvas / (patch*merge)), embd = 768 pre-encoder (3*patch*patch). The stock
+// geometry (m150_geometry): merged = (cw/32)*(ch/32), n_patches = (cw/16)*(ch/16).
+fn m169_geni_fields(cw: i64, ch: i64) -> (i64, i64, i64, i64, i64) {
+    let f = M169_PATCH * M169_MERGE;
+    let rows = (cw / f) * (ch / f);
+    let nx = cw / f;
+    let ny = ch / f;
+    let embd = 3i64 * M169_PATCH * M169_PATCH;
+    (M169_GENI_MAGIC, rows, nx, ny, embd)
+}
+
+// the PNG IHDR / JPEG SOF dimension header (the m147 form): (code, w, h).
+fn m169_png_dims(raw: [u8]) -> (i32, i64, i64) {
+    if raw.len() < 24u64 { return (1i32, 0i64, 0i64); }
+    if raw[0] != 0x89u8 || raw[1] != 0x50u8 || raw[2] != 0x4Eu8 || raw[3] != 0x47u8 { return (2i32, 0i64, 0i64); }
+    let w = ((raw[16].to_i64()) << 24i64) | ((raw[17].to_i64()) << 16i64) | ((raw[18].to_i64()) << 8i64) | raw[19].to_i64();
+    let h = ((raw[20].to_i64()) << 24i64) | ((raw[21].to_i64()) << 16i64) | ((raw[22].to_i64()) << 8i64) | raw[23].to_i64();
+    if w <= 0i64 || h <= 0i64 { return (3i32, 0i64, 0i64); }
+    (0i32, w, h)
+}
+
+fn m169_jpeg_dims(raw: [u8]) -> (i32, i64, i64) {
+    if raw.len() < 4u64 { return (1i32, 0i64, 0i64); }
+    if raw[0] != 0xFFu8 || raw[1] != 0xD8u8 { return (2i32, 0i64, 0i64); }
+    let i = 2u64;
+    while i + 9u64 < raw.len() {
+        if raw[i] != 0xFFu8 { i += 1u64; continue; }
+        let marker = raw[i + 1u64];
+        if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { i += 2u64; continue; }
+        if i + 4u64 >= raw.len() { return (3i32, 0i64, 0i64); }
+        let seg_len = ((raw[i + 2u64].to_i64()) << 8i64) | raw[i + 3u64].to_i64();
+        if marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8 {
+            if i + 9u64 >= raw.len() { return (3i32, 0i64, 0i64); }
+            let h = ((raw[i + 5u64].to_i64()) << 8i64) | raw[i + 6u64].to_i64();
+            let w = ((raw[i + 7u64].to_i64()) << 8i64) | raw[i + 8u64].to_i64();
+            if w <= 0i64 || h <= 0i64 { return (3i32, 0i64, 0i64); }
+            return (0i32, w, h);
+        }
+        i += 2u64 + seg_len.to_u64();
+    }
+    (4i32, 0i64, 0i64)
+}
+
+// M171: the blood preprocess path - one image's compressed bytes -> the decoded RGB (the same stb)
+// -> the M169 chain (fit_size -> to_canvas -> normalize_planar -> patchify) -> the patches
+// [n][768] f32 + the canvas geometry -> m171_vision_encode_patches (the real CpuEncoder) -> the
+// GENI record. The M165 pixel cap guards the decoded dimensions before any allocation.
+fn m171_blood_encode_image(h: u64, img: Vec<u8>) -> (i32, Vec<u8>, u64, str) needs { M171Vision, M169Stb } {
+    // the header guard first (the M165 cap): the malicious oversized decoded dimensions die here
+    let is_png = img.len() > 3u64 && img[0] == 0x89u8 && img[1] == 0x50u8 && img[2] == 0x4Eu8;
+    let (iw, ih) = if is_png {
+        let (pc, w, h2) = m169_png_dims(img.view_of());
+        if pc != 0 { return (2, Vec.new(), 0u64, "image is not a valid PNG"); }
+        (w, h2)
+    } else {
+        let (jc, w, h2) = m169_jpeg_dims(img.view_of());
+        if jc != 0 { return (2, Vec.new(), 0u64, "image is not a valid JPEG"); }
+        (w, h2)
+    };
+    if iw * ih > M169_MAX_PIXELS {
+        return (3, Vec.new(), 0u64, "image exceeds the pixel cap (w*h <= 1048576)");
+    }
+    // the minimal stb decode FFI (the same stb_image.h the stock bridge uses)
+    let cap = (iw * ih * 3i64).to_u64();
+    let rgb = Vec.filled<u8>(cap, 0u8);
+    let got = Vec.filled<u64>(1u64, 0u64);
+    let drc = M169Stb.decode(img.view_of()[0u64..img.len()], mut rgb.items.slice_mut(0u64, cap), cap, mut got.items.slice_mut(0u64, 1u64));
+    if drc < 0i64 { return (4, Vec.new(), 0u64, "stb decode failed"); }
+    // the M169 chain: fit_size -> to_canvas -> normalize_planar -> patchify
+    let (cw, ch) = m169_fit_size(iw, ih);
+    let canvas = m169_to_canvas(rgb.view_of(), iw, ih, cw, ch);
+    let n_pix = cw * ch;
+    let planar = m169_normalize_planar(canvas.view_of(), n_pix);
+    let patches = m169_patchify(planar.view_of(), cw, ch);
+    let n_floats = patches.len().to_i64();
+    // the real CpuEncoder on the pack's own mmproj weights -> the GENI record
+    let rec_cap = 20u64 + 16384u64 * 2048u64 * 4u64;
+    let out = Vec.filled<u8>(rec_cap, 0u8);
+    let ogt = Vec.filled<u64>(1u64, 0u64);
+    let erc = M171Vision.encode_patches(h, patches.view_of()[0u64..patches.len()], n_floats, cw, ch,
+        mut out.items.slice_mut(0u64, rec_cap), rec_cap, mut ogt.items.slice_mut(0u64, 1u64));
+    if erc != 0 { return (5, Vec.new(), 0u64, "encode_patches failed (rc $erc)"); }
+    let n = ogt[0];
+    let rec = out.slice(0u64, n);
+    let rows_v = out[4].to_u64() | (out[5].to_u64() << 8u64) | (out[6].to_u64() << 16u64) | (out[7].to_u64() << 24u64);
+    (0, rec, rows_v, "")
+}
+
+// M171: the blood-preprocess encode of the request's images (the ordered GENI records as one blob +
+// the rows per image) - the m161_encode_images shape, through the M169 chain + m171_vision_encode_patches.
+fn m171_blood_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32, Vec<u8>, Vec<u64>, u64, str) needs { M171Vision, M169Stb } {
+    if images.len() == 0u64 { return (0, Vec.new(), Vec.new(), 0u64, ""); }
+    let packb = std.bytes.of_str(pack);
+    let h = M171Vision.open(packb.view_of()[0u64..pack.len()], 2u64);
+    if h == 0u64 { return (1, Vec.new(), Vec.new(), 0u64, "the M171 pipeline would not open the pack (no vision/mmproj section?)"); }
+    let embd_out = Vec.filled<u64>(1, 0u64);
+    let _irc = M171Vision.info(h, mut embd_out.items.slice_mut(0u64, 1u64));
+    let embd = embd_out[0];
+    let blob: Vec<u8> = Vec.new();
+    let rows: Vec<u64> = Vec.new();
+    let ii = 0u64;
+    while ii < images.len() {
+        let (erc, rec, rows_v, ereason) = m171_blood_encode_image(h, images[ii]);
+        if erc != 0 {
+            M171Vision.close(h);
+            return (2, Vec.new(), Vec.new(), 0u64, "image $ii failed (rc $erc: $ereason)");
+        }
+        let bi = 0u64;
+        while bi < rec.len() { blob.push(rec[bi]); bi += 1u64; }
+        rows.push(rows_v);
+        ii += 1u64;
+    }
+    M171Vision.close(h);
+    (0, blob, rows, embd, "")
+}
+
+// M171: the blob's change detector (the xorshift-mix - Blood's u64 multiply overflow traps, so no
+// FNV multiply): the verify compares the blood arm's vs the stock arm's blobs by this hash + the
+// first record's embedding float bits.
+fn m171_blob_mix(blob: Vec<u8>) -> u64 {
+    let h = 0xcbf29ce484222325u64;
+    let bi = 0u64;
+    while bi < blob.len() {
+        h ^= blob[bi].to_u64();
+        h ^= h << 13u32;
+        h ^= h >> 7u32;
+        h ^= h << 17u32;
+        bi += 1u64;
+    }
+    h
+}
+
+// M171: the first record's first 8 embedding floats as u32 bits (LE) - the finiteness + the
+// byte-identity evidence across the blood/stock arms.
+fn m171_first_float_bits(blob: Vec<u8>) -> Vec<u64> {
+    let out = Vec.filled<u64>(8u64, 0u64);
+    if blob.len() < 20u64 + 32u64 { return out; }
+    for i in 0u64..8u64 {
+        let base = 20u64 + i * 4u64;
+        out[i] = blob[base].to_u64() | (blob[base + 1u64].to_u64() << 8u64)
+            | (blob[base + 2u64].to_u64() << 16u64) | (blob[base + 3u64].to_u64() << 24u64);
+    }
+    out
+}

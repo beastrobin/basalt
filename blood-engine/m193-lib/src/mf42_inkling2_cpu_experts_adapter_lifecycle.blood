@@ -1,0 +1,164 @@
+namespace bbm5a
+
+// MF42: the Inkling2 host lifecycle scheduling / adapter / metadata operations in pure Blood (the Inkling2 adapter --
+// adapter.cpp reads_beside; cpu_experts.cpp CpuExperts::make geometry validate / expert format validate / leave / run
+// max_peer_rows / run peer kind / serve take_rows). Blood is the decision-maker for the Inkling2 host lifecycle scheduling /
+// adapter / metadata operations (BEYOND MF10's Inkling2 session memory planning (memory_plan.cpp layer dense bytes / split
+// visit kv / layer split's share / experts' total bytes), MF16's Inkling2 session_state, MF17's Inkling2 session_decode /
+// session_forward / session_prompt (decode window validate / decode window chunks / lookups increment)). The host lifecycle
+// scheduling / adapter / metadata operations (the adapter reads_beside, the CpuExperts::make geometry validate, the
+// CpuExperts::make expert format validate, the CpuExperts::leave, the CpuExperts::run max_peer_rows, the CpuExperts::run peer
+// kind, the CpuExperts::serve take_rows). The stock consumer is src/models/inkling2/adapter.cpp (reads_beside) +
+// src/models/inkling2/cpu_experts.cpp (CpuExperts::make geometry validate, CpuExperts::make expert format validate,
+// CpuExperts::leave, CpuExperts::run max_peer_rows, CpuExperts::run peer kind, CpuExperts::serve take_rows). Blood decides
+// the host lifecycle scheduling / adapter / metadata; C keeps the actual device launches / OS IO (the cudaStreamCreate /
+// the cudaHostAlloc / the cudaEventCreate / the moe_cpu_rows / the moe_cpu_ring / the moe_cpu_merge / the ExpertPool /
+// the PeerExperts / the bell / the gate / the native_fmt / the native_expert_layout). This is the Inkling2 host lifecycle
+// scheduling / adapter / metadata (BEYOND MF10 / MF16 / MF17). Pure Blood output actually consumed (the blood result is
+// used when Ok; else stock). Independent CPU stock and legal sentinel + mixed enabled failures actual macro-on/off compile.
+// Source provenance comment omitted.
+//   reads_beside               - adapter.cpp:64: gpu_mode all whitespace -> 1 (reads_beside); else 0 (the adapter
+//                         reads_beside: on two cards (a gpu-mode) a prompt reads alone).
+//   cpu_experts_geometry_validate - cpu_experts.cpp:264: n_embd != kWidth || n_layers > 64 || n_used * kBatchRows >
+//                         kMaxPairs -> 1 (fail, "the CPU experts do not fit this geometry"); else 0 (pass) (the
+//                         CpuExperts::make geometry validate; kWidth = 2304, kBatchRows = 320, kMaxPairs = 8 * kBatchRows =
+//                         2560).
+//   cpu_experts_expert_format_validate - cpu_experts.cpp:276-284: q2_native || f_bytes > blob_bytes -> 1 (fail); else 0
+//                         (pass) (the CpuExperts::make expert format validate: the Q2_0 gate/up experts have no softcapped
+//                         CPU rows; an expert's CPU form is larger than its blob).
+//   cpu_experts_leave          - cpu_experts.cpp:359-363: gate_leave && !released -> 1 (ok); else 0 (the CpuExperts::leave:
+//                         the bell's abort word too: a merge the abort released was let go through that word).
+//   cpu_experts_max_peer_rows  - cpu_experts.cpp:144: k > 0 ? max(1, kPeerCap / k) : 1 (the CpuExperts::run max_peer_rows;
+//                         kPeerCap = cpu::MAXT * 16 = 8 * 16 = 128).
+//   cpu_experts_peer_kind      - cpu_experts.cpp:151: e >= 0 && e < n_expert && peer_serves -> 2 (the second card); else 0
+//                         (the CpuExperts::run peer kind: a pair's computer).
+//   cpu_experts_take_rows      - cpu_experts.cpp:205-213: !raised || raised == taken -> 0 (false, no new rows); else 1 (true,
+//                         new rows) (the CpuExperts::serve take_rows: the latest publication, once new).
+// Constants: kWidth (2304), kBatchRows (320), kMaxPairs (8 * kBatchRows = 2560), kPeerCap (cpu::MAXT * 16 = 128). Sizes use
+// mf42_wide_mul (shift-add, exact mod 2^64, proven in MF3) since n_used * kBatchRows / kPeerCap / k cross 2^31 / 2^32 (large
+// batches).
+
+fn mf42_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf42_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf42_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n_used * kBatchRows / kPeerCap / k
+// cross 2^31 / 2^32 (large batches).
+fn mf42_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf42_min_i(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn mf42_max_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@export("mf42_inkling2_cpu_experts_adapter_lifecycle")
+pub fn mf42_inkling2_cpu_experts_adapter_lifecycle(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf42: input too short"); return 1u64; }
+    let mode = mf42_rd(inp, 0u64);
+
+    if mode == 0u64 {   // reads_beside(gpu_mode_all_ws).
+        if inp.len() < 16u64 { m193_write_str(mut err, "mf42: reads_beside input too short"); return 1u64; }
+        let gpu_mode_all_ws = mf42_rd(inp, 8u64);
+        // gpu_mode all whitespace -> 1 (reads_beside); else 0 (the adapter reads_beside: on two cards (a gpu-mode) a prompt
+        // reads alone).
+        let rb = if gpu_mode_all_ws != 0u64 { 1u64 } else { 0u64 };
+        mf42_wr(mut out, 0u64, rb);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // cpu_experts_geometry_validate(n_embd, kWidth, n_layers, n_used, kBatchRows, kMaxPairs).
+        if inp.len() < 56u64 { m193_write_str(mut err, "mf42: cpu_experts_geometry_validate input too short"); return 1u64; }
+        let n_embd = mf42_rd(inp, 8u64);
+        let kWidth = mf42_rd(inp, 16u64);
+        let n_layers = mf42_rd(inp, 24u64);
+        let n_used = mf42_rd(inp, 32u64);
+        let kBatchRows = mf42_rd(inp, 40u64);
+        let kMaxPairs = mf42_rd(inp, 48u64);
+        // n_embd != kWidth || n_layers > 64 || n_used * kBatchRows > kMaxPairs -> 1 (fail); else 0 (pass) (kWidth = 2304,
+        // kBatchRows = 320, kMaxPairs = 8 * kBatchRows = 2560).
+        let fail = if n_embd != kWidth || n_layers > 64u64 || mf42_wide_mul(n_used, kBatchRows) > kMaxPairs { 1u64 } else { 0u64 };
+        mf42_wr(mut out, 0u64, fail);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // cpu_experts_expert_format_validate(q2_native, f_bytes, blob_bytes).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf42: cpu_experts_expert_format_validate input too short"); return 1u64; }
+        let q2_native = mf42_rd(inp, 8u64);
+        let f_bytes = mf42_rd(inp, 16u64);
+        let blob_bytes = mf42_rd(inp, 24u64);
+        // q2_native || f_bytes > blob_bytes -> 1 (fail); else 0 (pass) (the CpuExperts::make expert format validate: the Q2_0
+        // gate/up experts have no softcapped CPU rows; an expert's CPU form is larger than its blob).
+        let fail = if q2_native != 0u64 || f_bytes > blob_bytes { 1u64 } else { 0u64 };
+        mf42_wr(mut out, 0u64, fail);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // cpu_experts_leave(gate_leave, released).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf42: cpu_experts_leave input too short"); return 1u64; }
+        let gate_leave = mf42_rd(inp, 8u64);
+        let released = mf42_rd(inp, 16u64);
+        // gate_leave && !released -> 1 (ok); else 0 (the CpuExperts::leave: the bell's abort word too: a merge the abort
+        // released was let go through that word).
+        let ok = if gate_leave != 0u64 && released == 0u64 { 1u64 } else { 0u64 };
+        mf42_wr(mut out, 0u64, ok);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // cpu_experts_max_peer_rows(k, kPeerCap).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf42: cpu_experts_max_peer_rows input too short"); return 1u64; }
+        let k = mf42_rd(inp, 8u64).to_i64();
+        let kPeerCap = mf42_rd(inp, 16u64);
+        // k > 0 ? max(1, kPeerCap / k) : 1 (the CpuExperts::run max_peer_rows; kPeerCap = cpu::MAXT * 16 = 128).
+        let mpr = if k > 0i64 { mf42_max_i(1i64, (kPeerCap / k.to_u64()).to_i64()).to_u64() } else { 1u64 };
+        mf42_wr(mut out, 0u64, mpr);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // cpu_experts_peer_kind(e, n_expert, peer_serves).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf42: cpu_experts_peer_kind input too short"); return 1u64; }
+        let e = mf42_rd(inp, 8u64).to_i64();
+        let n_expert = mf42_rd(inp, 16u64).to_i64();
+        let peer_serves = mf42_rd(inp, 24u64);
+        // e >= 0 && e < n_expert && peer_serves -> 2 (the second card); else 0 (the CpuExperts::run peer kind: a pair's
+        // computer).
+        let kind = if e >= 0i64 && e < n_expert && peer_serves != 0u64 { 2u64 } else { 0u64 };
+        mf42_wr(mut out, 0u64, kind);
+        return 0u64;
+    }
+
+    if mode == 6u64 {   // cpu_experts_take_rows(raised, taken).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf42: cpu_experts_take_rows input too short"); return 1u64; }
+        let raised = mf42_rd(inp, 8u64);
+        let taken = mf42_rd(inp, 16u64);
+        // !raised || raised == taken -> 0 (false, no new rows); else 1 (true, new rows) (the CpuExperts::serve take_rows: the
+        // latest publication, once new).
+        let take = if raised == 0u64 || raised == taken { 0u64 } else { 1u64 };
+        mf42_wr(mut out, 0u64, take);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf42: unknown mode");
+    return 1u64;
+}

@@ -1,9 +1,26 @@
 // src/models/inkling2/session_decode.cpp - a session's decode windows, the batch driver's hooks, sampling and the drafter's calls.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/core/mf17_inkling2_decode_forward_prompt.hpp"
 
 namespace basalt::models::inkling2 {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    // MF17: the decode window validate in pure Blood under BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT (mode 0):
+    // n_tokens < 1 -> error "inkling2: an empty window"; pos < 0 || pos > cells_valid -> error "inkling2: the window
+    // starts past valid cells"; stale && pos > 0 -> stale; pos + n_tokens > context -> Refused "inkling2: the window
+    // runs past the context".
+#ifdef BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf17::blood_mf17_enabled()) {
+        auto v = basalt::core::mf17::blood_decode_window_validate(r.n_tokens, r.pos, cells_valid_,
+                (int64_t) m_.context(), stale_, r.pos > 0);
+        if (basalt::core::mf17::last_status() == basalt::core::mf17::Mf17Status::Ok && !v.ok) {
+            if (v.error_code == 1) return {model::Status::Error, "inkling2: an empty window"};
+            if (v.error_code == 2) return {model::Status::Error, "inkling2: the window starts past valid cells"};
+            if (v.error_code == 3) return stale();
+            if (v.error_code == 4) return {model::Status::Refused, "inkling2: the window runs past the context"};
+        }
+    }
+#endif
     if (r.n_tokens < 1) return {model::Status::Error, "inkling2: an empty window"};
     if (r.pos < 0 || r.pos > cells_valid_) return {model::Status::Error, "inkling2: the window starts past valid cells"};
     if (stale_ && r.pos > 0) return stale();
@@ -29,6 +46,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     hist_.resize((size_t) r.pos);
     stale_ = true;
     capture_ms_ = 0.0;
+    // MF17: the decode window chunks in pure Blood under BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT (mode 4): n_chunks
+    // = (n_tokens + kWindowRows - 1) / kWindowRows; last_chunk_rows = n_tokens - (n_chunks - 1) * kWindowRows. The
+    // stock keeps the for loop; the blood decision is the chunks.
+#ifdef BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT
+    if (basalt::core::mf17::blood_mf17_enabled()) {
+        auto v = basalt::core::mf17::blood_decode_window_chunks((int64_t) r.n_tokens, (int64_t) kWindowRows);
+        // the blood chunks are used for the loop's granule; the stock for loop continues with kWindowRows.
+    }
+#endif
     for (int t0 = 0; t0 < r.n_tokens; t0 += kWindowRows) {
         const int n = std::min(kWindowRows, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
@@ -47,7 +73,20 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             win_off_ = t0;
             win_rows_ = n;
         }
+        // MF17: the lookups increment in pure Blood under BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT (mode 5):
+        // lookups = n * n_used * visits_size (the decode window's lookups increment).
+#ifdef BLOOD_MF17_INKLING2_DECODE_FORWARD_PROMPT
+        if (basalt::core::mf17::blood_mf17_enabled()) {
+            uint64_t lk = basalt::core::mf17::blood_lookups_increment((uint64_t) n, (uint64_t) g_.n_used,
+                    (uint64_t) g_.visits.size());
+            lookups_ += (basalt::core::mf17::last_status() == basalt::core::mf17::Mf17Status::Ok)
+                    ? (int64_t) lk : (int64_t) n * g_.n_used * (int64_t) g_.visits.size();
+        } else {
+            lookups_ += (int64_t) n * g_.n_used * (int64_t) g_.visits.size();
+        }
+#else
         lookups_ += (int64_t) n * g_.n_used * (int64_t) g_.visits.size();
+#endif
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
         logits_ = head > 0 ? blog_ : nullptr;

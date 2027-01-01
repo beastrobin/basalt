@@ -1,0 +1,574 @@
+namespace bbm5a
+
+// M180: an owner-scoped pure-Blood tokenizer registry. The probe (probe4) settled the language
+// question: a Blood `mut` parameter mutates the caller's value in place and persists across loop
+// iterations, so a registry owned by a scope (the serve_local / fixture) and threaded as `mut reg`
+// through the request lane keeps state - the C static (m135_tok_registry.c) is NOT the only option.
+// This mirrors the C registry exactly (128 slots, cookie=(gen<<20)|slot, fail-closed resolve,
+// find-or-install, refcount, gen bump on free) with the blob living INLINE in the slot (Vec<u8>),
+// so there is no C storage at all on this path. Pure Blood: no extern service, no needs.
+
+const M180_SLOTS: u64 = 128
+
+struct M180Slot {
+    blob: Vec<u8>,
+    len: u64,
+    key: u64,
+    gen: u64,
+    refs: u64,
+}
+
+fn m180_make_reg() -> Vec<M180Slot> {
+    Vec.filled<M180Slot>(M180_SLOTS, M180Slot { blob: Vec.new(), len: 0u64, key: 0u64, gen: 0u64, refs: 0u64 })
+}
+
+fn m180_cookie(gen: u64, i: u64) -> u64 {
+    (gen << 20u32) | (i + 1u64)
+}
+
+// resolve: slot = h & 0xFFFFF, gen = h >> 20; fail-closed on an empty slot or a gen mismatch
+// (a stale/closed handle never aliases a later occupant). Returns the 0-based slot index or -1.
+fn m180_resolve(reg: [M180Slot], h: u64) -> i64 {
+    if h == 0u64 { return -1i64; }
+    let slot = h & 0xFFFFFu64;
+    let gen = h >> 20u32;
+    if slot == 0u64 || slot > M180_SLOTS { return -1i64; }
+    let s = reg[slot - 1u64];
+    if s.len == 0u64 || s.gen != gen { return -1i64; }
+    (slot - 1u64).to_i64()
+}
+
+// find: an occupied slot with the same key -> refcount++, its cookie. (m135_tok_registry.c find.)
+fn m180_reg_find(mut reg: Vec<M180Slot>, key: u64) -> u64 {
+    if key == 0u64 { return 0u64; }
+    for i in 0u64..M180_SLOTS {
+        if reg[i].len > 0u64 && reg[i].key == key {
+            reg[i].refs = reg[i].refs + 1u64;
+            return m180_cookie(reg[i].gen, i);
+        }
+    }
+    0u64
+}
+
+// install: find-or-install. A same-key hit reuses the slot (refcount++); otherwise the first empty
+// slot takes the blob (moved in), gen bumps, refcount=1. (m135_tok_registry.c install.)
+fn m180_reg_install(mut reg: Vec<M180Slot>, key: u64, move blob: Vec<u8>) -> u64 {
+    if key == 0u64 { return 0u64; }
+    for i in 0u64..M180_SLOTS {
+        if reg[i].len > 0u64 && reg[i].key == key {
+            reg[i].refs = reg[i].refs + 1u64;
+            return m180_cookie(reg[i].gen, i);
+        }
+    }
+    for i in 0u64..M180_SLOTS {
+        if reg[i].len == 0u64 {
+            let n = blob.len();
+            reg[i].blob = blob;
+            reg[i].len = n;
+            reg[i].key = key;
+            reg[i].gen = reg[i].gen + 1u64;
+            reg[i].refs = 1u64;
+            return m180_cookie(reg[i].gen, i);
+        }
+    }
+    0u64
+}
+
+fn m180_reg_len(reg: [M180Slot], h: u64) -> u64 {
+    let idx = m180_resolve(reg, h);
+    if idx < 0 { return 0u64; }
+    reg[idx.to_u64()].len
+}
+
+// copy: mirror bb_m135_reg_copy - copy min(len, cap) bytes into out, return the full len.
+fn m180_reg_copy(reg: [M180Slot], h: u64, mut out: [u8]) -> u64 {
+    let idx = m180_resolve(reg, h);
+    if idx < 0 { return 0u64; }
+    let s = reg[idx.to_u64()];
+    let n = s.len;
+    let cap = out.len();
+    let i = 0u64;
+    while i < n && i < cap {
+        out[i] = s.blob[i];
+        i = i + 1u64;
+    }
+    n
+}
+
+// close: refcount--; at zero the slot is freed (blob cleared, key cleared, gen bumps so the old
+// handle fails closed). (m135_tok_registry.c close.)
+fn m180_reg_close(mut reg: Vec<M180Slot>, h: u64) {
+    let idx = m180_resolve(reg.view_of(), h);
+    if idx < 0 { return; }
+    let i = idx.to_u64();
+    if reg[i].refs > 0u64 { reg[i].refs = reg[i].refs - 1u64; }
+    if reg[i].refs == 0u64 {
+        reg[i].blob = Vec.new();
+        reg[i].len = 0u64;
+        reg[i].key = 0u64;
+        reg[i].gen = reg[i].gen + 1u64;
+    }
+}
+
+fn m180_blood_reg() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M180_BLOOD_REG").unwrap_or("");
+    v == "1"
+}
+
+// ---- the M135 (qwen4) facade on the owner-scoped Blood registry: identical semantics to
+// m135_tok_open/get/encode/decode/close, but the registry is a threaded `mut reg` value and the
+// blob lives inline. No M135Reg, no C.
+
+fn m180_tok_get(reg: [M180Slot], h: u64) -> (M131Tok, str) {
+    if h == 0u64 {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    let n = m180_reg_len(reg, h);
+    if n == 0u64 {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    let blob = Vec.filled<u8>(n, 0u8);
+    let got = m180_reg_copy(reg, h, mut blob.items.slice_mut(0u64, n));
+    if got != n {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    m135_deserialize(blob.view_of())
+}
+
+fn m180_tok_open(mut reg: Vec<M180Slot>, fam: u64, vocab: [u8], merges: [u8], types_raw: [u8]) -> (u64, str) {
+    let key = m180_key(fam, vocab, merges, types_raw);
+    let exist = m180_reg_find(mut reg, key);
+    if exist != 0u64 {
+        return (exist, "");
+    }
+    let (tok, err) = m131_load(vocab, merges, types_raw);
+    if !err.reason.is_empty() {
+        return (0u64, err.reason);
+    }
+    let blob = m135_serialize(tok);
+    let h = m180_reg_install(mut reg, key, blob);
+    if h == 0u64 {
+        return (0u64, "m180_registry_full");
+    }
+    (h, "")
+}
+
+fn m180_tok_encode(reg: [M180Slot], h: u64, text: [u8], parse_special: bool) -> (Vec<u64>, str) {
+    if text.len() == 0u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_empty");
+    }
+    if text.len() > 1048576u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_too_long");
+    }
+    let (tok, err) = m180_tok_get(reg, h);
+    if !err.is_empty() {
+        return (Vec.with_capacity<u64>(0u64), err);
+    }
+    let table = m131_flag_table();
+    let ascii = m131_ascii_flags();
+    let (ids, e2) = m131_encode(tok, text, parse_special, table.view_of(), ascii.view_of());
+    if !e2.reason.is_empty() {
+        return (Vec.with_capacity<u64>(0u64), e2.reason);
+    }
+    if ids.len() == 0u64 {
+        return (Vec.with_capacity<u64>(0u64), "tokenizer_encode");
+    }
+    (ids, "")
+}
+
+fn m180_tok_decode(reg: [M180Slot], h: u64, ids: [u32], preserve: i32) -> (Vec<u8>, str) {
+    if ids.len() == 0u64 || ids.len() > 65536u64 {
+        return (Vec.with_capacity<u8>(0u64), "decode_count");
+    }
+    let (tok, err) = m180_tok_get(reg, h);
+    if !err.is_empty() {
+        return (Vec.with_capacity<u8>(0u64), err);
+    }
+    let n_vocab = tok.starts.len();
+    let tool_open = std.bytes.of_str("<tool_call>");
+    let tool_close = std.bytes.of_str("</tool_call>");
+    let out = Vec.with_capacity<u8>(1024u64);
+    for i in 0u64..ids.len() {
+        let id = ids[i].to_u64();
+        if id >= n_vocab {
+            return (Vec.with_capacity<u8>(0u64), "id_out_of_range");
+        }
+        let ty = tok.types[id];
+        let start = tok.starts[id];
+        let len = tok.lens[id];
+        if ty == 3i64 || ty == 4i64 {
+            if preserve == 0i32 {
+                continue;
+            }
+            let piece = tok.arena[start..start + len];
+            if !m131_bytes_eq(piece, tool_open.view_of()) && !m131_bytes_eq(piece, tool_close.view_of()) {
+                continue;
+            }
+        }
+        for k in 0u64..len {
+            out.push(tok.arena[start + k]);
+        }
+    }
+    (out, "")
+}
+
+fn m180_tok_close(mut reg: Vec<M180Slot>, h: u64) {
+    m180_reg_close(mut reg, h);
+}
+
+// ---- dispatch helpers: the Blood registry when BLOOD_M180_BLOOD_REG=1, the C M135Reg otherwise.
+// m180_native() is the "native Blood tokenizer" gate (C-reg native OR owner-scoped Blood reg); the
+// C++ TextTok path stays the fallback when neither is set.
+fn m180_native() -> bool needs { std.sys.Env } {
+    m135_native_backend() || m180_blood_reg()
+}
+
+fn m180_get(reg: [M180Slot], tok: u64) -> (M131Tok, str) needs { M135Reg, std.sys.Env } {
+    if m180_blood_reg() { m180_tok_get(reg, tok) } else { m135_tok_get(tok) }
+}
+
+fn m180_encode(reg: [M180Slot], tok: u64, text: [u8], parse_special: bool) -> (Vec<u64>, str) needs { M135Reg, std.sys.Env } {
+    if m180_blood_reg() { m180_tok_encode(reg, tok, text, parse_special) } else { m135_tok_encode(tok, text, parse_special) }
+}
+
+fn m180_decode(reg: [M180Slot], tok: u64, ids: [u32], preserve: i32) -> (Vec<u8>, str) needs { M135Reg, std.sys.Env } {
+    if m180_blood_reg() { m180_tok_decode(reg, tok, ids, preserve) } else { m135_tok_decode(tok, ids, preserve) }
+}
+
+// ---- M186: the family-tagged registry key and the Muse/Mistral/Gemma reg-threaded facades.
+// The key mixes the family tag into the FULL table hash, so two families whose vocab/merges/types
+// happen to be identical still land in distinct slots (no cross-model collision). Each facade
+// mirrors its C M135Reg twin (m155/m160/m167) exactly - same pretok, same encode/decode semantics -
+// but the blob lives inline in the owner-scoped slot and the registry is the threaded `mut reg`.
+
+const M180_FAM_QWEN4: u64 = 0x01
+const M180_FAM_QWEN35: u64 = 0x02
+const M180_FAM_MUSE: u64 = 0x03
+const M180_FAM_MISTRAL: u64 = 0x04
+const M180_FAM_GEMMA: u64 = 0x05
+
+fn m180_key(fam: u64, vocab: [u8], merges: [u8], types_raw: [u8]) -> u64 {
+    m135_mix(m135_table_key(vocab, merges, types_raw), fam)
+}
+
+// unconditional per-token spell (the families spell EVERY token - the framing specials come back as
+// literals - unlike qwen4's m135_decode_one which drops non-tool specials at preserve=0).
+fn m180_spell_one(t: M131Tok, tid: u64) -> (Vec<u8>, str) {
+    if tid >= t.starts.len() {
+        return (Vec.with_capacity<u8>(0u64), "id_out_of_range");
+    }
+    let start = t.starts[tid];
+    let len = t.lens[tid];
+    let out = Vec.with_capacity<u8>(len);
+    for k in 0u64..len {
+        out.push(t.arena[start + k]);
+    }
+    (out, "")
+}
+
+fn m180_gspell_one(g: M167Gemma, tid: u64) -> (Vec<u8>, str) {
+    if tid >= g.starts.len() {
+        return (Vec.with_capacity<u8>(0u64), "id_out_of_range");
+    }
+    let start = g.starts[tid];
+    let len = g.lens[tid];
+    let out = Vec.with_capacity<u8>(len);
+    for k in 0u64..len {
+        out.push(g.arena[start + k]);
+    }
+    (out, "")
+}
+
+// ---- Muse (m131 core, pretok=1) ----
+fn m180_muse_get(reg: [M180Slot], h: u64) -> (M131Tok, str) {
+    if h == 0u64 {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    let n = m180_reg_len(reg, h);
+    if n == 0u64 {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    let blob = Vec.filled<u8>(n, 0u8);
+    let got = m180_reg_copy(reg, h, mut blob.items.slice_mut(0u64, n));
+    if got != n {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    m135_deserialize(blob.view_of())
+}
+
+fn m180_muse_open(mut reg: Vec<M180Slot>, vocab: [u8], merges: [u8], types_raw: [u8]) -> (u64, str) {
+    let key = m180_key(M180_FAM_MUSE, vocab, merges, types_raw);
+    let exist = m180_reg_find(mut reg, key);
+    if exist != 0u64 {
+        return (exist, "");
+    }
+    let (tok, err) = m131_load(vocab, merges, types_raw);
+    if !err.reason.is_empty() {
+        return (0u64, err.reason);
+    }
+    tok.pretok = 1u64;
+    let blob = m135_serialize(tok);
+    let h = m180_reg_install(mut reg, key, blob);
+    if h == 0u64 {
+        return (0u64, "m180_registry_full");
+    }
+    (h, "")
+}
+
+fn m180_muse_encode(reg: [M180Slot], h: u64, text: [u8]) -> (Vec<u64>, str) {
+    if text.len() == 0u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_empty");
+    }
+    if text.len() > 262144u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_too_long");
+    }
+    let (tok, err) = m180_muse_get(reg, h);
+    if !err.is_empty() {
+        return (Vec.with_capacity<u64>(0u64), err);
+    }
+    let table = m131_flag_table();
+    let ascii = m131_ascii_flags();
+    let (ids, e2) = m131_encode(tok, text, true, table.view_of(), ascii.view_of());
+    if !e2.reason.is_empty() {
+        return (Vec.with_capacity<u64>(0u64), e2.reason);
+    }
+    if ids.len() == 0u64 {
+        return (Vec.with_capacity<u64>(0u64), "muse_tokenizer_encode");
+    }
+    (ids, "")
+}
+
+fn m180_muse_decode(reg: [M180Slot], h: u64, ids: [u32]) -> (Vec<u8>, str) {
+    if ids.len() == 0u64 || ids.len() > 8192u64 {
+        return (Vec.with_capacity<u8>(0u64), "decode_count");
+    }
+    let (tok, err) = m180_muse_get(reg, h);
+    if !err.is_empty() {
+        return (Vec.with_capacity<u8>(0u64), err);
+    }
+    let n_vocab = tok.starts.len();
+    let out = Vec.with_capacity<u8>(1024u64);
+    for i in 0u64..ids.len() {
+        let id = ids[i].to_u64();
+        if id >= n_vocab {
+            return (Vec.with_capacity<u8>(0u64), "id_out_of_range");
+        }
+        let start = tok.starts[id];
+        let len = tok.lens[id];
+        for k in 0u64..len {
+            out.push(tok.arena[start + k]);
+        }
+    }
+    (out, "")
+}
+
+fn m180_muse_close(mut reg: Vec<M180Slot>, h: u64) {
+    m180_reg_close(mut reg, h);
+}
+
+// ---- Mistral5 (m131 core, pretok=2; plain encode parse=false <=65536, chat encode parse=true) ----
+fn m180_mistral_get(reg: [M180Slot], h: u64) -> (M131Tok, str) {
+    if h == 0u64 {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    let n = m180_reg_len(reg, h);
+    if n == 0u64 {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    let blob = Vec.filled<u8>(n, 0u8);
+    let got = m180_reg_copy(reg, h, mut blob.items.slice_mut(0u64, n));
+    if got != n {
+        return (m131_empty_tok(), "tok_handle");
+    }
+    m135_deserialize(blob.view_of())
+}
+
+fn m180_mistral_open(mut reg: Vec<M180Slot>, vocab: [u8], merges: [u8], types_raw: [u8]) -> (u64, str) {
+    let key = m180_key(M180_FAM_MISTRAL, vocab, merges, types_raw);
+    let exist = m180_reg_find(mut reg, key);
+    if exist != 0u64 {
+        return (exist, "");
+    }
+    let (tok, err) = m131_load(vocab, merges, types_raw);
+    if !err.reason.is_empty() {
+        return (0u64, err.reason);
+    }
+    tok.pretok = 2u64;
+    let blob = m135_serialize(tok);
+    let h = m180_reg_install(mut reg, key, blob);
+    if h == 0u64 {
+        return (0u64, "m180_registry_full");
+    }
+    (h, "")
+}
+
+fn m180_mistral_encode(reg: [M180Slot], h: u64, text: [u8], special: bool) -> (Vec<u64>, str) {
+    if text.len() == 0u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_empty");
+    }
+    if text.len() > 65536u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_too_long");
+    }
+    let (tok, err) = m180_mistral_get(reg, h);
+    if !err.is_empty() {
+        return (Vec.with_capacity<u64>(0u64), err);
+    }
+    let table = m131_flag_table();
+    let ascii = m131_ascii_flags();
+    let (ids, e2) = m131_encode(tok, text, special, table.view_of(), ascii.view_of());
+    if !e2.reason.is_empty() {
+        return (Vec.with_capacity<u64>(0u64), e2.reason);
+    }
+    if ids.len() == 0u64 {
+        return (Vec.with_capacity<u64>(0u64), "mistral_tokenizer_encode");
+    }
+    (ids, "")
+}
+
+fn m180_mistral_decode(reg: [M180Slot], h: u64, ids: [u32]) -> (Vec<u8>, str) {
+    if ids.len() == 0u64 || ids.len() > 8192u64 {
+        return (Vec.with_capacity<u8>(0u64), "decode_count");
+    }
+    let (tok, err) = m180_mistral_get(reg, h);
+    if !err.is_empty() {
+        return (Vec.with_capacity<u8>(0u64), err);
+    }
+    let n_vocab = tok.starts.len();
+    let out = Vec.with_capacity<u8>(1024u64);
+    for i in 0u64..ids.len() {
+        let id = ids[i].to_u64();
+        if id >= n_vocab {
+            return (Vec.with_capacity<u8>(0u64), "id_out_of_range");
+        }
+        let start = tok.starts[id];
+        let len = tok.lens[id];
+        for k in 0u64..len {
+            out.push(tok.arena[start + k]);
+        }
+    }
+    (out, "")
+}
+
+fn m180_mistral_close(mut reg: Vec<M180Slot>, h: u64) {
+    m180_reg_close(mut reg, h);
+}
+
+// ---- Gemma4 (m167 SentencePiece core; the blob is an M167Gemma, not an M131Tok) ----
+fn m180_gemma_get(reg: [M180Slot], h: u64) -> (M167Gemma, str) {
+    if h == 0u64 {
+        return (m167_empty_tok(), "tok_handle");
+    }
+    let n = m180_reg_len(reg, h);
+    if n == 0u64 {
+        return (m167_empty_tok(), "tok_handle");
+    }
+    let blob = Vec.filled<u8>(n, 0u8);
+    let got = m180_reg_copy(reg, h, mut blob.items.slice_mut(0u64, n));
+    if got != n {
+        return (m167_empty_tok(), "tok_handle");
+    }
+    m167_deserialize(blob.view_of())
+}
+
+fn m180_gemma_open(mut reg: Vec<M180Slot>, vocab: [u8], merges: [u8], types_raw: [u8]) -> (u64, str) {
+    let key = m180_key(M180_FAM_GEMMA, vocab, merges, types_raw);
+    let exist = m180_reg_find(mut reg, key);
+    if exist != 0u64 {
+        return (exist, "");
+    }
+    let (g, err) = m167_load(vocab, merges, types_raw);
+    if !err.reason.is_empty() {
+        return (0u64, err.reason);
+    }
+    let blob = m167_serialize(g);
+    let h = m180_reg_install(mut reg, key, blob);
+    if h == 0u64 {
+        return (0u64, "m180_registry_full");
+    }
+    (h, "")
+}
+
+fn m180_gemma_encode(reg: [M180Slot], h: u64, text: [u8]) -> (Vec<u64>, str) {
+    if text.len() == 0u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_empty");
+    }
+    if text.len() > 262144u64 {
+        return (Vec.with_capacity<u64>(0u64), "text_too_long");
+    }
+    let (g, err) = m180_gemma_get(reg, h);
+    if !err.is_empty() {
+        return (Vec.with_capacity<u64>(0u64), err);
+    }
+    let (ids, e2) = m167_encode(g, text, true);
+    if !e2.reason.is_empty() {
+        return (Vec.with_capacity<u64>(0u64), e2.reason);
+    }
+    if ids.len() == 0u64 {
+        return (Vec.with_capacity<u64>(0u64), "gemma_tokenizer_encode");
+    }
+    (ids, "")
+}
+
+fn m180_gemma_decode(reg: [M180Slot], h: u64, ids: [u32]) -> (Vec<u8>, str) {
+    if ids.len() == 0u64 || ids.len() > 8192u64 {
+        return (Vec.with_capacity<u8>(0u64), "decode_count");
+    }
+    let (g, err) = m180_gemma_get(reg, h);
+    if !err.is_empty() {
+        return (Vec.with_capacity<u8>(0u64), err);
+    }
+    let n_vocab = g.starts.len();
+    let out = Vec.with_capacity<u8>(1024u64);
+    for i in 0u64..ids.len() {
+        let id = ids[i].to_u64();
+        if id >= n_vocab {
+            return (Vec.with_capacity<u8>(0u64), "id_out_of_range");
+        }
+        let start = g.starts[id];
+        let len = g.lens[id];
+        for k in 0u64..len {
+            out.push(g.arena[start + k]);
+        }
+    }
+    (out, "")
+}
+
+fn m180_gemma_close(mut reg: Vec<M180Slot>, h: u64) {
+    m180_reg_close(mut reg, h);
+}
+
+// ---- lifecycle self-test: install -> find(refcount++) -> copy -> len -> close x2 (free) ->
+// stale handle fails closed. Proves the owner-scoped Blood registry keeps state along the lane.
+test "m180 registry lifecycle" {
+    let reg = m180_make_reg()
+    let key = 81985529216486895u64
+    let blob1 = std.bytes.of_str("hello blood registry blob")
+    let h1 = m180_reg_install(mut reg, key, blob1)
+    assert h1 != 0u64
+    assert m180_reg_len(reg, h1) == 25u64
+    // same key -> find reuses the slot, refcount 1->2, same cookie
+    let h1b = m180_reg_find(mut reg, key)
+    assert h1b == h1
+    // copy back the bytes
+    let out = Vec.filled<u8>(25u64, 0u8)
+    let got = m180_reg_copy(reg, h1, mut out.items.slice_mut(0u64, 25u64))
+    assert got == 25u64
+    let same = true
+    let expect = std.bytes.of_str("hello blood registry blob")
+    for i in 0u64..25u64 { if out[i] != expect[i] { same = false; } }
+    assert same
+    // a different key installs a second slot
+    let h2 = m180_reg_install(mut reg, 555u64, std.bytes.of_str("other"))
+    assert h2 != 0u64 && h2 != h1
+    // close h1 twice: refcount 2->1->0, slot freed, gen bumps
+    m180_tok_close(mut reg, h1)
+    assert m180_reg_len(reg, h1) == 25u64   // still alive at refcount 1
+    m180_tok_close(mut reg, h1)
+    assert m180_reg_len(reg, h1) == 0u64    // freed at refcount 0
+    // the stale h1 handle now fails closed (gen bumped)
+    let h3 = m180_reg_install(mut reg, key, std.bytes.of_str("reborn"))
+    assert h3 != h1                          // a new cookie (gen bumped), not the stale one
+    assert m180_reg_len(reg, h3) == 6u64
+    // h2 (the other slot) is untouched
+    assert m180_reg_len(reg, h2) == 5u64
+}

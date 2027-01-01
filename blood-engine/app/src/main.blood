@@ -6,20 +6,154 @@ fn output(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(text))?;
 }
 
-fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, PackIO, TextTok, MuseTok, ChatHttp, BB88Bridge } fails { Invalid, std.sys.IoError } {
+fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, PackIO, M175Pack, TextTok, M135Reg, MuseTok, GemmaTok, MistralTok, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, M263SerialStats, NatTransport } fails { Invalid, std.sys.IoError } {
     let args = std.os.args();
+    if args.len() == 2u64 && args[0] == "--config" {
+        // M141: the config route - a basalt v2 config file, parsed in Blood, validated BEFORE
+        // anything binds. The values land in the same env knobs the positional route reads, so the
+        // serve arm and its M126 clamp semantics are unchanged.
+        let text = std.sys.Fs.read_text(args[1]) catch { std.Malformed { .. } => "", _ => ? };
+        let (code, cfg, reason, notes) = nc_parse_config(text);
+        if code != 0i32 {
+            let msg = "m141 config refused: $reason\n";
+            output(msg)?;
+            return 3u8;
+        }
+        for note in notes {
+            let msg = "m141 config note: $note\n";
+            output(msg)?;
+        }
+        if cfg.real {
+            let pack = cfg.pack.clone();
+            let uuid = cfg.gpu_uuid.clone();
+            let pci = cfg.gpu_pci.clone();
+            let idx = cfg.gpu_index.clone();
+            // M143: the real preflight - validate, emit the deterministic plan, and NEVER bind or
+            // load this run. The GPU authorization stays with the launch env the plan carries
+            // (BLOOD_BB88_REAL_AUTH=*** + the pin), exactly as the positional m89real arm consumes
+            // it; the config never elevates itself into touching the GPU.
+            let pid = PackIO.open(std.bytes.of_str(cfg.pack));
+            if pid == 0u64 {
+                let msg = "m143 real preflight refused: the pack is missing or unreadable: $pack\n";
+                output(msg)?;
+                return 3u8;
+            }
+            let psize = PackIO.size(pid);
+            PackIO.close(pid);
+            if psize < 1048576u64 {
+                let msg = "m143 real preflight refused: the pack is only $psize bytes (the m132 1 MiB floor)\n";
+                output(msg)?;
+                return 3u8;
+            }
+            let cport = cfg.port;
+            if cport < 1024u64 || cport > 65535u64 || cport == 8085u64 || cport == 8195u64 || cport == 8501u64 {
+                let msg = "m143 real preflight refused: port $cport outside 1024..65535 or colliding with 8085/8195/8501\n";
+                output(msg)?;
+                return 3u8;
+            }
+            let pack_j = std.json.encode(cfg.pack);
+            let uuid_j = std.json.encode(cfg.gpu_uuid);
+            let pci_j = std.json.encode(cfg.gpu_pci);
+            let idx_j = std.json.encode(cfg.gpu_index);
+            let plan = "{\"mode\":\"real-preflight\",\"executed\":false,\"argv\":[\"blood-basalt.exe\",$pack_j,\"0\",\"m89real\"],\"env\":{\"BLOOD_M89_PORT\":$cport,\"BLOOD_BB88_REAL_AUTH\":\"1\",\"BLOOD_GPU_UUID\":$uuid_j,\"BLOOD_GPU_PCI\":$pci_j,\"BLOOD_GPU_INDEX\":$idx_j,\"CUDA_VISIBLE_DEVICES\":$uuid_j}}";
+            output("m143 real preflight (CPU; nothing launched, nothing bound):\n")?;
+            output("[ok] pack: $pack $psize bytes\n")?;
+            output("[ok] port: $cport (1024..65535, no 8085/8195/8501)\n")?;
+            output("[ok] gpu pin: uuid $uuid pci $pci index $idx\n")?;
+            output("[ok] auth env carried by the plan: BLOOD_BB88_REAL_AUTH=*** CUDA_VISIBLE_DEVICES=<uuid>\n")?;
+            output("plan: $plan\n")?;
+            return 0u8;
+        }
+        if cfg.port > 0u64 {
+            let pv = "";
+            std.text.push_u64(mut pv, cfg.port);
+            let _ok = NatTransport.set_env(std.bytes.of_str("BLOOD_M89_PORT"), std.bytes.of_str(pv));
+        }
+        if cfg.context > 0u64 {
+            let cv = "";
+            std.text.push_u64(mut cv, cfg.context);
+            let _ok = NatTransport.set_env(std.bytes.of_str("BLOOD_M126_CHAT_CONTEXT"), std.bytes.of_str(cv));
+        }
+        return m89_chat_serve_local(cfg.pack, false, cfg.alias)?;
+    }
     if args.len() == 3u64 && args[1] == "0" && (args[2] == "m89chat" || args[2] == "m89real") {
-        return m89_chat_serve_local(args[0], args[2] == "m89real")?;
+        return m89_chat_serve_local(args[0], args[2] == "m89real", "")?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m151mock" {
+        // M151: the concurrent opt-in mock lane - N independent bb88 mock bridges, the M134
+        // scheduler, token-level interleaving over real HTTP clients. Separate from the default
+        // serial m89chat lane (untouched). CPU mock only.
+        return m151_serve_local(args[0], false, "")?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m157shared" {
+        // M157: the single-Engine shared concurrent lane - N session handles on ONE Engine via the
+        // M139 shared lifecycle (first open = keep-alive server, the rest = proxies). CPU mock arm by
+        // default (BLOOD_M157_REAL=1 for the REAL NVFP4 arm, which also needs BLOOD_M139_SHARED_ENGINE=1).
+        let m157_real_env = std.sys.Env.var("BLOOD_M157_REAL").unwrap_or("");
+        let m157_real = m157_real_env == "1";
+        return m157_serve_local(args[0], m157_real, "")?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m164cb" {
+        // M164: the continuous-batching lane - ONE bridge with BLOOD_M164_BATCH=N independent
+        // sessions/slots over ONE Engine (each slot its own KV/GDN/PLE, own ring, own cancel). The
+        // cb loop advances every busy slot per pass, so the N connections interleave. CPU mock arm
+        // by default (BLOOD_M157_REAL=1 for the REAL NVFP4 arm, which also needs the card pin + auth).
+        let m164_real_env = std.sys.Env.var("BLOOD_M157_REAL").unwrap_or("");
+        let m164_real = m164_real_env == "1";
+        return m164_serve_local(args[0], m164_real, "")?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m170cb" {
+        // M170: the TENSOR-LEVEL batched lane - ONE bridge with BLOOD_M170_TENSOR_BATCH=N
+        // independent sessions/slots over ONE Engine (each slot its own KV/GDN/PLE, own ring, own
+        // cancel). The tb loop runs every pass's decode-ready slots through ONE stock decode_batch
+        // + ONE decode_kept - the tensor-level batched decode pass. CPU mock arm by default
+        // (BLOOD_M157_REAL=1 for the REAL NVFP4 arm, which also needs the card pin + auth).
+        let m170_real_env = std.sys.Env.var("BLOOD_M157_REAL").unwrap_or("");
+        let m170_real = m170_real_env == "1";
+        return m170_serve_local(args[0], m170_real, "")?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m174cb" {
+        // M174: the BLOOD-SCHEDULER tensor-level batched lane - the host-side per-slot state
+        // machine (admission, batch formation, states, finish, cancel, width counters) is in Blood;
+        // C++ keeps only the Engine/ModelSession primitives via m174tb_exec/begin/end_prompt. ONE
+        // bridge with BLOOD_M170_TENSOR_BATCH=N independent sessions/slots over ONE Engine. CPU
+        // mock arm by default (BLOOD_M157_REAL=1 for the REAL NVFP4 arm, which also needs the card
+        // pin + auth).
+        let m174_real_env = std.sys.Env.var("BLOOD_M157_REAL").unwrap_or("");
+        let m174_real = m174_real_env == "1";
+        return m174_serve_local(args[0], m174_real, "")?;
     }
     if args.len() == 3u64 && args[1] == "0" && (args[2] == "m89bench" || args[2] == "m89benchreal") {
         return m89_bench_serve_local(args[0], args[2] == "m89benchreal")?;
     }
-    output("usage: blood-basalt.exe PACK 0 m89chat|m89real|m89bench|m89benchreal\n")?;
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m89parse" {
+        return m89_parse_fixture()?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m89tok" {
+        return m89_tok_fixture(args[0])?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m135tok" {
+        return m135_tok_fixture(args[0])?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m89stream" {
+        return m89_stream_fixture(args[0])?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m191preflight" {
+        // M191: the standalone load-plan preflight dump - open the pack, run the Blood m191 load-plan
+        // (stock's metadata-half contract) on its meta section, print the result as one JSON line.
+        return m191_preflight_dump(args[0])?;
+    }
+    if args.len() == 3u64 && args[1] == "0" && args[2] == "m194tier" {
+        // M194: the standalone expert-tier / host-RAM planning dump - parse the JSON parameter blob and
+        // run the Blood m194 tier plan (stock tier_policy.cpp mirror), print the result as one JSON line.
+        return m194tier_run(args[0])?;
+    }
+    output("usage: blood-basalt.exe PACK 0 m89chat|m89real|m151mock|m157shared|m164cb|m170cb|m174cb|m89bench|m89benchreal|m89parse|m89tok|m135tok|m89stream|m191preflight | blood-basalt.exe --config CONFIG.json\n")?;
     2u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    provide { PackIO, TextTok, MuseTok, ChatHttp, BB88Bridge } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    provide { PackIO, M175Pack, TextTok, M135Reg, MuseTok, GemmaTok, MistralTok, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, M263SerialStats, NatTransport } {
         run_native() catch {
             Invalid { reason } => { output("blood-basalt refused: $reason\n")?; 3u8 },
             _ => ?

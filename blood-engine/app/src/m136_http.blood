@@ -1,0 +1,309 @@
+namespace bbm5a
+// M136: the Blood HTTP layer that replaces m85_transport.c's C framing in the app service path.
+// nt_read_request does what bb_m85_read + m85_frame_size did, entirely in Blood: the request line,
+// Host (exactly one, 127.0.0.1:<port>), the optional Origin (when present it must match
+// http://127.0.0.1:<port>, else 403 - the m85 rule), Content-Length (digits only, over the cap ->
+// 413), Content-Type (required with a body, application/json, else 415), Connection, Expect ->
+// 417, Transfer-Encoding -> 400, NUL rejection, the 8192 header cap -> 431, deadlines -> 408.
+// The only native residue under it is the raw Winsock (NatTransport -> nt_transport.c).
+
+const M136_SEND_TIMEOUT_MS: u32 = 5000
+const M136_READ_TIMEOUT_MS: u64 = 10000
+const M136_RECV_CHUNK: u64 = 65536
+const M136_MAX_HEADER: u64 = 8192
+const M136_DEFAULT_PORT: u64 = 18770
+
+struct NtReq { method: str, path: str, version: str, body: Vec<u8>, keep_alive: bool }
+
+fn nt_find(buf: [u8], lit: [u8], from: u64) -> i64 {
+    if lit.len() == 0u64 { return from.to_i64(); }
+    let i = from;
+    while i + lit.len() <= buf.len() {
+        let matched = true;
+        let k = 0u64;
+        while k < lit.len() {
+            if buf[i + k] != lit[k] { matched = false; break; }
+            k += 1u64;
+        }
+        if matched { return i.to_i64(); }
+        i += 1u64;
+    }
+    -1i64
+}
+
+fn nt_lower(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len());
+    for i in 0u64..s.len() {
+        let c = s.byte(i);
+        if c >= 65u8 && c <= 90u8 { o.push_byte(c + 32u8); } else { o.push_byte(c); }
+    }
+    std.text.from_utf8_slice(o.view_of()) ?? ""
+}
+
+// A Content-Length value: decimal digits only, -1 on anything else (the m85 rule).
+fn nt_parse_cl(s: str) -> i64 {
+    if s.len() == 0u64 { return -1i64; }
+    let v = 0u64;
+    for i in 0u64..s.len() {
+        let c = s.byte(i);
+        if c < 48u8 || c > 57u8 { return -1i64; }
+        v = v * 10u64 + (c - 48u8).to_u64();
+    }
+    v.to_i64()
+}
+
+fn nt_ci_at(buf: [u8], pos: u64, name_l: [u8]) -> bool {
+    let n = name_l.len();
+    let k = 0u64;
+    while k < n {
+        let a = buf[pos + k];
+        let b = name_l[k];
+        let aa = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a };
+        let bb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b };
+        if aa != bb { return false; }
+        k += 1u64;
+    }
+    true
+}
+
+// Auth-only raw span parser. The request header/body delimiter is excluded from
+// hlen, so the last header's value ends at hlen rather than a visible CRLF.
+// Never turn auth bytes into str/Bytes/Vec or silently cap an unclosed value.
+fn nt_auth_span(raw: [u8], hlen: u64, name: [u8]) -> (i32, u64, u64) {
+    let pos = 0u64;
+    let first = true;
+    let found = false;
+    let from = 0u64;
+    let to = 0u64;
+    let n = name.len();
+    while pos < hlen {
+        let end = pos;
+        while end < hlen {
+            let c = raw[end];
+            if c == 13u8 {
+                if end + 1u64 >= hlen || raw[end + 1u64] != 10u8 { return (-1, 0u64, 0u64); }
+                break;
+            }
+            if c == 10u8 || c == 0u8 { return (-1, 0u64, 0u64); }
+            end += 1u64;
+        }
+        // The first line is the request line, not a header.
+        if !first && end - pos > n && raw[pos + n] == 58u8 && nt_ci_at(raw, pos, name) {
+            // Two copies of an authentication header are ambiguous: refuse, never accept a prefix.
+            if found { return (-1, 0u64, 0u64); }
+            from = pos + n + 1u64;
+            while from < end && (raw[from] == 32u8 || raw[from] == 9u8) { from += 1u64; }
+            let i = from;
+            while i < end {
+                // Obs-text stays byte-exact; dismiss illegal control bytes inside a credential.
+                let c = raw[i];
+                if c < 32u8 || c == 127u8 { return (-1, 0u64, 0u64); }
+                i += 1u64;
+            }
+            to = end;
+            found = true;
+        }
+        first = false;
+        if end == hlen { break; }
+        pos = end + 2u64;
+    }
+    if found { (1, from, to) } else { (0, 0u64, 0u64) }
+}
+
+fn nt_auth_matches(raw: [u8], hlen: u64, key: [u8], key_n: i64) -> bool {
+    // Stock semantics: unset or deliberately empty disables auth. Every other
+    // negative return is a read/parameter error; an oversized value is refused.
+    if key_n == -1i64 || key_n == 0i64 { return true; }
+    if key_n < 0i64 || key_n > 1024i64 || hlen > raw.len() { return false; }
+    let kl = key_n.to_u64();
+    if kl > key.len() { return false; }
+    let auth = std.bytes.of_str("authorization");
+    let xkey = std.bytes.of_str("x-api-key");
+    let bearer = std.bytes.of_str("bearer ");
+    let (ac, avs, ae) = nt_auth_span(raw, hlen, auth.view_of());
+    let (xc, xs, xe) = nt_auth_span(raw, hlen, xkey.view_of());
+    if ac < 0 || xc < 0 { return false; }
+    let from = 0u64;
+    let to = 0u64;
+    // Preserve stock preference: nonempty Authorization (bare or Bearer)
+    // precedes x-api-key, with a case-insensitive scheme and exact token bytes.
+    if ac == 1 && ae > avs {
+        from = avs;
+        to = ae;
+        if to - from >= 7u64 && nt_ci_at(raw, from, bearer.view_of()) { from += 7u64; }
+    } else if xc == 1 && xe > xs {
+        from = xs;
+        to = xe;
+    } else { return false; }
+    if to - from != kl { return false; }
+    // Full length equality checked above; constant-time comparison over every
+    // byte of the actual span. No credential or raw header diagnostics.
+    let diff = 0u8;
+    let i = 0u64;
+    while i < kl { diff = diff | (raw[from + i] ^ key[i]); i += 1u64; }
+    diff == 0u8
+}
+
+fn nt_recv_more(client: u64, mut buf: Vec<u8>, timeout_ms: u64) -> i64 needs { NatTransport } {
+    let chunk = Vec.filled<u8>(M136_RECV_CHUNK, 0u8);
+    let n = NatTransport.recv(client, mut chunk.items.slice_mut(0u64, M136_RECV_CHUNK), timeout_ms.to_u32());
+    if n > 0 {
+        for i in 0u64..n.to_u64() { buf.push(chunk[i]); }
+    }
+    n
+}
+
+// Read one whole request (headers + body) off the connection. code 0 = ok; otherwise the HTTP
+// status to answer with. The remainder (pipelined bytes past this request) comes back with it.
+fn nt_read_request(client: u64, mut buf: Vec<u8>, port: u64, max_body: u64) -> (i32, NtReq, Vec<u8>) needs { NatTransport } {
+    let empty = NtReq { method: "", path: "", version: "", body: Vec.new(), keep_alive: false };
+    let crlf4 = std.bytes.of_str("\r\n\r\n");
+    let head_end = -1i64;
+    while head_end < 0 {
+        let pos = nt_find(buf.view_of(), crlf4.view_of(), 0u64);
+        if pos >= 0 {
+            if pos.to_u64() > M136_MAX_HEADER { return (431, empty, Vec.new()); }
+            head_end = pos; break;
+        }
+        if buf.len() >= M136_MAX_HEADER { return (431, empty, Vec.new()); }
+        let n = nt_recv_more(client, mut buf, M136_READ_TIMEOUT_MS);
+        if n == 0 { return (400, empty, Vec.new()); }
+        if n < 0 { return (408, empty, Vec.new()); }
+    }
+    let header_bytes = buf.slice(0, head_end.to_u64());
+    let header_text = std.text.from_utf8_lossy(header_bytes.view_of());
+    let lines = header_text.split("\r\n");
+    if lines.len() == 0u64 { return (400, empty, Vec.new()); }
+    let first_line = lines[0].clone();
+    let f = mr_fields(first_line);
+    if f.len() != 3u64 { return (400, empty, Vec.new()); }
+    let method = f[0].clone();
+    let path = f[1].clone();
+    let version = f[2].clone();
+    if !version.starts_with("HTTP/1") { return (400, empty, Vec.new()); }
+    let host_exp = "127.0.0.1:$port";
+    let origin_exp = "http://127.0.0.1:$port";
+    let hosts = 0u64;
+    let origins = 0u64;
+    let has_cl = false;
+    let content_length = 0u64;
+    let saw_ct = false;
+    let keep_alive = version == "HTTP/1.1";
+    let code = 0i32;
+    let i = 1u64;
+    while i < lines.len() {
+        let line = lines[i].clone();
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => line.len() };
+        if colon == line.len() { code = 400; break; }
+        let name = nt_lower(line[0..colon].clone());
+        let value_start = colon + 1u64;
+        while value_start < line.len() && (line.byte(value_start) == 32u8 || line.byte(value_start) == 9u8) { value_start += 1u64; }
+        let value = line[value_start..line.len()].clone();
+        if name == "host" {
+            hosts += 1u64;
+            if value != host_exp { code = 400; break; }
+        } else if name == "origin" {
+            origins += 1u64;
+            if origins != 1u64 || value != origin_exp { code = 403; break; }
+        } else if name == "content-length" {
+            if has_cl { code = 400; break; }
+            has_cl = true;
+            let v = nt_parse_cl(value);
+            if v < 0 { code = 400; break; }
+            content_length = v.to_u64();
+        } else if name == "transfer-encoding" {
+            code = 400; break;
+        } else if name == "content-type" {
+            saw_ct = true;
+            if !value.starts_with("application/json") { code = 415; break; }
+        } else if name == "connection" {
+            if value == "close" { keep_alive = false; }
+            else if value == "keep-alive" { keep_alive = true; }
+        } else if name == "expect" {
+            code = 417; break;
+        }
+        i += 1u64;
+    }
+    if code != 0 { return (code, empty, Vec.new()); }
+    if hosts != 1u64 { return (400, empty, Vec.new()); }
+    // Auth is checked on the actual received bytes before reading the body.
+    let key_name = std.bytes.of_str("BLOOD_M89_API_KEY");
+    let key_out = Vec.filled<u8>(1024u64, 0u8);
+    let key_n = NatTransport.get_env(key_name.view_of(), mut key_out.items.slice_mut(0u64, 1024u64));
+    if !nt_auth_matches(buf.view_of(), head_end.to_u64(), key_out.items.view_of(), key_n) {
+        return (401, empty, Vec.new());
+    }
+    if content_length > max_body { return (413, empty, Vec.new()); }
+    if content_length > 0u64 && !saw_ct { return (415, empty, Vec.new()); }
+    for j in 0u64..buf.len() { if buf[j] == 0u8 { return (400, empty, Vec.new()); } }
+    let header_total = head_end.to_u64() + 4u64;
+    let total = header_total + content_length;
+    let body: Vec<u8> = Vec.new();
+    if content_length > 0u64 {
+        while buf.len() < total {
+            let n = nt_recv_more(client, mut buf, M136_READ_TIMEOUT_MS);
+            if n == 0 { return (400, empty, Vec.new()); }
+            if n < 0 { return (408, empty, Vec.new()); }
+        }
+        body = buf.slice(header_total, total);
+        for b in body.view_of() { if b == 0u8 { return (400, empty, Vec.new()); } }
+    }
+    let rest = if buf.len() > total { buf.slice(total, buf.len()) } else { Vec.new() };
+    (0, NtReq { method, path, version, body, keep_alive }, rest)
+}
+
+fn nt_json(client: u64, status: str, body: str, keep: bool) needs { NatTransport } {
+    let len = body.len();
+    let conn = if keep { "keep-alive" } else { "close" };
+    let header = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: $len\r\nConnection: $conn\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    let h = NatTransport.send(client, std.bytes.of_str(header), M136_SEND_TIMEOUT_MS);
+    if h == 1 {
+        let _s = NatTransport.send(client, std.bytes.of_str(body), M136_SEND_TIMEOUT_MS);
+    }
+}
+
+fn nt_json_error(client: u64, status: str, message: str, keep: bool) needs { NatTransport } {
+    let mj = std.json.encode(message);
+    let body = "{\"error\":{\"message\":$mj,\"type\":\"invalid_request_error\"}}";
+    nt_json(client, status, body, keep);
+}
+
+fn nt_send_status_error(client: u64, code: i32) needs { NatTransport } {
+    if code == 401i32 {
+        nt_json(client, "401 Unauthorized", "{\"error\":{\"message\":\"missing or wrong API key\",\"type\":\"authentication_error\"}}", false);
+        return;
+    }
+    let status = match code {
+        400i32 => "400 Bad Request",
+        403i32 => "403 Forbidden",
+        408i32 => "408 Request Timeout",
+        413i32 => "413 Content Too Large",
+        415i32 => "415 Unsupported Media Type",
+        417i32 => "417 Expectation Failed",
+        431i32 => "431 Request Header Fields Too Large",
+        _ => "400 Bad Request",
+    };
+    nt_json_error(client, status, "request framing refused", false);
+}
+
+fn nt_405(client: u64, allow: str, keep: bool) needs { NatTransport } {
+    let body = "{\"error\":{\"message\":\"method not allowed\",\"type\":\"invalid_request_error\"}}";
+    let len = body.len();
+    let conn = if keep { "keep-alive" } else { "close" };
+    let header = "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: $len\r\nAllow: $allow\r\nConnection: $conn\r\nCache-Control: no-store\r\n\r\n";
+    let h = NatTransport.send(client, std.bytes.of_str(header), M136_SEND_TIMEOUT_MS);
+    if h == 1 {
+        let _s = NatTransport.send(client, std.bytes.of_str(body), M136_SEND_TIMEOUT_MS);
+    }
+}
+
+// The m85 port resolution, in Blood: BLOOD_M89_PORT (an integer 1024-65535), default 18770;
+// an invalid value is 0 and the service fails loudly (bb_m85_listen returned 0 the same way).
+fn m136_resolve_port() -> u32 needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M89_PORT");
+    let s = v.unwrap_or("");
+    if s.len() == 0u64 { return M136_DEFAULT_PORT.to_u32(); }
+    let parsed = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 };
+    if parsed < 1024u64 || parsed > 65535u64 { return 0u32; }
+    parsed.to_u32()
+}

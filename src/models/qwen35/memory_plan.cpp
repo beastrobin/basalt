@@ -3,6 +3,7 @@
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/mf11_qwen35_session.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
@@ -27,10 +28,27 @@ static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, c
     const uint64_t slots = (uint64_t) std::max(o.sessions, 1);
     model::SplitKv kv;
     for (int il = 0; il < g.n_layers; ++il) {
-        const uint64_t at = slots * dense::session_layer_bytes(g, il, o.max_context, o.kv_format(), o.kv_resident);
+        const uint64_t per_slot = dense::session_layer_bytes(g, il, o.max_context, o.kv_format(), o.kv_resident);
+        // MF11: the per-layer session bytes (slots * the dense session_layer_bytes) in pure Blood under
+        // BLOOD_MF11_QWEN35_SESSION (mode 2); slots * per_slot crosses 2^31 at long context, so the Blood uses wide mul.
+        uint64_t at = slots * per_slot;
+#ifdef BLOOD_MF11_QWEN35_SESSION
+        if (basalt::core::mf11::blood_mf11_enabled()) {
+            uint64_t b = basalt::core::mf11::blood_session_layer_bytes(slots, per_slot);
+            if (basalt::core::mf11::last_status() == basalt::core::mf11::Mf11Status::Ok) at = b;
+        }
+#endif
         kv.layer.push_back(at);
         kv.layer_full.push_back(at);
-        kv.layer_token.push_back((slots * dense::session_layer_bytes(g, il, o.max_context + 1024, o.kv_format(), o.kv_resident) - at) / 1024);
+        const uint64_t per_slot_full = dense::session_layer_bytes(g, il, o.max_context + 1024, o.kv_format(), o.kv_resident);
+        uint64_t at_full = slots * per_slot_full;
+#ifdef BLOOD_MF11_QWEN35_SESSION
+        if (basalt::core::mf11::blood_mf11_enabled()) {
+            uint64_t b = basalt::core::mf11::blood_session_layer_bytes(slots, per_slot_full);
+            if (basalt::core::mf11::last_status() == basalt::core::mf11::Mf11Status::Ok) at_full = b;
+        }
+#endif
+        kv.layer_token.push_back((at_full - at) / 1024);
     }
     model::plan_split(ask.req.gpus, ask.cards, spec, kv, p);
     const uint64_t scratch = dense::shared_bytes(g, o, true);
@@ -108,10 +126,29 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
     if (moe) {
         // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
-        const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
+        const uint64_t blob = kernels::moe::blob_bytes(g.n_embd, g.moe_ff);
+        // MF11: the MoE layer bytes in pure Blood under BLOOD_MF11_QWEN35_SESSION (mode 3); blob_bytes * moe_experts
+        // crosses 2^31 at long context, so the Blood uses wide mul.
+        uint64_t layer = (uint64_t) blob * (uint64_t) g.moe_experts;
+#ifdef BLOOD_MF11_QWEN35_SESSION
+        if (basalt::core::mf11::blood_mf11_enabled()) {
+            uint64_t b = basalt::core::mf11::blood_moe_layer_bytes(blob, (uint64_t) g.moe_experts);
+            if (basalt::core::mf11::last_status() == basalt::core::mf11::Mf11Status::Ok) layer = b;
+        }
+#endif
         const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
         c.weights += core::cuda_malloc_bytes(layer * layers);
-        copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
+        // MF11: the per-layer copies in pure Blood under BLOOD_MF11_QWEN35_SESSION (mode 5); copies_per_layer * layers
+        // crosses 2^31 at long context, so the Blood uses wide mul.
+        const uint64_t copies_per_layer = core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
+#ifdef BLOOD_MF11_QWEN35_SESSION
+        if (basalt::core::mf11::blood_mf11_enabled()) {
+            uint64_t cl = basalt::core::mf11::blood_copies_layer(copies_per_layer, layers);
+            if (basalt::core::mf11::last_status() == basalt::core::mf11::Mf11Status::Ok) copies += cl;
+            else copies += layers * copies_per_layer;
+        } else
+#endif
+            copies += layers * copies_per_layer;
         // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
         for (const TensorInfo& t : gg.tensors()) {
             const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));
@@ -152,8 +189,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
-    const uint64_t need_b = dense::shared_bytes(g, o) +
-                            (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
+    // MF11: plan_load's need in pure Blood under BLOOD_MF11_QWEN35_SESSION (mode 4); sessions * full_s crosses 2^31
+    // at long context, so the Blood uses wide mul.
+    uint64_t need_b = dense::shared_bytes(g, o) + (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
+#ifdef BLOOD_MF11_QWEN35_SESSION
+    if (basalt::core::mf11::blood_mf11_enabled()) {
+        uint64_t nb = basalt::core::mf11::blood_need_b(dense::shared_bytes(g, o), full_s, o.kv_pool, (uint64_t) o.sessions);
+        if (basalt::core::mf11::last_status() == basalt::core::mf11::Mf11Status::Ok) need_b = nb;
+    }
+#endif
     if (loaded + reserve > c.free) {
         p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
     } else if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights); !why.empty()) {

@@ -1,6 +1,8 @@
 // src/models/deepseek41/dspark.cpp - the DsparkDrafter members (injection, staging, drafting) and the kept-experts helper.
 #include "models/deepseek41/dspark_internal.hpp"
 
+#include "basalt/core/mf29_deepseek41_dspark_drafter.hpp"
+
 namespace basalt::models::deepseek41 {
 
 
@@ -42,6 +44,18 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
     i->ring_pos.resize((size_t) n_win);
     i->batch_cap = std::clamp(n_win, 1, kDsparkMaxBatchSlots);
     i->mws_rows = std::min(i->batch_cap * kT, 20);
+    // MF29: the create dims in pure Blood under BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER (mode 0): n_win = max(windows, 1);
+    // batch_cap = clamp(n_win, 1, kDsparkMaxBatchSlots = 8); mws_rows = min(batch_cap * kT, 20) (kT = kDsparkBlock = 5).
+#ifdef BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER
+    if (basalt::core::mf29::blood_mf29_enabled()) {
+        auto v = basalt::core::mf29::blood_dspark_create_dims((int64_t) windows);
+        if (basalt::core::mf29::last_status() == basalt::core::mf29::Mf29Status::Ok) {
+            i->ring_pos.resize((size_t) v.n_win);
+            i->batch_cap = (int) v.batch_cap;
+            i->mws_rows = (int) v.mws_rows;
+        }
+    }
+#endif
     try {
         if (!i->load(main.pack().dspark, ranking, keep, err)) return nullptr;
     } catch (const std::exception& e) {
@@ -51,7 +65,18 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
     return std::unique_ptr<DsparkDrafter>(new DsparkDrafter(std::move(i)));
 }
 
-int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.size(); }
+int DsparkDrafter::feature_floats() const {
+    // MF29: the feature floats in pure Blood under BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER (mode 1): kN *
+    // target_layers.size() (kN = 5120).
+#ifdef BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER
+    if (basalt::core::mf29::blood_mf29_enabled()) {
+        auto floats = basalt::core::mf29::blood_dspark_feature_floats((uint64_t) p_->target_layers.size());
+        if (basalt::core::mf29::last_status() == basalt::core::mf29::Mf29Status::Ok)
+            return (int) floats;
+    }
+#endif
+    return kN * (int) p_->target_layers.size();
+}
 
 void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     Impl& d = *p_;
@@ -107,7 +132,20 @@ int DsparkDrafter::device() const { return p_->device; }
 uint64_t DsparkDrafter::device_bytes() const { return p_->bytes_taken; }
 const std::string& DsparkDrafter::kept() const { return p_->kept_note; }
 
-int DsparkDrafter::open_window() { return p_->opened < (int) p_->ring_pos.size() ? p_->opened++ : -1; }
+int DsparkDrafter::open_window() {
+    // MF29: the open window in pure Blood under BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER (mode 2): opened < ring_pos.size()
+    // ? opened : -1 (the next window slot, or -1 when the ring is full).
+#ifdef BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER
+    if (basalt::core::mf29::blood_mf29_enabled()) {
+        auto window = basalt::core::mf29::blood_dspark_open_window((int64_t) p_->opened, (int64_t) p_->ring_pos.size());
+        if (basalt::core::mf29::last_status() == basalt::core::mf29::Mf29Status::Ok) {
+            if (window >= 0) return (int) p_->opened++;
+            return -1;
+        }
+    }
+#endif
+    return p_->opened < (int) p_->ring_pos.size() ? p_->opened++ : -1;
+}
 
 void DsparkDrafter::forget_from(int w, int64_t pos) {
     for (int64_t& rp : p_->ring_pos[(size_t) w])
@@ -129,6 +167,15 @@ bool DsparkDrafter::inject(int w, int64_t pos0, int n_rows, const float* feature
             for (int j = 0; j < n; ++j) {
                 const int64_t p = pos0 + r + j;
                 d.h_pos[j] = (int32_t) p;
+                // MF29: the inject ring in pure Blood under BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER (mode 3): p = pos0 + r
+                // + j; ring_slot = p % kWindowSlots; ring_val = p (the inject ring: ring_pos[p % kWindowSlots] = p).
+#ifdef BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER
+                if (basalt::core::mf29::blood_mf29_enabled()) {
+                    auto v = basalt::core::mf29::blood_dspark_inject_ring(pos0, r, j, (uint64_t) kWindowSlots);
+                    if (basalt::core::mf29::last_status() == basalt::core::mf29::Mf29Status::Ok)
+                        ring_pos[(size_t) v.ring_slot] = (int64_t) v.ring_val;
+                }
+#endif
                 ring_pos[(size_t) (p % kWindowSlots)] = p;
             }
             d.inject_staged(w, n);
@@ -144,6 +191,19 @@ bool DsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const float* 
                                   std::string& err) {
     core::OnDevice g(p_->device);
     Impl& d = *p_;
+    // MF29: the inject_device validate in pure Blood under BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER (mode 4): w < 0 || w >=
+    // ring_size -> error_code 1 Error "dspark inject_device: window out of range"; n_rows < 1 -> ok (return true); else
+    // ok.
+#ifdef BLOOD_MF29_DEEPSEEK41_DSPARK_DRAFTER
+    if (basalt::core::mf29::blood_mf29_enabled()) {
+        auto v = basalt::core::mf29::blood_dspark_inject_device_validate((int64_t) w, (int64_t) d.ring_pos.size(),
+                (int64_t) n_rows);
+        if (basalt::core::mf29::last_status() == basalt::core::mf29::Mf29Status::Ok && !v.ok) {
+            err = "dspark inject_device: window out of range";
+            return false;
+        }
+    }
+#endif
     if (w < 0 || (size_t) w >= d.ring_pos.size()) {
         err = "dspark inject_device: window out of range";
         return false;

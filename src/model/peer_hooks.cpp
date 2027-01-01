@@ -2,6 +2,7 @@
 #include "basalt/model/peer_hooks.hpp"
 
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/m301_blood_peer_deal.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -12,6 +13,42 @@ PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector
     PeerPlacement p;
     const size_t n = c.cards.size();
     if (n < 2) return p;
+#ifdef BLOOD_M301_PEER_DEAL
+    // M301: Blood plans the peer deal (the block / expert split, the gpu-share cap on the peers' rooms,
+    // the measured-link shares, the refusal of a peer that would hold nothing, the prompt stages); C keeps
+    // the peer_shares / shares_for reading (the GpuCards gpu-share / free-VRAM / bandwidth config), the
+    // peer_holds_nothing refusal text and the device memory. The split_by_bytes DP (M241), split_layers
+    // (M237), deal_experts and stage_cuts are inlined into Blood.
+    const bool m301_on = basalt::core::m301::blood_peer_deal_enabled();
+    if (m301_on) {
+        const size_t peers = n - 1;
+        std::vector<uint64_t> reserves;
+        for (size_t i = 0; i < peers; ++i) reserves.push_back(s.reserve_for(i));
+        const std::vector<double> shares = peer_shares(c, ShareUse::Experts);
+        const std::vector<double> stage_shares = shares_for(c, ShareUse::Stages).of;
+        std::vector<uint64_t> unit;
+        for (uint64_t b : s.unit) unit.push_back(b);
+        const int deal_i = s.deal == PeerDeal::Blocks ? 1 : (s.deal == PeerDeal::Experts ? 2 : 0);
+        const auto bd = basalt::core::m301::blood_deal_peers(n, deal_i, unit, s.block_most, s.main_holds_all,
+                                                              !c.given.empty(), s.stage_layers, s.stage_lo,
+                                                              s.stage_layers, room, reserves, shares,
+                                                              stage_shares, s.link_gbps);
+        if (bd.ok) {
+            p.homes = bd.homes;
+            p.first = bd.first;
+            p.end = bd.end;
+            p.owner = bd.owner;
+            p.held = bd.held;
+            p.bytes = bd.bytes;
+            p.stage_first = bd.stage_first;
+            if (bd.error)
+                error = peer_holds_nothing(c, bd.refuse_card,
+                                           bd.main_holds_all ? "the main card holds every expert"
+                                                             : "no room for an expert");
+            return p;
+        }
+    }
+#endif
     std::vector<uint64_t> rooms;   // the peers'
     std::vector<uint64_t> reserves;
     for (size_t i = 1; i < n; ++i) {

@@ -1,0 +1,198 @@
+namespace bbm5a
+
+// M216: the Loader::run host worker dispatch / readiness scheduling decisions in pure Blood - the
+// static per-worker task deal (which task indices each worker processes, in order), the device-first
+// round-0 ordering (the cards' share before RAM), the early-RAM workers (the last kRamFirst of a
+// pool at least 2*kRamFirst read the RAM reads queued before the last card read from the start),
+// the round-robin deal, the worker pool size per round, the early_end boundary and the ready
+// grouping (which tasks count down each completion handle). C keeps the native OS read / pinned /
+// GPU copy per task and the dynamic countdown / progress labels; it hands the task plan here and
+// gets the dispatch schedule back, then runs its worker threads over it.
+//
+// Input `in` (little-endian u64):
+//   [0] n_items, [8] n_round0, [16] n_round1, [24] device_tasks, [32] early_ram, [40] n_workers,
+//   [48] kRamFirst,
+//   [56] n_items x 104B item records (the m210 layout; ready address at +96),
+//   then n_round0 x 24B round-0 tasks (item, off, len),
+//   then n_round1 x 24B round-1 tasks (item, off, len).
+//
+// Output `out`:
+//   [0] r0_workers, [8] r1_workers, [16] early_end, [24] n_ready,
+//   [32] round-0 schedule: for each worker wi, [count u64] then [count x task-index u64],
+//   then the round-1 schedule (same per-worker form),
+//   then n_ready x ([addr u64][count u64][count x global-task-index u64]); a global task index is
+//   the round-0 index for a round-0 task, or n_round0 + the round-1 index for a round-1 task.
+
+const M216_KRAMFIRST_DEF: u64 = 3u64
+
+struct M216ReadyGroup { addr: u64, tasks: Vec<u64> }
+
+@export("m216_dispatch")
+pub fn m216_dispatch(inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 56u64 { m193_write_str(mut err, "m216: input too short"); return 1u64; }
+    let n_items = m210_rd(inp, 0u64);
+    let n_round0 = m210_rd(inp, 8u64);
+    let n_round1 = m210_rd(inp, 16u64);
+    let device_tasks = m210_rd(inp, 24u64);
+    let early_ram = m210_rd(inp, 32u64);
+    let n_workers = m210_rd(inp, 40u64);
+    let kramfirst = m210_rd(inp, 48u64);
+    let items_base = 56u64;
+    let r0_base = items_base + n_items * M210_ITEM_SZ;
+    let r1_base = r0_base + n_round0 * M213_TASK_SZ;
+    if inp.len() < r1_base + n_round1 * M213_TASK_SZ { m193_write_str(mut err, "m216: task records truncated"); return 1u64; }
+
+    // the ready address of each item (0: none).
+    let ready_of: Vec<u64> = Vec.with_capacity(n_items);
+    let ii = 0u64;
+    while ii < n_items {
+        ready_of.push(m210_rd(inp, items_base + ii * M210_ITEM_SZ + 96u64));
+        ii += 1;
+    }
+    // the item index of each task (round 0 then round 1).
+    let task_item: Vec<u64> = Vec.with_capacity(n_round0 + n_round1);
+    let ti = 0u64;
+    while ti < n_round0 {
+        task_item.push(m210_rd(inp, r0_base + ti * M213_TASK_SZ));
+        ti += 1;
+    }
+    let ti = 0u64;
+    while ti < n_round1 {
+        task_item.push(m210_rd(inp, r1_base + ti * M213_TASK_SZ));
+        ti += 1;
+    }
+
+    let early_end = device_tasks + early_ram;
+    // ---- the round-0 deal: the cards' share (device reads [0, device_tasks)) first, the early-RAM
+    // workers (the last kRamFirst of a pool at least 2*kRamFirst) read the RAM queued before the last
+    // card read from the start, then the rest of the RAM reads, all round-robin.
+    let r0_workers = if n_round0 < n_workers { n_round0 } else { n_workers };
+    let has_early = r0_workers >= 2u64 * kramfirst && early_ram > 0u64 && device_tasks > 0u64;
+    // per-worker round-0 task index sequences.
+    let r0_sched: Vec<Vec<u64>> = Vec.with_capacity(r0_workers);
+    let wi = 0u64;
+    while wi < r0_workers {
+        let seq: Vec<u64> = Vec.new();
+        if has_early && wi >= r0_workers - kramfirst {
+            // an early-RAM worker: the early RAM reads [device_tasks, early_end) round-robin among
+            // the early workers, then its device reads, then its rest RAM reads.
+            let j = wi - (r0_workers - kramfirst);
+            let e = j;
+            while e < early_ram {
+                seq.push(device_tasks + e);
+                e += kramfirst;
+            }
+            let d = wi;
+            while d < device_tasks {
+                seq.push(d);
+                d += r0_workers;
+            }
+            let r = wi;
+            while r < n_round0 {
+                if r >= early_end { seq.push(r); }
+                r += r0_workers;
+            }
+        } else {
+            // its device reads, then the RAM reads (early folded in when there are no early workers).
+            let d = wi;
+            while d < device_tasks {
+                seq.push(d);
+                d += r0_workers;
+            }
+            let ram_start = if has_early { early_end } else { device_tasks };
+            let r = wi;
+            while r < n_round0 {
+                if r >= ram_start { seq.push(r); }
+                r += r0_workers;
+            }
+        }
+        r0_sched.push(seq);
+        wi += 1;
+    }
+
+    // ---- the round-1 deal: plain round-robin over the memory copies.
+    let r1_workers = if n_round1 < n_workers { n_round1 } else { n_workers };
+    let r1_sched: Vec<Vec<u64>> = Vec.with_capacity(r1_workers);
+    let wi = 0u64;
+    while wi < r1_workers {
+        let seq: Vec<u64> = Vec.new();
+        let t = wi;
+        while t < n_round1 {
+            seq.push(t);
+            t += r1_workers;
+        }
+        r1_sched.push(seq);
+        wi += 1;
+    }
+
+    // ---- the ready grouping: the tasks (global index: round 0 then round 1) that count down each
+    // completion handle, in schedule processing order (round-0 workers first, then round-1).
+    let groups: Vec<M216ReadyGroup> = Vec.new();
+    let order: Vec<u64> = Vec.new();
+    let wi = 0u64;
+    while wi < r0_workers {
+        let s = r0_sched[wi];
+        let si = 0u64;
+        while si < s.len() { order.push(s[si]); si += 1; }
+        wi += 1;
+    }
+    let wi = 0u64;
+    while wi < r1_workers {
+        let s = r1_sched[wi];
+        let si = 0u64;
+        while si < s.len() { order.push(n_round0 + s[si]); si += 1; }
+        wi += 1;
+    }
+    let oi = 0u64;
+    while oi < order.len() {
+        let g = order[oi];
+        let it = task_item[g];
+        let addr = if it < ready_of.len() { ready_of[it] } else { 0u64 };
+        if addr != 0u64 {
+            let found = false;
+            let gi = 0u64;
+            while gi < groups.len() {
+                if groups[gi].addr == addr { groups[gi].tasks.push(g); found = true; break; }
+                gi += 1;
+            }
+            if !found { groups.push(M216ReadyGroup { addr: addr, tasks: Vec.new() }); let gj = groups.len() - 1u64; groups[gj].tasks.push(g); }
+        }
+        oi += 1;
+    }
+
+    // ---- output.
+    m210_wr(mut out, 0u64, r0_workers);
+    m210_wr(mut out, 8u64, r1_workers);
+    m210_wr(mut out, 16u64, early_end);
+    m210_wr(mut out, 24u64, groups.len());
+    let p = 32u64;
+    let wi = 0u64;
+    while wi < r0_workers {
+        let s = r0_sched[wi];
+        m210_wr(mut out, p, s.len());
+        p += 8u64;
+        let si = 0u64;
+        while si < s.len() { m210_wr(mut out, p, s[si]); p += 8u64; si += 1; }
+        wi += 1;
+    }
+    let wi = 0u64;
+    while wi < r1_workers {
+        let s = r1_sched[wi];
+        m210_wr(mut out, p, s.len());
+        p += 8u64;
+        let si = 0u64;
+        while si < s.len() { m210_wr(mut out, p, s[si]); p += 8u64; si += 1; }
+        wi += 1;
+    }
+    let gi = 0u64;
+    while gi < groups.len() {
+        m210_wr(mut out, p, groups[gi].addr);
+        p += 8u64;
+        m210_wr(mut out, p, groups[gi].tasks.len());
+        p += 8u64;
+        let ti = 0u64;
+        while ti < groups[gi].tasks.len() { m210_wr(mut out, p, groups[gi].tasks[ti]); p += 8u64; ti += 1; }
+        gi += 1;
+    }
+    0u64
+}

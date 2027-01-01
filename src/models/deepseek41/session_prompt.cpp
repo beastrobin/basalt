@@ -1,9 +1,21 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/mf21_deepseek41_session_lifecycle.hpp"
 
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    // MF21: the prefill chunk validate in pure Blood under BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE (mode 4):
+    // !can_resume(pos, pos + n_tokens + max(rows_after, 0)) -> Error kSkippedRows (the can_resume: pos >= 0 && end >=
+    // 0 && pos <= kv_valid && end <= context).
+#ifdef BLOOD_MF21_DEEPSEEK41_SESSION_LIFECYCLE
+    if (basalt::core::mf21::blood_mf21_enabled()) {
+        auto v = basalt::core::mf21::blood_prefill_chunk_validate((int64_t) r.pos, (int64_t) r.n_tokens,
+                (int64_t) r.rows_after, (int64_t) kv_valid_, (int64_t) m_.context());   // M316 fix: Main's DsModel has context() (model.hpp:94), not the MF21-base o.max_context
+        if (basalt::core::mf21::last_status() == basalt::core::mf21::Mf21Status::Ok && !v.ok)
+            return {model::Status::Error, kSkippedRows};
+    }
+#endif
     if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();

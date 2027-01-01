@@ -14,6 +14,11 @@
 #     features, and the fallback exists for tests.
 # speculation components that need no GPU.
 add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/fields.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/draft_vocab.cpp)
+option(BLOOD_SOL_COMMON_SPEC "Build the opt-in generic Blood speculation host module" OFF)
+if(BLOOD_SOL_COMMON_SPEC)
+  target_sources(spec PRIVATE src/spec/sol_common_spec.cpp)
+  target_compile_definitions(spec PRIVATE BLOOD_SOL_COMMON_SPEC)
+endif()
 target_include_directories(spec PUBLIC include)
 target_link_libraries(spec PUBLIC platform)
 if(BUILD_TESTING)

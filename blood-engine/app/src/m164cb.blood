@@ -1,0 +1,357 @@
+namespace bbm5a
+
+// M164: the multi-session interleaved HTTP lane. ONE bb88 bridge with BLOOD_M164_BATCH=N sessions
+// (slots) over ONE Engine - the stock o.batch slot contract (session_engine.cpp: one serve::Session
+// per slot, own KV/GDN/PLE). Each HTTP connection binds ONE slot for its lifetime (the role tracks
+// slot_busy); bb_m164_enqueue binds the request to that slot, bb_m164_poll drains THAT slot's own
+// ring (poll ownership), bb_m164_cancel cancels THAT slot only. The bridge's cb loop advances every
+// busy slot by one decode window per pass, so the N connections' tokens INTERLEAVE on the one Engine.
+// PRECISE CALIBER (M168): bb88_cb_loop calls decode_window PER SESSION per pass - it is NOT stock's
+// one batch decode over multiple slots in a single tensor-level pass. So this is multi-session token
+// interleaving / cooperative scheduling, NOT tensor-level continuous batching. It is also NOT the
+// M162 sequential shared lane (one exclusive owner at a time). batch_n==1 = the serial mailbox;
+// this role needs N>1.
+// The DEFAULT m89chat serial lane and the m157shared sequential lane are untouched.
+
+struct M164Client {
+    sock: u64,
+    slot: u64,
+    tag: u64,
+    created: u64,
+    stream: bool,
+    gen_sent: u64,
+    active: bool,
+    prompt_tokens: u64,
+    prompt_ids: Vec<u64>,
+    gen: Vec<u64>,
+    pending: std.bytes.Bytes,
+    t_req_ns: u64,
+    t_first_ns: u64,
+}
+
+fn m164_encode_prompt(reg: [M180Slot], tok: u64, qreq: ChatRequest) -> (Vec<u64>, str) needs { TextTok, M135Reg, std.sys.Env } {
+    let prompt_ids: Vec<u64> = Vec.with_capacity(256u64);
+    let prefix_err = "";
+    if !qreq.has_tools {
+        let effort_text = if qreq.enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
+        let effort_turn: Vec<(str, bool)> = Vec.with_capacity(3u64);
+        effort_turn.push(("<|im_start|>system\n", true));
+        effort_turn.push((effort_text, false));
+        effort_turn.push(("<|im_end|>\n", true));
+        let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+        for id in pids { prompt_ids.push(id); }
+        prefix_err = perr;
+    }
+    let (content_ids, enc_err) = m85_try_encode_segments(reg, tok, qreq.segments);
+    for id in content_ids { prompt_ids.push(id); }
+    (prompt_ids, if prefix_err != "" { prefix_err } else { enc_err })
+}
+
+fn m164_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u64, eos: u64,
+                   load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
+                   h: u64, batch_n: u64, move metrics: NmMetrics) -> u8
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    let chat_context = m126_chat_context();
+    let stop_ids = m89_stop_ids(reg, tok)?;
+    let clients: Vec<M164Client> = Vec.new();
+    let slot_busy: Vec<bool> = Vec.with_capacity(batch_n);
+    let bi = 0u64;
+    while bi < batch_n { slot_busy.push(false); bi += 1u64; }
+    let tag_ctr = 0u64;
+    let status = 0u8;
+    while true {
+        // ---- accept phase: non-blocking drain (1 ms granularity). Each chat POST binds a free slot. ----
+        let ac = ChatHttp.accept(listener, 1u32);
+        while ac != 18446744073709551615u64 && ac != 0u64 {
+            tag_ctr += 1u64;
+            let tag = tag_ctr;
+            let rbuf: Vec<u8> = Vec.new();
+            let (code, req, _rest) = nt_read_request(ac, mut rbuf, port, 524288u64);
+            if code != 0 {
+                nt_send_status_error(ac, code);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
+                let alias_j = std.json.encode(alias);
+                let rm_j = std.json.encode(reg_model);
+                let rq_j = std.json.encode(reg_quant);
+                let n_busy = 0u64;
+                let si = 0u64;
+                while si < batch_n {
+    if slot_busy[si] { n_busy += 1u64; }
+    si += 1u64;
+}
+                let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"},\"status\":{\"value\":\"loaded\"},\"x_m164\":{\"batch_n\":$batch_n,\"busy\":$n_busy}}]}";
+                m85_json_response(ac, "200 OK", models_body);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path == "/health" && req.body.len() == 0u64 {
+                let n_busy = 0u64;
+                let si = 0u64;
+                while si < batch_n {
+    if slot_busy[si] { n_busy += 1u64; }
+    si += 1u64;
+}
+                let health_body = "{\"status\":\"ok\",\"service\":\"m164cb\",\"mock\":true,\"model_state\":\"loaded\",\"batch_n\":$batch_n,\"busy\":$n_busy}";
+                nt_json(ac, "200 OK", health_body, false);
+                ChatHttp.close(ac);
+            } else if req.method == "GET" && req.path.starts_with("/metrics") && req.body.len() == 0u64 {
+                let is_prom = req.path.contains("format=prometheus") || req.path.contains("format=prom") || req.path.contains("format=openmetrics");
+                if is_prom {
+                    let prom = nm_render_prometheus(metrics);
+                    let plen = prom.len();
+                    let conn = if req.keep_alive { "keep-alive" } else { "close" };
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: $plen\r\nConnection: $conn\r\nCache-Control: no-store\r\n\r\n";
+                    let _h1 = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                    let _h2 = ChatHttp.send(ac, std.bytes.of_str(prom), M136_SEND_TIMEOUT_MS);
+                } else {
+                    let json_body = nm_render_json(metrics);
+                    nt_json(ac, "200 OK", json_body, req.keep_alive);
+                }
+                ChatHttp.close(ac);
+            } else if req.method == "POST" && req.path == "/v1/chat/completions" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                let parsed = m85_parse_request(body, M126_CHAT_MAX_NEW, alias);
+                if parsed is .None {
+                    m85_error(ac, "400 Bad Request", M85_BAD_REQUEST_HINT);
+                    ChatHttp.close(ac);
+                } else {
+                    let .Some(qreq) = parsed else { ChatHttp.close(ac); continue; };
+                    let (prompt_ids, enc_err) = m164_encode_prompt(reg, tok, qreq);
+                    if enc_err != "" {
+                        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        metrics = m;
+                        m85_error(ac, "500 Internal Server Error", "tokenizer encode failed");
+                        ChatHttp.close(ac);
+                    } else if prompt_ids.len() == 0u64 || prompt_ids.len() + qreq.max_new > chat_context {
+                        let m2 = nm_kv_refused_admit(metrics);
+                        metrics = nm_finish(m2, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                        m85_error(ac, "400 Bad Request", "prompt plus max_tokens exceeds the chat context ($chat_context)");
+                        ChatHttp.close(ac);
+                    } else {
+                        let created = ChatHttp.epoch();
+                        let t_req = ChatHttp.monotonic_ms();
+                        let prompt_u32: Vec<u32> = Vec.with_capacity(prompt_ids.len());
+                        let pi = 0u64;
+                        while pi < prompt_ids.len() { prompt_u32.push(prompt_ids[pi].to_u32()); pi += 1u64; }
+                        // bind a free slot (role-tracked occupancy); enqueue binds the request to it
+                        let bound_slot = 18446744073709551615u64;
+                        let si2 = 0u64;
+                        while si2 < batch_n && bound_slot == 18446744073709551615u64 {
+                            if !slot_busy[si2] {
+                                let erc = BB88Bridge.m164_enqueue(h, si2, prompt_u32.view_of(), qreq.max_new);
+                                if erc == 0 {
+                                    slot_busy[si2] = true;
+                                    bound_slot = si2;
+                                }
+                            }
+                            si2 += 1u64;
+                        }
+                        if bound_slot == 18446744073709551615u64 {
+                            let m2 = nm_queue_refused_full(metrics);
+                            metrics = nm_finish(m2, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+                            m85_error(ac, "503 Service Unavailable", "all $batch_n cb slots are busy; retry after one frees");
+                            ChatHttp.close(ac);
+                        } else {
+                            metrics = nm_submit(metrics, tag, t_req * 1_000_000u64);
+                            if qreq.stream {
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+                                let _s = ChatHttp.send(ac, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                                let _r = m85_sse_chunk(ac, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias);
+                            }
+                            let cl = M164Client { sock: ac, slot: bound_slot, tag: tag, created: created, stream: qreq.stream, gen_sent: 0u64, active: true, prompt_tokens: prompt_ids.len(), prompt_ids: prompt_ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req * 1_000_000u64, t_first_ns: 0u64 };
+                            clients.push(cl);
+                        }
+                    }
+                }
+            } else if req.method == "GET" {
+                m85_error(ac, "404 Not Found", "route unavailable");
+                ChatHttp.close(ac);
+            } else {
+                nt_405(ac, "GET", false);
+                ChatHttp.close(ac);
+            }
+            let ac2 = ChatHttp.accept(listener, 1u32);
+            if ac2 == 18446744073709551615u64 || ac2 == 0u64 { break; }
+            ac = ac2;
+        }
+        // ---- the step pass: ONE pass over EVERY active client. Poll THAT client's slot ring (its own
+        // poll ownership), append the new tokens, forward the delta as SSE. The bridge's cb loop has
+        // already advanced every busy slot by one decode_window this pass - the N slots interleave at
+        // token level (per-session decode_window calls, cooperative scheduling). ----
+        let clients2: Vec<M164Client> = Vec.new();
+        let i = 0u64;
+        while i < clients.len() {
+            let .Some(cl) = clients.get_cloned(i) else { i += 1u64; continue; };
+            i += 1u64;
+            if !cl.active { continue; }
+            let cl_sock = cl.sock;
+            let cl_tag = cl.tag;
+            let cl_created = cl.created;
+            let cl_stream = cl.stream;
+            let cl_slot = cl.slot;
+            let cl_prompt_tokens = cl.prompt_tokens;
+            // a gone client: cancel ONLY this slot; the other slots keep running.
+            if cl_stream && ChatHttp.connected(cl_sock) != 1 {
+                let _crc = BB88Bridge.m164_cancel(h, cl_slot);
+                slot_busy[cl_slot] = false;
+                let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                metrics = nm_finish(metrics, cl_tag, now, cl.gen.len(), "cancel");
+                metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
+                ChatHttp.close(cl_sock);
+                continue;
+            }
+            // poll this slot's own ring: packed = n + state*1000000 (state 0 idle/1 busy/2 done/3 cancelled)
+            let tokbuf: Vec<u32> = Vec.filled<u32>(256u64, 0u32);
+            let packed = BB88Bridge.m164_poll(h, cl_slot, mut tokbuf.items.slice_mut(0u64, 256u64));
+            let gone = false;
+            if packed >= 0 {
+                let state = packed / 1000000;
+                let n = (packed % 1000000).to_u64();
+                let j = 0u64;
+                while j < n && !gone {
+                    let tid = tokbuf.items[j].to_u64();
+                    cl.gen.push(tid);
+                    let piece = m85_token_bytes(reg, tok, tid)?;
+                    if cl_stream {
+                        let (eok, _edn) = m85_emit_token_piece(cl_sock, cl_tag, cl_created, piece, mut cl.pending, alias);
+                        if !eok { gone = true; }
+                    }
+                    j += 1u64;
+                }
+                if j > 0 { cl.gen_sent = cl.gen.len(); }
+                if cl.t_first_ns == 0u64 && cl.gen.len() > 0 { cl.t_first_ns = ChatHttp.monotonic_ms() * 1_000_000u64; }
+                // a gone client mid-stream: cancel this slot only
+                if gone {
+                    let _crc = BB88Bridge.m164_cancel(h, cl_slot);
+                    slot_busy[cl_slot] = false;
+                    let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                    metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                    metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                    metrics = nm_finish(metrics, cl_tag, now, cl.gen.len(), "cancel");
+                    metrics = nm_add_prompt_tokens(metrics, cl_prompt_tokens);
+                    ChatHttp.close(cl_sock);
+                    continue;
+                }
+                // done (state 2) or cancelled (state 3): finish this request, free the slot
+                if state == 2 || state == 3 {
+                    let now = ChatHttp.monotonic_ms() * 1_000_000u64;
+                    let gen_count = cl.gen.len();
+                    let prompt_len = cl_prompt_tokens;
+                    let total = prompt_len + gen_count;
+                    let gen64: Vec<u64> = Vec.with_capacity(gen_count);
+                    let gi = 0u64;
+                    while gi < cl.gen.len() { gen64.push(cl.gen[gi]); gi += 1u64; }
+                    let is_stop = gen_count > 0u64 && m89_is_stop(stop_ids, gen64[gen_count - 1u64]);
+                    let cancelled = state == 3;
+                    let finish_s = if cancelled { "\"cancel\"" } else if is_stop { "\"stop\"" } else { "\"length\"" };
+                    let reason = if cancelled { "cancel" } else if is_stop { "stop" } else { "length" };
+                    let model_j = std.json.encode(alias);
+                    if cl_stream {
+                        if !cl.pending.is_empty() {
+                            let lossy = std.json.encode(std.text.from_utf8_lossy(cl.pending.view_of()));
+                            let _f = m85_sse_chunk(cl_sock, cl_tag, cl_created, "{\"content\":$lossy}", alias);
+                            cl.pending.clear();
+                        }
+                        let fin_line = "data: {\"id\":\"chatcmpl-m85-$cl_tag\",\"object\":\"chat.completion.chunk\",\"created\":$cl_created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish_s}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total}}\n\n";
+                        let _s = ChatHttp.send(cl_sock, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+                        let _d = ChatHttp.send(cl_sock, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+                    } else {
+                        let content = decoded_text(reg, tok, gen64.view_of(), 0i32)?;
+                        let content_j = std.json.encode(content);
+                        let prompt_ids_j = std.json.encode(cl.prompt_ids);
+                        let gen_ids_j = std.json.encode(gen64);
+                        let request_ms = (now - cl.t_req_ns) / 1_000_000u64;
+                        let body = "{\"id\":\"chatcmpl-m85-$cl_tag\",\"object\":\"chat.completion\",\"created\":$cl_created,\"model\":$model_j,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content_j},\"finish_reason\":$finish_s}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish_s,\"load_ms\":$load_ms,\"request_ms\":$request_ms}}";
+                        m85_json_response(cl_sock, "200 OK", body);
+                    }
+                    metrics = nm_read(metrics, cl_tag, cl.t_req_ns);
+                    metrics = nm_first_token(metrics, cl_tag, cl.t_first_ns);
+                    metrics = nm_finish(metrics, cl_tag, now, gen_count, reason);
+                    metrics = nm_add_prompt_tokens(metrics, prompt_len);
+                    ChatHttp.close(cl_sock);
+                    slot_busy[cl_slot] = false;
+                    cl.active = false;
+                }
+            }
+            if cl.active { clients2.push(cl); }
+        }
+        clients = clients2;
+        let n_busy = 0u64;
+        let si3 = 0u64;
+        while si3 < batch_n {
+    if slot_busy[si3] { n_busy += 1u64; }
+    si3 += 1u64;
+}
+        metrics = nm_set_live(metrics, n_busy, 0u64);
+    }
+    return status;
+}
+
+fn m164_serve_local(path: str, real: bool, alias: str) -> u8
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, MuseTok, GemmaTok, MistralTok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    let layout_text = "";
+    for entry in pack.sections {
+        if entry.name == "experts.layout" {
+            let lraw = if use_m175 { m175_read(id, entry.offset, entry.bytes)? } else { range(id, entry.offset, entry.bytes)? };
+            layout_text = utf8(lraw.view_of())?;
+            break;
+        }
+    }
+    let rid = mr_identify(pack.meta, layout_text);
+    let eff_alias = if alias.len() > 0u64 { alias.clone() } else { CHAT_MODEL };
+    let chat_arch = "";
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(a) { chat_arch = a.as_str() ?? ""; }
+    }
+    if chat_arch != "qwen4exp" {
+        fail Invalid { reason: "m164cb: the continuous-batching lane serves qwen4exp (this pack names '$chat_arch')" };
+    }
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let tok = tokenizer_for(mut reg, id, pack)?;
+    defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
+    let eos = EMBED_VOCAB;
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("tokenizer.ggml.eos_token_id") is .Some(stop) {
+            eos = stop.as_u64() ?? EMBED_VOCAB;
+        }
+    }
+    let chat_context = m126_chat_context();
+    // ONE bridge, BLOOD_M164_BATCH=N sessions (the DLL reads the env at open). N must be > 1.
+    let lr = BB88Bridge.load(if real { 1u64 } else { 0u64 });
+    if lr != 0 { fail Invalid { reason: "m164_bridge_load_rc=$lr" }; }
+    let orc = if real {
+        BB88Bridge.open_real(std.bytes.of_str(path), chat_context, M126_CHAT_MAX_NEW_CAP, 22000u64, 5u64, 1024u64, 0u64)
+    } else {
+        BB88Bridge.open_mock(chat_context, M126_CHAT_MAX_NEW_CAP)
+    };
+    if orc != 0 { fail Invalid { reason: "m164_open_rc=$orc" }; }
+    let h = BB88Bridge.handle();
+    let _wi = wait_idle(h);
+    let batch_n = BB88Bridge.m164_batch_n(h).to_u64();
+    if batch_n < 2u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "m164cb needs BLOOD_M164_BATCH=N with N>1 (got $batch_n); the serial lane is m89chat" };
+    }
+    let metrics = nm_new(eff_alias.clone(), chat_context, batch_n);
+    let port = m136_resolve_port().to_u64();
+    if port == 0u64 { let _rel = BB88Bridge.release(h); fail Invalid { reason: "loopback_listen" }; }
+    let listener = ChatHttp.listen(port.to_u32());
+    if listener == 0u64 { let _rel = BB88Bridge.release(h); fail Invalid { reason: "loopback_listen" }; }
+    defer { ChatHttp.close(listener); }
+    let arm = if real { "REAL single NVFP4 Engine, weights loaded once, N slots interleaved" } else { "CPU mock, synthetic tokens no CUDA, N slots interleaved" };
+    let banner = "M164 multi-session interleaved lane (ONE bridge, BLOOD_M164_BATCH=$batch_n independent sessions/slots over ONE Engine - own KV/GDN/PLE, own ring, own cancel; the cb loop calls decode_window PER SESSION per pass so the N connections interleave at token level - cooperative scheduling, NOT tensor-level batch decode; $arm) listening on http://127.0.0.1:$port\n";
+    let printed = true;
+    output(banner) catch {
+        std.sys.IoError { .. } => { printed = false; }
+    };
+    if !printed { let _rel = BB88Bridge.release(h); return 4u8; }
+    let status = m164_serve_loop(reg.view_of(), listener, path, real, tok, eos, 0u64, port, eff_alias, rid.model.clone(), rid.quant.clone(), h, batch_n, metrics)?;
+    return status;
+}

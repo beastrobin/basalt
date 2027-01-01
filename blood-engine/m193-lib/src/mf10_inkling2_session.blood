@@ -1,0 +1,159 @@
+namespace bbm5a
+
+// MF10: the Inkling-2 session / layer-split / cache planning in pure Blood (inkling2 memory_plan.cpp + sizing.hpp
+// + caches.hpp + model_internal.hpp are the consumers). Blood is the decision-maker for the Inkling-2 start's
+// layer split sizing -- the layer's dense bytes (the fused projection, the output rows, their scale planes, the BF16
+// trunk), the split visit KV (a sliding-window visit's rings in every slot; a full visit's cells in the card's KV
+// pool, at least one slot at the whole context or every slot at one granule), the visit cells (a sliding-window
+// visit's ring holds its window + kDecodeRows; a full visit a cell per position), the layer split's share (n_expert *
+// expert_stride + dense + visits * split_visit_kv), the experts' total bytes (n_layers * n_expert * blob_bytes) and
+// the host-pinned bytes (n_vocab * n_embd * 2 + the vision encoder); C keeps the device memory, the CUDA streams and
+// the model state. This is the Inkling-2 session/cache/geometry/scheduling module (the layer split sizing + the
+// visit cells + the experts / host pinned bytes), not covered by M265 (DeepSeek v4) / M291 and not the tier rules.
+// Source provenance comment omitted.
+// loaded / GPU yet), so the dims are confirmed from the source Geometry / a read-only pack header; the formulas are
+// geometry-driven, not pack-driven. The decisions:
+//   layer_dense_bytes     - memory_plan.cpp:30-35: kProj * kQ8Row + n_embd * (3072 / 32 * 34) + scale_plane_bytes(kProjQ, n_embd)
+//                           + 2 * scale_plane_bytes(kProjKV, n_embd) + scale_plane_bytes(n_embd, 3072) + (bf16_trunk
+//                           ? kProj * n_embd * 2 : 0).
+//   split_visit_kv        - memory_plan.cpp:41-45: cells = kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * want; full =
+//                           (cells + gran - 1) / gran * gran; swa ? visit_cache_bytes * n_sess : 2 * max(full, n_sess * gran).
+//   visit_cells           - caches.hpp:15-17: ring ? min(window, context) + kDecodeRows : context.
+//   expert_layer_bytes    - memory_plan.cpp:73-74 split_bytes s.layer[l]: n_expert * expert_stride(el.gu_type, el.d_type,
+//                           el.blob_bytes) + dense + visits[l] * split_visit_kv(g, l, want, n_sess, fp8, int8, nvfp4, gran).
+//   experts_total_bytes   - memory_plan.cpp:126 plan_memory p.experts_total_bytes += n_expert * el.blob_bytes (per layer;
+//                           the Blood takes the sum n_layers * n_expert * blob_bytes).
+//   host_pinned_bytes     - memory_plan.cpp:130 plan_memory p.host.pinned = n_vocab * n_embd * 2 + (vision ? vision_size : 0).
+// The scale_plane_bytes results (spq / spkv / spn) + kProj / kQ8Row / kProjQ / kProjKV / kKvHeads / kDecodeRows are
+// passed by the host (from the Inkling-2 headers / prefill::q8). Sizes use mf10_wide_mul (shift-add, exact mod 2^64,
+// proven in MF3) since n_expert * expert_stride / n_layers * n_expert * blob_bytes / n_vocab * n_embd * 2 / k_proj *
+// n_embd * 2 cross 2^31 / 2^32 (long-context + multi-slot multi-GiB).
+//
+// Input `in` (little-endian), `in[0]` = mode. Args follow at in[8 + i*8].
+
+fn mf10_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf10_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf10_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). n_expert * expert_stride /
+// n_layers * n_expert * blob_bytes / n_vocab * n_embd * 2 / k_proj * n_embd * 2 cross 2^31 / 2^32 (long-context +
+// multi-slot multi-GiB).
+fn mf10_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf10_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn mf10_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@export("mf10_inkling2_session")
+pub fn mf10_inkling2_session(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf10: input too short"); return 1u64; }
+    let mode = mf10_rd(inp, 0u64);
+
+    if mode == 0u64 {   // layer_dense_bytes(n_embd, k_proj, k_q8_row, spq, spkv, spn, bf16_trunk).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf10: layer_dense_bytes input too short"); return 1u64; }
+        let n_embd = mf10_rd(inp, 8u64);
+        let k_proj = mf10_rd(inp, 16u64);
+        let k_q8_row = mf10_rd(inp, 24u64);
+        let spq = mf10_rd(inp, 32u64);     // scale_plane_bytes(kProjQ, n_embd).
+        let spkv = mf10_rd(inp, 40u64);    // scale_plane_bytes(kProjKV, n_embd).
+        let spn = mf10_rd(inp, 48u64);     // scale_plane_bytes(n_embd, 3072).
+        let bf16_trunk = mf10_rd(inp, 56u64) != 0u64;
+        // kProj * kQ8Row + n_embd * (3072 / 32 * 34) + spq + 2 * spkv + spn + (bf16_trunk ? kProj * n_embd * 2 : 0).
+        let proj_row = mf10_wide_mul(k_proj, k_q8_row);
+        let embd_row = mf10_wide_mul(n_embd, 3072u64 / 32u64 * 34u64);
+        let trunk = if bf16_trunk { mf10_wide_mul(mf10_wide_mul(k_proj, n_embd), 2u64) } else { 0u64 };
+        mf10_wr(mut out, 0u64, proj_row + embd_row + spq + 2u64 * spkv + spn + trunk);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // split_visit_kv(k_kv_heads, kv_row_bytes, want, n_sess, swa, gran, visit_cache_bytes).
+        if inp.len() < 64u64 { m193_write_str(mut err, "mf10: split_visit_kv input too short"); return 1u64; }
+        let k_kv_heads = mf10_rd(inp, 8u64);
+        let kv_row_bytes = mf10_rd(inp, 16u64);
+        let want = mf10_rd(inp, 24u64);
+        let n_sess = mf10_rd(inp, 32u64);
+        let swa = mf10_rd(inp, 40u64) != 0u64;
+        let gran = mf10_rd(inp, 48u64);
+        let visit_cache_bytes = mf10_rd(inp, 56u64);
+        // cells = kKvHeads * kv_cache_row_bytes * want; full = (cells + gran - 1) / gran * gran;
+        // swa ? visit_cache_bytes * n_sess : 2 * max(full, n_sess * gran).
+        let cells = mf10_wide_mul(mf10_wide_mul(k_kv_heads, kv_row_bytes), want);
+        let full = (cells + gran - 1u64) / gran * gran;
+        let r = if swa {
+            mf10_wide_mul(visit_cache_bytes, n_sess)
+        } else {
+            mf10_wide_mul(2u64, mf10_max(full, mf10_wide_mul(n_sess, gran)))
+        };
+        mf10_wr(mut out, 0u64, r);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // visit_cells(ring, window, context, k_decode_rows) = ring ? min(window, context) + k_decode_rows : context.
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf10: visit_cells input too short"); return 1u64; }
+        let ring = mf10_rd(inp, 8u64) != 0u64;
+        let window = mf10_rd(inp, 16u64);
+        let context = mf10_rd(inp, 24u64);
+        let k_decode_rows = mf10_rd(inp, 32u64);
+        let cells = if ring { mf10_min(window, context) + k_decode_rows } else { context };
+        mf10_wr(mut out, 0u64, cells);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // expert_layer_bytes(n_expert, expert_stride, dense, visits, split_visit_kv).
+        if inp.len() < 48u64 { m193_write_str(mut err, "mf10: expert_layer_bytes input too short"); return 1u64; }
+        let n_expert = mf10_rd(inp, 8u64);
+        let expert_stride = mf10_rd(inp, 16u64);
+        let dense = mf10_rd(inp, 24u64);
+        let visits = mf10_rd(inp, 32u64);
+        let split_visit_kv = mf10_rd(inp, 40u64);
+        // n_expert * expert_stride + dense + visits * split_visit_kv.
+        let r = mf10_wide_mul(n_expert, expert_stride) + dense + mf10_wide_mul(visits, split_visit_kv);
+        mf10_wr(mut out, 0u64, r);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // experts_total_bytes(n_layers, n_expert, blob_bytes) = n_layers * n_expert * blob_bytes.
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf10: experts_total_bytes input too short"); return 1u64; }
+        let n_layers = mf10_rd(inp, 8u64);
+        let n_expert = mf10_rd(inp, 16u64);
+        let blob_bytes = mf10_rd(inp, 24u64);
+        mf10_wr(mut out, 0u64, mf10_wide_mul(mf10_wide_mul(n_layers, n_expert), blob_bytes));
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // host_pinned_bytes(n_vocab, n_embd, vision_size) = n_vocab * n_embd * 2 + (vision ? vision_size : 0).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf10: host_pinned_bytes input too short"); return 1u64; }
+        let n_vocab = mf10_rd(inp, 8u64);
+        let n_embd = mf10_rd(inp, 16u64);
+        let vision_size = mf10_rd(inp, 24u64);
+        let emb = mf10_wide_mul(mf10_wide_mul(n_vocab, n_embd), 2u64);
+        mf10_wr(mut out, 0u64, emb + vision_size);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf10: unknown mode");
+    return 1u64;
+}

@@ -1,0 +1,356 @@
+namespace bbm5a
+
+// M261: the Qwen4exp (production Qwen4) prefill grouped-plan + Alloc host decisions in pure Blood
+// (grouped_plan.hpp a host-only planning header + layout.hpp's Alloc bump / count_only rules). Blood is
+// the decision-maker for the layer-group partitioning, the super-chunk windows, the layer-grouped vs
+// chunk-major decision and the Alloc size / bump-offset rules; C keeps the actual CUDA handles, the
+// device memory and the cudaMalloc path. The decisions:
+//   build_layer_groups      - partitions [lb, le) into contiguous groups of up to qsa_per_group QSA layers;
+//   tap_write_layer         - the global layer a drafter tap slot writes into;
+//   grouped_host_budget_bytes - the safe pageable host RAM budget;
+//   partition_super_windows - partitions chunk_lens into super-chunk windows fitting the budget;
+//   plan_layer_grouped      - the main decision (layer-grouped vs chunk-major prefill);
+//   alloc_take              - the Alloc size / count_only / bump-offset host rules.
+// Constants: kHeadroomMib 4096, kMaxMib 8192, kDiskReadGbps 3.5, kDiskWriteGbps 3.0, kGdnLayerWeightGb 1.55.
+
+const M261_HEADROOM_MIB: u64 = 4096u64
+const M261_MAX_MIB: u64 = 8192u64
+const M261_DISK_READ_GBPS: f64 = 3.5f64
+const M261_DISK_WRITE_GBPS: f64 = 3.0f64
+const M261_GDN_LAYER_GB: f64 = 1.55f64
+const M261_LINK_FALLBACK: f64 = 28.0f64
+const M261_BW_FALLBACK: f64 = 1800.0f64
+
+fn m261_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn m261_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+fn m261_f64(bits: u64) -> f64 { f64.from_bits(bits) }
+fn m261_f64_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn m261_f64_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn m261_i64_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn m261_i64_min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+@export("m261_qwen4_grouped_plan")
+pub fn m261_qwen4_grouped_plan(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "m261: input too short"); return 1u64; }
+    let mode = m261_rd(inp, 0u64);
+
+    if mode == 0u64 {   // build_layer_groups.
+        if inp.len() < 40u64 { m193_write_str(mut err, "m261: build_layer_groups input too short"); return 1u64; }
+        let lb = m261_rd(inp, 8u64).to_i64();
+        let le = m261_rd(inp, 16u64).to_i64();
+        let qsa_interval = m261_rd(inp, 24u64).to_i64();
+        let qsa_per_group = m261_rd(inp, 32u64).to_i64();
+        let ng = 0u64;
+        if lb >= 0i64 && le > lb {
+            let interval = if qsa_interval > 0i64 { qsa_interval } else { 1i64 };
+            let per_grp = if qsa_per_group > 0i64 { qsa_per_group } else { 1i64 };
+            let cur = lb;
+            let q_begin = -1i64;
+            let q_count = 0i64;
+            let l = lb;
+            while l < le {
+                if l % interval == interval - 1i64 {
+                    let ord = l / interval;
+                    if q_count == 0i64 { q_begin = ord; }
+                    q_count += 1i64;
+                    if q_count == per_grp {
+                        m261_wr(mut out, 8u64 + ng * 32u64, cur.to_u64());
+                        m261_wr(mut out, 16u64 + ng * 32u64, (l + 1i64).to_u64());
+                        m261_wr(mut out, 24u64 + ng * 32u64, q_begin.to_u64());
+                        m261_wr(mut out, 32u64 + ng * 32u64, (ord + 1i64).to_u64());
+                        ng += 1u64;
+                        cur = l + 1i64;
+                        q_begin = -1i64;
+                        q_count = 0i64;
+                    }
+                }
+                l += 1i64;
+            }
+            if cur < le {
+                let q_end = if q_count > 0i64 { q_begin + q_count } else { 0i64 };
+                let qb = if q_count > 0i64 { q_begin } else { 0i64 };
+                m261_wr(mut out, 8u64 + ng * 32u64, cur.to_u64());
+                m261_wr(mut out, 16u64 + ng * 32u64, le.to_u64());
+                m261_wr(mut out, 24u64 + ng * 32u64, qb.to_u64());
+                m261_wr(mut out, 32u64 + ng * 32u64, q_end.to_u64());
+                ng += 1u64;
+            }
+        }
+        m261_wr(mut out, 0u64, ng);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // tap_write_layer.
+        if inp.len() < 32u64 { m193_write_str(mut err, "m261: tap_write_layer input too short"); return 1u64; }
+        let target_layer = m261_rd(inp, 8u64).to_i64();
+        let n_layers = m261_rd(inp, 16u64).to_i64();
+        let hc_mean = m261_rd(inp, 24u64) != 0u64;
+        let wl = if target_layer + 1i64 == n_layers { n_layers - 1i64 } else { if hc_mean { target_layer } else { target_layer + 1i64 } };
+        m261_wr(mut out, 0u64, wl.to_u64());
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // grouped_host_budget_bytes.
+        if inp.len() < 16u64 { m193_write_str(mut err, "m261: grouped_host_budget_bytes input too short"); return 1u64; }
+        let avail_mib = m261_rd(inp, 8u64);
+        let budget = if avail_mib <= M261_HEADROOM_MIB { 0u64 } else {
+            let share = (avail_mib - M261_HEADROOM_MIB) / 4u64;
+            m261_f64_min(share.to_f64(), M261_MAX_MIB.to_f64()).to_i64().to_u64() << 20u64
+        };
+        m261_wr(mut out, 0u64, budget);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // partition_super_windows.
+        if inp.len() < 56u64 { m193_write_str(mut err, "m261: partition_super_windows input too short"); return 1u64; }
+        let n = m261_rd(inp, 8u64);
+        let rb_row_bytes = m261_rd(inp, 16u64);
+        let tap_bytes_per_chunk = m261_rd(inp, 24u64);
+        let budget_bytes = m261_rd(inp, 32u64);
+        let cl_base = 40u64;
+        if inp.len() < cl_base + n * 8u64 { m193_write_str(mut err, "m261: partition_super_windows input too short"); return 1u64; }
+        let nw = 0u64;
+        let empty = false;
+        if n > 0u64 && rb_row_bytes > 0u64 && budget_bytes > 0u64 {
+            let i = 0u64;
+            let tok_off = 0i64;
+            while i < n {
+                let j = i;
+                let w_tok = 0i64;
+                let w_bytes = 0u64;
+                while j < n {
+                    let cl = m261_rd(inp, cl_base + j * 8u64).to_i64();
+                    let add = cl.to_u64() * rb_row_bytes + tap_bytes_per_chunk;
+                    if j > i && w_bytes + add > budget_bytes { break; }
+                    if j == i && add > budget_bytes { empty = true; break; }
+                    w_bytes += add;
+                    w_tok += cl;
+                    j += 1u64;
+                }
+                if empty { break; }
+                m261_wr(mut out, 8u64 + nw * 32u64, i);
+                m261_wr(mut out, 16u64 + nw * 32u64, j);
+                m261_wr(mut out, 24u64 + nw * 32u64, tok_off.to_u64());
+                m261_wr(mut out, 32u64 + nw * 32u64, w_tok.to_u64());
+                nw += 1u64;
+                tok_off += w_tok;
+                i = j;
+            }
+        }
+        m261_wr(mut out, 0u64, if empty { 0u64 } else { nw });
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // alloc_take (the Alloc size / count_only / bump-offset host rules).
+        if inp.len() < 56u64 { m193_write_str(mut err, "m261: alloc_take input too short"); return 1u64; }
+        let n = m261_rd(inp, 8u64);
+        let sizeof_t = m261_rd(inp, 16u64);
+        let count_only = m261_rd(inp, 24u64) != 0u64;
+        let has_base = m261_rd(inp, 32u64) != 0u64;
+        let used = m261_rd(inp, 40u64);
+        let cap = m261_rd(inp, 48u64);
+        // bytes = ((n * sizeof(T) + 256 + 255) & ~255) = t - (t % 256).
+        let t = n * sizeof_t + 256u64 + 255u64;
+        let bytes = t - (t % 256u64);
+        let used_after = used;
+        let ok = true;
+        let p_off = 0u64;
+        if count_only {
+            used_after = used + bytes;
+        } else if has_base {
+            if used + bytes > cap { ok = false; } else {
+                p_off = used;   // p = base + used.
+                used_after = used + bytes;
+            }
+        } else {
+            // cudaMalloc path (CUDA, stays in C): the host rules only size.
+            used_after = used + bytes;
+        }
+        m261_wr(mut out, 0u64, bytes);
+        m261_wr(mut out, 8u64, used_after);
+        m261_wr(mut out, 16u64, if ok { 1u64 } else { 0u64 });
+        m261_wr(mut out, 24u64, p_off);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // plan_layer_grouped (the main decision).
+        if inp.len() < 24u64 { m193_write_str(mut err, "m261: plan_layer_grouped input too short"); return 1u64; }
+        let n = m261_rd(inp, 8u64);   // n chunk_lens
+        let cl_base = 16u64;
+        // GroupedPlanInput scalars after chunk_lens.
+        let pos0 = m261_rd(inp, cl_base + n * 8u64).to_i64();
+        let n_groups = m261_rd(inp, cl_base + n * 8u64 + 8u64).to_i64();
+        let n_qsa_groups = m261_rd(inp, cl_base + n * 8u64 + 16u64).to_i64();
+        let rb_row_bytes = m261_rd(inp, cl_base + n * 8u64 + 24u64);
+        let tap_bytes_per_chunk = m261_rd(inp, cl_base + n * 8u64 + 32u64);
+        let kv_block_bytes = m261_rd(inp, cl_base + n * 8u64 + 40u64);
+        let page_size = m261_rd(inp, cl_base + n * 8u64 + 48u64).to_i64();
+        let disk_kv = m261_rd(inp, cl_base + n * 8u64 + 56u64) != 0u64;
+        let link_gbps_in = m261_f64(m261_rd(inp, cl_base + n * 8u64 + 64u64));
+        let card_bw_gbps_in = m261_f64(m261_rd(inp, cl_base + n * 8u64 + 72u64));
+        let qsa_interval = m261_rd(inp, cl_base + n * 8u64 + 80u64).to_i64();
+        let host_budget_bytes = m261_rd(inp, cl_base + n * 8u64 + 88u64);
+        let use_grouped = false;
+        let max_win_tokens = 0i64;
+        let max_win_chunks = 0u64;
+        let est_kv_saved_ms = 0.0f64;
+        let est_rb_ms = 0.0f64;
+        let nw = 0u64;
+        let win_base = 128u64;   // out windows start here (after use_grouped/max_win_tokens/max_win_chunks/est_kv/est_rb at 0-120).
+        if n >= 2u64 && n_groups >= 1i64 && n_qsa_groups > 0i64 && kv_block_bytes > 0u64 && page_size > 0i64 {
+            // windows: single-group (n_groups==1) one window over all chunks; else partition_super_windows.
+            let w_chunk_begin = [0u64; 256];
+            let w_chunk_end = [0u64; 256];
+            let w_tok_begin = [0i64; 256];
+            let w_tok_count = [0i64; 256];
+            let nwin = 0u64;
+            if n_groups == 1i64 {
+                let total_tok = 0i64;
+                let c = 0u64;
+                while c < n { total_tok += m261_rd(inp, cl_base + c * 8u64).to_i64(); c += 1u64; }
+                w_chunk_begin[0] = 0u64; w_chunk_end[0] = n; w_tok_begin[0] = 0i64; w_tok_count[0] = total_tok;
+                nwin = 1u64;
+                nw = 1u64;
+                max_win_tokens = total_tok;
+                max_win_chunks = n;
+            } else {
+                if rb_row_bytes > 0u64 && host_budget_bytes > 0u64 {
+                    let i = 0u64;
+                    let tok_off = 0i64;
+                    let pempty = false;
+                    while i < n && nwin < 256u64 {
+                        let j = i;
+                        let w_tok = 0i64;
+                        let w_bytes = 0u64;
+                        while j < n {
+                            let cl = m261_rd(inp, cl_base + j * 8u64).to_i64();
+                            let add = cl.to_u64() * rb_row_bytes + tap_bytes_per_chunk;
+                            if j > i && w_bytes + add > host_budget_bytes { break; }
+                            if j == i && add > host_budget_bytes { pempty = true; break; }
+                            w_bytes += add;
+                            w_tok += cl;
+                            j += 1u64;
+                        }
+                        if pempty { break; }
+                        w_chunk_begin[nwin] = i; w_chunk_end[nwin] = j; w_tok_begin[nwin] = tok_off; w_tok_count[nwin] = w_tok;
+                        nwin += 1u64;
+                        tok_off += w_tok;
+                        i = j;
+                    }
+                    if !pempty && nwin > 0u64 {
+                        let any_multi = false;
+                        let w = 0u64;
+                        while w < nwin {
+                            if w_chunk_end[w] - w_chunk_begin[w] >= 2u64 { any_multi = true; }
+                            if w_chunk_end[w] - w_chunk_begin[w] > max_win_chunks { max_win_chunks = w_chunk_end[w] - w_chunk_begin[w]; }
+                            if w_tok_count[w] > max_win_tokens { max_win_tokens = w_tok_count[w]; }
+                            w += 1u64;
+                        }
+                        if any_multi { nw = nwin; }
+                    }
+                }
+            }
+            // est_kv_saved vs est_rb.
+            let kv_bytes_per_tok = kv_block_bytes.to_f64() / page_size.to_f64();
+            let total_kv_saved_bytes = 0.0f64;
+            let total_kv_written_bytes = 0.0f64;
+            let total_rb_bytes = 0.0f64;
+            let w = 0u64;
+            while w < nwin {
+                let m = w_chunk_end[w] - w_chunk_begin[w];
+                if m >= 2u64 {
+                    let c_off = w_tok_begin[w];
+                    let idx = w_chunk_begin[w];
+                    let ii = idx;
+                    while ii < w_chunk_end[w] {
+                        if ii > w_chunk_begin[w] {
+                            total_kv_saved_bytes += n_qsa_groups.to_f64() * (pos0 + c_off).to_f64() * kv_bytes_per_tok;
+                        }
+                        let cl = m261_rd(inp, cl_base + ii * 8u64).to_i64();
+                        total_kv_written_bytes += n_qsa_groups.to_f64() * cl.to_f64() * kv_bytes_per_tok;
+                        c_off += cl;
+                        ii += 1u64;
+                    }
+                    if n_groups > 1i64 {
+                        total_rb_bytes += 2.0f64 * (n_groups - 1i64).to_f64() * w_tok_count[w].to_f64() * rb_row_bytes.to_f64();
+                        total_rb_bytes += 2.0f64 * m.to_f64() * tap_bytes_per_chunk.to_f64();
+                    }
+                }
+                w += 1u64;
+            }
+            let link_gbps = if link_gbps_in > 0.0f64 { link_gbps_in } else { M261_LINK_FALLBACK };
+            let bw_gbps = if card_bw_gbps_in > 0.0f64 { m261_f64_min(m261_f64_max(card_bw_gbps_in, 200.0f64), 4000.0f64) } else { M261_BW_FALLBACK };
+            let gdn_ahead = m261_i64_max(0i64, if qsa_interval > 0i64 { qsa_interval } else { 4i64 } - 1i64);
+            est_rb_ms = total_rb_bytes / (link_gbps * 1e6f64);
+            if disk_kv {
+                est_kv_saved_ms = (total_kv_saved_bytes / M261_DISK_READ_GBPS + total_kv_written_bytes / M261_DISK_WRITE_GBPS) / 1e6f64;
+            } else {
+                let exposed_kv_ms = 0.0f64;
+                let w2 = 0u64;
+                while w2 < nwin {
+                    let m = w_chunk_end[w2] - w_chunk_begin[w2];
+                    if m >= 2u64 {
+                        let c_off = w_tok_begin[w2];
+                        let ii = w_chunk_begin[w2];
+                        while ii < w_chunk_end[w2] {
+                            let cl = m261_rd(inp, cl_base + ii * 8u64).to_i64();
+                            if ii > w_chunk_begin[w2] {
+                                let gdn_layer_ms = (M261_GDN_LAYER_GB / bw_gbps) * 1e3f64 + 0.0004f64 * cl.to_f64() * (1800.0f64 / bw_gbps);
+                                let hide_ms = gdn_ahead.to_f64() * gdn_layer_ms;
+                                let layer_dma_ms = ((pos0 + c_off).to_f64() * kv_bytes_per_tok) / (link_gbps * 1e6f64);
+                                exposed_kv_ms += n_qsa_groups.to_f64() * m261_f64_max(0.0f64, layer_dma_ms - hide_ms);
+                            }
+                            c_off += cl;
+                            ii += 1u64;
+                        }
+                    }
+                    w2 += 1u64;
+                }
+                est_kv_saved_ms = exposed_kv_ms;
+            }
+            use_grouped = est_kv_saved_ms > est_rb_ms;
+            // write windows to out.
+            let w3 = 0u64;
+            while w3 < nwin && nw > 0u64 {
+                m261_wr(mut out, win_base + w3 * 32u64, w_chunk_begin[w3]);
+                m261_wr(mut out, win_base + w3 * 32u64 + 8u64, w_chunk_end[w3]);
+                m261_wr(mut out, win_base + w3 * 32u64 + 16u64, w_tok_begin[w3].to_u64());
+                m261_wr(mut out, win_base + w3 * 32u64 + 24u64, w_tok_count[w3].to_u64());
+                w3 += 1u64;
+            }
+            m261_wr(mut out, 0u64, if use_grouped { 1u64 } else { 0u64 });
+            m261_wr(mut out, 8u64, max_win_tokens.to_u64());
+            m261_wr(mut out, 16u64, max_win_chunks);
+            m261_wr(mut out, 24u64, est_kv_saved_ms.to_bits());
+            m261_wr(mut out, 32u64, est_rb_ms.to_bits());
+            m261_wr(mut out, 40u64, if nw > 0u64 { nwin } else { 0u64 });
+        } else {
+            m261_wr(mut out, 0u64, 0u64);
+            m261_wr(mut out, 8u64, 0u64);
+            m261_wr(mut out, 16u64, 0u64);
+            m261_wr(mut out, 24u64, 0.0f64.to_bits());
+            m261_wr(mut out, 32u64, 0.0f64.to_bits());
+            m261_wr(mut out, 40u64, 0u64);
+        }
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "m261: unknown mode");
+    return 1u64;
+}

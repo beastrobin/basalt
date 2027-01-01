@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "record.hpp"
+#include "basalt/core/m292_blood_record_control_state.hpp"
 #include "expert_plan.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -36,6 +37,23 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     using namespace basalt::kernels;
     if (g.dense()) return layer_tail(l);   // the feed-forward ran in `pre`
     const int n = T;
+#ifdef BLOOD_M292_RECORD_CONTROL_STATE
+    // M292: Blood plans the post(l) control-state transitions (the ring join, the lz open, the comb
+    // defer) from the CURRENT state + this layer's actual record conditions. C keeps the CUDA launches /
+    // events and applies Blood's next state.
+    const bool m292_on = basalt::core::m292::blood_record_control_state_enabled();
+    uint64_t m292_comb_next_l = comb_next(l) ? 1 : 0;
+    if (m292_on) {
+        const auto m292_cn = basalt::core::m292::blood_comb_next((uint64_t) T, (uint64_t) comb_columns(l + 1),
+                                                                 (uint64_t) v_.le_, steered(l), dec_hc,
+                                                                 (uint64_t) K, (uint64_t) l);
+        if (m292_cn.ok) m292_comb_next_l = m292_cn.comb_next;
+    }
+    const auto m292_post = m292_on
+        ? basalt::core::m292::blood_post_transition(ring_fork, comb_def, dm, m292_comb_next_l != 0)
+        : basalt::core::m292::PostTransitionM{};
+    const bool m292_post_ok = m292_on && m292_post.ok;
+#endif
     const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
     int32_t* pl = v_.plan_;
@@ -180,7 +198,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     }
     if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+#ifdef BLOOD_M292_RECORD_CONTROL_STATE
+        if (m292_post_ok ? m292_post.ring_join != 0 : ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
+#else
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
+#endif
     }
     if (dm) {
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
@@ -258,7 +280,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             PdlScope ptp(pdl);
             tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
         } catch (const std::exception& e) { err = "verify combine (tp2): " + std::string(e.what()); return false; }
-    } else if (comb_next(l)) {
+    } else if (
+#ifdef BLOOD_M292_RECORD_CONTROL_STATE
+        m292_post_ok ? (m292_comb_next_l != 0) : comb_next(l)
+#else
+        comb_next(l)
+#endif
+    ) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;

@@ -1,6 +1,7 @@
 // src/models/hy4flash/session_state.cpp - Session state: KV back, trim and pool, expert counts and map, info words, memory limits, running state and cell save and restore.
 #include "models/hy4flash/session_internal.hpp"
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/mf7_hy4flash_session.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -24,6 +25,13 @@ void Session::kv_trim(int64_t positions) {
         ToCard tc(*this, c);
         pk_[(size_t) c].trim(std::max<int64_t>(positions, 0), m_.kv_pool(c));
     }
+    // MF7: the KV trim state (backed / cells_valid) in pure Blood under BLOOD_MF7_HY4FLASH_SESSION (mode 1).
+#ifdef BLOOD_MF7_HY4FLASH_SESSION
+    if (basalt::core::mf7::blood_mf7_enabled()) {
+        auto s = basalt::core::mf7::blood_kv_trim_state(positions, backed_, cells_valid_);
+        if (basalt::core::mf7::last_status() == basalt::core::mf7::Mf7Status::Ok) { backed_ = s.backed; cells_valid_ = s.cells_valid; return; }
+    }
+#endif
     backed_ = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, backed_);
 }
@@ -48,6 +56,15 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
         uint64_t grow = positions > backed_ ? pk.growth(positions) : 0;
         if (positions > backed_ && backed_ == 0 && m_.dfly() && c == m_.head_card() && pk.unmapped() == 0)
             grow += m_.drafter_bytes();
+        // MF7: the KV fit grow (the growth + the drafter bytes) in pure Blood under BLOOD_MF7_HY4FLASH_SESSION
+        // (mode 0), per card.
+#ifdef BLOOD_MF7_HY4FLASH_SESSION
+        if (basalt::core::mf7::blood_mf7_enabled()) {
+            uint64_t g = basalt::core::mf7::blood_kv_fits_grow(positions, backed_, m_.dfly(), c == m_.head_card(),
+                pk.unmapped(), m_.drafter_bytes(), pk.growth(positions));
+            if (basalt::core::mf7::last_status() == basalt::core::mf7::Mf7Status::Ok) grow = g;
+        }
+#endif
         const std::lock_guard<std::mutex> lk(shared.mu);
         need[(size_t) c] = {grow, shared.pool.free(), other->pk_[(size_t) c].pool_held()};
     }
@@ -171,6 +188,22 @@ size_t Session::running_bytes() const {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     const core::OnDevice on(m_.device());
+    // MF7: the running-checkpoint validation in pure Blood under BLOOD_MF7_HY4FLASH_SESSION (mode 2): pos < 0 ||
+    // pos > context -> 1; save && !active_state -> 2; save && hist_size - pos > kSwaStep -> 3; save && pos >
+    // hist_size -> 4; save && pos > cells_valid -> 5; else 0.
+#ifdef BLOOD_MF7_HY4FLASH_SESSION
+    if (basalt::core::mf7::blood_mf7_enabled()) {
+        int e = basalt::core::mf7::blood_running_checkpoint_validate(pos, m_.context(), (int64_t) hist_.size(),
+            kSwaStep, cells_valid_, save, active_state_);
+        if (basalt::core::mf7::last_status() == basalt::core::mf7::Mf7Status::Ok && e != 0) {
+            if (e == 1) return {model::Status::Error, "hy4flash: checkpoint past the context"};
+            if (e == 2) return {model::Status::Error, "hy4flash: dormant slot has no running state"};
+            if (e == 3) return {model::Status::Error, "hy4flash: the rings have moved on more than " + std::to_string(kSwaStep) + " positions past the checkpoint"};
+            if (e == 4) return {model::Status::Error, "hy4flash: a checkpoint past the session's position"};
+            if (e == 5) return {model::Status::Error, "hy4flash: invalid checkpoint positions"};
+        }
+    }
+#endif
     if (pos < 0 || pos > m_.context()) return {model::Status::Error, "hy4flash: checkpoint past the context"};
     if (save && !active_state_) return {model::Status::Error, "hy4flash: dormant slot has no running state"};
     if (!save) {
@@ -219,14 +252,32 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
 size_t Session::cells_bytes(int64_t positions) const {
     int sparse = 0;
     for (int l = 0; l < g_.n_layers; ++l) sparse += !g_.swa[(size_t) l];
+    // MF7: the cells bytes in pure Blood under BLOOD_MF7_HY4FLASH_SESSION (mode 3); positions * kv_row_bytes /
+    // (positions / kPoolSize + 1) * kPoolRowBytes cross 2^31 at long context, so the Blood uses wide mul.
+#ifdef BLOOD_MF7_HY4FLASH_SESSION
+    if (basalt::core::mf7::blood_mf7_enabled()) {
+        uint64_t b = basalt::core::mf7::blood_cells_bytes(positions, sparse, kv_row_bytes(m_.cache_format()),
+            ctxp::kPoolSize, ctxp::kPoolRowBytes);
+        if (basalt::core::mf7::last_status() == basalt::core::mf7::Mf7Status::Ok) return (size_t) b;
+    }
+#endif
     return ctxp::cache_bytes(positions, sparse, m_.cache_format());
 }
 
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
     const auto* src = dynamic_cast<const Session*>(&from);
-    if (!src || src == this || &src->m_ != &m_ || positions < 0 || positions > m_.context() ||
-        positions > src->backed_ || positions > src->cells_valid_ || split_ != src->split_ || cut_ != src->cut_ ||
-        cache_.size() != src->cache_.size() || ipool_.size() != src->ipool_.size()) return false;
+    if (!src || src == this || &src->m_ != &m_ || cache_.size() != src->cache_.size() || ipool_.size() != src->ipool_.size()) return false;
+    // MF7: the cells-copy compatibility (positions / backed / cells_valid / split / cut) in pure Blood under
+    // BLOOD_MF7_HY4FLASH_SESSION (mode 5), the multi-slot positional cache copy.
+#ifdef BLOOD_MF7_HY4FLASH_SESSION
+    if (basalt::core::mf7::blood_mf7_enabled()) {
+        bool ok = basalt::core::mf7::blood_can_copy_cells(positions, m_.context(), src->backed_, src->cells_valid_,
+            split_ == src->split_, cut_ == src->cut_);
+        if (basalt::core::mf7::last_status() == basalt::core::mf7::Mf7Status::Ok && !ok) return false;
+    }
+#endif
+    if (positions < 0 || positions > m_.context() ||
+        positions > src->backed_ || positions > src->cells_valid_ || split_ != src->split_ || cut_ != src->cut_) return false;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
         if (!cache_[(size_t) l] || !src->cache_[(size_t) l] || !ipool_[(size_t) l] || !src->ipool_[(size_t) l]) return false;
@@ -282,7 +333,23 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     cudaStreamSynchronize(stream_);
     if (split_) cudaStreamSynchronize(cs_[1].stream);
     kv.clear();
-    const size_t rb = (size_t) sparse_row_bytes(), pools = (size_t) (positions / g_.idx_pool + 1), pb = (size_t) g_.idx_dim * 2;
+    const size_t rb = (size_t) sparse_row_bytes();
+    size_t pools = (size_t) (positions / g_.idx_pool + 1);
+    const size_t pb = (size_t) g_.idx_dim * 2;
+    size_t k_bytes = (size_t) positions * rb;
+    size_t p_bytes = pools * pb;
+    size_t pooled_backed = std::min(p_bytes, pool_backed_bytes(backed_));
+    // MF7: the save-cells sizing (pools / k_bytes / p_bytes / pooled_backed) in pure Blood under
+    // BLOOD_MF7_HY4FLASH_SESSION (mode 4); positions * sparse_row_bytes / pools * idx_dim * 2 cross 2^31 at long
+    // context, so the Blood uses wide mul.
+#ifdef BLOOD_MF7_HY4FLASH_SESSION
+    if (basalt::core::mf7::blood_mf7_enabled()) {
+        auto s = basalt::core::mf7::blood_save_cells_sizing(positions, rb, g_.idx_pool, g_.idx_dim, pool_backed_bytes(backed_));
+        if (basalt::core::mf7::last_status() == basalt::core::mf7::Mf7Status::Ok) {
+            pools = (size_t) s.pools; k_bytes = (size_t) s.k_bytes; p_bytes = (size_t) s.p_bytes; pooled_backed = (size_t) s.pooled_backed;
+        }
+    }
+#endif
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
         ToCard lc(*this, m_.card_of(l));   // a cache's bytes are read on the card they live on
@@ -292,10 +359,9 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.cells = positions;
         k.pooled_rows = (int64_t) pools;
         k.idx_dim = g_.idx_dim;
-        k.k.resize_for_overwrite((size_t) positions * rb);
-        k.pooled.resize_for_overwrite(pools * pb);
+        k.k.resize_for_overwrite(k_bytes);
+        k.pooled.resize_for_overwrite(p_bytes);
         // the pooled keys as far as the positions back them (the partial group's key past them is never read: zeros)
-        const size_t pooled_backed = std::min(k.pooled.size(), pool_backed_bytes(backed_));
         const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to, size_t bytes) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 if (at >= bytes) { std::memset(p, 0, n); return true; }

@@ -1,0 +1,164 @@
+namespace bbm5a
+
+// MF31: the Mistral5 prompt host planning in pure Blood (mistral5 prompt.cpp begin's chunk_rows / tail_rows / reserve_bytes
+// / pass_rows + prompt_file_ring.cpp banks_in / open validate are the consumers). Blood is the decision-maker for the
+// Mistral5 prompt host planning -- the chunk rows (want = min(kMaxChunk, (max(rows, 1) + kMinChunk - 1) / kMinChunk *
+// kMinChunk), the buffers' rows in steps of kMinChunk, at most kMaxChunk), the tail rows (tail_rows = shared && !routed &&
+// ride > 0 ? (ride + kMinChunk - 1) / kMinChunk * kMinChunk : 0), the reserve bytes (reserve_bytes = buffer_bytes(g,
+// context, kHomeChunk) + kMargin), the file ring banks in (banks_in = min(room / largest_bytes, kBanks)), the file ring
+// open validate (!host || banks < 1 || host % kAlign != 0 -> err "no aligned banks for the file reads"; else ok) and the
+// pass rows (pass_rows = all_on_card ? kMaxChunk : room_rows). C keeps the actual OS file IO / device ops (the
+// cudaHostAlloc / cudaMemcpy / cudaEventRecord / cudaEventSynchronize / cudaStreamWaitEvent / the file reads / the
+// page-locked banks / the staging copies / the MXFP8 products / the W4A8 / the squared ReLU / the cuBLAS / the gemm /
+// the expert tier / the peer copy). This is the Mistral5 prompt host planning (the mistral5 prompt, host prompt planning
+// NOT OS file IO / device ops, AVOID MF24's session_prompt.cpp prefill_step and MF26's session_mtp.cpp draft chain); the
+// host prompt planning (the chunk rows, the tail rows, the reserve bytes, the file ring banks in, the file ring open
+// validate, the pass rows). Don't duplicate MF1 (Mistral5 pack geometry + slot lifecycle) / MF12 (Mistral5 per-model
+// execution host pass_plan.hpp) / MF24 (Mistral5 actual continuation / prefill / decode / session_mtp host control
+// session_decode / session_forward / session_prompt / session_mtp mtp_history) / MF26 (Mistral5 session_mtp.cpp draft
+// chain host sequencing draft_batch / draft_most_keys / draft_io_fill / draft_rows_grid / draft_ready / draft_begin /
+// draft_end). The Mistral5 pack (Mistral-5-Nano-Preview-MXFP4, local) is read-only metadata (not loaded). No CUDA /
+// Source provenance comment omitted.
+//   prompt_chunk_rows            - prompt.cpp:342: want = min(kMaxChunk, (max(rows, 1) + kMinChunk - 1) / kMinChunk *
+//                             kMinChunk) (the buffers' rows in steps of kMinChunk, at most kMaxChunk; kMinChunk = 512,
+//                             kMaxChunk = 16384).
+//   prompt_tail_rows             - prompt.cpp:422: tail_rows = shared && !routed && ride > 0 ? (ride + kMinChunk - 1) /
+//                             kMinChunk * kMinChunk : 0 (the short last chunk's rows, in steps of kMinChunk; kTailRides =
+//                             4096).
+//   prompt_reserve_bytes         - prompt.cpp:194: reserve_bytes = buffer_bytes(g, context, kHomeChunk) + kMargin (the
+//                             free device bytes held for at least kHomeChunk rows' buffers and margin; kHomeChunk = 8192,
+//                             kMargin = 256 << 20 = 268435456).
+//   prompt_file_ring_banks_in    - prompt_file_ring.cpp:10-12: banks_in = min(room / largest_bytes, kBanks) (the banks a
+//                             prompt pass's file-only experts' reads can use; kBanks = 4).
+//   prompt_file_ring_open_validate - prompt_file_ring.cpp:14-17: !host || banks < 1 || host % kAlign != 0 -> err "no
+//                             aligned banks for the file reads"; else ok (kAlign = 4096).
+//   prompt_pass_rows             - prompt.cpp:316: pass_rows = all_on_card ? kMaxChunk : room_rows (the rows worth handing
+//                             over in one call: a pass of full chunks; kMaxChunk = 16384).
+// Constants: kMinChunk (512), kMaxChunk (16384), kHomeChunk (8192), kMargin (256 << 20 = 268435456), kTailRides (4096),
+// kBanks (4), kBatch (8), kAlign (4096), kPassChunks (3), kRoutedRows (16384). Sizes use mf31_wide_mul (shift-add,
+// exact mod 2^64, proven in MF3) since (max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk / (ride + kMinChunk - 1) /
+// kMinChunk * kMinChunk / buffer_bytes + kMargin / room / largest_bytes / room_rows cross 2^31 / 2^32 (long context +
+// multi-slot multi-GiB).
+
+fn mf31_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1;
+    }
+    v
+}
+
+fn mf31_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = (v >> (i * 8u64)).to_u8();
+        i += 1;
+    }
+}
+
+// mf31_wide_mul(a, b) = a * b mod 2^64 via shift-add (exact mod 2^64, proven in MF3). (max(rows, 1) + kMinChunk - 1) /
+// kMinChunk * kMinChunk / (ride + kMinChunk - 1) / kMinChunk * kMinChunk / buffer_bytes + kMargin / room / largest_bytes /
+// room_rows cross 2^31 / 2^32 (long context + multi-slot multi-GiB).
+fn mf31_wide_mul(a: u64, b: u64) -> u64 {
+    let acc = 0u64;
+    let bb = b;
+    let i = 0u64;
+    while i < 64u64 {
+        if bb & 1u64 != 0u64 { acc = acc + (a << i); }
+        bb = bb >> 1u64;
+        i += 1u64;
+    }
+    acc
+}
+
+fn mf31_min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn mf31_max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@export("mf31_mistral5_prompt_planning")
+pub fn mf31_mistral5_prompt_planning(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 8u64 { m193_write_str(mut err, "mf31: input too short"); return 1u64; }
+    let mode = mf31_rd(inp, 0u64);
+
+    if mode == 0u64 {   // prompt_chunk_rows(rows, kMinChunk, kMaxChunk).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf31: prompt_chunk_rows input too short"); return 1u64; }
+        let rows = mf31_rd(inp, 8u64).to_i64();
+        let kMinChunk = mf31_rd(inp, 16u64);
+        let kMaxChunk = mf31_rd(inp, 24u64);
+        // want = min(kMaxChunk, (max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk) (the buffers' rows in steps of
+        // kMinChunk, at most kMaxChunk; kMinChunk = 512, kMaxChunk = 16384).
+        let r = mf31_max_u(rows.to_u64(), 1u64);
+        let stepped = mf31_wide_mul((r + kMinChunk - 1u64) / kMinChunk, kMinChunk);
+        let want = mf31_min_u(stepped, kMaxChunk);
+        mf31_wr(mut out, 0u64, want);
+        return 0u64;
+    }
+
+    if mode == 1u64 {   // prompt_tail_rows(ride, kMinChunk, shared, routed).
+        if inp.len() < 40u64 { m193_write_str(mut err, "mf31: prompt_tail_rows input too short"); return 1u64; }
+        let ride = mf31_rd(inp, 8u64).to_i64();
+        let kMinChunk = mf31_rd(inp, 16u64);
+        let shared = mf31_rd(inp, 24u64) != 0u64;
+        let routed = mf31_rd(inp, 32u64) != 0u64;
+        // tail_rows = shared && !routed && ride > 0 ? (ride + kMinChunk - 1) / kMinChunk * kMinChunk : 0 (the short last
+        // chunk's rows, in steps of kMinChunk; kTailRides = 4096).
+        let tail_rows = if shared && !routed && ride > 0i64 {
+            mf31_wide_mul((ride.to_u64() + kMinChunk - 1u64) / kMinChunk, kMinChunk)
+        } else { 0u64 };
+        mf31_wr(mut out, 0u64, tail_rows);
+        return 0u64;
+    }
+
+    if mode == 2u64 {   // prompt_reserve_bytes(buffer_bytes_home, kMargin).
+        if inp.len() < 24u64 { m193_write_str(mut err, "mf31: prompt_reserve_bytes input too short"); return 1u64; }
+        let buffer_bytes_home = mf31_rd(inp, 8u64);
+        let kMargin = mf31_rd(inp, 16u64);
+        // reserve_bytes = buffer_bytes(g, context, kHomeChunk) + kMargin (the free device bytes held for at least
+        // kHomeChunk rows' buffers and margin; kHomeChunk = 8192, kMargin = 256 << 20 = 268435456).
+        let reserve = buffer_bytes_home + kMargin;
+        mf31_wr(mut out, 0u64, reserve);
+        return 0u64;
+    }
+
+    if mode == 3u64 {   // prompt_file_ring_banks_in(room, largest_bytes, kBanks).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf31: prompt_file_ring_banks_in input too short"); return 1u64; }
+        let room = mf31_rd(inp, 8u64);
+        let largest_bytes = mf31_rd(inp, 16u64);
+        let kBanks = mf31_rd(inp, 24u64);
+        // banks_in = min(room / largest_bytes, kBanks) (the banks a prompt pass's file-only experts' reads can use;
+        // kBanks = 4).
+        let banks_in = if largest_bytes == 0u64 { 0u64 } else { mf31_min_u(room / largest_bytes, kBanks) };
+        mf31_wr(mut out, 0u64, banks_in);
+        return 0u64;
+    }
+
+    if mode == 4u64 {   // prompt_file_ring_open_validate(host_null, banks, host_align_mod).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf31: prompt_file_ring_open_validate input too short"); return 1u64; }
+        let host_null = mf31_rd(inp, 8u64) != 0u64;
+        let banks = mf31_rd(inp, 16u64).to_i64();
+        let host_align_mod = mf31_rd(inp, 24u64);
+        // !host || banks < 1 || host % kAlign != 0 -> err "no aligned banks for the file reads"; else ok (kAlign = 4096).
+        if host_null || banks < 1i64 || host_align_mod != 0u64 {
+            mf31_wr(mut out, 0u64, 0u64); mf31_wr(mut out, 8u64, 1u64); return 0u64;
+        }
+        mf31_wr(mut out, 0u64, 1u64); mf31_wr(mut out, 8u64, 0u64);
+        return 0u64;
+    }
+
+    if mode == 5u64 {   // prompt_pass_rows(all_on_card, room_rows, kMaxChunk).
+        if inp.len() < 32u64 { m193_write_str(mut err, "mf31: prompt_pass_rows input too short"); return 1u64; }
+        let all_on_card = mf31_rd(inp, 8u64) != 0u64;
+        let room_rows = mf31_rd(inp, 16u64).to_i64();
+        let kMaxChunk = mf31_rd(inp, 24u64);
+        // pass_rows = all_on_card ? kMaxChunk : room_rows (the rows worth handing over in one call: a pass of full
+        // chunks; kMaxChunk = 16384).
+        let pass_rows = if all_on_card { kMaxChunk } else { room_rows.to_u64() };
+        mf31_wr(mut out, 0u64, pass_rows);
+        return 0u64;
+    }
+
+    m193_write_str(mut err, "mf31: unknown mode");
+    return 1u64;
+}

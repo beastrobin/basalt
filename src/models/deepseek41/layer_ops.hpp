@@ -4,6 +4,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/mf6_deepseek41_split.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/places.hpp"
@@ -34,6 +35,13 @@ inline bool layer_is_exl3(const ExpertLayer& el) {
 
 // The latest index source at or below layer il (-1 before the first).
 inline int index_source(int il) {
+    // MF6: the index source in pure Blood under BLOOD_MF6_DEEPSEEK41_SPLIT (mf6 mode 2).
+#ifdef BLOOD_MF6_DEEPSEEK41_SPLIT
+    if (basalt::core::mf6::blood_mf6_enabled()) {
+        int s = basalt::core::mf6::blood_index_source(il);
+        if (basalt::core::mf6::last_status() == basalt::core::mf6::Mf6Status::Ok) return s;
+    }
+#endif
     int s = -1;
     for (int c : {2, 8, 14, 20, 24, 28, 32, 36})
         if (c <= il) s = c;

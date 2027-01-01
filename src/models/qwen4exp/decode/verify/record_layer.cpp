@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "record.hpp"
+#include "basalt/core/m292_blood_record_control_state.hpp"
 #include "expert_plan.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -72,12 +73,106 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
     // already applied it)
     bool pending = l > 0 && !steered(l - 1);
+    const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
+    const WeightRef* w_router = v.get("ffn_gate_inp.weight");
+    const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
+    const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
+    // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
+    // window CUDA0 runs the whole layer and the doorbell only passes
+    const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
+    const bool gs_split = gs_ring && !v_.batch_rec_;
+    // a GDN layer's middle as one persistent kernel (mid_chain.hpp) between the layer's two hc reads: the qkv + z pair,
+    // the recurrence and the output projection, bitwise the kernels it replaces
+    bool mid_ok = false;
+    MidChainArgs ma;
+    if (dec_hc && read_q8 && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split && !touched_gdn(l) &&
+        n <= v_.mid_max_t_ && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
+        const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
+                        *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
+                        *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),
+                        *wnm = v.get("ssm_norm.weight"), *wdt = v.get("ssm_dt.bias"), *wsa = v.get("ssm_a");
+        if (wqkv && wg && wout && wa && wb && wc && wnm && wdt && wsa && wqkv->native_data && wg->native_data &&
+            wout->native_data && dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
+            dense_tc_supported(wout->native_type, (int) ZV) &&
+            dense_tc_type_on(wout->native_type)) {
+            const int64_t gi = gdn_idx[(size_t) l];
+            ma.T = n;
+            ma.xq = v_.xq_;
+            ma.wq = wqkv->native_data; ma.wz = wg->native_data; ma.wo = wout->native_data;
+            ma.type_q = wqkv->native_type; ma.type_z = wg->native_type; ma.type_o = wout->native_type;
+            DecRecArgs& ra = ma.rec;
+            ra.state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+            ra.qkv = v_.qkv_L_ + (size_t) gi * MT * C; ra.conv_w = (const float*) wc->data; ra.x = v_.mixed_;
+            ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
+            ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
+            ra.gamma = (const float*) wnm->data; ra.h = v_.h_L_ + (size_t) gi * MT * C;
+            ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
+            ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
+            ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
+            ma.bo = v_.bo_;
+            ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
+            ma.in_place = n == 1 && v_.gdn_in_place_;
+            ma.rec_flags = v_.mid_rec_flags_;
+            if (auto* dep = v_.fork_offsets(n)) ma.last_depth = dep + n - 1;
+            mid_ok = mid_chain_supported(ma);
+        }
+    }
+#ifdef BLOOD_M292_RECORD_CONTROL_STATE
+    // M292: Blood plans the pre(l) control-state open/join transitions from the CURRENT state + this
+    // layer's ACTUAL record conditions (computed here; the stock's read_q8 / mid_ok / pk_ring are
+    // recomputed at their own points for the actual record). C keeps the CUDA launches / events / copies
+    // and applies Blood's next state + decisions.
+    const bool m292_on = basalt::core::m292::blood_record_control_state_enabled();
+    const bool m292_sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
+                              v_.ev_join_ != nullptr;
+    const cudaStream_t m292_sh_stream = m292_sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
+    const bool m292_pk_ring = dm && m292_sh_fork && m292_sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
+    // the FULL next-QSA-layer disk prefetch condition (the stock pf-open block's gate): the outer
+    // eligibility + the next layer's (l+2) QSA state + the next layer's weights. The stock block's
+    // prefetch launches stay C; this is the condition Blood's pf_open decision is planned from.
+    const int64_t m292_nl = l + 2;
+    const bool m292_pf_gate = !v_.batch_rec_ && !v_.prof_on_ && dec_hc && ss.kv_disk != nullptr &&
+        n >= 2 && n <= kKvDiskPfMaxRows && s.idx_dim == 128 && s.idx_n_head == 4 &&
+        v_.qs_[2] != nullptr && v_.head_mixed_ != nullptr && v_.scores_ != nullptr &&
+        !is_qsa_layer(g, l) && m292_nl < v_.le_ && is_qsa_layer(g, m292_nl) && !steered(l) && !steered(l + 1);
+    bool m292_next_qsa_pf = false;
+    if (m292_pf_gate) {
+        const int64_t m292_nqi = qsa_idx[(size_t) m292_nl];
+        const QsaState& m292_nst = ss.qsa_states[m292_nqi];
+        const LayerView m292_nv(wt, m292_nl);
+        const WeightRef *m292_nwn = m292_nv.get("hc_attn_norm.weight"),
+                        *m292_nwd = m292_nv.get("hc_attn_down.weight"), *m292_nwu = m292_nv.get("hc_attn_up.weight"),
+                        *m292_nwiq = m292_nv.get("indexer.q_proj.weight"), *m292_nwiqn = m292_nv.get("indexer.q_norm.weight");
+        m292_next_qsa_pf = m292_nst.kv_mode == 1 && m292_nst.kv_disk != nullptr && m292_nst.kv_disk_layer >= 0 &&
+            m292_nst.page_table != nullptr && m292_nst.idx_pooled != nullptr &&
+            m292_nst.map.n_blocks > m292_nst.map.n_slots && m292_nst.kv_disk->max_blocks() <= v_.max_blocks_ &&
+            m292_nwn != nullptr && m292_nwd != nullptr && m292_nwu != nullptr && m292_nwiq != nullptr &&
+            m292_nwiqn != nullptr;
+    }
+    const basalt::core::m292::PreTransitionM m292_pt = m292_on
+        ? basalt::core::m292::blood_pre_transition(
+            (uint64_t) l, comb_def, pf_open, ple_open, lz_open, ring_fork, (uint64_t) mid_ord, pending, dec_hc,
+            l == 1, ple_on, ple_side, lazy_layer(l), mid_ok, m292_pk_ring, m292_next_qsa_pf,
+            false /*sh_pair: router-dependent, computed at its own point*/, dm, n > 1, v_.tp_sync_ == nullptr,
+            comb_next(l))
+        : basalt::core::m292::PreTransitionM{};
+    const bool m292_pt_ok = m292_on && m292_pt.ok;
+    // the previous layer's deferred combine, flushed unless the dec_hc read forms it.
+    if (m292_pt_ok ? m292_pt.flush_comb != 0 : (comb_def && !(dec_hc && pending && !(l == 1 && ple_on))))
+        flush_comb();
+    const bool had_pf = pf_open;
+    if (m292_pt_ok ? m292_pt.pf_join != 0 : pf_open) {
+        cudaStreamWaitEvent(cs, v_.qev_[3], 0);   // L-1.5 prefetch finished before PLE, GDN(L-1) mid_chain & hc read
+        pf_open = false;
+    }
+#else
     if (comb_def && !(dec_hc && pending && !(l == 1 && ple_on))) flush_comb();
     const bool had_pf = pf_open;
     if (pf_open) {
         cudaStreamWaitEvent(cs, v_.qev_[3], 0);   // L-1.5 prefetch finished before PLE, GDN(L-1) mid_chain & hc read
         pf_open = false;
     }
+#endif
     if (l == 1 && ple_on) {
         if (!ple_side && v_.ple_dev_ != nullptr && !v_.batch_rec_) {   // --exp ple_dev: no host rows to wait for
             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, cs);
@@ -162,50 +257,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         return h;
     };
-    const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
-    const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-    const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
-    const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
-    // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
-    // window CUDA0 runs the whole layer and the doorbell only passes
-    const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
-    const bool gs_split = gs_ring && !v_.batch_rec_;
-    // a GDN layer's middle as one persistent kernel (mid_chain.hpp) between the layer's two hc reads: the qkv + z pair,
-    // the recurrence and the output projection, bitwise the kernels it replaces
-    bool mid_ok = false;
-    MidChainArgs ma;
-    if (dec_hc && read_q8 && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split && !touched_gdn(l) &&
-        n <= v_.mid_max_t_ && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
-        const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
-                        *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
-                        *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),
-                        *wnm = v.get("ssm_norm.weight"), *wdt = v.get("ssm_dt.bias"), *wsa = v.get("ssm_a");
-        if (wqkv && wg && wout && wa && wb && wc && wnm && wdt && wsa && wqkv->native_data && wg->native_data &&
-            wout->native_data && dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
-            dense_tc_supported(wout->native_type, (int) ZV) &&
-            dense_tc_type_on(wout->native_type)) {
-            const int64_t gi = gdn_idx[(size_t) l];
-            ma.T = n;
-            ma.xq = v_.xq_;
-            ma.wq = wqkv->native_data; ma.wz = wg->native_data; ma.wo = wout->native_data;
-            ma.type_q = wqkv->native_type; ma.type_z = wg->native_type; ma.type_o = wout->native_type;
-            DecRecArgs& ra = ma.rec;
-            ra.state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-            ra.qkv = v_.qkv_L_ + (size_t) gi * MT * C; ra.conv_w = (const float*) wc->data; ra.x = v_.mixed_;
-            ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
-            ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
-            ra.gamma = (const float*) wnm->data; ra.h = v_.h_L_ + (size_t) gi * MT * C;
-            ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
-            ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
-            ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
-            ma.bo = v_.bo_;
-            ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
-            ma.in_place = n == 1 && v_.gdn_in_place_;
-            ma.rec_flags = v_.mid_rec_flags_;
-            if (auto* dep = v_.fork_offsets(n)) ma.last_depth = dep + n - 1;
-            mid_ok = mid_chain_supported(ma);
-        }
-    }
     if (v_.fork_offsets(n) && !is_qsa_layer(g, l) && (!mid_ok || ma.type_q != kNativeI8Row))
         v_.fork_ready_[n] = false;
     if (!v_.batch_rec_ && n == 1 && !is_qsa_layer(g, l)) {   // the commit passes the layers the window wrote in place
@@ -230,10 +281,17 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
             if (read_q8) h.xq = v_.xq_;
             if (tap_read) { h.tap_bf16 = v_.df_taps_ + tap * N; h.tap_ld = v_.df_ld_; }
+#ifdef BLOOD_M292_RECORD_CONTROL_STATE
+            if (m292_pt_ok ? m292_pt.comb_form != 0 : comb_def) {   // the previous layer's combine, formed where its write is read
+                h.c_parts = v_.parts_; h.c_w = v_.w_; h.c_shared = v_.shared_; h.c_k = (int) K;
+                comb_def = false;
+            }
+#else
             if (comb_def) {   // the previous layer's combine, formed where its write is read
                 h.c_parts = v_.parts_; h.c_w = v_.w_; h.c_shared = v_.shared_; h.c_k = (int) K;
                 comb_def = false;
             }
+#endif
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
                            !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kGlueMaxT &&
@@ -271,6 +329,25 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         dec_moe_mix_publish(v_.xq_, v_.mixed_, n, (int) N, v_.gs_m_xq_ + (size_t) r * v_.dm_->xq_stride,
                             v_.gs_m_x_ + (size_t) r * v_.dm_->x_stride, v_.dm_->m_w + 48, (uint32_t) (r + 1), gs_split, cs);
     }
+#ifdef BLOOD_M292_RECORD_CONTROL_STATE
+    if (m292_pt_ok ? m292_pt.lz_join != 0 : lazy_layer(l)) {   // the layer's commit, forked in the previous post
+        cudaStreamWaitEvent(cs, v_.lz_join_, 0);
+        lz_open = false;
+    }
+    if (m292_pt_ok ? m292_pt.mid_error != 0 : (mid_ok && (ple_open || lz_open))) {   // the mid chain needs every SM
+        err = "verify layer " + std::to_string(l) + ": the mid chain was recorded beside an open side branch";
+        return false;
+    }
+    if (mid_ok) {
+        // the first read's dependent: its first pair tiles are already issued by the time the read ends (PDL)
+        {
+            const uint64_t m292_ord = m292_pt_ok ? m292_pt.mid_ord : mid_ord + 1;
+            PdlScope ps(pdl, mid_ord == 0);
+            ma.ord = mid_ord++;
+            mid_ord = m292_ord;   // Blood's next mid_ord (mid_ok ? mid_ord+1 : mid_ord).
+            mid_chain(ma, cs);
+        }
+#else
     if (lazy_layer(l)) {   // the layer's commit, forked in the previous post
         cudaStreamWaitEvent(cs, v_.lz_join_, 0);
         lz_open = false;
@@ -286,6 +363,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ma.ord = mid_ord++;
             mid_chain(ma, cs);
         }
+#endif
         // where the chain's output projection would not have dense_tc's bits, dense_tc after it (a plain launch:
         // the chain needs every SM until it ends)
         if (!ma.out) {
@@ -322,7 +400,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
     // the ring on its own stream, forked after the router, joined where the side branch is
     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
+#ifdef BLOOD_M292_RECORD_CONTROL_STATE
+    ring_fork = m292_pt_ok ? m292_pt.ring_fork != 0 : pk_ring;
+#else
     ring_fork = pk_ring;
+#endif
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
     if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kGlueMaxT) {   // (the read's published counts are one tile's)

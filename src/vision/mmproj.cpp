@@ -10,6 +10,16 @@
 #include <cstdlib>
 #include <cstring>
 
+// M287: the Blood-ified MMproj GGUF header parse (bbm287p, m287_mmproj.dll). The C++ keeps the file
+// read/map + the tensor reference construction; the Blood code does the pure host GGUF byte parsing.
+extern "C" {
+void m287_set_input(uint64_t ptr, uint64_t len);
+int64_t m287_mmproj_parse();
+uint64_t m287_get_hp(int which);
+uint64_t m287_get_tensor(int t, int field);
+uint64_t m287_get_n_tensors();
+}
+
 namespace basalt::vision {
 
 namespace {
@@ -160,6 +170,63 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         mapped_ = true;
     }
     const uint8_t* base = (const uint8_t*) map_;
+#ifdef BLOOD_M287_MMPROJ_BLOOD
+    // M287: the Blood-ified GGUF header parse (bbm287p). The C++ keeps the file read/map (above) +
+    // the tensor reference construction (below); the Blood code does the pure host GGUF byte parsing
+    // (the GGUF header magic/version/n_tensors/n_kv, the KV metadata loop + the recursive read_value,
+    // the arch / clip.projector_type capture, the hyper-parameter extraction + validation, the
+    // image_mean / image_std 3-element arrays, the general.alignment power-of-two, the tensor
+    // directory + the tensor data offset computation). The raw GGUF byte reads stay in C (the
+    // m287_read_* accessors); the parsing orchestration is Blood.
+    m287_set_input((uint64_t)(uintptr_t) base, (uint64_t) size_);
+    const int64_t rc287 = m287_mmproj_parse();
+    if (rc287 != 0) return fail("M287 Blood GGUF parse failed rc=" + std::to_string(rc287));
+    // the arch / proj_type check (the Blood parse stored the string offsets; the C++ compares)
+    const uint64_t arch_off = m287_get_hp(18), arch_len = m287_get_hp(19);
+    const uint64_t proj_off = m287_get_hp(20), proj_len = m287_get_hp(21);
+    if (arch_len == 0 || proj_len == 0) return fail("M287 Blood GGUF parse: missing architecture / projector_type");
+    const std::string arch((const char*) base + arch_off, (size_t) arch_len);
+    const std::string proj_type((const char*) base + proj_off, (size_t) proj_len);
+    if (arch != "clip" || proj_type != projector)
+        return fail(std::string("not a ") + projector + " projector (architecture '" + arch + "', projector '" + proj_type + "')");
+    // the hyper-parameters (the Blood parse extracted + validated them; the f32 ones carry their bits)
+    hp_.image_size = (int) m287_get_hp(0);
+    hp_.patch = (int) m287_get_hp(1);
+    hp_.embd = (int) m287_get_hp(2);
+    hp_.ffn = (int) m287_get_hp(3);
+    hp_.layers = (int) m287_get_hp(4);
+    hp_.heads = (int) m287_get_hp(5);
+    hp_.merge = (int) m287_get_hp(6);
+    hp_.min_pixels = (int) m287_get_hp(7);
+    hp_.proj = (int) m287_get_hp(8);
+    { uint32_t b = (uint32_t) m287_get_hp(9);  memcpy(&hp_.eps, &b, 4); }
+    { uint32_t b = (uint32_t) m287_get_hp(10); memcpy(&hp_.rope_theta, &b, 4); }
+    for (int i = 0; i < 3; i++) {
+        uint32_t mb = (uint32_t) m287_get_hp(12 + i); memcpy(&hp_.mean[i], &mb, 4);
+        uint32_t sb = (uint32_t) m287_get_hp(15 + i); memcpy(&hp_.std[i], &sb, 4);
+    }
+    projector_ = projector;
+    // the tensor directory (the Blood parse computed the data offsets: data0 = align(hdr, alignment))
+    const uint64_t n_tensors = m287_get_n_tensors();
+    const uint64_t data0 = m287_get_hp(22);
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        TensorRef r;
+        const uint64_t name_off = m287_get_tensor((int) i, 0), name_len = m287_get_tensor((int) i, 1);
+        const uint64_t rank = m287_get_tensor((int) i, 2), dims_off = m287_get_tensor((int) i, 3);
+        const uint64_t toff = m287_get_tensor((int) i, 5);
+        r.name.assign((const char*) base + name_off, (size_t) name_len);
+        r.type = (uint32_t) m287_get_tensor((int) i, 4);
+        r.ne.resize((size_t) rank);
+        for (uint64_t d = 0; d < rank; d++) {
+            uint64_t dim; memcpy(&dim, base + dims_off + d * 8, 8);
+            r.ne[d] = (int64_t) dim;
+        }
+        r.bytes = (size_t) m287_get_tensor((int) i, 7);
+        r.data = base + data0 + (size_t) toff;
+        tensors_[r.name] = std::move(r);
+    }
+    return true;
+#else
     Cursor c{base, base + size_};
     if (c.get<uint32_t>() != 0x46554747u) return fail(path + " is not a GGUF file");
     if (c.get<uint32_t>() != 3) return fail("unsupported GGUF version");
@@ -282,6 +349,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         tensors_[t.name] = std::move(r);
     }
     return true;
+#endif
 }
 
 const TensorRef* Mmproj::find(const std::string& name) const {

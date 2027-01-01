@@ -37,6 +37,45 @@ const M89_BENCH_VOCAB: u64 = 248320u64   // the Qwen pack's vocabulary (token_em
                                          // generic raw arm probes the pack's OWN n_vocab instead (m89_probe_pack)
 const M89_PROBE_EOS: u64 = 16u64         // M104: the eos slots in the probe's out buffer (out[2..2+16])
 
+// M126: the configurable Qwen4 chat context. The normal chat lane kept the M84/M85 4096 / 256 caps;
+// the official-fixture arm proved the bridge handles 66661 context / 8192 generated tokens (the ring
+// cycles under backpressure, so 8192 generated flows through the 4096 ring). BLOOD_M126_CHAT_CONTEXT
+// (an integer) raises the Qwen4 chat context up to that validated ceiling; the default 4096 is
+// unchanged. Only the qwen4exp chat lane reads it - the other architectures and the raw
+// /bench/generate fixture route keep their own caps verbatim.
+const M126_CHAT_CONTEXT_DEFAULT: u64 = 4096u64
+const M126_CHAT_CONTEXT_CEILING: u64 = 66661u64
+const M126_CHAT_MAX_NEW: u64 = 8192u64        // the Qwen4 chat output cap (<= the validated native 8192)
+const M126_CHAT_MAX_NEW_CAP: u64 = 8192u64    // the bridge per-request budget for the Qwen4 chat lane
+
+fn m126_chat_context() -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M126_CHAT_CONTEXT");
+    let s = v.unwrap_or("");
+    if s.len() == 0u64 { return M126_CHAT_CONTEXT_DEFAULT; }
+    let parsed = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => M126_CHAT_CONTEXT_CEILING };
+    if parsed == 0u64 { return M126_CHAT_CONTEXT_DEFAULT; }
+    if parsed > M126_CHAT_CONTEXT_CEILING { return M126_CHAT_CONTEXT_CEILING; }
+    return parsed;
+}
+
+// M332 (Luna's fixture preflight): the RAW /bench/generate arm's context. The bench route (m89_bench_serve_local's
+// open + the retry/reopen + the request bound) used the M89_BENCH_CONTEXT=66661 CONSTANT, so BLOOD_M126_CHAT_CONTEXT=4096
+// alone did NOT constrain the raw bench (m126_chat_context() only reads on the qwen4exp chat lane). This is the
+// named validated bench-context opt-in: BLOOD_M89_BENCH_CONTEXT (an integer), default the legacy M89_BENCH_CONTEXT
+// (66661) UNCHANGED, validated (malformed -> default, 0 -> default, over the validated ceiling -> the ceiling). It is
+// propagated through open/reopen (m89_open_bridge's max_context) AND the request bound (ids + max_new), so the bench
+// arm and the native effective context (o.max_context, which the engine logs) agree - setting it to 4096 makes the
+// native effective context log 4096 on both test arms.
+fn m89_bench_context() -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M89_BENCH_CONTEXT");
+    let s = v.unwrap_or("");
+    if s.len() == 0u64 { return M89_BENCH_CONTEXT; }
+    let parsed = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => M126_CHAT_CONTEXT_CEILING };
+    if parsed == 0u64 { return M89_BENCH_CONTEXT; }
+    if parsed > M126_CHAT_CONTEXT_CEILING { return M126_CHAT_CONTEXT_CEILING; }
+    return parsed;
+}
+
 extern service BB88Bridge {
     fn load(real: u64) -> i32 = "bb_m89_load";
     fn abi_info(mut info: [u8]) -> i32 = "bb_m89_abi_info";
@@ -55,6 +94,56 @@ extern service BB88Bridge {
     fn adapter_names(mut out: [u8]) -> i32 = "bb_m89_adapter_names";   // M104
     fn release(h: u64) -> i32 = "bb_m89_release";
     fn today(mut out: [u8]) -> i32 = "bb_m89_today";   // M105: the stock serve's session_date
+    fn enqueue_embeds(h: u64, tokens: [u32], max_new: u64, pad_id: u64, blob: [u8], blob_len: u64) -> i32 = "bb_m89_enqueue_embeds";   // M173/M161: the GENI embeddings enqueue
+    fn embeds_of(h: u64, mut out: [u8], cap: u64, mut got: [u64]) -> i32 = "bb_m89_embeds_of";   // M173/M161: the owned-blob readback
+    fn geni_layout(h: u64, mut out: [u64], cap: u64, mut n: [u64]) -> i32 = "bb_m89_geni_layout";   // M173/M161: the injection layout
+    // M157: the shared-engine lifecycle (BLOOD_M139_SHARED_ENGINE=*** attach: forced_size < 0 = stat
+    // the real file; server_handle = the bridge being attached (miss -> keep-alive server, hit -> proxy
+    // to the existing server). The REAL arm's open_real attaches internally; the mock lane attaches explicitly.
+    fn shared_attach(path: [u8], forced_size: i64, server_handle: u64, mut out_refcount: i64) -> i32 = "bb_m89_shared_attach";
+    fn shared_detach(mut out_refcount: i64) -> i32 = "bb_m89_shared_detach";
+    fn shared_teardown() -> i32 = "bb_m89_shared_teardown";
+    fn shared_info(mut out: [u8], cap: u64) -> i32 = "bb_m89_shared_info";
+    fn shared_optin() -> i32 = "bb_m89_shared_optin";
+    // M164: the continuous-batching slot-aware ops over the ONE bridge's N sessions
+    // (BLOOD_M164_BATCH=N). Each slot is an independent session (own KV/GDN/PLE, own ring,
+    // own cancel, own state 0 idle/1 busy/2 done/3 cancelled). m164_poll packs n + state*1000000.
+    fn m164_batch_n(h: u64) -> i32 = "bb_m164_batch_n";
+    fn m164_enqueue(h: u64, slot: u64, tokens: [u32], max_new: u64) -> i32 = "bb_m164_enqueue";
+    fn m164_poll(h: u64, slot: u64, mut toks: [u32]) -> i32 = "bb_m164_poll";
+    fn m164_cancel(h: u64, slot: u64) -> i32 = "bb_m164_cancel";
+    fn m164_state(h: u64, slot: u64) -> i32 = "bb_m164_state";
+    // M170: the tensor-level batched (tb) slot ops - the same N-slot ABI as m164_*, over the DLL's
+    // bb88_tb_* exports. The REAL arm's decode pass is ONE stock decode_batch + ONE decode_kept
+    // across every decode-ready slot per round (the tensor-level batched decode). m170tb_poll packs
+    // n + state*1000000.
+    fn m170tb_batch_n(h: u64) -> i32 = "bb_m170tb_batch_n";
+    fn m170tb_enqueue(h: u64, slot: u64, tokens: [u32], max_new: u64) -> i32 = "bb_m170tb_enqueue";
+    // M201/M195: the per-slot GENI tb enqueue - binds the slot to its prompt AND sets the bridge-level
+    // GENI inbox (the tb mode readback the /v1/m170cb/debug endpoint reports). pad_id + the owned blob.
+    fn m170tb_enqueue_embeds(h: u64, slot: u64, tokens: [u32], pad_id: u64, blob: [u8], max_new: u64) -> i32 = "bb_m170tb_enqueue_embeds";
+    // M205/M176: the per-slot GENI readback - the slot's injection layout (per record 7 int64
+    // {run_start, run_len, rows, nx, ny, embd, offset}) + the slot's owned blob (byte-exact).
+    fn m170tb_geni_layout(h: u64, slot: u64, mut out: [u64], cap: u64, mut n: [u64]) -> i32 = "bb_m170tb_geni_layout";
+    fn m170tb_embeds_of(h: u64, slot: u64, mut out: [u8], cap: u64, mut got: [u64]) -> i32 = "bb_m170tb_embeds_of";
+    fn blood_load_stats(h: u64, mut out: [u64], cap: u64) -> i32 = "bb_m89_blood_load_stats";   // M219: the load-path Blood call counters (read-only runtime)
+    fn m248_diag(h: u64, mut out: [u64]) -> i32 = "bb_m89_m248_diag";   // M323: the per-call-site m248 admission diagnostics (read-only runtime)
+    fn m170tb_poll(h: u64, slot: u64, mut toks: [u32]) -> i32 = "bb_m170tb_poll";
+    fn m170tb_cancel(h: u64, slot: u64) -> i32 = "bb_m170tb_cancel";
+    fn m170tb_state(h: u64, slot: u64) -> i32 = "bb_m170tb_state";
+    fn m170tb_stats(h: u64, mut out: [u64]) -> i32 = "bb_m170tb_stats";
+    // M174: the blood-scheduler primitives - Blood drives every pass; C++ keeps only the
+    // Engine/ModelSession CUDA/ABI primitives. m174tb_exec runs ONE tensor-level batch pass across
+    // the n windows Blood formed (each [u32] is a fat slice: ptr + len).
+    fn m174tb_exec(h: u64, slots: [u32], flat: [u32], offs: [u32], lens: [u32], pos: [u32], seeds: [u32], phases: [u32], mut out: [u32], n: u64) -> i32 = "bb_m174tb_exec";
+    fn m174tb_begin(h: u64, slot: u64) -> i32 = "bb_m174tb_begin";
+    fn m174tb_end_prompt(h: u64, slot: u64) -> i32 = "bb_m174tb_end_prompt";
+}
+
+// M263/M279: the SERIAL arm's M263 callback counts (the same bb_m263_stats
+// the m170cb tb lane's M263Stats reads). The /v1/m263/debug endpoint reads these.
+extern service M263SerialStats {
+    fn stats(mut ln_calls: [u64], mut gelu_calls: [u64], mut sm_calls: [u64], mut table_calls: [u64], mut rot_calls: [u64], mut pos_calls: [u64], mut residual_calls: [u64], mut merge_calls: [u64], mut layout_calls: [u64], mut head_scatter_calls: [u64], mut q_gather_calls: [u64], mut qkv_bias_calls: [u64], mut graph_entry_calls: [u64], mut prep_patchify_calls: [u64], mut err: [u64]) -> i32 = "bb_m263_stats";
 }
 
 // M104: probe the pack's own architecture -> the registered adapter's REAL n_vocab + context + the
@@ -134,26 +223,37 @@ fn m89_open_bridge(path: str, real: bool, max_context: u64, max_new_cap: u64) ->
 
 // Match the Qwen adapter's exact two stop token names rather than the
 // single legacy pack metadata EOS. Resolve through this pack's tokenizer.
-fn m89_is_stop(tok: u64, tid: u64) -> bool needs { TextTok } fails { Invalid } {
-    let endtext = encode_chat_special(tok, "<|endoftext|>")?;
-    let imend = encode_chat_special(tok, "<|im_end|>")?;
-    return (endtext.len() == 1u64 && tid == endtext[0]) ||
-           (imend.len() == 1u64 && tid == imend[0]);
+// M135: the stop ids are resolved once per request (m89_stop_ids) - the decode loop then compares
+// plain u64s, so the per-token path never touches the tokenizer handle.
+fn m89_stop_ids(reg: [M180Slot], tok: u64) -> (u64, u64) needs { TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let endtext = encode_chat_special(reg, tok, "<|endoftext|>")?;
+    let imend = encode_chat_special(reg, tok, "<|im_end|>")?;
+    let end_id = if endtext.len() == 1u64 { endtext[0] } else { 0xFFFFFFFFFFFFFFFFu64 };
+    let imend_id = if imend.len() == 1u64 { imend[0] } else { 0xFFFFFFFFFFFFFFFFu64 };
+    (end_id, imend_id)
+}
+
+fn m89_is_stop(stop: (u64, u64), tid: u64) -> bool {
+    tid == stop.0 || tid == stop.1
 }
 
 // One chat turn's generation through the bridge: enqueue the pre-tokenized prompt, then drain the
 // token events into the M85 SSE path (or the non-stream JSON). Returns (prompt_len, gen_count,
 // finish). The bridge is serial; a FAILED bridge surfaces as m89_bridge_failed (the caller
 // recovers by releasing and reopening).
-fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
-                     created: u64, stream: bool, eos: u64, load_ms: u64) -> (u64, u64, str)
-    needs { TextTok, ChatHttp, BB88Bridge } fails { Invalid } {
-    if prompt.len() == 0u64 || prompt.len() + ngen > M89_MAX_CONTEXT { fail Invalid { reason: "m89_prompt_context" }; }
-    if ngen == 0u64 || ngen > M89_MAX_NEW { fail Invalid { reason: "m89_ngen" }; }
+fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
+                     created: u64, stream: bool, eos: u64, load_ms: u64, tools_present: bool,
+                     tool_names: Vec<str>, alias: str, embed_blob: Vec<u8>, move metrics: NmMetrics) -> (u64, u64, str, NmMetrics, u64)
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
+    let chat_context = m126_chat_context();
+    if prompt.len() == 0u64 || prompt.len() + ngen > chat_context { fail Invalid { reason: "m89_prompt_context" }; }
+    if ngen == 0u64 || ngen > M126_CHAT_MAX_NEW { fail Invalid { reason: "m89_ngen" }; }
+    // M135: resolve the stop ids once per request; the decode loop compares plain u64s.
+    let stop_ids = m89_stop_ids(reg, tok)?;
     if stream {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
-        if ChatHttp.send(client, std.bytes.of_str(hdr)) != 1 { fail Invalid { reason: "client_gone" }; }
-        if !m85_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}") {
+        if ChatHttp.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS) != 1 { fail Invalid { reason: "client_gone" }; }
+        if !m85_sse_chunk(client, tag, created, "{\"role\":\"assistant\",\"content\":\"\"}", alias) {
             fail Invalid { reason: "client_gone" };
         }
     }
@@ -176,11 +276,19 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
     // the pre-tokenized prompt into the bridge's mailbox
     let idbuf = Vec.filled<u32>(prompt.len(), 0u32);
     for i in 0u64..prompt.len() { idbuf[i] = prompt[i].to_u32(); }
-    let erc = BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen);
+    // M173/M161: the GENI embeddings enqueue when the request carries the owned blob (the vision
+    // arm's records in prompt order); a bare text request rides the untouched enqueue.
+    let erc = if embed_blob.len() > 0u64 {
+        BB88Bridge.enqueue_embeds(h, idbuf.view_of()[0u64..prompt.len()], ngen, 248056u64,
+                                  embed_blob.view_of()[0u64..embed_blob.len()], embed_blob.len())
+    } else {
+        BB88Bridge.enqueue(h, idbuf.view_of()[0u64..prompt.len()], ngen)
+    };
     if erc != 0 { fail Invalid { reason: "m89_enqueue_rc=$erc" }; }
     let gen_ids: Vec<u64> = Vec.with_capacity(ngen);
     let pending = std.bytes.Bytes.new();
     let gen_count = 0u64;
+    let t_first_ms = 0u64;
     // M94: raw generated (gen_count / usage.completion_tokens) vs the visible split. A token
     // whose tokenizer decode is empty (a control token like </think> id 248069) is suppressed
     // from the visible content - no stream delta, no non-stream text - but stays in the raw
@@ -193,6 +301,17 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
     // against the parsed stream metadata independently.
     let delta_count = 0u64;
     let finish = "\"length\"";
+    // M148: resident decode state - the native backend rebuilds the blob ONCE per request; the
+    // per-token path decodes from the resident arrays via zero-copy slices (no per-token
+    // serialization/deserialization, no heap churn across a long generation). The C++ backend
+    // keeps an empty placeholder (unused).
+    let ntok_m148 = if m180_native() {
+        let (t, e) = m180_get(reg, tok);
+        if !e.is_empty() { fail Invalid { reason: e }; }
+        t
+    } else {
+        m131_empty_tok()
+    };
     let tokbuf = Vec.filled<u32>(64, 0u32);
     let settled = false;
     while !settled {
@@ -206,10 +325,20 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
             let tid = tokbuf[i].to_u64();
             gen_ids.push(tid);
             gen_count += 1u64;
-            let piece = m85_token_bytes(tok, tid)?;
+            if gen_count == 1u64 { t_first_ms = ChatHttp.monotonic_ms(); }
+            let piece = if m180_native() {
+                let (p, pe) = m135_decode_one(ntok_m148.arena.view_of(), ntok_m148.starts.view_of(), ntok_m148.lens.view_of(), ntok_m148.types.view_of(), tid, 0i32);
+                if !pe.is_empty() { fail Invalid { reason: pe }; }
+                p
+            } else {
+                m85_token_bytes(reg, tok, tid)?
+            };
             if piece.len() == 0u64 { hidden_count += 1u64; } else { visible_count += 1u64; }
-            if stream {
-                let (eok, edn) = m85_emit_token_piece(client, tag, created, piece, mut pending);
+            // M125: a tools+stream request buffers the whole reply (no incremental content deltas)
+            // until it is parsed, then emits the tool_calls delta lane in the tail; a no-tools
+            // stream keeps the incremental M85 emission verbatim.
+            if stream && !tools_present {
+                let (eok, edn) = m85_emit_token_piece(client, tag, created, piece, mut pending, alias);
                 delta_count += edn;
                 if !eok {
                     fail Invalid { reason: "client_gone" };
@@ -219,7 +348,7 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
         }
         if state == 3u64 {   // DONE: the budget (or the bridge's eos) ended the request
             settled = true;
-            if gen_count > 0u64 && m89_is_stop(tok, gen_ids[gen_count - 1u64])? { finish = "\"stop\""; }
+            if gen_count > 0u64 && m89_is_stop(stop_ids, gen_ids[gen_count - 1u64]) { finish = "\"stop\""; }
         } else if state == 4u64 {   // CANCELLED: no HTTP cancel path exists; the tokens so far stand
             settled = true;
         } else if state == 5u64 {   // FAILED: the bridge's reason is in err
@@ -231,7 +360,13 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
             fail Invalid { reason: "client_gone" };
         }
     }
-    let request_ms = ChatHttp.monotonic_ms() - t_req;
+    let t_settled_ms = ChatHttp.monotonic_ms();
+    let end_ns = t_settled_ms * 1_000_000u64;
+    let metrics_r = nm_read(metrics, tag, t_req * 1_000_000u64);
+    let metrics_l = nm_set_live(metrics_r, 1u64, 0u64);
+    let metrics_f = nm_first_token(metrics_l, tag, t_first_ms * 1_000_000u64);
+    let metrics_s = nm_set_live(metrics_f, 0u64, 0u64);
+    let request_ms = t_settled_ms - t_req;
     // the bridge's real counters (bb88_stats_of): requests/resets/prompt_tokens/emitted/cancelled
     let sbuf = Vec.filled<u64>(6, 0u64);
     let src = BB88Bridge.stats(h, mut sbuf.items.slice_mut(0u64, 6u64));
@@ -257,156 +392,704 @@ fn m89_bb88_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64,
     let prompt_len = prompt.len();
     let total = prompt_len + gen_count;
     if stream {
-        if !pending.is_empty() {
-            let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
-            let _flushed = m85_sse_chunk(client, tag, created, "{\"content\":$lossy}");
-            delta_count += 1u64;
-            pending.clear();
+        if tools_present {
+            // M125: tools+stream buffers the reply until parsed (no fake incremental tool chunks),
+            // then emits the OpenAI-compatible tool_calls delta lane: the pre-call text as a content
+            // delta (if any), one indexed tool_calls delta per validated call (id / type /
+            // function{name, arguments} - the full arguments, not continuations), then the finish
+            // chunk and [DONE]. A malformed / undeclared call fails closed with an SSE error event
+            // (no tool_calls, no deceptive finish); plain text on a tools request is buffered too
+            // (its latency is the full generation - documented). The call ids carry the request tag
+            // so they are unique across responses, matching the non-stream emission.
+            let content = decoded_text(reg, tok, gen_ids.view_of(), 1i32)?;
+            let (pre_call, calls, malformed) = m85_parse_tool_calls(content, tool_names.clone());
+            if malformed {
+                let err_line = "data: {\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}\n\n";
+                let _e = ChatHttp.send(client, std.bytes.of_str(err_line), M136_SEND_TIMEOUT_MS);
+                let _d = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+                return (prompt_len, gen_count, finish, metrics_s, end_ns);
+            }
+            if pre_call.len() > 0u64 {
+                let cj = std.json.encode(pre_call);
+                let _c = m85_sse_chunk(client, tag, created, "{\"content\":$cj}", alias);
+                delta_count += 1u64;
+            }
+            let ci = 0u64;
+            while ci < calls.len() {
+                let c = calls[ci];
+                let name_j = std.json.encode(c.name);
+                let args_j = std.json.encode(c.arguments);
+                let tc = "{\"tool_calls\":[{\"index\":$ci,\"id\":\"call_m89-$tag-$ci\",\"type\":\"function\",\"function\":{\"name\":$name_j,\"arguments\":$args_j}}]}";
+                let _t = m85_sse_chunk(client, tag, created, tc, alias);
+                delta_count += 1u64;
+                ci += 1u64;
+            }
+            if calls.len() > 0u64 { finish = "\"tool_calls\""; }
+        } else {
+            // no-tools stream: the incremental content deltas went out during the drain; flush the
+            // held UTF-8 tail (the unchanged M85 path).
+            if !pending.is_empty() {
+                let lossy = std.json.encode(std.text.from_utf8_lossy(pending.view_of()));
+                let _flushed = m85_sse_chunk(client, tag, created, "{\"content\":$lossy}", alias);
+                delta_count += 1u64;
+                pending.clear();
+            }
         }
-        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}\n\n";
-        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line));
-        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"));
-        return (prompt_len, gen_count, finish);
+        let model_j = std.json.encode(alias);
+        let fin_line = "data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}\n\n";
+        let _sent = ChatHttp.send(client, std.bytes.of_str(fin_line), M136_SEND_TIMEOUT_MS);
+        let _done = ChatHttp.send(client, std.bytes.of_str("data: [DONE]\n\n"), M136_SEND_TIMEOUT_MS);
+        return (prompt_len, gen_count, finish, metrics_s, end_ns);
     }
-    let content = decoded_text(tok, gen_ids.view_of())?;
-    let cj = std.json.encode(content);
+    // M124: a tool request decodes with the tool-call boundary specials preserved (the model wrote
+    // <tool_call> as a special token); a plain request decodes exactly as before (they stay hidden).
+    let preserve_delims = if tools_present { 1i32 } else { 0i32 };
+    let content = decoded_text(reg, tok, gen_ids.view_of(), preserve_delims)?;
     let prompt_ids_j = std.json.encode(prompt);
     let gen_ids_j = std.json.encode(gen_ids);
-    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj},\"finish_reason\":$finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$finish,\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms,\"stats\":{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}}";
+    let content_j = std.json.encode(content);
+    // M123: parse the native Qwen4 tool calls ONLY when the request supplied valid tools. A regular
+    // no-tools chat never reinterprets <tool_call> tags - they stay literal content. With tools, the
+    // generated markup is validated (declared function name, complete </function>...</tool_call>
+    // closing, no duplicate parameter); a malformed or undeclared call fails closed (502), not fake
+    // success. finish_reason is "tool_calls" only when a validated call was emitted; the call ids
+    // carry the request tag so they are unique across responses.
+    let tc_calls: Vec<M85ToolCall> = Vec.with_capacity(0u64);
+    let pre_call_j = content_j.clone();
+    if tools_present {
+        let (pre_call, calls, malformed) = m85_parse_tool_calls(content.clone(), tool_names.clone());
+        if malformed {
+            let err_body = "{\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}";
+            m85_json_response(client, "502 Bad Gateway", err_body);
+            return (prompt_len, gen_count, finish, metrics_s, end_ns);
+        }
+        tc_calls = calls;
+        pre_call_j = std.json.encode(pre_call);
+    }
+    let has_calls = tools_present && tc_calls.len() > 0u64;
+    let final_finish = if has_calls { "\"tool_calls\"" } else { finish };
+    let message_j = if has_calls {
+        let tcs = m85_tool_calls_json(tc_calls, tag);
+        "{\"role\":\"assistant\",\"content\":$pre_call_j,\"tool_calls\":$tcs}"
+    } else {
+        "{\"role\":\"assistant\",\"content\":$content_j}"
+    };
+    let model_j = std.json.encode(alias);
+    let body = "{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$model_j,\"choices\":[{\"index\":0,\"message\":$message_j,\"finish_reason\":$final_finish}],\"usage\":{\"prompt_tokens\":$prompt_len,\"completion_tokens\":$gen_count,\"total_tokens\":$total},\"x_blood\":{\"prompt_ids\":$prompt_ids_j,\"generated_ids\":$gen_ids_j,\"finish\":$final_finish,\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"load_ms\":$load_ms,\"request_ms\":$request_ms,\"stats\":{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}}}";
     m85_json_response(client, "200 OK", body);
-    return (prompt_len, gen_count, finish);
+    return (prompt_len, gen_count, final_finish, metrics_s, end_ns);
+}
+
+// M123 CPU parse fixture: read a JSON request {text, declared:[names], tag} from stdin, run the
+// exact server parse+serialize path (m85_parse_tool_calls + the OpenAI tool_calls emission), and
+// print the result as JSON. Exercises the tool-call parse and the emission contract without a GPU
+// or the synthetic mock text (which carries no <tool_call> markup).
+fn m89_parse_fixture() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new();
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {};
+    let raw = try { b.to_str()? } catch { std.Malformed { .. } => "" };
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    let text = m85_json_value_str(body.get_view("text") ?? std.json.Value.Null);
+    let tag = (body.get_view("tag") ?? std.json.Value.Null).as_u64() ?? 0u64;
+    let declared_v = body.get_view("declared") ?? std.json.Value.Null;
+    let declared: Vec<str> = Vec.with_capacity(8u64);
+    if declared_v.is_array() {
+        let di = 0u64;
+        while di < declared_v.len() {
+            declared.push(m85_json_value_str(declared_v.at_view(di) ?? std.json.Value.Null));
+            di += 1u64;
+        }
+    }
+    let (pre_call, calls, malformed) = m85_parse_tool_calls(text, declared.clone());
+    if malformed {
+        output("{\"malformed\":true,\"finish_reason\":null,\"tool_calls\":[]}")?;
+        output("\n")?;
+        return 0u8;
+    }
+    let has_calls = calls.len() > 0u64;
+    let finish = if has_calls { "\"tool_calls\"" } else { "\"stop\"" };
+    let pre_call_j = std.json.encode(pre_call);
+    if has_calls {
+        let tcs = m85_tool_calls_json(calls, tag);
+        output("{\"malformed\":false,\"finish_reason\":$finish,\"content\":$pre_call_j,\"tool_calls\":$tcs}")?;
+    } else {
+        output("{\"malformed\":false,\"finish_reason\":$finish,\"content\":$pre_call_j,\"tool_calls\":[]}")?;
+    }
+    output("\n")?;
+    return 0u8;
+}
+
+// M124 CPU real-tokenizer fixture: encode_chat the text with the pack's OWN Qwen4 tokenizer
+// (parse_special, so <tool_call> becomes its special id), decode the ids back with the tool-call
+// boundary specials preserved (preserve=1), and run the server parse. This is the real-tokenizer
+// round-trip the GPU hit proved: the model writes <tool_call> as a special token, and the decode
+// must hand the literal back to the reply parser. Output: {ids, decoded, malformed, finish_reason,
+// content, tool_calls}.
+fn m89_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let tok = tokenizer_for(mut reg, id, pack)?;
+    defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
+    let b = std.bytes.Bytes.new();
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {};
+    let raw = try { b.to_str()? } catch { std.Malformed { .. } => "" };
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    let text = m85_json_value_str(body.get_view("text") ?? std.json.Value.Null);
+    let tag = (body.get_view("tag") ?? std.json.Value.Null).as_u64() ?? 0u64;
+    let declared_v = body.get_view("declared") ?? std.json.Value.Null;
+    let declared: Vec<str> = Vec.with_capacity(8u64);
+    if declared_v.is_array() {
+        let di = 0u64;
+        while di < declared_v.len() {
+            declared.push(m85_json_value_str(declared_v.at_view(di) ?? std.json.Value.Null));
+            di += 1u64;
+        }
+    }
+    let ids = encode_chat_special(reg, tok, text)?;
+    let ids_j = std.json.encode(ids);
+    let preserve_u = (body.get_view("preserve") ?? std.json.Value.Null).as_u64() ?? 1u64;
+    let preserve = if preserve_u == 0u64 { 0i32 } else { 1i32 };
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for x in ids { codes.push(x.to_u32()); }
+    let decoded = "";
+    if m180_native() {
+        let (dbytes, derr) = m180_decode(reg, tok, codes.view_of(), preserve);
+        if !derr.is_empty() { fail Invalid { reason: "tokenizer_decode" }; }
+        decoded = std.text.from_utf8_lossy(dbytes.view_of());
+    } else {
+        let capacity = 1048576u64;
+        let buffer = Vec.filled<u8>(capacity, 0u8);
+        let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity), preserve);
+        if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "tokenizer_decode" }; }
+        decoded = std.text.from_utf8_lossy(buffer.view_of()[0u64..size.to_u64()]);
+    }
+    let decoded_j = std.json.encode(decoded);
+    let (pre_call, calls, malformed) = m85_parse_tool_calls(decoded, declared.clone());
+    let mal_s = if malformed { "true" } else { "false" };
+    let has_calls = calls.len() > 0u64;
+    let finish = if has_calls { "\"tool_calls\"" } else { "\"stop\"" };
+    let pre_call_j = std.json.encode(pre_call);
+    if has_calls {
+        let tcs = m85_tool_calls_json(calls, tag);
+        output("{\"ids\":$ids_j,\"decoded\":$decoded_j,\"malformed\":$mal_s,\"finish_reason\":$finish,\"content\":$pre_call_j,\"tool_calls\":$tcs}")?;
+    } else {
+        output("{\"ids\":$ids_j,\"decoded\":$decoded_j,\"malformed\":$mal_s,\"finish_reason\":$finish,\"content\":$pre_call_j,\"tool_calls\":[]}")?;
+    }
+    output("\n")?;
+    return 0u8;
+}
+
+// M125 CPU stream fixture: the real pack tokenizer encodes the text (parse_special, so <tool_call>
+// becomes its special id), the ids decode back with the tool-call boundary specials preserved, the
+// reply is parsed, and the EXACT OpenAI-compatible SSE tool_calls delta lane the server emits is
+// printed raw (data: lines, no socket). The stream counterpart of m89tok - it proves the buffered
+// tool_calls lane on the real tokenizer without a GPU.
+fn m89_stream_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let tok = tokenizer_for(mut reg, id, pack)?;
+    defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
+    let b = std.bytes.Bytes.new();
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {};
+    let raw = try { b.to_str()? } catch { std.Malformed { .. } => "" };
+    let body = std.json.Value.parse(raw) ?? std.json.Value.Null;
+    let text = m85_json_value_str(body.get_view("text") ?? std.json.Value.Null);
+    let tag = (body.get_view("tag") ?? std.json.Value.Null).as_u64() ?? 0u64;
+    let declared_v = body.get_view("declared") ?? std.json.Value.Null;
+    let declared: Vec<str> = Vec.with_capacity(8u64);
+    if declared_v.is_array() {
+        let di = 0u64;
+        while di < declared_v.len() {
+            declared.push(m85_json_value_str(declared_v.at_view(di) ?? std.json.Value.Null));
+            di += 1u64;
+        }
+    }
+    let ids = encode_chat_special(reg, tok, text)?;
+    let codes: Vec<u32> = Vec.with_capacity(ids.len());
+    for x in ids { codes.push(x.to_u32()); }
+    let content = "";
+    if m180_native() {
+        let (dbytes, derr) = m180_decode(reg, tok, codes.view_of(), 1i32);
+        if !derr.is_empty() { fail Invalid { reason: "tokenizer_decode" }; }
+        content = std.text.from_utf8_lossy(dbytes.view_of());
+    } else {
+        let capacity = 1048576u64;
+        let buffer = Vec.filled<u8>(capacity, 0u8);
+        let size = TextTok.decode(tok, codes.view_of(), mut buffer.items.slice_mut(0u64, capacity), 1i32);
+        if size < 0 || size.to_u64() > capacity { fail Invalid { reason: "tokenizer_decode" }; }
+        content = std.text.from_utf8_lossy(buffer.view_of()[0u64..size.to_u64()]);
+    }
+    let (pre_call, calls, malformed) = m85_parse_tool_calls(content, declared.clone());
+    let created = 1700000000u64;
+    // the role chunk the server sends first, then the buffered lane.
+    output(m85_sse_line(tag, created, "{\"role\":\"assistant\",\"content\":\"\"}"))?;
+    if malformed {
+        output("data: {\"error\":{\"message\":\"m89_tool_call_malformed: the model wrote malformed or undeclared tool-call markup\",\"type\":\"invalid_request_error\"}}\n\n")?;
+        output("data: [DONE]\n\n")?;
+        return 0u8;
+    }
+    if pre_call.len() > 0u64 {
+        let cj = std.json.encode(pre_call);
+        output(m85_sse_line(tag, created, "{\"content\":$cj}"))?;
+    }
+    let ci = 0u64;
+    while ci < calls.len() {
+        let c = calls[ci];
+        let name_j = std.json.encode(c.name);
+        let args_j = std.json.encode(c.arguments);
+        let tc = "{\"tool_calls\":[{\"index\":$ci,\"id\":\"call_m89-$tag-$ci\",\"type\":\"function\",\"function\":{\"name\":$name_j,\"arguments\":$args_j}}]}";
+        output(m85_sse_line(tag, created, tc))?;
+        ci += 1u64;
+    }
+    let finish_s = if calls.len() > 0u64 { "\"tool_calls\"" } else { "\"stop\"" };
+    output("data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":\"$CHAT_MODEL\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$finish_s}]}\n\n")?;
+    output("data: [DONE]\n\n")?;
+    return 0u8;
 }
 
 // One chat turn: parse -> encode -> enqueue -> drain. Returns (handle, alive). A failed request
 // never kills the service: the bridge is released and reopened (the same mode); a bridge that
 // will not come back degrades the service to 503.
-fn m89_chat_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
-                 eos: u64, load_ms: u64) -> (u64, bool) needs { TextTok, ChatHttp, BB88Bridge } {
-    let parsed = m85_parse_request(body, M89_MAX_NEW);
+fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
+                 eos: u64, load_ms: u64, alias: str, move metrics: NmMetrics) -> (u64, bool, NmMetrics) needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, std.sys.Env } {
+    let t_arr_ms = ChatHttp.monotonic_ms();
+    let metrics = nm_submit(metrics, tag, t_arr_ms * 1_000_000u64);
+    // M303: the video arm - a "video" part in the body rides the video path (the real m299 frame
+    // sampling via m303_sample_frames -> m299v_sample_frames_c + the real m161 image-pipeline encode
+    // of the selected frames + the two-frame groups with their timestamps). A body with a video part
+    // takes this arm before the image arm; a body without one falls through to it untouched.
+    let (vishas, viscode, _viframes, _vifps_bits, _visrcfps_bits, _vismaxf, _vistemp, vireason) = m303_scan_video(body);
+    if viscode != 0 {
+        m85_error(client, "400 Bad Request", vireason);
+        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+        return (h, true, m);
+    }
+    if vishas {
+        let metrics_v = metrics.clone();
+        let (vr_h, vr_ok, vr_m) = try { m303_video_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, metrics_v)? } catch { Invalid { .. } => (h, true, metrics) };
+        return (vr_h, vr_ok, vr_m);
+    }
+    // M173: the vision arm - image parts in the body ride the GENI embeddings path (the real
+    // pipeline: the M169 Blood preprocess (BLOOD_M171_BLOOD_PREPROCESS=1) or the stock C++
+    // preprocess + the M152 CpuEncoder on the pack's own mmproj weights; the ordered records ride
+    // bb88_enqueue_embeds). A body without image parts falls through to the untouched text path.
+    let (vhas, vcode, vimages, vreason) = m161_scan_images(body);
+    if vcode != 0 {
+        m85_error(client, "400 Bad Request", vreason);
+        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+        return (h, true, m);
+    }
+    if vhas {
+        let metrics_v = metrics.clone();
+        let (vr_h, vr_ok, vr_m) = try { m161_vision_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, vimages, metrics_v)? } catch { Invalid { .. } => (h, true, metrics) };
+        return (vr_h, vr_ok, vr_m);
+    }
+    let chat_context = m126_chat_context();
+    let parsed = m85_parse_request(body, M126_CHAT_MAX_NEW, alias);
     if parsed is .None {
         m85_error(client, "400 Bad Request", M85_BAD_REQUEST_HINT);
-        return (h, true);
+        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+        return (h, true, m);
     }
-    let .Some(req) = parsed else { return (h, true); };
+    let .Some(req) = parsed else { return (h, true, metrics); };
     // Native Qwen4 v0.12 encoder inserts an effort system turn even in off
-    // mode; preserve that prompt contract on the supported plain-text lane.
-    let effort_text = if req.enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
-    let effort_turn: Vec<(str, bool)> = Vec.with_capacity(3u64);
-    effort_turn.push(("<|im_start|>system\n", true));
-    effort_turn.push((effort_text, false));
-    effort_turn.push(("<|im_end|>\n", true));
-    let (prompt_ids, prefix_err) = m85_try_encode_segments(tok, effort_turn);
-    let (content_ids, enc_err) = m85_try_encode_segments(tok, req.segments);
+    // mode; preserve that prompt contract on the supported plain-text lane. The tools lane instead
+    // carries the official chat_template.jinja reasoning_instructions inside its tool system block
+    // (m85_render_tools), so the separate effort turn is NOT prepended there - one reasoning block,
+    // matching the official template exactly.
+    let prompt_ids: Vec<u64> = Vec.with_capacity(256u64);
+    let prefix_err = "";
+    if !req.has_tools {
+        let effort_text = if req.enable_thinking { "Reasoning effort is set to high." } else { "Reasoning effort is set to off." };
+        let effort_turn: Vec<(str, bool)> = Vec.with_capacity(3u64);
+        effort_turn.push(("<|im_start|>system\n", true));
+        effort_turn.push((effort_text, false));
+        effort_turn.push(("<|im_end|>\n", true));
+        let (pids, perr) = m85_try_encode_segments(reg, tok, effort_turn);
+        for id in pids { prompt_ids.push(id); }
+        prefix_err = perr;
+    }
+    let (content_ids, enc_err) = m85_try_encode_segments(reg, tok, req.segments);
     for id in content_ids { prompt_ids.push(id); }
     if prefix_err != "" || enc_err != "" {
         m85_error(client, "500 Internal Server Error", "tokenizer encode failed");
-        return (h, true);
+        let m = nm_finish(metrics, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+        return (h, true, m);
     }
-    if prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > M89_MAX_CONTEXT {
-        m85_error(client, "400 Bad Request", "prompt plus max_tokens exceeds the M89 context (4096)");
-        return (h, true);
+    if prompt_ids.len() == 0u64 || prompt_ids.len() + req.max_new > chat_context {
+        m85_error(client, "400 Bad Request", "prompt plus max_tokens exceeds the M126 chat context ($chat_context)");
+        let m2 = nm_kv_refused_admit(metrics);
+        let m = nm_finish(m2, tag, ChatHttp.monotonic_ms() * 1_000_000u64, 0u64, "error");
+        return (h, true, m);
     }
     let created = ChatHttp.epoch();
-    let r = m89_bb88_generate(h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, eos, load_ms) catch {
+    let metrics_in = metrics.clone();
+    let r = m89_bb88_generate(reg, h, prompt_ids, req.max_new, tok, client, tag, created, req.stream, eos, load_ms, req.has_tools, req.tool_names.clone(), alias, Vec.new(), metrics_in) catch {
         Invalid { reason } => {
-            if reason == "client_gone" { return (h, true); }
+            let now_ns = ChatHttp.monotonic_ms() * 1_000_000u64;
+            if reason == "client_gone" {
+                let m = nm_finish(metrics, tag, now_ns, 0u64, "cancel");
+                return (h, true, m);
+            }
+            let m = nm_finish(metrics, tag, now_ns, 0u64, "error");
             if !req.stream {
-                m85_error(client, "500 Internal Server Error", "candidate inference failed");
+                m85_error(client, "500 Internal Server Error", "candidate inference failed: $reason");
             }
             // recover: release the bridge, reopen the same mode, wait for IDLE
             let _rel = BB88Bridge.release(h);
-            let (new_h, _new_load) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP) catch {
-                Invalid { reason: _r2 } => { return (0u64, false); }
+            let (new_h, _new_load) = m89_open_bridge(path, real, chat_context, M126_CHAT_MAX_NEW_CAP) catch {
+                Invalid { reason: _r2 } => { return (0u64, false, m); }
             };
-            return (new_h, true);
+            return (new_h, true, m);
         }
     };
-    let (_pt, _ct, _fin) = r;
-    return (h, true);
+    let (_pt, _ct, _fin, metrics_g, end_ns) = r;
+    // M142: the finish reason in Basalt's wire words. The mock emits no EOS, so a completed
+    // generation is "length"; a stop-token hit or a tool-call completion is "stop".
+    let reason = if _fin == "\"stop\"" { "stop" } else if _fin == "\"tool_calls\"" { "stop" } else { "length" };
+    let m2 = nm_finish(metrics_g, tag, end_ns, _ct, reason);
+    let m3 = nm_add_prompt_tokens(m2, _pt);
+    return (h, true, m3);
 }
 
 // The serial accept loop over the bridge. The session lives in the DLL (the model loads once);
 // each chat turn is one mailbox request. Returns the process status.
-fn m89_serve_loop(listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
-                      load_ms: u64) -> u8
-    needs { TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid } {
+fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
+                      load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
     let h = h_in;
     let tag = 0u64;
     let bridge_dead = false;
+    // M145: the lifecycle state machine. It mirrors the REAL bb88 handle: `loaded` is true exactly
+    // while h != 0 (the handle the chat arm enqueues against), `paused` only gates NEW chat requests.
+    let loaded = true;
+    let paused = false;
     let status = 0u8;
+    let model_name = "$alias";
+    let metrics = nm_new(model_name, m126_chat_context(), 1u64);
     while true {
-        let client = ChatHttp.accept(listener);
+        let client = ChatHttp.accept(listener, 0u32);
         if client == 18446744073709551615u64 { status = 0u8; break; }
         if client == 0u64 { status = 4u8; break; }
         tag += 1u64;
-        let buffer = Vec.filled<u8>(CHAT_HTTP_BUFFER, 0u8);
-        let n = ChatHttp.read(client, mut buffer.items.slice_mut(0u64, CHAT_HTTP_BUFFER));
-        if n <= 0 {
-            let status_code = match n {
-                -403 => "403 Forbidden", -408 => "408 Request Timeout", -413 => "413 Content Too Large",
-                -415 => "415 Unsupported Media Type", -417 => "417 Expectation Failed",
-                -431 => "431 Request Header Fields Too Large", _ => "400 Bad Request",
-            };
-            if n != 0 { m85_error(client, status_code, "request framing refused"); }
+        let rbuf: Vec<u8> = Vec.new();
+        let (code, req, _rest) = nt_read_request(client, mut rbuf, port, 524288u64);
+        if code != 0 {
+            nt_send_status_error(client, code);
             ChatHttp.close(client);
         } else {
-            let raw = std.text.from_utf8_slice(buffer.view_of()[0u64..n.to_u64()]) ?? "";
-            let head = raw.find("\r\n\r\n") ?? 0u64;
-            let first = raw.find("\r\n") ?? 0u64;
-            if first == 0u64 || head < first {
-                m85_error(client, "400 Bad Request", "invalid request");
-                ChatHttp.close(client);
-            } else {
-                let line = raw[0u64..first];
-                let body = raw[head+4u64..raw.len()];
-                if line == "GET /v1/models HTTP/1.1" && body.is_empty() {
-                    m85_json_response(client, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"$CHAT_MODEL\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\"}]}");
+                if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
+                    let alias_j = std.json.encode(alias);
+                    let rm_j = std.json.encode(reg_model);
+                    let rq_j = std.json.encode(reg_quant);
+                    // M145: the row's status mirrors the real handle state
+                    let state_l = if !loaded { "unloaded" } else if paused { "paused" } else { "loaded" };
+                    let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"},\"status\":{\"value\":\"$state_l\"}}]}";
+                    m85_json_response(client, "200 OK", models_body);
                     ChatHttp.close(client);
-                } else if line == "POST /v1/chat/completions HTTP/1.1" {
-                    if bridge_dead || h == 0u64 {
-                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                } else if req.method == "GET" && req.path.starts_with("/v1/models/") && req.body.len() == 0u64 {
+                    // M145: GET /v1/models/{id} - the stock detail shape, with the live handle state
+                    let model_id = req.path[11..].clone();
+                    if model_id == alias {
+                        let state_d = if !loaded { "unloaded" } else if paused { "paused" } else { "loaded" };
+                        let paused_s = if paused { "true" } else { "false" };
+                        let alias_j = std.json.encode(alias);
+                        let rm_j = std.json.encode(reg_model);
+                        let rq_j = std.json.encode(reg_quant);
+                        let detail = "{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"},\"status\":{\"value\":\"$state_d\"},\"handle\":$h,\"paused\":$paused_s}";
+                        m85_json_response(client, "200 OK", detail);
                         ChatHttp.close(client);
                     } else {
-                        let recovered = m89_chat_turn(h, client, body, path, real, tok, tag, eos, load_ms);
-                        let (new_h, alive) = recovered;
-                        h = new_h;
-                        bridge_dead = !alive;
+                        m85_error(client, "404 Not Found", "model not found");
                         ChatHttp.close(client);
                     }
+                } else if req.method == "GET" && req.path == "/health" && req.body.len() == 0u64 {
+                    // M136: the additive liveness route; the mock flag mirrors the arm.
+                    // M145: model_state mirrors the real handle.
+                    let state_h = if !loaded { "unloaded" } else if paused { "paused" } else { "loaded" };
+                    let health_body = if real { "{\"status\":\"ok\",\"service\":\"m89-chat\",\"model_state\":\"$state_h\"}" } else { "{\"status\":\"ok\",\"service\":\"m89-chat\",\"mock\":true,\"model_state\":\"$state_h\"}" };
+                    nt_json(client, "200 OK", health_body, false);
+                    ChatHttp.close(client);
+                } else if req.method == "GET" && req.path.starts_with("/metrics") && req.body.len() == 0u64 {
+                    // M142: the telemetry scrape. ?format=prometheus|prom|openmetrics -> Prometheus
+                    // 0.0.4 text; else the JSON metrics dict. Real figures only; unknown GPU/KV omitted.
+                    let is_prom = req.path.contains("format=prometheus") || req.path.contains("format=prom") || req.path.contains("format=openmetrics");
+                    if is_prom {
+                        let prom = nm_render_prometheus(metrics);
+                        let plen = prom.len();
+                        let conn = if req.keep_alive { "keep-alive" } else { "close" };
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: $plen\r\nConnection: $conn\r\nCache-Control: no-store\r\n\r\n";
+                        let _h1 = NatTransport.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                        let _h2 = NatTransport.send(client, std.bytes.of_str(prom), M136_SEND_TIMEOUT_MS);
+                    } else {
+                        let json_body = nm_render_json(metrics);
+                        nt_json(client, "200 OK", json_body, req.keep_alive);
+                    }
+                    ChatHttp.close(client);
+                } else if req.method == "POST" && req.path == "/v1/chat/completions" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                    if paused {
+                        // M145: a pause refuses NEW chat requests at once (the stock /pause rule)
+                        m85_error(client, "503 Service Unavailable", "paused; POST /wake resumes new requests");
+                        ChatHttp.close(client);
+                    } else if bridge_dead || h == 0u64 {
+                        let why = if loaded { "M89 bridge unavailable" } else { "model unloaded; POST /v1/load reopens it (no auto-load)" };
+                        m85_error(client, "503 Service Unavailable", why);
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, metrics);
+                        let (new_h, alive, metrics2) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        metrics = metrics2;
+                        ChatHttp.close(client);
+                    }
+                } else if (req.method == "POST" && (req.path == "/v1/load" || req.path == "/models/load"
+                    || req.path == "/v1/unload" || req.path == "/models/unload"
+                    || req.path == "/pause" || req.path == "/wake")) {
+                    // M145: the stock lifecycle subset for the single-base route. The bodies are the
+                    // stock ones: {} (or empty) or {"model": NAME}; /pause also takes {"unload": bool}.
+                    // Nothing here can reach the GPU: the mock arm's handle IS bb88's mock, and an
+                    // unknown body key is a 400, not an escalation.
+                    let alias_l = std.json.encode(alias);
+                    let body_raw = std.text.from_utf8_lossy(req.body.view_of());
+                    let body_obj = if req.body.len() == 0u64 { std.json.Value.parse("{}") ?? std.json.Value.Null } else { std.json.Value.parse(body_raw) ?? std.json.Value.Null };
+                    if !body_obj.is_object() {
+                        m85_error(client, "400 Bad Request", "lifecycle body: an empty JSON object or {\"model\": NAME}");
+                        ChatHttp.close(client);
+                    } else {
+                        let .Object { keys: bkeys, values: bvals } = body_obj else {
+                            m85_error(client, "400 Bad Request", "lifecycle body: an empty JSON object or {\"model\": NAME}");
+                            ChatHttp.close(client);
+                            continue;
+                        };
+                        let model_name = "";
+                        let has_model = false;
+                        let unload_wanted = false;
+                        let bad_key = false;
+                        let bad_unload = false;
+                        let bi = 0u64;
+                        while bi < std.buf.len(bkeys) {
+                            let k = bkeys[bi];
+                            if k == "model" {
+                                has_model = true;
+                                model_name = bvals[bi].as_str() ?? "";
+                            } else if k == "unload" && req.path == "/pause" {
+                                if bvals[bi] is .Bool { unload_wanted = bvals[bi].as_bool() ?? false; }
+                                else { bad_unload = true; }
+                            } else { bad_key = true; }
+                            bi += 1u64;
+                        }
+                        if bad_key || bad_unload {
+                            m85_error(client, "400 Bad Request", "lifecycle body: only \"model\" (and \"unload\" on /pause)");
+                            ChatHttp.close(client);
+                        } else if has_model && model_name != alias {
+                            m85_error(client, "404 Not Found", "model not found");
+                            ChatHttp.close(client);
+                        } else if req.path == "/v1/load" || req.path == "/models/load" {
+                            if !loaded {
+                                // reopen the REAL bb88 handle (a stale one is released first)
+                                if h != 0u64 { let _rel = BB88Bridge.release(h); h = 0u64; }
+                                let (new_h, _lm) = m89_open_bridge(path, real, m126_chat_context(), M126_CHAT_MAX_NEW_CAP) catch {
+                                    Invalid { reason } => {
+                                        m85_error(client, "503 Service Unavailable", "bridge reopen failed: $reason");
+                                        ChatHttp.close(client);
+                                        continue;
+                                    }
+                                };
+                                h = new_h;
+                                bridge_dead = false;
+                                loaded = true;
+                            }
+                            // idempotent: a load while loaded keeps the existing handle
+                            m85_json_response(client, "200 OK", "{\"status\":\"loaded\",\"id\":$alias_l,\"handle\":$h}");
+                            ChatHttp.close(client);
+                        } else if req.path == "/v1/unload" || req.path == "/models/unload" {
+                            let st_u = if loaded { "unloaded" } else { "not loaded" };
+                            if loaded {
+                                let _rel = BB88Bridge.release(h);
+                                h = 0u64;
+                                loaded = false;
+                                paused = false;
+                            }
+                            // the contract: NO auto-load. The next chat is a 503 until /v1/load.
+                            m85_json_response(client, "200 OK", "{\"status\":\"$st_u\",\"id\":$alias_l,\"handle\":0}");
+                            ChatHttp.close(client);
+                        } else if req.path == "/pause" {
+                            paused = true;
+                            let did_unload = false;
+                            if unload_wanted && loaded {
+                                let _rel = BB88Bridge.release(h);
+                                h = 0u64;
+                                loaded = false;
+                                did_unload = true;
+                            }
+                            let pause_body = if did_unload { "{\"status\":\"paused\",\"unload\":\"unloaded\"}" } else { "{\"status\":\"paused\"}" };
+                            m85_json_response(client, "200 OK", pause_body);
+                            ChatHttp.close(client);
+                        } else {
+                            // /wake
+                            paused = false;
+                            m85_json_response(client, "200 OK", "{\"status\":\"awake\"}");
+                            ChatHttp.close(client);
+                        }
+                    }
+                } else if req.method == "POST" && req.path == "/v1/m161/debug" {
+                    // M173/M161: the vision-arm evidence route - the same scan + encode + prompt the chat
+                    // arm runs, answered as JSON: the image count, the ordered rows, the blob length,
+                    // the prompt length and the pad runs. No generation, no bridge request.
+                    let body_d = std.text.from_utf8_lossy(req.body.view_of());
+                    let (dhas, dcode, dimages, dreason) = m161_scan_images(body_d);
+                    if dcode != 0 {
+                        m85_error(client, "400 Bad Request", dreason);
+                    } else {
+                        let (decor, dblob, drows, dembd, dreason) = m161_encode_images(path, dimages);
+                        if decor != 0 {
+                            m85_error(client, "500 Internal Server Error", dreason);
+                        } else {
+                            let rows_j = std.json.encode(drows);
+                            let bloblen_j = std.json.encode(dblob.len());
+                            let embd_j = std.json.encode(dembd);
+                            let imgcount_j = std.json.encode(dimages.len());
+                            // M173/M171: the blood/stock arm evidence - the blob's change detector + the
+                            // first record's first 8 embedding floats as u32 bits + the arm flag
+                            let blobmix_j = std.json.encode(m171_blob_mix(dblob));
+                            let floatbits_j = std.json.encode(m171_first_float_bits(dblob));
+                            let m171_arm = if std.sys.Env.var("BLOOD_M171_BLOOD_PREPROCESS").unwrap_or("") == "1" { "blood" } else { "stock" };
+                            let dbg = "{\"object\":\"m161.debug\",\"has_images\":$dhas,\"image_count\":$imgcount_j,\"rows\":$rows_j,\"blob_len\":$bloblen_j,\"embd\":$embd_j,\"blob_mix\":$blobmix_j,\"first_float_bits\":$floatbits_j,\"preprocess\":\"$m171_arm\",\"model_seen\":false}";
+                            m85_json_response(client, "200 OK", dbg);
+                        }
+                    }
+                    ChatHttp.close(client);
+                } else if req.method == "GET" && req.path == "/v1/m263/debug" {
+                    // M263: the SERIAL arm's M263 callback counts (the ten Blood op counts + the error) -
+                    // proves which Blood ops ran on the SERIAL (single-slot) vision path. The serial arm's
+                    // vision path (m161_vision_turn -> m161_encode_images on the m263 pipeline dll) increments
+                    // these counts; this endpoint exposes them (the same bb_m263_stats the m170cb tb lane's
+                    // /v1/m170cb/debug reads). SERIAL = single-slot, no tensor batch, no 4-slot tb lifecycle.
+                    let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_gelu_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_sm_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_table_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_rot_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_pos_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_residual_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_merge_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_layout_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_head_scatter_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_q_gather_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_qkv_bias_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_graph_entry_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_prep_patchify_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let m263_err_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
+                    let _m263_rc = M263SerialStats.stats(mut m263_ln_buf.items.slice_mut(0u64, 1u64), mut m263_gelu_buf.items.slice_mut(0u64, 1u64), mut m263_sm_buf.items.slice_mut(0u64, 1u64), mut m263_table_buf.items.slice_mut(0u64, 1u64), mut m263_rot_buf.items.slice_mut(0u64, 1u64), mut m263_pos_buf.items.slice_mut(0u64, 1u64), mut m263_residual_buf.items.slice_mut(0u64, 1u64), mut m263_merge_buf.items.slice_mut(0u64, 1u64), mut m263_layout_buf.items.slice_mut(0u64, 1u64), mut m263_head_scatter_buf.items.slice_mut(0u64, 1u64), mut m263_q_gather_buf.items.slice_mut(0u64, 1u64), mut m263_qkv_bias_buf.items.slice_mut(0u64, 1u64), mut m263_graph_entry_buf.items.slice_mut(0u64, 1u64), mut m263_prep_patchify_buf.items.slice_mut(0u64, 1u64), mut m263_err_buf.items.slice_mut(0u64, 1u64));
+                    let m263_ln = m263_ln_buf.items[0];
+                    let m263_gelu = m263_gelu_buf.items[0];
+                    let m263_sm = m263_sm_buf.items[0];
+                    let m263_table = m263_table_buf.items[0];
+                    let m263_rot = m263_rot_buf.items[0];
+                    let m263_pos = m263_pos_buf.items[0];
+                    let m263_residual = m263_residual_buf.items[0];
+                    let m263_merge = m263_merge_buf.items[0];
+                    let m263_layout = m263_layout_buf.items[0];
+                    let m263_head_scatter = m263_head_scatter_buf.items[0];
+                    let m263_q_gather = m263_q_gather_buf.items[0];
+                    let m263_qkv_bias = m263_qkv_bias_buf.items[0];
+                    let m263_graph_entry = m263_graph_entry_buf.items[0];
+                    let m263_prep_patchify = m263_prep_patchify_buf.items[0];
+                    let m263_err = m263_err_buf.items[0];
+                    let body232 = "{\"object\":\"m263.serial.debug\",\"serial\":true,\"lane\":\"m89chat/m89real serial mailbox single-slot no tensor batch\",\"m263_ln_calls\":$m263_ln,\"m263_gelu_calls\":$m263_gelu,\"m263_sm_calls\":$m263_sm,\"m263_table_calls\":$m263_table,\"m263_rot_calls\":$m263_rot,\"m263_pos_calls\":$m263_pos,\"m263_residual_calls\":$m263_residual,\"m263_merge_calls\":$m263_merge,\"m263_layout_calls\":$m263_layout,\"m263_head_scatter_calls\":$m263_head_scatter,\"m263_q_gather_calls\":$m263_q_gather,\"m263_qkv_bias_calls\":$m263_qkv_bias,\"m263_graph_entry_calls\":$m263_graph_entry,\"m263_prep_patchify_calls\":$m263_prep_patchify,\"m263_err\":$m263_err}";
+                    m85_json_response(client, "200 OK", body232);
+                    ChatHttp.close(client);
+                } else if req.path == "/v1/models" || req.path == "/health" || req.path.starts_with("/v1/models/") || req.path.starts_with("/metrics") {
+                    nt_405(client, "GET", false);
+                    ChatHttp.close(client);
+                } else if req.path == "/v1/chat/completions" || req.path == "/bench/generate"
+                    || req.path == "/v1/load" || req.path == "/models/load"
+                    || req.path == "/v1/unload" || req.path == "/models/unload"
+                    || req.path == "/pause" || req.path == "/wake"
+                    || req.path == "/muse/parse" || req.path == "/gemma/parse" || req.path == "/gemma/render"
+                    || req.path == "/gemma/gen" || req.path == "/mistral/parse" || req.path == "/mistral/render"
+                    || req.path == "/mistral/gen" {
+                    nt_405(client, "POST", false);
+                    ChatHttp.close(client);
                 } else {
                     m85_error(client, "404 Not Found", "route unavailable");
                     ChatHttp.close(client);
                 }
-            }
         }
     }
     return status;
 }
 
-fn m89_chat_serve_local(path: str, real: bool) -> u8
-    needs { PackIO, TextTok, ChatHttp, BB88Bridge, MuseTok, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
-    let id = PackIO.open(std.bytes.of_str(path));
+fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, MuseTok, GemmaTok, MistralTok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
-    defer { let _file = PackIO.close(id); }
-    let pack = inspect(id)?;
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    // M136: the CP1 registry identity of the served pack - the /v1/models row carries it
+    let layout_text = "";
+    for entry in pack.sections {
+        if entry.name == "experts.layout" {
+            let lraw = if use_m175 { m175_read(id, entry.offset, entry.bytes)? } else { range(id, entry.offset, entry.bytes)? };
+            layout_text = utf8(lraw.view_of())?;
+            break;
+        }
+    }
+    let rid = mr_identify(pack.meta, layout_text);
+    // M141: the config alias ("" = the arm's default model id)
+    let eff_alias = if alias.len() > 0u64 { alias.clone() } else { CHAT_MODEL };
+    // M191: the Blood load-plan preflight - stock's metadata-half contract (the arch gate + the required
+    // keys + qwen4exp's geometry_from_meta / shape membership / the battery), run on the pack's own meta
+    // before the C++ bridge opens. Metadata only; the C++ engine still does the final allocation and the
+    // kernels. Fail closed on a refusal with the stock error string. Opt-in: BLOOD_M191_PREFLIGHT=1.
+    if m191_preflight_enabled() {
+        let (st, _d, refused) = m191_preflight(pack.meta);
+        if st == M191_ST_REFUSED { fail Invalid { reason: refused }; }
+    }
     // M104 gate: the chat arm routes on the pack's own architecture. M105: qwen4exp keeps the Qwen
     // chat template + the Qwen BPE tokenizer (the pack's tokenizer/tokenizer.json must declare
     // pre=qwen4 / vocab_size=248320) verbatim below; museglimmer gets the native harmony chat (the
-    // o200k tokenizer, the stock template/forms/stop). Fail closed on any other architecture BEFORE
-    // the tokenizer, the bridge, or any GPU; the raw /bench/generate arm (m89benchreal) is the route
-    // for other architectures.
+    // o200k tokenizer, the stock template/forms/stop). M107: gemma4 gets the native Gemma4 chat (the
+    // SentencePiece one-piece tokenizer, the stock chat_template.jinja/forms/stop) - both installed
+    // gemma4 packs (dense 31B, MoE 26B-A4B) are one architecture. Fail closed on any other architecture
+    // BEFORE the tokenizer, the bridge, or any GPU; the raw /bench/generate arm (m89benchreal) is the
+    // route for other architectures.
     let chat_arch = "";
     if pack.meta.get_view("gguf_kv") is .Some(kv) {
         if kv.get_view("general.architecture") is .Some(a) { chat_arch = a.as_str() ?? ""; }
     }
     if chat_arch == "museglimmer" {
-        return m89_muse_serve_local(path, real)?;
+        return m89_muse_serve_local(path, real, alias)?;
+    }
+    if chat_arch == "gemma4" {
+        return m89_gemma_serve_local(path, real, alias)?;
+    }
+    if chat_arch == "qwen35" {
+        return m89_qwen35_serve_local(path, real, alias)?;
+    }
+    if chat_arch == "mistral5" {
+        return m89_mistral_serve_local(path, real, alias)?;
     }
     if chat_arch != "qwen4exp" {
-        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp or museglimmer (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
+        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp, museglimmer, gemma4, qwen35 or mistral5 (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
     }
-    let tok = tokenizer_for(id, pack)?;
-    defer { TextTok.close(tok); }
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let tok = tokenizer_for(mut reg, id, pack)?;
+    defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
     // the EOS id from the pack metadata (the M85口径 verbatim; the bridge's own eos check is the
     // REAL arm's - the mock never hits it, and the HTTP finish_reason uses this id)
     let eos = EMBED_VOCAB;
@@ -415,8 +1098,13 @@ fn m89_chat_serve_local(path: str, real: bool) -> u8
             eos = stop.as_u64() ?? EMBED_VOCAB;
         }
     }
-    let (h, load_ms) = m89_open_bridge(path, real, M89_MAX_CONTEXT, M89_MAX_NEW_CAP)?;
-    let listener = ChatHttp.listen();
+    let (h, load_ms) = m89_open_bridge(path, real, m126_chat_context(), M126_CHAT_MAX_NEW_CAP)?;
+    let port = m136_resolve_port().to_u64();
+    if port == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    let listener = ChatHttp.listen(port.to_u32());
     if listener == 0u64 {
         let _rel = BB88Bridge.release(h);
         fail Invalid { reason: "loopback_listen" };
@@ -435,7 +1123,7 @@ fn m89_chat_serve_local(path: str, real: bool) -> u8
         let _rel = BB88Bridge.release(h);
         return 4u8;
     }
-    let status = m89_serve_loop(listener, h, path, real, tok, eos, load_ms)?;
+    let status = m89_serve_loop(reg.view_of(), listener, h, path, real, tok, eos, load_ms, port, eff_alias, rid.model.clone(), rid.quant.clone())?;
     let _rel = BB88Bridge.release(h);
     return status;
 }
@@ -451,9 +1139,9 @@ fn m89_chat_serve_local(path: str, real: bool) -> u8
 
 // One raw fixture generation: enqueue the exact prompt ids, drain the bridge's token events with
 // native Blood-side phase timing, reply with the raw completion JSON.
-fn m89_bench_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
+fn m89_bench_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
                       eos_ids: Vec<u64>, arch: str, n_vocab: u64, load_ms: u64) -> (u64, u64, str)
-    needs { TextTok, ChatHttp, BB88Bridge } fails { Invalid } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     let prompt_len = prompt.len();
     // native phase timing, Blood-side around the bridge calls: t_enq (enqueue), t_first (the first
     // token drained = the bridge's first generated token), t_settled (DONE). ttft = enq->first
@@ -543,7 +1231,7 @@ fn m89_bench_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64
             // the probe resolved no stop tokens (should not happen after a successful probe): fall back to
             // the Qwen adapter's own stop check when a Qwen tokenizer handle exists; a generic arm (tok=0,
             // no tokenizer) simply does not stop on eos.
-            eos_hit = m89_is_stop(tok, last_gen)?;
+            eos_hit = m89_is_stop(m89_stop_ids(reg, tok)?, last_gen);
         }
     }
     let finish = if eos_hit { "\"stop\"" } else { "\"length\"" };
@@ -559,9 +1247,9 @@ fn m89_bench_generate(h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64
 // One raw fixture request: parse {ids:[int], max_new:int}, validate range/context, generate.
 // M104: the id range is the probed pack's OWN n_vocab (not the hardcoded Qwen 248320), and the eos /
 // arch ride through to the generation for the finish_reason and the x_blood report.
-fn m89_bench_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
+fn m89_bench_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, real: bool, tok: u64, tag: u64,
                   eos_ids: Vec<u64>, arch: str, n_vocab: u64, load_ms: u64) -> (u64, bool)
-    needs { TextTok, ChatHttp, BB88Bridge } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } {
     let bv = std.json.Value.parse(body) ?? std.json.Value.Null;
     if !bv.is_object() { m85_error(client, "400 Bad Request", "bench body must be a JSON object"); return (h, true); }
     let .Some(ids_v) = bv.get_view("ids") else {
@@ -598,17 +1286,18 @@ fn m89_bench_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u6
         m85_error(client, "400 Bad Request", "max_new must be 1..8192 for the fixture arm");
         return (h, true);
     }
-    if ids.len() + max_new > M89_BENCH_CONTEXT {
-        m85_error(client, "400 Bad Request", "ids + max_new exceeds the fixture context (66661)");
+    let bench_ctx = m89_bench_context();
+    if ids.len() + max_new > bench_ctx {
+        m85_error(client, "400 Bad Request", "ids + max_new exceeds the bench context ($bench_ctx)");
         return (h, true);
     }
-    let r = m89_bench_generate(h, ids, max_new, tok, client, tag, eos_ids, arch, n_vocab, load_ms) catch {
+    let r = m89_bench_generate(reg, h, ids, max_new, tok, client, tag, eos_ids, arch, n_vocab, load_ms) catch {
         Invalid { reason } => {
             if reason == "client_gone" { return (h, true); }
             m85_error(client, "500 Internal Server Error", "bench generation failed");
             // recover: release the bridge, reopen the bench mode, wait for IDLE
             let _rel = BB88Bridge.release(h);
-            let (new_h, _l) = m89_open_bridge(path, real, M89_BENCH_CONTEXT, M89_BENCH_MAX_NEW) catch {
+            let (new_h, _l) = m89_open_bridge(path, real, m89_bench_context(), M89_BENCH_MAX_NEW) catch {
                 Invalid { reason: _r2 } => { return (0u64, false); }
             };
             return (new_h, true);
@@ -620,82 +1309,101 @@ fn m89_bench_turn(h: u64, client: u64, body: str, path: str, real: bool, tok: u6
 
 // The bench serve loop: /v1/models + the preserved OpenAI /v1/chat/completions + the raw
 // /bench/generate fixture endpoint. Serial over the one bridge (the fixture arm's bounded context).
-fn m89_bench_serve_loop(listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
-                        eos_ids: Vec<u64>, arch: str, n_vocab: u64, load_ms: u64) -> u8
-    needs { TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid } {
+fn m89_bench_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
+                        eos_ids: Vec<u64>, arch: str, n_vocab: u64, load_ms: u64, port: u64, alias: str) -> u8
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
     let h = h_in;
     let tag = 0u64;
     let bridge_dead = false;
     let status = 0u8;
+    let model_name = "$alias";
+    let metrics = nm_new(model_name, m126_chat_context(), 1u64);
     while true {
-        let client = ChatHttp.accept(listener);
+        let client = ChatHttp.accept(listener, 0u32);
         if client == 18446744073709551615u64 { status = 0u8; break; }
         if client == 0u64 { status = 4u8; break; }
         tag += 1u64;
-        let buffer = Vec.filled<u8>(CHAT_HTTP_BUFFER, 0u8);
-        let n = ChatHttp.read(client, mut buffer.items.slice_mut(0u64, CHAT_HTTP_BUFFER));
-        if n <= 0 {
-            let status_code = match n {
-                -403 => "403 Forbidden", -408 => "408 Request Timeout", -413 => "413 Content Too Large",
-                -415 => "415 Unsupported Media Type", -417 => "417 Expectation Failed",
-                -431 => "431 Request Header Fields Too Large", _ => "400 Bad Request",
-            };
-            if n != 0 { m85_error(client, status_code, "request framing refused"); }
+        let rbuf: Vec<u8> = Vec.new();
+        let (code, req, _rest) = nt_read_request(client, mut rbuf, port, 524288u64);
+        if code != 0 {
+            nt_send_status_error(client, code);
             ChatHttp.close(client);
         } else {
-            let raw = std.text.from_utf8_slice(buffer.view_of()[0u64..n.to_u64()]) ?? "";
-            let head = raw.find("\r\n\r\n") ?? 0u64;
-            let first = raw.find("\r\n") ?? 0u64;
-            if first == 0u64 || head < first {
-                m85_error(client, "400 Bad Request", "invalid request");
-                ChatHttp.close(client);
-            } else {
-                let line = raw[0u64..first];
-                let body = raw[head+4u64..raw.len()];
-                if line == "GET /v1/models HTTP/1.1" && body.is_empty() {
+                if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
                     m85_json_response(client, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"$CHAT_MODEL\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\"}]}");
                     ChatHttp.close(client);
-                } else if line == "POST /v1/chat/completions HTTP/1.1" {
+                } else if req.method == "GET" && req.path.starts_with("/metrics") && req.body.len() == 0u64 {
+                    // M142: the telemetry scrape. ?format=prometheus|prom|openmetrics -> Prometheus
+                    // 0.0.4 text; else the JSON metrics dict. Real figures only; unknown GPU/KV omitted.
+                    let is_prom = req.path.contains("format=prometheus") || req.path.contains("format=prom") || req.path.contains("format=openmetrics");
+                    if is_prom {
+                        let prom = nm_render_prometheus(metrics);
+                        let plen = prom.len();
+                        let conn = if req.keep_alive { "keep-alive" } else { "close" };
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: $plen\r\nConnection: $conn\r\nCache-Control: no-store\r\n\r\n";
+                        let _h1 = NatTransport.send(client, std.bytes.of_str(hdr), M136_SEND_TIMEOUT_MS);
+                        let _h2 = NatTransport.send(client, std.bytes.of_str(prom), M136_SEND_TIMEOUT_MS);
+                    } else {
+                        let json_body = nm_render_json(metrics);
+                        nt_json(client, "200 OK", json_body, req.keep_alive);
+                    }
+                    ChatHttp.close(client);
+                } else if req.method == "POST" && req.path == "/v1/chat/completions" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
                     if bridge_dead || h == 0u64 {
                         m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
                         ChatHttp.close(client);
                     } else {
-                        let recovered = m89_chat_turn(h, client, body, path, real, tok, tag, eos, load_ms);
+                        let recovered = m89_chat_turn(reg, h, client, body, path, real, tok, tag, eos, load_ms, alias, metrics);
+                        let (new_h, alive, metrics2) = recovered;
+                        h = new_h;
+                        bridge_dead = !alive;
+                        metrics = metrics2;
+                        ChatHttp.close(client);
+                    }
+                } else if req.method == "POST" && req.path == "/bench/generate" {
+                let body = std.text.from_utf8_lossy(req.body.view_of());
+                    if bridge_dead || h == 0u64 {
+                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
+                        ChatHttp.close(client);
+                    } else {
+                        let recovered = m89_bench_turn(reg, h, client, body, path, real, tok, tag, eos_ids, arch, n_vocab, load_ms);
                         let (new_h, alive) = recovered;
                         h = new_h;
                         bridge_dead = !alive;
                         ChatHttp.close(client);
                     }
-                } else if line == "POST /bench/generate HTTP/1.1" {
-                    if bridge_dead || h == 0u64 {
-                        m85_error(client, "503 Service Unavailable", "M89 bridge unavailable");
-                        ChatHttp.close(client);
-                    } else {
-                        let recovered = m89_bench_turn(h, client, body, path, real, tok, tag, eos_ids, arch, n_vocab, load_ms);
-                        let (new_h, alive) = recovered;
-                        h = new_h;
-                        bridge_dead = !alive;
-                        ChatHttp.close(client);
-                    }
+                } else if req.path == "/v1/models" || req.path == "/health" || req.path.starts_with("/metrics") {
+                    nt_405(client, "GET", false);
+                    ChatHttp.close(client);
+                } else if req.path == "/v1/chat/completions" || req.path == "/bench/generate"
+                    || req.path == "/muse/parse" || req.path == "/gemma/parse" || req.path == "/gemma/render"
+                    || req.path == "/gemma/gen" || req.path == "/mistral/parse" || req.path == "/mistral/render"
+                    || req.path == "/mistral/gen" {
+                    nt_405(client, "POST", false);
+                    ChatHttp.close(client);
                 } else {
                     m85_error(client, "404 Not Found", "route unavailable");
                     ChatHttp.close(client);
                 }
-            }
         }
     }
     return status;
 }
 
 fn m89_bench_serve_local(path: str, real: bool) -> u8
-    needs { PackIO, TextTok, ChatHttp, BB88Bridge, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
-    let id = PackIO.open(std.bytes.of_str(path));
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    let use_m175 = m175_native_packread();
+    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
-    defer { let _file = PackIO.close(id); }
-    let pack = inspect(id)?;
-    // the fixture arm's BOUNDED context override (66661) + per-request budget (8192); normal chat
-    // keeps 4096/256. The bridge's kFixtureContextCap/kMaxNewCapCap allow these.
-    let (h, load_ms) = m89_open_bridge(path, real, M89_BENCH_CONTEXT, M89_BENCH_MAX_NEW)?;
+    defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
+    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
+    // M332: the bench context is the named validated opt-in (BLOOD_M89_BENCH_CONTEXT, default the legacy
+    // 66661 unchanged). It is propagated through open/reopen + the request bound, so the native effective
+    // context (o.max_context, which the engine logs) agrees with the bench arm - setting it to 4096 makes
+    // the native effective context log 4096 on both test arms. The per-request budget stays M89_BENCH_MAX_NEW.
+    let bench_ctx = m89_bench_context();
+    let (h, load_ms) = m89_open_bridge(path, real, bench_ctx, M89_BENCH_MAX_NEW)?;
     // M104: probe the pack's own architecture -> the REAL n_vocab + context + the stop-token IDs. The raw
     // /bench/generate arm validates its ids against THIS n_vocab (not the hardcoded Qwen 248320) and
     // reports finish_reason from these eos IDs. Pure host (the DLL reads the pack metadata + the adapter
@@ -709,9 +1417,11 @@ fn m89_bench_serve_local(path: str, real: bool) -> u8
     // M104 gate: the Qwen BPE tokenizer (tokenizer_for) requires the pack's tokenizer/tokenizer.json to
     // declare pre=qwen4 / vocab_size=248320 - it is Qwen-specific. The raw /bench/generate arm is RAW ids
     // (no text encode/decode) and its stop IDs come from the probe, so a non-Qwen architecture needs NO
-    // text tokenizer: tok=0 (unused; the probe resolved eos), and TextTok.close(0) = delete nullptr (safe).
-    let tok = if arch == "qwen4exp" { tokenizer_for(id, pack)? } else { 0u64 };
-    defer { TextTok.close(tok); }
+    // text tokenizer: tok=0 (unused; the probe resolved eos), and m135_tok_close(0) = registry free(0) (safe no-op).
+    let use_blood_reg = m180_blood_reg();
+    let reg = m180_make_reg();
+    let tok = if arch == "qwen4exp" { tokenizer_for(mut reg, id, pack)? } else { 0u64 };
+    defer { if use_blood_reg { m180_tok_close(mut reg, tok); } else if m135_native_backend() { m135_tok_close(tok); } else { TextTok.close(tok); } }
     // the eos fallback id for the Qwen chat endpoint: the Qwen pack's metadata (EMBED_VOCAB /
     // tokenizer.ggml.eos_token_id). The generic arm takes NO hardcoded Qwen fallback - its stop IDs are the
     // probe's (eos_ids), and the Qwen m89_is_stop only runs when the probe resolved none (and tok != 0).
@@ -723,16 +1433,21 @@ fn m89_bench_serve_local(path: str, real: bool) -> u8
             }
         }
     }
-    let listener = ChatHttp.listen();
+    let port = m136_resolve_port().to_u64();
+    if port == 0u64 {
+        let _rel = BB88Bridge.release(h);
+        fail Invalid { reason: "loopback_listen" };
+    }
+    let listener = ChatHttp.listen(port.to_u32());
     if listener == 0u64 {
         let _rel = BB88Bridge.release(h);
         fail Invalid { reason: "loopback_listen" };
     }
     defer { ChatHttp.close(listener); }
     let banner = if real {
-        "M96 official-fixture service (bb88_bridge.dll, REAL configured GPU, bench context 66661) listening on http://127.0.0.1:18770\n"
+        "M96 official-fixture service (bb88_bridge.dll, REAL configured GPU, bench context $bench_ctx) listening on http://127.0.0.1:18770\n"
     } else {
-        "M96 official-fixture service (bb88_bridge.dll, MOCK pure host - synthetic tokens, no CUDA, bench context 66661) listening on http://127.0.0.1:18770\n"
+        "M96 official-fixture service (bb88_bridge.dll, MOCK pure host - synthetic tokens, no CUDA, bench context $bench_ctx) listening on http://127.0.0.1:18770\n"
     };
     let printed = true;
     output(banner) catch {
@@ -742,7 +1457,7 @@ fn m89_bench_serve_local(path: str, real: bool) -> u8
         let _rel = BB88Bridge.release(h);
         return 4u8;
     }
-    let status = m89_bench_serve_loop(listener, h, path, real, tok, eos, eos_ids, arch, n_vocab, load_ms)?;
+    let status = m89_bench_serve_loop(reg.view_of(), listener, h, path, real, tok, eos, eos_ids, arch, n_vocab, load_ms, port, CHAT_MODEL)?;
     let _rel = BB88Bridge.release(h);
     return status;
 }
