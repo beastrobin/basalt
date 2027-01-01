@@ -82,7 +82,7 @@ $catalog=@(
  @{id='m244_graph';dir='m279-stq-vision-merge/graph';pkg='bbm244g';abi='m244_graph_abi.c';exports=@('m244_run_encode','m244_set_context','m244_set_ophooks','m244_set_gemm')},
  @{id='m263_host';dir='m279-stq-vision-merge/host';pkg='bbm263h';abi='m263_host_abi.c';exports=@('m263_geni_marshal','m263_ctx_dims','m263_set_geni','m263_set_ctx')},
  @{id='m287_mmproj';dir='m279-stq-vision-merge/m287-mmproj';pkg='bbm287p';abi='m287_mmproj_abi.c';exports=@('m287_mmproj_parse')},
- @{id='m294_m150';dir='m279-stq-vision-merge/m294-m150-routing';pkg='bbm294m';abi='m294_m150_abi.cpp';extras=@('preprocess.cpp','preprocess_avx2.cpp','preprocess_internal.hpp','stb_image.h','basalt/vision/preprocess.hpp','basalt/platform/compiler.hpp');exports=@('m294_open','m294_close','m294_m150_run_c','m294_image_count')},
+ @{id='m294_m150';dir='m279-stq-vision-merge/m294-m150-routing';pkg='bbm294m';abi='m294_m150_abi.cpp';extras=@('preprocess.cpp','preprocess_avx2.cpp','preprocess_internal.hpp','stb_image.h','basalt/vision/preprocess.hpp','basalt/platform/compiler.hpp');exports=@('m294_open','m294_close','m294_handle_reset','m294_set_budget','m294_m150_run_c','m294_image_count','m294_max_images','m294_max_image_bytes','m294_seq_count','m294_seq_get')},
  @{id='m299_video';dir='m279-stq-vision-merge/m299-video-routing';pkg='bbm299v';abi='m299_video_abi.cpp';exports=@('m299v_window_order_c','m299v_sample_frames_c','m299v_windows_n')}
 )
 $commonBasalt=@('src/vision/preprocess.cpp','src/vision/preprocess_avx2.cpp','src/vision/gemm_cpu.cpp','src/vision/mmproj.cpp','src/vision/cpu_pool.cpp','src/core/model_file.cpp','src/platform/file.cpp','src/platform/mapped_file.cpp','src/platform/cpu.cpp','src/platform/memory.cpp','src/platform/memory_advise.cpp','src/platform/log.cpp','src/platform/direct_file.cpp','src/artifact/gguf_file.cpp','src/artifact/gguf_split.cpp','src/artifact/dequant.cpp','src/models/builtin.cpp','src/models/registry_table.cpp')
@@ -114,7 +114,7 @@ try {
         }
     }
     foreach ($f in ($commonBasalt+@('src/artifact/gguf_reader.cpp','src/vision/gemm_cpu_avx512.cpp'))) { $null=Need-Source $BasaltRoot $f 'basalt' }
-    foreach ($f in ($commonCp+@('m279-stq-vision-merge/src/m263_pipeline.cpp','m279-stq-vision-merge/src/m263_host.cpp','m279-stq-vision-merge/m294_routing_concurrency_test.cpp','m279-stq-vision-merge/m299_video_routing_test.cpp'))) { $null=Need-Source $cp $f 'blood-engine' }
+    foreach ($f in ($commonCp+@('m279-stq-vision-merge/src/m263_pipeline.cpp','m279-stq-vision-merge/src/m263_host.cpp','m279-stq-vision-merge/m294_routing_concurrency_test.cpp','m279-stq-vision-merge/m299_video_routing_test.cpp','m279-stq-vision-merge/m328_lifecycle_test.cpp','m279-stq-vision-merge/media_fixture.hpp'))) { $null=Need-Source $cp $f 'blood-engine' }
     # The old M152 source explicitly used an empty registry for the vision-
     # only binary. Generate it directly: no dependency on any build/ tree,
     # prior generated header, model adapter, or LLM registration.
@@ -204,7 +204,7 @@ try {
     Invoke-Checked $clangxx ($baseFlags+@('-c',$pipeline,'-o',$pipelineObj)) 'm263_pipeline CPU TU'
     $dll=Join-Path $runtime 'm263_pipeline.dll'
     Invoke-Checked $clangxx (@('-shared',$pipelineObj)+$objList+$links+@('-o',$dll)) 'm263_pipeline CPU link'
-    $required=@('m161_vision_open','m161_vision_info','m161_vision_encode','m161_vision_close','m171_vision_encode_patches','m195_vision_stats','m263_vision_stats')
+    $required=@('m161_vision_open','m161_vision_info','m161_vision_encode','m161_vision_close','m161_vision_set_budget','m161_vision_align','m161_vision_image_count','m263_handle_count','m171_vision_encode_patches','m195_vision_stats','m263_vision_stats')
     $actualPipelineExports=Assert-Exports $dll $required
     $manifest.pipeline_exports=[ordered]@{required=@($required);actual=@($actualPipelineExports)}
     Record-Artifact $dll
@@ -219,7 +219,7 @@ try {
     Invoke-Checked $clangxx (@($hostObj)+$objList+$links+@('-o',$hostExe)) 'm263-host CPU link'
     Record-Artifact $hostExe
     # Compile the exact existing model-free camera/video routing consumers.
-    foreach ($t in @(@{src='m294_routing_concurrency_test.cpp';lib='m294_m150.lib'},@{src='m299_video_routing_test.cpp';lib='m299_video.lib'})) {
+    foreach ($t in @(@{src='m294_routing_concurrency_test.cpp';lib='m294_m150.lib'},@{src='m299_video_routing_test.cpp';lib='m299_video.lib'},@{src='m328_lifecycle_test.cpp';lib='m294_m150.lib'})) {
         $f=Need-Source $cp "m279-stq-vision-merge/$($t.src)" 'blood-engine'
         $exe=Join-Path $runtime ([IO.Path]::GetFileNameWithoutExtension($t.src)+'.exe')
         Invoke-Checked $clangxx @('-std=c++20','-O2',$f,(Join-Path $runtime $t.lib),'-o',$exe) $t.src

@@ -362,7 +362,9 @@ void ExpertTier::direct_dispatch(int layer, const Lookup& lk, const Use* use, co
         if (!gpu[i]) order[n++] = i;
     }
     const auto rows = [&](int i) { return use ? use[i].nt : start ? start[i + 1] - start[i] : 1; };
-    std::stable_sort(order, order + n, [&](int a, int b) { return rows(a) > rows(b); });
+    static_assert(kMaxK == m315::max_order);
+    if (!m315::order_consumed(order,n,lk.k,true,false,rows,[&](int i){return gpu[i];}))
+        std::stable_sort(order, order + n, [&](int a, int b) { return rows(a) > rows(b); });
     int staged = 0;
     for (int j = 0; j < n && staged < kStageSlots; ++j) {
         const int i = order[j], e = lk.experts[i];
@@ -400,235 +402,25 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
             lk.dev[i] = nullptr;
         }
     }
-#if defined(BLOOD_M315_DIRECT_LOAD) && BLOOD_M315_DIRECT_LOAD
-    // M315: the Blood direct-load schedule. Reconstruct the fetch order the pure Blood planner uses
-    // (non-dev/peer/dropped, rows-descending stable, gpu-first stable partition when retained and the queue
-    // overflows), hand the whole host decision to blood_m193.dll m315_direct_load_schedule, and drive the
-    // staging ring / slot directory / CPU reads from its schedule. C keeps every device half: the vmm host
-    // allocation, cudaHostAlloc, cudaEventSynchronize / cudaEventCreateWithFlags, reads_.start/.wait,
-    // blob_off_at / slot_ptr device pointers, the cudaMemsetAsync / cudaMemcpyAsync copies, owner_ / busy_ /
-    // stamp_ / logical_owner_ / logical_res_ / dispatch_changes_ / direct_pending_ / blobs_ / mapped_reads_
-    // mutation and the tick_ clock. A missing DLL, a Blood error or a native trap inside the DLL fails closed
-    // to the stock arithmetic below.
-    if (m315::blood_enabled()) {
-        int border[kMaxK];
-        int n_ord_b = 0;
-        for (int i = 0; i < lk.k; ++i) {
-            if (lk.dev[i] || lk.peer[i] || lk.dropped[i]) continue;
-            border[n_ord_b++] = i;
-        }
-        if (n_ord_b > 1 && (use != nullptr || start != nullptr)) {
-            std::stable_sort(border, border + n_ord_b, [&](int a, int b) {
+
+    if (n_ord == 0) { finish_dispatch(true); return 0; }
+    // The candidate consumes the ORIGINAL pre-dispatch index subset, not a
+    // recollection after direct_dispatch may have moved device hits to host.
+    const bool sort_order=n_ord>1&&(use!=nullptr||start!=nullptr);
+    const bool partition_order=retained&&n_ord>kStageSlots;
+    const auto rows=[&](int i){return use?int64_t(use[i].nt):start?int64_t(start[i+1])-start[i]:1;};
+    if(!m315::order_consumed(order,n_ord,lk.k,sort_order,partition_order,rows,[&](int i){return gpu[i];})) {
+        if (sort_order) {
+            std::stable_sort(order, order + n_ord, [&](int a, int b) {
                 const int na = use ? use[a].nt : start[a + 1] - start[a];
                 const int nb = use ? use[b].nt : start[b + 1] - start[b];
                 return na > nb;
             });
         }
-        if (retained && n_ord_b > kStageSlots)
-            std::stable_partition(border, border + n_ord_b, [&](int i) { return gpu[i]; });
-
-        m315::Inputs in;
-        in.k = (uint64_t) lk.k;
-        in.k_stage_slots = kStageSlots;
-        in.admit_margin = (uint64_t) s_.admit_margin;
-        in.prompt_admit_margin = (uint64_t) s_.prompt_admit_margin;
-        in.retained = retained ? 1 : 0;
-        in.admit_uses = (uint64_t) s_.admit_uses;
-        in.vram_by_use = vram_by_use() ? 1 : 0;
-        in.tick = tick_;
-        in.stage_head = (uint64_t) stage_head_;
-        in.base_slots = (uint64_t) base_slots();
-        in.align = platform::DirectFile::alignment();
-        in.range_offset = s_.range.offset;
-        in.range_bytes = s_.range.bytes;
-        const int64_t base_lo_l = base_lo_[(size_t) layer];
-        const int64_t ext_lo_l = ext_lo(layer);
-        const int64_t live_n_l = live_n(layer);
-        const int64_t ext_live_n_l = ext_live_n(layer);
-        in.base_lo = (uint64_t) base_lo_l;
-        in.live_n = (uint64_t) live_n_l;
-        in.ext_lo = (uint64_t) ext_lo_l;
-        in.ext_live_n = (uint64_t) ext_live_n_l;
-        in.n_expert = (uint64_t) n_expert_;
-        in.disposable_ties = 0;  // direct path: !direct_vram_ssd_ is false.
-        in.ram_cls = (homes_.main > 0 && tiered_ram(layer)) ? 1 : 0;
-        in.max_out_cap = in.ram_cls ? max_home_place_cap(layer) : 0;
-        in.same_size_base = (homes_.main > 0 && exact_places(layer)) ? 1 : 0;
-        in.ext_per_layer = ext_per_layer_ > 0 ? 1 : 0;
-        in.homes_main = (uint64_t) homes_.main;
-        const size_t base = (size_t) layer * (size_t) n_expert_;
-        const uint8_t* hits_b = retained && !prompt_until_.empty() && token_ <= prompt_until_[layer]
-            ? prompt_hits_.data() + base : nullptr;
-        in.prompt_hits_present = hits_b != nullptr ? 1 : 0;
-        in.lookup.resize((size_t) lk.k);
-        for (int i = 0; i < lk.k; ++i) {
-            in.lookup[i].expert = (uint64_t) lk.experts[i];
-            in.lookup[i].dropped = lk.dropped[i] ? 1 : 0;
-            in.lookup[i].dev = lk.dev[i] ? 1 : 0;
-            in.lookup[i].peer = lk.peer[i] ? 1 : 0;
-            in.lookup[i].again = lk.again[i] ? 1 : 0;
-            in.lookup[i].gpu_hit = gpu[i] ? 1 : 0;
-            in.lookup[i].rows = (uint64_t)(use ? use[i].nt : (start ? start[i + 1] - start[i] : 1));
-        }
-        in.model.resize((size_t) n_expert_);
-        for (int e = 0; e < n_expert_; ++e) {
-            in.model[e].looks = looks_[base + (size_t) e];
-            in.model[e].stamp = stamp_[base + (size_t) e];
-            in.model[e].blob_bytes = blob_bytes_at(layer, e);
-            in.model[e].blob_off = blob_off_at(layer, e);
-        }
-        in.slots.resize((size_t) live_n_l + (size_t) ext_live_n_l);
-        for (int64_t si = 0; si < live_n_l; ++si) {
-            const int64_t s_abs = base_lo_l + si;
-            in.slots[(size_t) si].owner = (uint64_t) owner_[(size_t) s_abs];
-            in.slots[(size_t) si].busy = busy_[(size_t) s_abs] ? 1 : 0;
-            in.slots[(size_t) si].slot_cap = slot_cap(layer, (int32_t) s_abs);
-        }
-        for (int64_t ej = 0; ej < ext_live_n_l; ++ej) {
-            const int64_t s_abs = base_slots() + ext_lo_l + ej;
-            const size_t bi = (size_t) live_n_l + (size_t) ej;
-            in.slots[bi].owner = (uint64_t) owner_[(size_t) s_abs];
-            in.slots[bi].busy = busy_[(size_t) s_abs] ? 1 : 0;
-            in.slots[bi].slot_cap = slot_cap(layer, (int32_t) s_abs);
-        }
-
-        m315::Result r;
-        if (m315::direct_load_schedule(in, r) && r.n_ord == (uint64_t) n_ord_b) {
-            // Blood schedule consumed. Map the planner's block-index vslot to the absolute slot and drive the
-            // ring / directory / CPU reads from it. The stock per-order side effects are unchanged.
-            blobs_.clear();
-            direct_pending_.clear();
-            int started_b = 0;
-            for (size_t jj = 0; jj < r.orders.size(); ++jj) {
-                const m315::FetchOrder& fo = r.orders[jj];
-                const int i = border[jj];
-                const int e = (int) fo.expert;
-                // Duplicate expert in the same lookup: reuse the slot already queued in this batch. The
-                // planner's dup is the earlier order index; resolve it to that expert's queued VRAM slot.
-                if (fo.dup != ~0ull) {
-                    int32_t dup_slot = -1;
-                    for (const DirectPending& dp : direct_pending_) {
-                        if (dp.expert == e) { dup_slot = dp.vram_slot; break; }
-                    }
-                    if (dup_slot >= 0) {
-                        lk.dev[i] = slot_ptr(dup_slot);
-                        lk.host[i] = nullptr;
-                        lk.fetched[i] = true;
-                        --cpu_;
-                        ++fetched_;
-                        ++started_b;
-                        continue;
-                    }
-                }
-                const uint64_t bytes = blob_bytes_at(layer, e);
-                if (fo.overflow != 0) {
-                    if (!gpu[i]) break;
-                    const int extra = (int) blobs_.size() - kStageSlots;
-                    if (!wait_overflow()) {
-                        drain_direct_pending();
-                        finish_dispatch(false);
-                        return 1;
-                    }
-                    const size_t at = (size_t) extra * stage_stride_;
-                    blobs_.push_back({blob_off_at(layer, e), bytes, overflow_host_ + at});
-                    lk.dev[i] = overflow_dev_ + at;
-                    lk.host[i] = nullptr;
-                    lk.fetched[i] = true;
-                    overflow_used_ = true;
-                    ++overflow_reads_;
-                    ++started_b;
-                    continue;
-                }
-                // Map the planner's block-index vslot (base [0..live_n), ext [live_n..)) to the absolute slot.
-                int32_t vslot = -1;
-                if (fo.vslot != ~0ull) {
-                    if (fo.vslot < (uint64_t) live_n_l) vslot = (int32_t)(base_lo_l + (int64_t) fo.vslot);
-                    else vslot = (int32_t)(base_slots() + ext_lo_l + (int64_t)(fo.vslot - (uint64_t) live_n_l));
-                }
-                const bool no_slot = fo.no_slot != 0;
-                if (no_slot && !gpu[i]) continue;
-                const int ss = (int) fo.ss;
-                if (stage_in_flight_[ss]) {
-                    if (cudaEventSynchronize(stage_ev_[ss]) != cudaSuccess) {
-                        tier_failed_ = true;
-                        drain_direct_pending();
-                        finish_dispatch(false);
-                        return 1;
-                    }
-                    stage_in_flight_[ss] = false;
-                }
-                const int32_t old_e = no_slot ? -1 : owner_[(size_t) vslot];
-                uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
-                const uint64_t off = blob_off_at(layer, e);
-                const uint64_t skip = fo.skip;
-                const uint64_t padded = fo.padded;
-                const uint64_t span = skip + bytes;
-                const bool fits = fo.fits != 0;
-                blobs_.push_back({off - skip, fits ? padded : span, stage});
-                // admission: 0 = staged CPU read, 1 = direct device slot (the planner applied the margin).
-                if (fo.admission == 0) {
-                    if (gpu[i]) {
-                        lk.dev[i] = stage_dev_ + (size_t) ss * stage_stride_ + skip;
-                        lk.host[i] = nullptr;
-                        lk.fetched[i] = true;
-                        mapped_reads_.push_back(ss);
-                        ++started_b;
-                        continue;
-                    }
-                    lk.host[i] = stage + skip;
-                    lk.reading[i] = true;
-                    read_index_[i] = (int) blobs_.size() - 1;
-                    blobs_.back().state = &read_states_[read_index_[i]];
-                    continue;
-                }
-                if (old_e >= 0) res_[base + (size_t) old_e] = -1;
-                owner_[(size_t) vslot] = e;
-                busy_[(size_t) vslot] = 1;
-                stamp_[base + (size_t) e] = tick_;
-                const bool shared = cache_.shared() && vslot < base_slots();
-                if (shared) {
-                    const auto place = phys_.empty() ? vslot : phys_[(size_t) vslot];
-                    auto* dst = cache_.device_slot(place);
-                    const bool aligned = fits && skip % 256 == 0 && (uintptr_t) dst % in.align == 0;
-                    slot_prefix_[place] = aligned ? (uint32_t) skip : 0;
-                    blobs_.back() = {aligned ? off - skip : off, aligned ? padded : bytes, dst};
-                }
-                direct_pending_.push_back({layer, e, vslot, shared ? -1 : ss, bytes});
-                if (retained && !gpu[i]) {
-                    lk.host[i] = slot_ptr(vslot);
-                    lk.reading[i] = true;
-                    read_index_[i] = (int) blobs_.size() - 1;
-                    blobs_.back().state = &read_states_[read_index_[i]];
-                } else {
-                    lk.dev[i] = slot_ptr(vslot);
-                    lk.host[i] = nullptr;
-                    lk.fetched[i] = true;
-                }
-                --cpu_;
-                ++fetched_;
-                ++started_b;
-            }
-            stage_head_ = (int) r.stage_head_next;
-            if (!blobs_.empty()) {
-                read_ += (int64_t) blobs_.size();
-                reads_.start(blobs_);
-            } else finish_dispatch(true);
-            return started_b;
-        }
-        // Blood failed (missing DLL / Blood error / native trap / order mismatch): fall through to stock.
+        // Reserve the bounded staging queue for required device inputs before CPU fallbacks.
+        if (partition_order)
+            std::stable_partition(order, order + n_ord, [&](int i) { return gpu[i]; });
     }
-#endif
-    if (n_ord == 0) { finish_dispatch(true); return 0; }
-    if (n_ord > 1 && (use != nullptr || start != nullptr)) {
-        std::stable_sort(order, order + n_ord, [&](int a, int b) {
-            const int na = use ? use[a].nt : start[a + 1] - start[a];
-            const int nb = use ? use[b].nt : start[b + 1] - start[b];
-            return na > nb;
-        });
-    }
-    // Reserve the bounded staging queue for required device inputs before CPU fallbacks.
-    if (retained && n_ord > kStageSlots)
-        std::stable_partition(order, order + n_ord, [&](int i) { return gpu[i]; });
     blobs_.clear();
     direct_pending_.clear();
     int started = 0;
@@ -680,8 +472,26 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes, 0, nullptr, hits);
         const bool no_slot = vslot < 0 || best == tick_;
         if (no_slot && !gpu[i]) continue;
-        const int ss = stage_head_;
-        stage_head_ = (stage_head_ + 1) % kStageSlots;
+        // Resolve one current stock owner decision. No whole-batch directory replay:
+        // oldest_slot above sees the actual pending/busy/stamp/prompt-hit state.
+        const int32_t old_e = no_slot ? -1 : owner_[(size_t) vslot];
+        const uint64_t align = platform::DirectFile::alignment();
+        const uint64_t off = blob_off_at(layer,e);
+        const int margin = retained ? s_.prompt_admit_margin : s_.admit_margin;
+        m315::StagePlan plan;
+        if (!m315::choose_stage({m315::version,uint64_t(stage_head_),uint64_t(kStageSlots),align,off,bytes,
+            s_.range.offset,s_.range.bytes,stage_stride_,uint64_t(no_slot),uint64_t(s_.admit_uses>0),
+            uint64_t(lk.again[i]),uint64_t(std::max(0,margin)),looks_[base+e],
+            old_e>=0?uint64_t(looks_[base+old_e]):0,uint64_t(old_e>=0),uint64_t(vram_by_use()),0},plan)) {
+            tier_failed_=true;
+            drain_direct_pending();
+            finish_dispatch(false);
+            return 1;
+        }
+        const int ss = int(plan.ss);
+        // The stock cursor advances BEFORE the wait; a partial wait failure
+        // must not publish the final planned cursor or repeat the same slot.
+        stage_head_ = int(plan.next);
         if (stage_in_flight_[ss]) {
             if (cudaEventSynchronize(stage_ev_[ss]) != cudaSuccess) {
                 tier_failed_ = true;
@@ -691,20 +501,14 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
             }
             stage_in_flight_[ss] = false;
         }
-        const int32_t old_e = no_slot ? -1 : owner_[(size_t) vslot];
         uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
-        const uint64_t align = platform::DirectFile::alignment();
-        const uint64_t off = blob_off_at(layer, e), skip = off % align;
-        const uint64_t span = skip + bytes, padded = (span + align - 1) / align * align;
-        // A final blob can end at EOF in the middle of a page. Only request known padding.
-        const uint64_t rel = off - s_.range.offset;
-        const bool fits = rel <= s_.range.bytes && padded - skip <= s_.range.bytes - rel;
+        const uint64_t skip=plan.skip,span=plan.span,padded=plan.padded;
+        const bool fits=plan.fits!=0;
         blobs_.push_back({off - skip, fits ? padded : span, stage});
-        // Apply the same admission margin as promote(). The CPU can consume a cold miss from the
-        // ring after await_reads(), without evicting a hotter expert or faulting the mapped pack.
-        const int margin = retained ? s_.prompt_admit_margin : s_.admit_margin;
-        if (no_slot || (s_.admit_uses > 0 && !lk.again[i]) ||
-            (old_e >= 0 && margin > 0 && vram_by_use() && looks_[base + e] < looks_[base + old_e] + margin)) {
+        // Count only the verified stage whose geometry and admission are
+        // consumed; a failed wait has advanced the stock cursor, but no hit.
+        m315::stage_consumed(plan);
+        if (!plan.admit) {
             if (gpu[i]) {
                 lk.dev[i] = stage_dev_ + (size_t) ss * stage_stride_ + skip;
                 lk.host[i] = nullptr;

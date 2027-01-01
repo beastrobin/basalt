@@ -7,6 +7,9 @@ extern service M161Pipeline {
     fn encode(h: u64, img: [u8], len: u64, mut out: [u8], cap: u64, mut got: [u64]) -> i32 = "bb_m161_encode";
     fn info(h: u64, mut embd: [u64]) -> i32 = "bb_m161_info";
     fn close(h: u64) -> i32 = "bb_m161_close";
+    fn set_budget(h: u64, max_images: u64, max_image_bytes: u64) -> i32 = "bb_m161_set_budget";
+    fn align(h: u64, mut seq: [i64], cap: u64) -> i64 = "bb_m161_align";
+    fn image_count(h: u64) -> i64 = "bb_m161_image_count";
 }
 
 // M161: the vision arm of the Blood app - the real chain end to end:
@@ -291,6 +294,11 @@ fn m161_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32, Vec<u8>, Vec<u64
     let packb = std.bytes.of_str(pack);
     let h = M161Pipeline.open(packb.view_of()[0u64..pack.len()], 2u64);
     if h == 0u64 { return (1, Vec.new(), Vec.new(), 0u64, "the vision pipeline would not open the pack (no vision/mmproj section?)"); }
+    // M328: the per-request slot budget is the request's image count (Blood-owned decision, set on
+    // the handle). A video request sampling up to the M303 256-frame cap no longer dies at the old
+    // hardcoded 8-slot default; the m294 routing enforces it (named rc 10 on overflow).
+    let budget_rc = M161Pipeline.set_budget(h, images.len(), 8388608u64);
+    if budget_rc != 0 { M161Pipeline.close(h); return (1, Vec.new(), Vec.new(), 0u64, "the vision pipeline refused the slot budget (rc $budget_rc)"); }
     let embd_out = Vec.filled<u64>(1, 0u64);
     let _irc = M161Pipeline.info(h, mut embd_out.items.slice_mut(0u64, 1u64));
     let embd = embd_out[0];
@@ -314,6 +322,24 @@ fn m161_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32, Vec<u8>, Vec<u64
         while bi < n { blob.push(out[bi]); bi += 1u64; }
         rows.push(rows_v);
         ii += 1u64;
+    }
+    // M328: consume the alignment record the routing wrote per submit (one -(slot+1) per image, in
+    // submit order). The count must match the rows and the slots must be 0..N-1 in order; a mismatch
+    // means the handle's slot/seq state drifted from what this request submitted.
+    let seq = Vec.filled<i64>(images.len(), 0i64);
+    let aln = M161Pipeline.align(h, mut seq.items.slice_mut(0u64, images.len()), images.len());
+    if aln != images.len().to_i64() {
+        M161Pipeline.close(h);
+        return (3, Vec.new(), Vec.new(), 0u64, "image alignment record mismatch: $aln entries for $images.len() images");
+    }
+    let si = 0u64;
+    while si < images.len() {
+        let expect = -((si + 1u64).to_i64());
+        if seq[si] != expect {
+            M161Pipeline.close(h);
+            return (3, Vec.new(), Vec.new(), 0u64, "image alignment record out of order at $si: got $((seq[si])). expected $((expect))");
+        }
+        si += 1u64;
     }
     M161Pipeline.close(h);
     (0, blob, rows, embd, "")

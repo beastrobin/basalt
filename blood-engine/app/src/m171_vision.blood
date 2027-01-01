@@ -18,7 +18,7 @@ extern service M171Vision {
 }
 
 extern service M169Stb {
-    fn decode(data: [u8], mut out: [u8], cap: u64, mut got: [u64]) -> i64 = "bb_m169_decode";
+    fn decode(data: [u8], mut out: [u8], cap: u64, expected_w: i64, expected_h: i64, mut got: [u64]) -> i64 = "bb_m169_decode_checked";
 }
 
 struct Invalid169 { reason: str }
@@ -30,6 +30,11 @@ const M169_MAX_TOKENS: i64 = 4096i64
 const M169_BITS: i64 = 22i64
 const M169_MAX_PIXELS: i64 = 1048576i64   // the M165 per-image cap (1024x1024); rows = w*h/1024
 const M169_GENI_MAGIC: i64 = 0x31455653i64
+const M171_MAX_IMAGES: u64 = 256u64     // same image/frame count cap as M294/M303
+const M171_MAX_IMAGE_BYTES: u64 = 8388608u64
+const M171_MAX_REQUEST_BYTES: u64 = 2147483648u64
+const M171_MAX_RECORD_BYTES: u64 = 134217748u64  // previous record ceiling, now exact allocation
+const M171_MAX_REQUEST_RECORD_BYTES: u64 = 536870912u64
 
 fn m169_i64_max(a: i64, b: i64) -> i64 {
     if a > b { a } else { b }
@@ -320,8 +325,13 @@ fn m169_geni_fields(cw: i64, ch: i64) -> (i64, i64, i64, i64, i64) {
 
 // the PNG IHDR / JPEG SOF dimension header (the m147 form): (code, w, h).
 fn m169_png_dims(raw: [u8]) -> (i32, i64, i64) {
-    if raw.len() < 24u64 { return (1i32, 0i64, 0i64); }
-    if raw[0] != 0x89u8 || raw[1] != 0x50u8 || raw[2] != 0x4Eu8 || raw[3] != 0x47u8 { return (2i32, 0i64, 0i64); }
+    if raw.len() < 33u64 { return (1i32, 0i64, 0i64); }
+    if raw[0] != 0x89u8 || raw[1] != 0x50u8 || raw[2] != 0x4Eu8 || raw[3] != 0x47u8
+        || raw[4] != 0x0Du8 || raw[5] != 0x0Au8 || raw[6] != 0x1Au8 || raw[7] != 0x0Au8
+        || raw[8] != 0u8 || raw[9] != 0u8 || raw[10] != 0u8 || raw[11] != 13u8
+        || raw[12] != 0x49u8 || raw[13] != 0x48u8 || raw[14] != 0x44u8 || raw[15] != 0x52u8 {
+        return (2i32, 0i64, 0i64);
+    }
     let w = ((raw[16].to_i64()) << 24i64) | ((raw[17].to_i64()) << 16i64) | ((raw[18].to_i64()) << 8i64) | raw[19].to_i64();
     let h = ((raw[20].to_i64()) << 24i64) | ((raw[21].to_i64()) << 16i64) | ((raw[22].to_i64()) << 8i64) | raw[23].to_i64();
     if w <= 0i64 || h <= 0i64 { return (3i32, 0i64, 0i64); }
@@ -332,95 +342,123 @@ fn m169_jpeg_dims(raw: [u8]) -> (i32, i64, i64) {
     if raw.len() < 4u64 { return (1i32, 0i64, 0i64); }
     if raw[0] != 0xFFu8 || raw[1] != 0xD8u8 { return (2i32, 0i64, 0i64); }
     let i = 2u64;
-    while i + 9u64 < raw.len() {
-        if raw[i] != 0xFFu8 { i += 1u64; continue; }
+    while i + 1u64 < raw.len() {
+        if raw[i] != 0xFFu8 { return (3i32, 0i64, 0i64); }
+        while i + 1u64 < raw.len() && raw[i+1u64]==0xFFu8 { i+=1u64; }
+        if i+1u64>=raw.len() { return (3i32, 0i64, 0i64); }
         let marker = raw[i + 1u64];
+        if marker == 0xD9u8 || marker == 0xDAu8 { return (4i32, 0i64, 0i64); }
         if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { i += 2u64; continue; }
-        if i + 4u64 >= raw.len() { return (3i32, 0i64, 0i64); }
-        let seg_len = ((raw[i + 2u64].to_i64()) << 8i64) | raw[i + 3u64].to_i64();
+        if i + 4u64 > raw.len() { return (3i32, 0i64, 0i64); }
+        let seg_len = ((raw[i + 2u64].to_u64()) << 8u32) | raw[i + 3u64].to_u64();
+        if seg_len < 2u64 || seg_len > raw.len()-i-2u64 { return (3i32, 0i64, 0i64); }
         if marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8 {
-            if i + 9u64 >= raw.len() { return (3i32, 0i64, 0i64); }
+            if seg_len < 8u64 { return (3i32, 0i64, 0i64); }
             let h = ((raw[i + 5u64].to_i64()) << 8i64) | raw[i + 6u64].to_i64();
             let w = ((raw[i + 7u64].to_i64()) << 8i64) | raw[i + 8u64].to_i64();
             if w <= 0i64 || h <= 0i64 { return (3i32, 0i64, 0i64); }
             return (0i32, w, h);
         }
-        i += 2u64 + seg_len.to_u64();
+        i += 2u64 + seg_len;
     }
     (4i32, 0i64, 0i64)
 }
 
-// M171: the blood preprocess path - one image's compressed bytes -> the decoded RGB (the same stb)
-// -> the M169 chain (fit_size -> to_canvas -> normalize_planar -> patchify) -> the patches
-// [n][768] f32 + the canvas geometry -> m171_vision_encode_patches (the real CpuEncoder) -> the
-// GENI record. The M165 pixel cap guards the decoded dimensions before any allocation.
-fn m171_blood_encode_image(h: u64, img: Vec<u8>) -> (i32, Vec<u8>, u64, str) needs { M171Vision, M169Stb } {
-    // the header guard first (the M165 cap): the malicious oversized decoded dimensions die here
-    let is_png = img.len() > 3u64 && img[0] == 0x89u8 && img[1] == 0x50u8 && img[2] == 0x4Eu8;
-    let (iw, ih) = if is_png {
-        let (pc, w, h2) = m169_png_dims(img.view_of());
-        if pc != 0 { return (2, Vec.new(), 0u64, "image is not a valid PNG"); }
-        (w, h2)
-    } else {
-        let (jc, w, h2) = m169_jpeg_dims(img.view_of());
-        if jc != 0 { return (2, Vec.new(), 0u64, "image is not a valid JPEG"); }
-        (w, h2)
-    };
-    if iw * ih > M169_MAX_PIXELS {
-        return (3, Vec.new(), 0u64, "image exceeds the pixel cap (w*h <= 1048576)");
+// Input preflight is bounded before scanning any header or opening the model owner.
+fn m171_preflight(img: [u8]) -> (i32,i64,i64,str) {
+    if img.len()==0u64 || img.len()>M171_MAX_IMAGE_BYTES { return (6,0i64,0i64,"image exceeds the compressed byte budget"); }
+    let is_png=img.len()>=8u64 && img[0]==0x89u8 && img[1]==0x50u8 && img[2]==0x4Eu8 && img[3]==0x47u8;
+    let is_jpeg=img.len()>=2u64 && img[0]==0xFFu8 && img[1]==0xD8u8;
+    if !is_png && !is_jpeg { return (2,0i64,0i64,"M171 preprocess supports PNG/JPEG only"); }
+    let (rc,iw,ih)=if is_png { m169_png_dims(img) } else { m169_jpeg_dims(img) };
+    if rc!=0 { return (2,0i64,0i64,"image header geometry is invalid"); }
+    if iw<=0i64 || ih<=0i64 || iw>M169_MAX_PIXELS || ih>M169_MAX_PIXELS || iw*ih>M169_MAX_PIXELS {
+        return (3,0i64,0i64,"image exceeds the pixel cap");
     }
-    // the minimal stb decode FFI (the same stb_image.h the stock bridge uses)
-    let cap = (iw * ih * 3i64).to_u64();
-    let rgb = Vec.filled<u8>(cap, 0u8);
-    let got = Vec.filled<u64>(1u64, 0u64);
-    let drc = M169Stb.decode(img.view_of()[0u64..img.len()], mut rgb.items.slice_mut(0u64, cap), cap, mut got.items.slice_mut(0u64, 1u64));
-    if drc < 0i64 { return (4, Vec.new(), 0u64, "stb decode failed"); }
-    // the M169 chain: fit_size -> to_canvas -> normalize_planar -> patchify
-    let (cw, ch) = m169_fit_size(iw, ih);
-    let canvas = m169_to_canvas(rgb.view_of(), iw, ih, cw, ch);
-    let n_pix = cw * ch;
-    let planar = m169_normalize_planar(canvas.view_of(), n_pix);
-    let patches = m169_patchify(planar.view_of(), cw, ch);
-    let n_floats = patches.len().to_i64();
-    // the real CpuEncoder on the pack's own mmproj weights -> the GENI record
-    let rec_cap = 20u64 + 16384u64 * 2048u64 * 4u64;
-    let out = Vec.filled<u8>(rec_cap, 0u8);
-    let ogt = Vec.filled<u64>(1u64, 0u64);
-    let erc = M171Vision.encode_patches(h, patches.view_of()[0u64..patches.len()], n_floats, cw, ch,
-        mut out.items.slice_mut(0u64, rec_cap), rec_cap, mut ogt.items.slice_mut(0u64, 1u64));
-    if erc != 0 { return (5, Vec.new(), 0u64, "encode_patches failed (rc $erc)"); }
-    let n = ogt[0];
-    let rec = out.slice(0u64, n);
-    let rows_v = out[4].to_u64() | (out[5].to_u64() << 8u64) | (out[6].to_u64() << 16u64) | (out[7].to_u64() << 24u64);
-    (0, rec, rows_v, "")
+    (0,iw,ih,"")
+}
+fn m171_u32(raw: [u8], at: u64) -> u64 {
+    raw[at].to_u64() | (raw[at+1u64].to_u64()<<8u64) | (raw[at+2u64].to_u64()<<16u64) | (raw[at+3u64].to_u64()<<24u64)
 }
 
-// M171: the blood-preprocess encode of the request's images (the ordered GENI records as one blob +
-// the rows per image) - the m161_encode_images shape, through the M169 chain + m171_vision_encode_patches.
-fn m171_blood_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32, Vec<u8>, Vec<u64>, u64, str) needs { M171Vision, M169Stb } {
-    if images.len() == 0u64 { return (0, Vec.new(), Vec.new(), 0u64, ""); }
-    let packb = std.bytes.of_str(pack);
-    let h = M171Vision.open(packb.view_of()[0u64..pack.len()], 2u64);
-    if h == 0u64 { return (1, Vec.new(), Vec.new(), 0u64, "the M171 pipeline would not open the pack (no vision/mmproj section?)"); }
-    let embd_out = Vec.filled<u64>(1, 0u64);
-    let _irc = M171Vision.info(h, mut embd_out.items.slice_mut(0u64, 1u64));
-    let embd = embd_out[0];
-    let blob: Vec<u8> = Vec.new();
-    let rows: Vec<u64> = Vec.new();
-    let ii = 0u64;
-    while ii < images.len() {
-        let (erc, rec, rows_v, ereason) = m171_blood_encode_image(h, images[ii]);
-        if erc != 0 {
-            M171Vision.close(h);
-            return (2, Vec.new(), Vec.new(), 0u64, "image $ii failed (rc $erc: $ereason)");
-        }
-        let bi = 0u64;
-        while bi < rec.len() { blob.push(rec[bi]); bi += 1u64; }
-        rows.push(rows_v);
-        ii += 1u64;
+// One checked image: the actual Blood fit/canvas/patch plan is used by the real shim.
+fn m171_blood_encode_image(h: u64, img: Vec<u8>, iw: i64, ih: i64, embd: u64, remaining: u64) -> (i32,Vec<u8>,u64,str) needs { M171Vision,M169Stb } {
+    if iw<=0i64 || ih<=0i64 || iw>M169_MAX_PIXELS || ih>M169_MAX_PIXELS || iw*ih>M169_MAX_PIXELS {
+        return (3,Vec.new(),0u64,"image exceeds the pixel cap");
     }
-    M171Vision.close(h);
-    (0, blob, rows, embd, "")
+    let (cw,ch)=m169_fit_size(iw,ih);
+    // Keep every subsequent product and FFI narrowing within the fixed M169 geometry.
+    if cw<=0i64 || ch<=0i64 || cw>131072i64 || ch>131072i64 || cw%32i64!=0i64 || ch%32i64!=0i64 {
+        return (3,Vec.new(),0u64,"invalid M171 canvas geometry");
+    }
+    let rows=((cw/32i64)*(ch/32i64)).to_u64();
+    if rows==0u64 || rows>M169_MAX_TOKENS.to_u64() || embd==0u64 || embd>2147483647u64 {
+        return (3,Vec.new(),0u64,"invalid M171 record geometry");
+    }
+    // Product bounded by 4096 * INT32_MAX * 4, then constrained by exact output ceilings.
+    let rec_cap=20u64+rows*embd*4u64;
+    if rec_cap>M171_MAX_RECORD_BYTES || rec_cap>remaining {
+        return (6,Vec.new(),0u64,"image record exceeds the request output budget");
+    }
+    let cap=(iw*ih*3i64).to_u64();
+    let rgb=Vec.filled<u8>(cap,0u8);
+    let got=Vec.filled<u64>(1u64,0u64);
+    let drc=M169Stb.decode(img.view_of()[0u64..img.len()],mut rgb.items.slice_mut(0u64,cap),cap,iw,ih,mut got.items.slice_mut(0u64,1u64));
+    if drc!=cap.to_i64() || got[0]!=cap { return (4,Vec.new(),0u64,"stb decode geometry/extent mismatch"); }
+    let canvas=m169_to_canvas(rgb.view_of(),iw,ih,cw,ch);
+    let n_pix=cw*ch;
+    if canvas.len()!=(n_pix*3i64).to_u64() { return (3,Vec.new(),0u64,"canvas extent mismatch"); }
+    let planar=m169_normalize_planar(canvas.view_of(),n_pix);
+    let patches=m169_patchify(planar.view_of(),cw,ch);
+    if patches.len()!=rows*4u64*768u64 { return (3,Vec.new(),0u64,"patch extent mismatch"); }
+    let out=Vec.filled<u8>(rec_cap,0u8);
+    let ogt=Vec.filled<u64>(1u64,0u64);
+    let erc=M171Vision.encode_patches(h,patches.view_of()[0u64..patches.len()],patches.len().to_i64(),cw,ch,
+        mut out.items.slice_mut(0u64,rec_cap),rec_cap,mut ogt.items.slice_mut(0u64,1u64));
+    if erc!=0 { return (5,Vec.new(),0u64,"encode_patches failed (rc $erc)"); }
+    if ogt[0]!=rec_cap || m171_u32(out.view_of(),0u64)!=M169_GENI_MAGIC.to_u64()
+        || m171_u32(out.view_of(),4u64)!=rows || m171_u32(out.view_of(),8u64)!=(cw/32i64).to_u64()
+        || m171_u32(out.view_of(),12u64)!=(ch/32i64).to_u64() || m171_u32(out.view_of(),16u64)!=embd {
+        return (5,Vec.new(),0u64,"M171 returned record geometry/extent mismatch");
+    }
+    (0,out,rows,"")
+}
+
+// Each request owns one native handle. Preflight all compressed inputs before open,
+// bound exact record allocations before encode, and discard the whole result on failure.
+fn m171_blood_encode_images(pack: str, images: Vec<Vec<u8>>) -> (i32,Vec<u8>,Vec<u64>,u64,str) needs { M171Vision,M169Stb } {
+    if images.len()==0u64 { return (0,Vec.new(),Vec.new(),0u64,""); }
+    if images.len()>M171_MAX_IMAGES { return (2,Vec.new(),Vec.new(),0u64,"too many M171 images"); }
+    let widths: Vec<i64>=Vec.new();let heights: Vec<i64>=Vec.new();
+    let total=0u64;
+    let ii=0u64;
+    while ii<images.len() {
+        let n=images[ii].len();
+        if n>M171_MAX_REQUEST_BYTES-total { return (2,Vec.new(),Vec.new(),0u64,"M171 request exceeds compressed byte budget"); }
+        total+=n;
+        let (rc,iw,ih,reason)=m171_preflight(images[ii].view_of());
+        if rc!=0 { return (2,Vec.new(),Vec.new(),0u64,"image $ii failed preflight (rc $rc: $reason)"); }
+        widths.push(iw);heights.push(ih);ii+=1u64;
+    }
+    let packb=std.bytes.of_str(pack);
+    let h=M171Vision.open(packb.view_of()[0u64..pack.len()],2u64);
+    if h==0u64 { return (1,Vec.new(),Vec.new(),0u64,"the M171 pipeline would not open the pack"); }
+    let embd_out=Vec.filled<u64>(1u64,0u64);
+    let irc=M171Vision.info(h,mut embd_out.items.slice_mut(0u64,1u64));
+    let embd=embd_out[0];
+    if irc!=0 || embd==0u64 || embd>2147483647u64 {
+        M171Vision.close(h);return (1,Vec.new(),Vec.new(),0u64,"invalid M171 embedding geometry");
+    }
+    let blob: Vec<u8>=Vec.new();let rows: Vec<u64>=Vec.new();
+    ii=0u64;
+    while ii<images.len() {
+        let (erc,rec,r,reason)=m171_blood_encode_image(h,images[ii],widths[ii],heights[ii],embd,M171_MAX_REQUEST_RECORD_BYTES-blob.len());
+        if erc!=0 { M171Vision.close(h);return (2,Vec.new(),Vec.new(),0u64,"image $ii failed (rc $erc: $reason)"); }
+        let bi=0u64;while bi<rec.len() { blob.push(rec[bi]);bi+=1u64; }
+        rows.push(r);ii+=1u64;
+    }
+    if M171Vision.close(h)!=0 { return (2,Vec.new(),Vec.new(),0u64,"M171 handle close failed"); }
+    (0,blob,rows,embd,"")
 }
 
 // M171: the blob's change detector (the xorshift-mix - Blood's u64 multiply overflow traps, so no

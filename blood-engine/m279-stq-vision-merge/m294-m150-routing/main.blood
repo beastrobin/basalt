@@ -32,6 +32,10 @@ extern service M294Abi {
     fn m294_slot_push(h: u64, fmt: u64, w: u64, hh: u64, comp: u64, comp_n: u64) -> i64 = "m294_slot_push";
     fn m294_slot_field(h: u64, slot: u64, field: u64) -> u64 = "m294_slot_field";
     fn m294_image_count(h: u64) -> i64 = "m294_image_count";
+    fn m294_handle_reset(h: u64) -> i64 = "m294_handle_reset";
+    fn m294_set_budget(h: u64, max_images: u64, max_image_bytes: u64) -> i64 = "m294_set_budget";
+    fn m294_max_images(h: u64) -> i64 = "m294_max_images";
+    fn m294_max_image_bytes(h: u64) -> i64 = "m294_max_image_bytes";
     fn m294_seq_push_image(h: u64, slot: u64) = "m294_seq_push_image";
     fn m294_seq_push_tokens(h: u64, n: u64) = "m294_seq_push_tokens";
     fn m294_seq_count(h: u64) -> i64 = "m294_seq_count";
@@ -57,6 +61,12 @@ pub fn main() -> u8 {
 
     // ---- cmd 0: submit_image (the header guard + the stb decode + the format sniff + the slot + the seq) ----
     if cmd == 0u64 {
+        let budget = M294Abi.m294_max_images(h);
+        let byte_budget = M294Abi.m294_max_image_bytes(h);
+        let cur = M294Abi.m294_image_count(h);
+        if budget <= 0i64 || byte_budget <= 0i64 || cur < 0i64 { M294Abi.m294_set_run_rc(1i64); return 0u8; }
+        if cur >= budget { M294Abi.m294_set_run_rc(10i64); return 0u8; }
+        if b == 0u64 || b > byte_budget.to_u64() { M294Abi.m294_set_run_rc(11i64); return 0u8; }
         let rc = M294Abi.m294_image_dimensions(a, b);
         if rc != 0i64 { M294Abi.m294_set_run_rc(rc); return 0u8; }
         let w = M294Abi.m294_last_w();
@@ -64,6 +74,9 @@ pub fn main() -> u8 {
         let got = M294Abi.m294_decode_image(a, b);
         if got < 0i64 { M294Abi.m294_set_run_rc(got); return 0u8; }
         let fmt = M294Abi.m294_sniff_fmt(a, b).to_u64();
+        // M328: the slot budget is a BLOOD decision - the handle's max_images (set per request via
+        // cmd 7) bounds the slot count; the Blood-side check names the overflow (rc 10) before the
+        // C++ m294_slot_push backstop (rc 2).
         let rc2 = M294Abi.m294_slot_push(h, fmt, w, hh, a, b);
         if rc2 != 0i64 { M294Abi.m294_set_run_rc(rc2); return 0u8; }
         let slot_index = M294Abi.m294_image_count(h) - 1i64;
@@ -133,6 +146,28 @@ pub fn main() -> u8 {
     if cmd == 5u64 {
         let got = M294Abi.m294_seq_get(h, a, b);
         M294Abi.m294_set_run_rc(got);
+        return 0u8;
+    }
+
+    // ---- cmd 6: handle_reset (M328: clear the per-request slots + the alignment record, KEEP the budget) ----
+    if cmd == 6u64 {
+        let rc = M294Abi.m294_handle_reset(h);
+        M294Abi.m294_set_run_rc(rc);
+        return 0u8;
+    }
+
+    // ---- cmd 7: set_budget (M328: the per-request slot budget; a=max_images, b=max_image_bytes) ----
+    if cmd == 7u64 {
+        let rc = M294Abi.m294_set_budget(h, a, b);
+        M294Abi.m294_set_run_rc(rc);
+        return 0u8;
+    }
+
+    // ---- cmd 8: budget_query (M328: read the handle's budget back; writes [max_images, max_image_bytes] to a) ----
+    if cmd == 8u64 {
+        M294Abi.m294_write_u64(a, 0u64, M294Abi.m294_max_images(h).to_u64());
+        M294Abi.m294_write_u64(a, 1u64, M294Abi.m294_max_image_bytes(h).to_u64());
+        M294Abi.m294_set_run_rc(0i64);
         return 0u8;
     }
 

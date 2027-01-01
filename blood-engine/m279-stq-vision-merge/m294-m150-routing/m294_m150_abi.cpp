@@ -14,16 +14,17 @@
  *    geometry -> preprocess chain owns its own buffers + its own header/canvas results + its own
  *    args/rc channel, so concurrent slots never cross images (no last_w from slot A leaking into
  *    slot B's geometry) and never overrun a shared buffer.
- *  - the HANDLE / SLOT / SEQ vector storage (g_m294_handles + each handle's slots/seq) is guarded by
- *    a global mutex g_m294_mtx: the concurrent submit's push_back can reallocate the slot vector
- *    while another thread reads slot[w/h/rgb], so every slot/seq/handle access takes the lock. The
- *    long bicubic resize runs OUTSIDE the lock on a thread-local copy of the slot's rgb (taken
- *    under the lock), so the lock is held only for the short vector copies. */
+ *  - live HANDLE / SLOT / SEQ storage is guarded by g_m294_mtx. The transaction
+ *    also holds it for the whole command dispatch so submit and alignment are
+ *    coherent with close/reset/budget. Scratch remains per-thread; this is
+ *    correctness serialization, not a parallel preprocessing speed claim. */
 #include <stdint.h>
 #include <string.h>
 #include <vector>
 #include <string>
 #include <mutex>
+#include <map>
+#include <limits>
 #include "basalt/vision/preprocess.hpp"
 
 struct M294Slot {
@@ -38,8 +39,16 @@ struct M294Handle {
     std::vector<M294Slot> slots;
     std::vector<int64_t> seq;    // alignment: >= 0 = a token run of that length; < 0 = -(slot+1)
 };
-static std::vector<M294Handle>* g_m294_handles = nullptr;
-static std::mutex g_m294_mtx;    // guards g_m294_handles + each handle's slots/seq
+// Opaque positive IDs are never reused. Only live entries occupy storage. The
+// recursive transaction lock makes Blood submit -> slot -> sequence atomic,
+// and prevents concurrent close/reset/budget changes during actual dispatch.
+static std::map<int64_t,M294Handle> g_m294_handles;
+static int64_t g_m294_next = 1;
+static std::recursive_mutex g_m294_mtx;
+static M294Handle* m294_live(int64_t h) {
+    const auto it = g_m294_handles.find(h);
+    return it == g_m294_handles.end() ? nullptr : &it->second;
+}
 
 /* the PER-CALL scratch + intermediate state: thread_local (M299). Each thread's routing chain owns
  * its own buffers + header/canvas results + args/rc channel. */
@@ -59,38 +68,51 @@ extern "C" {
 
 /* the handle management (the slot storage; the handle vector is mutex-guarded) */
 M294_EXPORT int64_t m294_open(int64_t max_images, int64_t max_image_bytes) {
-    if (max_images < 1 || max_images > 64 || max_image_bytes < 1024) return 0;
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles) g_m294_handles = new std::vector<M294Handle>();
-    g_m294_handles->push_back(M294Handle{max_images, max_image_bytes, {}, {}});
-    return (int64_t)g_m294_handles->size();
+    if (max_images < 1 || max_images > 256 || max_image_bytes < 1024) return 0;
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    if (g_m294_next == INT64_MAX) return 0;
+    try {
+        const int64_t h = g_m294_next;
+        g_m294_handles.emplace(h,M294Handle{max_images,max_image_bytes,{},{}});
+        ++g_m294_next;
+        return h;
+    } catch (...) { return 0; }
 }
 M294_EXPORT int m294_close(int64_t h) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return 1;
-    (*g_m294_handles)[(size_t)h - 1] = M294Handle{};
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    return g_m294_handles.erase(h) == 1 ? 0 : 1;
+}
+M294_EXPORT int m294_handle_reset(int64_t h) {
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); if(!hd)return 1;
+    hd->slots.clear(); hd->seq.clear();
+    return 0;
+}
+M294_EXPORT int m294_set_budget(int64_t h, int64_t max_images, int64_t max_image_bytes) {
+    if (max_images < 1 || max_images > 256 || max_image_bytes < 1024) return 1;
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); if(!hd)return 1;
+    hd->max_images=max_images; hd->max_image_bytes=max_image_bytes;
     return 0;
 }
 M294_EXPORT int64_t m294_image_count(int64_t h) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return -1;
-    return (int64_t)(*g_m294_handles)[(size_t)h - 1].slots.size();
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); return hd ? (int64_t)hd->slots.size() : -1;
 }
 M294_EXPORT int64_t m294_max_images(int64_t h) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return -1;
-    return (*g_m294_handles)[(size_t)h - 1].max_images;
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); return hd ? hd->max_images : -1;
 }
 M294_EXPORT int64_t m294_max_image_bytes(int64_t h) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return -1;
-    return (*g_m294_handles)[(size_t)h - 1].max_image_bytes;
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); return hd ? hd->max_image_bytes : -1;
 }
 
 /* the stb decode + the header guard (the underlying image library, stays C++). The w/h land in the
  * thread-local g_m294_last_w/g_m294_last_h; the decoded RGB lands in the thread-local g_m294_dec_rgb. */
 M294_EXPORT int m294_image_dimensions(const uint8_t* data, int64_t n) {
-    if (!data || n < 1) return 1;
+    g_m294_last_w=g_m294_last_h=0;
+    if (!data || n < 1 || n > INT32_MAX) return 1;
     basalt::vision::Size sz{};
     std::string err;
     if (!basalt::vision::image_dimensions(data, (size_t)n, sz, err)) return 4;
@@ -101,7 +123,8 @@ M294_EXPORT int m294_image_dimensions(const uint8_t* data, int64_t n) {
 M294_EXPORT uint64_t m294_last_w() { return g_m294_last_w; }
 M294_EXPORT uint64_t m294_last_h() { return g_m294_last_h; }
 M294_EXPORT int64_t m294_decode_image(const uint8_t* data, int64_t n) {
-    if (!data || n < 1) return -1;
+    g_m294_dec_rgb.clear();
+    if (!data || n < 1 || n > INT32_MAX) return -1;
     basalt::vision::Image img{};
     std::string err;
     if (!basalt::vision::decode_image(data, (size_t)n, img, err)) return -2;
@@ -113,21 +136,25 @@ M294_EXPORT uint64_t m294_dec_rgb_ptr() { return (uint64_t)g_m294_dec_rgb.data()
 /* the slot storage (the Blood routing orchestrates, the C++ holds the vectors; mutex-guarded) */
 M294_EXPORT int m294_slot_push(int64_t h, int64_t fmt, int64_t w, int64_t hh,
                                const uint8_t* comp, int64_t comp_n) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return 1;
-    auto& hd = (*g_m294_handles)[(size_t)h - 1];
-    if ((int64_t)hd.slots.size() >= hd.max_images) return 2;
-    M294Slot s;
-    s.fmt = (int)fmt; s.w = (int)w; s.h = (int)hh;
-    if (comp_n > 0 && comp) s.comp.assign(comp, comp + comp_n);
-    s.rgb = g_m294_dec_rgb;  // the decoded RGB from this thread's last m294_decode_image
-    hd.slots.push_back(std::move(s));
-    return 0;
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); if(!hd)return 1;
+    if (hd->slots.size() >= (uint64_t)hd->max_images) return 2;
+    if (!comp || comp_n < 1 || comp_n > hd->max_image_bytes || comp_n > INT32_MAX) return 11;
+    if (fmt < 1 || fmt > 3 || w < 1 || hh < 1 || w > INT32_MAX || hh > INT32_MAX ||
+        uint64_t(w)*uint64_t(hh)*3 != g_m294_dec_rgb.size()) return 3;
+    try {
+        M294Slot slot;
+        slot.fmt=(int)fmt; slot.w=(int)w; slot.h=(int)hh;
+        slot.comp.assign(comp,comp+comp_n);
+        slot.rgb=g_m294_dec_rgb;
+        hd->slots.push_back(std::move(slot));
+        return 0;
+    } catch (...) { return 12; }
 }
 M294_EXPORT uint64_t m294_slot_field(int64_t h, int64_t slot, int64_t field) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return 0;
-    auto& hd = (*g_m294_handles)[(size_t)h - 1];
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* live=m294_live(h); if(!live)return 0;
+    auto& hd=*live;
     if (slot < 0 || (size_t)slot >= hd.slots.size()) return 0;
     const auto& s = hd.slots[(size_t)slot];
     switch (field) {
@@ -140,33 +167,34 @@ M294_EXPORT uint64_t m294_slot_field(int64_t h, int64_t slot, int64_t field) {
     return 0;
 }
 M294_EXPORT int64_t m294_slot_rgb_ptr(int64_t h, int64_t slot) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return 0;
-    auto& hd = (*g_m294_handles)[(size_t)h - 1];
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* live=m294_live(h); if(!live)return 0;
+    auto& hd=*live;
     if (slot < 0 || (size_t)slot >= hd.slots.size()) return 0;
-    return (uint64_t)hd.slots[(size_t)slot].rgb.data();
+    // Snapshot owned by this thread, never a pointer into a recyclable handle.
+    try { g_m294_src_rgb=hd.slots[(size_t)slot].rgb; } catch (...) { return 0; }
+    return (uint64_t)g_m294_src_rgb.data();
 }
 
 /* the alignment record (the seq: token runs >= 0, image slots -(slot+1); mutex-guarded) */
 M294_EXPORT void m294_seq_push_image(int64_t h, int64_t slot) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return;
-    (*g_m294_handles)[(size_t)h - 1].seq.push_back(-(slot + 1));
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); if(!hd || slot<0 || (uint64_t)slot>=hd->slots.size())return;
+    try { hd->seq.push_back(-(slot+1)); } catch (...) {}
 }
 M294_EXPORT void m294_seq_push_tokens(int64_t h, int64_t n) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return;
-    (*g_m294_handles)[(size_t)h - 1].seq.push_back(n);
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); if(!hd || n<0)return;
+    try { hd->seq.push_back(n); } catch (...) {}
 }
 M294_EXPORT int64_t m294_seq_count(int64_t h) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return -1;
-    return (int64_t)(*g_m294_handles)[(size_t)h - 1].seq.size();
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); return hd ? (int64_t)hd->seq.size() : -1;
 }
 M294_EXPORT int64_t m294_seq_get(int64_t h, int64_t* out, int64_t cap) {
-    std::lock_guard<std::mutex> lk(g_m294_mtx);
-    if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size() || !out) return -1;
-    auto& hd = (*g_m294_handles)[(size_t)h - 1];
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* live=m294_live(h); if(!live || !out || cap<0)return -1;
+    auto& hd=*live;
     int64_t n = cap < (int64_t)hd.seq.size() ? cap : (int64_t)hd.seq.size();
     if (n > 0) memcpy(out, hd.seq.data(), (size_t)n * sizeof(int64_t));
     return n;
@@ -184,14 +212,14 @@ M294_EXPORT uint64_t m294_canvas_w() { return g_m294_canvas_w; }
 M294_EXPORT uint64_t m294_canvas_h() { return g_m294_canvas_h; }
 /* to_canvas: the slot's decoded RGB -> the canvas RGB (bicubic), into the thread-local
  * g_m294_canvas_rgb. The slot's rgb + w/h are copied into thread-local scratch under the handle
- * mutex (the slot vector may reallocate from a concurrent submit), then the (long) bicubic resize
- * runs OUTSIDE the lock on the copy. */
+ * mutex (the slot vector may reallocate from a concurrent submit), then bicubic
+ * resize uses that copy. The outer command transaction keeps its owner lock. */
 M294_EXPORT int64_t m294_to_canvas(int64_t h, int64_t slot, int64_t cw, int64_t ch) {
     int sw = 0, sh = 0;
     {
-        std::lock_guard<std::mutex> lk(g_m294_mtx);
-        if (!g_m294_handles || h < 1 || (size_t)h > g_m294_handles->size()) return -1;
-        auto& hd = (*g_m294_handles)[(size_t)h - 1];
+        std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+        auto* live=m294_live(h); if(!live)return -1;
+        auto& hd=*live;
         if (slot < 0 || (size_t)slot >= hd.slots.size()) return -1;
         const auto& s = hd.slots[(size_t)slot];
         g_m294_src_rgb = s.rgb;
@@ -225,7 +253,7 @@ M294_EXPORT uint64_t m294_patches_ptr() { return (uint64_t)g_m294_patches.data()
 M294_EXPORT int64_t m294_patch_count() { return (int64_t)g_m294_patches.size() / (3 * 16 * 16); }
 /* copy the patches to the caller's buffer (the m161_vision_encode output) */
 M294_EXPORT int64_t m294_copy_patches(float* out, int64_t cap) {
-    if (!out) return -1;
+    if (!out || cap<0) return -1;
     int64_t n = cap < (int64_t)g_m294_patches.size() ? cap : (int64_t)g_m294_patches.size();
     if (n > 0) memcpy(out, g_m294_patches.data(), (size_t)n * sizeof(float));
     return n;
@@ -265,9 +293,27 @@ void m294_m150_dispatch(void) __asm__("blood$bbm294m_bbm294m.main$ENTRY_HASH");
 /* the C ABI wrapper the m161_vision_encode stock route calls: it passes cmd/h/slot/a/b/c via the
  * args channel, calls the Blood entry (the command dispatch), and returns the result. */
 M294_EXPORT int64_t m294_m150_run_c(int64_t cmd, int64_t h, int64_t slot, int64_t a, int64_t b, int64_t c) {
-    m294_set_args(cmd, h, slot, a, b, c);
-    m294_m150_dispatch();
-    return m294_run_rc();
+    std::lock_guard<std::recursive_mutex> lk(g_m294_mtx);
+    auto* hd=m294_live(h); if(!hd)return -1;
+    if(cmd<0 || cmd>8)return 99;
+    if(cmd>=1 && cmd<=3 && (slot<0 || (uint64_t)slot>=hd->slots.size() || !a))return -1;
+    if(cmd==0 && (!a || b<=0 || b>INT32_MAX || !c))return 1;
+    if(cmd==3 && b<0)return -1;
+    if(cmd==4 && a<0)return -1;
+    if(cmd==5 && (!a || b<0))return -1;
+    if(cmd==8 && !a)return -1;
+    try {
+        // Reserve sequence storage before Blood pushes the slot/alignment. If
+        // allocation fails, no slot/sequence state was committed.
+        if(cmd==0 && hd->slots.size()<(uint64_t)hd->max_images) {
+            hd->slots.reserve(hd->slots.size()+1);
+            hd->seq.reserve(hd->seq.size()+1);
+        } else if(cmd==4) hd->seq.reserve(hd->seq.size()+1);
+        m294_set_args(cmd,h,slot,a,b,c);
+        m294_set_run_rc(-1);
+        m294_m150_dispatch();
+        return m294_run_rc();
+    } catch (...) { return -1; }
 }
 
 }  // extern "C"

@@ -73,7 +73,7 @@ def png(w,h,color):
 imgs=a.out/'images';imgs.mkdir(exist_ok=True)
 for w,h,c in [(64,48,(255,0,0)),(96,64,(0,255,0)),(32,32,(0,0,255)),(128,96,(128,64,32))]:
  (imgs/f'fix{w}x{h}.png').write_bytes(png(w,h,c))
-for exe,args,needle in [('m294_routing_concurrency_test.exe',[str(imgs)],'PASS'),('m299_video_routing_test.exe',[],'PASS')]:
+for exe,args,needle in [('m294_routing_concurrency_test.exe',[str(imgs)],'PASS'),('m299_video_routing_test.exe',[],'PASS'),('m328_lifecycle_test.exe',[str(imgs)],'PASS')]:
  r=subprocess.run([str(rt/exe),*args],cwd=rt,capture_output=True,text=True,timeout=60,creationflags=subprocess.CREATE_NO_WINDOW);(a.out/(exe+'.txt')).write_text(r.stdout+r.stderr,encoding='utf8');ck(exe+' actual fresh consumer',r.returncode==0 and needle in r.stdout,{'rc':r.returncode})
 report={'checks':checks,'passed':sum(x['ok'] for x in checks),'total':len(checks),'manifest_sha256':hashlib.sha256((a.build/'media-closure.json').read_bytes()).hexdigest(),'scope':'synthetic numeric/image/metadata tests; no full encoder/real model/GPU'}
 (a.out/'report.json').write_text(json.dumps(report,indent=2),encoding='utf8');print('TOTAL',report['passed'],report['total']);raise SystemExit(0 if report['passed']==report['total'] else 1)

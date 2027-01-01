@@ -18,7 +18,7 @@ static HMODULE g_m263s_mod = NULL;
 static fn_m263_stats g_m263s_stats = NULL;
 
 /* M263: the M169 Blood-preprocess patchify count (m171_pipeline.c, blood-basalt.exe). */
-extern int g_m263_prep_patchify_calls;
+extern volatile LONG g_m263_prep_patchify_calls;
 
 static int m263s_load(void) {
     if (g_m263s_mod) return 0;
@@ -75,7 +75,7 @@ int bb_m263_stats(uint64_t* ln_calls, uint64_t ln_len, uint64_t* gelu_calls, uin
     *q_gather_calls = (uint64_t)qg;
     *qkv_bias_calls = (uint64_t)qb;
     *graph_entry_calls = (uint64_t)ge;
-    *prep_patchify_calls = (uint64_t)g_m263_prep_patchify_calls;  // M263: the M169 Blood-preprocess patchify count
+    *prep_patchify_calls = (uint64_t)InterlockedCompareExchange(&g_m263_prep_patchify_calls,0,0);  // M263: the M169 Blood-preprocess patchify count
     *err = (uint64_t)e;
     return rc;
 }

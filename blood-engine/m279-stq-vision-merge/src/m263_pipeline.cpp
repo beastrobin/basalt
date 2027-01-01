@@ -25,6 +25,9 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <memory>
+#include <map>
+#include <mutex>
 
 // M263: the m263_host dll (m263_host.dll, bbm263h) - the GENI 20-byte header + embedding bytes
 // marshalling + the encoder context shape / layer parameter organization, in Blood.
@@ -91,6 +94,10 @@ int m150_preprocess(int64_t, int64_t, float*, uint64_t, int64_t, uint64_t*, uint
 //   float count (the "got"); cmd 4 = submit_tokens(h, n); cmd 5 = align(h, seq_out, cap) -> the count.
 extern "C" {
 int64_t m294_open(int64_t, int64_t);
+int m294_close(int64_t);
+int64_t m294_image_count(int64_t);
+int64_t m294_max_images(int64_t);
+int64_t m294_max_image_bytes(int64_t);
 int64_t m294_m150_run_c(int64_t cmd, int64_t h, int64_t slot, int64_t a, int64_t b, int64_t c);
 }
 
@@ -106,20 +113,6 @@ typedef int (*m263_layout_fn)(const float*, float*, float*, int, int, int, int);
 typedef int (*m263_head_scatter_fn)(const float*, float*, int, int, int, int, int);
 typedef int (*m263_q_gather_fn)(const float*, float*, int, int, int, int, int);
 typedef int (*m263_qkv_bias_fn)(float*, const float*, int, int);
-static HMODULE g_mods[12] = {NULL};
-static m202_ln_fn g_blood_ln = nullptr;
-static m202_gelu_fn g_blood_gelu = nullptr;
-static m217_softmax_fn g_blood_softmax = nullptr;
-static m212_table_fn g_blood_table = nullptr;
-static m212_rot_fn g_blood_rot = nullptr;
-static m212_pos_fn g_blood_pos = nullptr;
-static m263_residual_fn g_blood_residual = nullptr;
-static m263_merge_fn g_blood_merge = nullptr;
-static m263_layout_fn g_blood_layout = nullptr;
-static m263_head_scatter_fn g_blood_head_scatter = nullptr;
-static m263_q_gather_fn g_blood_q_gather = nullptr;
-static m263_qkv_bias_fn g_blood_qkv_bias = nullptr;
-
 namespace {
 struct Vision {
     basalt::core::ModelFile mf;
@@ -127,33 +120,129 @@ struct Vision {
     basalt::vision::CpuEncoder enc;
     int64_t bridge = 0;
     int threads = 2;
-    bool ok = false;
+    // Every open refusal/exception owns exactly this routing handle. After
+    // the destructor body, member destruction is enc then mp then mf, so
+    // the encoder never outlives its mapped weights.
+    ~Vision() { if (bridge > 0) m294_close(bridge); }
 };
-std::vector<Vision*> g_visions;
-
+std::map<int64_t,std::unique_ptr<Vision>> g_visions;
+int64_t g_next_vision = 1;
+// The encoder hooks and GENI marshaller are process-global. Hold the owner
+// across encode/close/open/telemetry, not just lookup; no dangling raw borrow.
+std::mutex g_vision_mtx;
 Vision* get(int64_t h) {
-    if (h <= 0 || (size_t)h > g_visions.size()) return nullptr;
-    Vision* v = g_visions[(size_t)h - 1];
-    return (v && v->ok) ? v : nullptr;
+    const auto it=g_visions.find(h);
+    return it==g_visions.end()?nullptr:it->second.get();
 }
 
-template <typename T>
-int load_blood(int idx, const wchar_t* dll, const char* export_name, T* fn_out) {
-    if (*fn_out) return 0;
-    wchar_t path[MAX_PATH];
-    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return -1;
-    wchar_t* slash = wcsrchr(path, '\\');
-    if (slash) slash[1] = 0;
-    wcscat_s(path, MAX_PATH, dll);
-    HMODULE mod = LoadLibraryExW(path, NULL, 0x100 | 0x800);
-    if (!mod) return -2;
-    T fn = (T)GetProcAddress(mod, export_name);
-    if (!fn) { FreeLibrary(mod); return -4; }
-    g_mods[idx] = mod;
-    *fn_out = fn;
-    return 0;
+// This process owns a single hook configuration, frozen at its first
+// successful open. A refused first open has no published hooks and can
+// retry. Once frozen, change the opt-ins by restarting the process; never
+// silently change hooks used by an existing or later encoder.
+constexpr uint32_t graph_bit=1u<<12;
+constexpr uint32_t op_mask=graph_bit-1;
+bool hooks_ready=false;
+uint32_t hooks_mask=0;
+const char* const hook_env[13]={
+    "BLOOD_M263_LAYERNORM",
+    "BLOOD_M263_GELU",
+    "BLOOD_M263_SOFTMAX",
+    "BLOOD_M263_ROPE_TABLE",
+    "BLOOD_M263_ROPE_ROTATION",
+    "BLOOD_M263_POS_INTERP",
+    "BLOOD_M263_RESIDUAL",
+    "BLOOD_M263_MERGE",
+    "BLOOD_M263_LAYOUT",
+    "BLOOD_M263_HEAD_SCATTER",
+    "BLOOD_M263_Q_GATHER",
+    "BLOOD_M263_QKV_BIAS",
+    "BLOOD_M244_GRAPH"
+};
+uint32_t requested_hooks() {
+    uint32_t mask=0;
+    for(unsigned i=0;i<13;++i) {
+        const char* value=std::getenv(hook_env[i]);
+        if(value && value[0]=='1')mask|=1u<<i;
+    }
+    return mask;
 }
+struct PendingHooks {
+    HMODULE mods[12]{};
+    m202_ln_fn ln=nullptr;
+    m202_gelu_fn gelu=nullptr;
+    m217_softmax_fn softmax=nullptr;
+    m212_table_fn table=nullptr;
+    m212_rot_fn rot=nullptr;
+    m212_pos_fn pos=nullptr;
+    m263_residual_fn residual=nullptr;
+    m263_merge_fn merge=nullptr;
+    m263_layout_fn layout=nullptr;
+    m263_head_scatter_fn head_scatter=nullptr;
+    m263_q_gather_fn q_gather=nullptr;
+    m263_qkv_bias_fn qkv_bias=nullptr;
+    PendingHooks()=default;
+    PendingHooks(const PendingHooks&)=delete;
+    PendingHooks& operator=(const PendingHooks&)=delete;
+    ~PendingHooks(){for(auto mod:mods)if(mod)FreeLibrary(mod);}
+    template<typename T>
+    bool load(unsigned i,const wchar_t* dll,const char* symbol,T& fn) {
+        wchar_t path[MAX_PATH];
+        DWORD n=GetModuleFileNameW(NULL,path,MAX_PATH);
+        if(!n || n>=MAX_PATH)return false;
+        wchar_t* slash=wcsrchr(path,L'\\');
+        if(!slash)return false;
+        const size_t prefix=(size_t)(slash+1-path), chars=wcslen(dll)+1;
+        if(chars>MAX_PATH-prefix)return false;
+        std::memcpy(slash+1,dll,chars*sizeof(wchar_t));
+        mods[i]=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if(!mods[i])return false;
+        fn=(T)GetProcAddress(mods[i],symbol);
+        return fn!=nullptr;
+    }
+    bool prepare(uint32_t mask) {
+        if((mask & (1u<<0)) && !load(0,L"m202_ln.dll","m202_ln",ln))return false;
+        if((mask & (1u<<1)) && !load(1,L"m202_gelu.dll","m202_gelu",gelu))return false;
+        if((mask & (1u<<2)) && !load(2,L"m217_sm.dll","m217_softmax",softmax))return false;
+        if((mask & (1u<<3)) && !load(3,L"m212_table.dll","m212_table",table))return false;
+        if((mask & (1u<<4)) && !load(4,L"m212_rotation.dll","m212_rot",rot))return false;
+        if((mask & (1u<<5)) && !load(5,L"m212_pos.dll","m212_pos",pos))return false;
+        if((mask & (1u<<6)) && !load(6,L"m223_residual.dll","m223_residual",residual))return false;
+        if((mask & (1u<<7)) && !load(7,L"m223_merge.dll","m223_merge",merge))return false;
+        if((mask & (1u<<8)) && !load(8,L"m227_layout.dll","m227_layout",layout))return false;
+        if((mask & (1u<<9)) && !load(9,L"m229_hs.dll","m229_head_scatter",head_scatter))return false;
+        if((mask & (1u<<10)) && !load(10,L"m235_qg.dll","m235_q_gather",q_gather))return false;
+        if((mask & (1u<<11)) && !load(11,L"m239_qb.dll","m239_qkv_bias",qkv_bias))return false;
+        return !(mask&graph_bit) || (mask&op_mask)==op_mask;
+    }
+    // Only after owner insertion succeeds. Graph setters have the existing
+    // void C ABI, and all their inputs have been validated above. The module
+    // references are deliberately pinned for the rest of this process.
+    void publish(uint32_t mask) noexcept {
+        if(mask&graph_bit) {
+            m244_set_ophooks((uint64_t)(void*)ln,(uint64_t)(void*)gelu,(uint64_t)(void*)softmax,
+                (uint64_t)(void*)table,(uint64_t)(void*)rot,(uint64_t)(void*)pos,
+                (uint64_t)(void*)residual,(uint64_t)(void*)merge,(uint64_t)(void*)layout,
+                (uint64_t)(void*)head_scatter,(uint64_t)(void*)q_gather,(uint64_t)(void*)qkv_bias);
+            m244_set_gemm((uint64_t)(void*)&basalt::vision::gemm_bf16w,(uint64_t)(void*)&basalt::vision::gemm_f32w);
+        }
+        basalt::vision::g_m202_ln=ln;
+        basalt::vision::g_m202_gelu=gelu;
+        basalt::vision::g_m217_softmax=softmax;
+        basalt::vision::g_m212_table=table;
+        basalt::vision::g_m212_rot=rot;
+        basalt::vision::g_m212_pos=pos;
+        basalt::vision::g_m223_residual=residual;
+        basalt::vision::g_m223_merge=merge;
+        basalt::vision::g_m227_layout=layout;
+        basalt::vision::g_m229_head_scatter=head_scatter;
+        basalt::vision::g_m235_q_gather=q_gather;
+        basalt::vision::g_m239_qkv_bias=qkv_bias;
+        basalt::vision::g_m244_blood_graph=(mask&graph_bit)?1:0;
+        for(auto& mod:mods)mod=nullptr;
+        hooks_mask=mask;
+        hooks_ready=true;
+    }
+};
 
 void m263_inject_nan(std::vector<float>& patches) {
     const char* inj = std::getenv("BLOOD_M263_INJECT_NAN");
@@ -172,9 +261,12 @@ extern "C" __declspec(dllexport) int64_t m161_vision_open(const char* pack, int 
     if (!pack || !*pack) return 0;
     if (threads < 1) threads = 1;
     if (threads > 2) threads = 2;
-    Vision* v = new Vision();
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
+    if(g_next_vision==INT64_MAX)return 0;
+    try {
+    auto v=std::make_unique<Vision>();
     std::string err;
-    if (!v->mf.open(pack, err)) { delete v; return 0; }
+    if (!v->mf.open(pack, err)) { return 0; }
     auto range = v->mf.range("vision/mmproj");
     // M309: Muse Glimmer has no "vision/mmproj" section - its vision tower lives in the pack's
     // meta.tensors (absolute file offsets) with the geometry in meta.gguf_kv. A synthetic GGUF
@@ -184,7 +276,7 @@ extern "C" __declspec(dllexport) int64_t m161_vision_open(const char* pack, int 
     bool muse_synth = false;
     if (range.bytes == 0) {
         std::string merr;
-        if (!v->mf.load_meta(merr)) { fprintf(stderr, "[m309] muse load_meta FAIL: %s\n", merr.c_str()); delete v; return 0; }
+        if (!v->mf.load_meta(merr)) { fprintf(stderr, "[m309] muse load_meta FAIL: %s\n", merr.c_str()); return 0; }
         const auto* kv = v->mf.meta().get("gguf_kv");
         fprintf(stderr, "[m309] muse load_meta ok, gguf_kv=%p\n", (const void*) kv);
         if (kv && kv->get("museglimmer.vision.block_count")) {
@@ -194,82 +286,27 @@ extern "C" __declspec(dllexport) int64_t m161_vision_open(const char* pack, int 
             if (sr.exists()) { range = sr; muse_synth = true; }
         }
     }
-    if (range.bytes == 0 && !muse_synth) { fprintf(stderr, "[m309] muse no synth, refuse\n"); delete v; return 0; }
-    if (!v->mp.open(range, err)) { fprintf(stderr, "[m309] muse mp.open FAIL: %s\n", err.c_str()); delete v; return 0; }
-    if (!v->enc.init(v->mp, threads, true, false, err)) { fprintf(stderr, "[m309] muse enc.init FAIL: %s\n", err.c_str()); delete v; return 0; }
-    v->bridge = m294_open(8, 8388608);
-    if (v->bridge == 0) { delete v; return 0; }
+    if (range.bytes == 0 && !muse_synth) { fprintf(stderr, "[m309] muse no synth, refuse\n"); return 0; }
+    if (!v->mp.open(range, err)) { fprintf(stderr, "[m309] muse mp.open FAIL: %s\n", err.c_str()); return 0; }
+    if (!v->enc.init(v->mp, threads, true, false, err)) { fprintf(stderr, "[m309] muse enc.init FAIL: %s\n", err.c_str()); return 0; }
+    // M328: open the routing handle at the m294 max (256 slots, the M303 video-frame cap); the app sets the per-request slot
+    // budget (the request's image/frame count) via m161_vision_set_budget, so a video request
+    // sampling up to the M303 256-frame cap no longer dies at the old hardcoded 8-slot default.
+    v->bridge = m294_open(256, 8388608);
+    if (v->bridge == 0) { return 0; }
     v->threads = threads;
-    // the SIX independent opt-ins (default stock). Any opt-in set but its dll / symbol missing: REFUSE.
-    auto opt = [](const char* name) { const char* s = std::getenv(name); return s && s[0] == '1'; };
-    if (opt("BLOOD_M263_LAYERNORM")) {
-        if (load_blood<m202_ln_fn>(0, L"m202_ln.dll", "m202_ln", &g_blood_ln) != 0) { delete v; return 0; }
-        basalt::vision::g_m202_ln = g_blood_ln;
-    }
-    if (opt("BLOOD_M263_GELU")) {
-        if (load_blood<m202_gelu_fn>(1, L"m202_gelu.dll", "m202_gelu", &g_blood_gelu) != 0) { delete v; return 0; }
-        basalt::vision::g_m202_gelu = g_blood_gelu;
-    }
-    if (opt("BLOOD_M263_SOFTMAX")) {
-        if (load_blood<m217_softmax_fn>(2, L"m217_sm.dll", "m217_softmax", &g_blood_softmax) != 0) { delete v; return 0; }
-        basalt::vision::g_m217_softmax = g_blood_softmax;
-    }
-    if (opt("BLOOD_M263_ROPE_TABLE")) {
-        if (load_blood<m212_table_fn>(3, L"m212_table.dll", "m212_table", &g_blood_table) != 0) { delete v; return 0; }
-        basalt::vision::g_m212_table = g_blood_table;
-    }
-    if (opt("BLOOD_M263_ROPE_ROTATION")) {
-        if (load_blood<m212_rot_fn>(4, L"m212_rotation.dll", "m212_rot", &g_blood_rot) != 0) { delete v; return 0; }
-        basalt::vision::g_m212_rot = g_blood_rot;
-    }
-    if (opt("BLOOD_M263_POS_INTERP")) {
-        if (load_blood<m212_pos_fn>(5, L"m212_pos.dll", "m212_pos", &g_blood_pos) != 0) { delete v; return 0; }
-        basalt::vision::g_m212_pos = g_blood_pos;
-    }
-    if (opt("BLOOD_M263_RESIDUAL")) {
-        if (load_blood<m263_residual_fn>(6, L"m223_residual.dll", "m223_residual", &g_blood_residual) != 0) { delete v; return 0; }
-        basalt::vision::g_m223_residual = g_blood_residual;
-    }
-    if (opt("BLOOD_M263_MERGE")) {
-        if (load_blood<m263_merge_fn>(7, L"m223_merge.dll", "m223_merge", &g_blood_merge) != 0) { delete v; return 0; }
-        basalt::vision::g_m223_merge = g_blood_merge;
-    }
-    if (opt("BLOOD_M263_LAYOUT")) {
-        if (load_blood<m263_layout_fn>(8, L"m227_layout.dll", "m227_layout", &g_blood_layout) != 0) { delete v; return 0; }
-        basalt::vision::g_m227_layout = g_blood_layout;
-    }
-    if (opt("BLOOD_M263_HEAD_SCATTER")) {
-        if (load_blood<m263_head_scatter_fn>(9, L"m229_hs.dll", "m229_head_scatter", &g_blood_head_scatter) != 0) { delete v; return 0; }
-        basalt::vision::g_m229_head_scatter = g_blood_head_scatter;
-    }
-    if (opt("BLOOD_M263_Q_GATHER")) {
-        if (load_blood<m263_q_gather_fn>(10, L"m235_qg.dll", "m235_q_gather", &g_blood_q_gather) != 0) { delete v; return 0; }
-        basalt::vision::g_m235_q_gather = g_blood_q_gather;
-    }
-    if (opt("BLOOD_M263_QKV_BIAS")) {
-        if (load_blood<m263_qkv_bias_fn>(11, L"m239_qb.dll", "m239_qkv_bias", &g_blood_qkv_bias) != 0) { delete v; return 0; }
-        basalt::vision::g_m239_qkv_bias = g_blood_qkv_bias;
-    }
-    // M263: the BLOOD_M244_GRAPH graph route - the whole encoder graph orchestration in Blood. When
-    // set, the encoder uses the Blood graph orchestration (g_m244_blood_graph=1) + the graph dll's op
-    // hooks (m244_set_ophooks, the SAME Blood dll entries as the encoder's op hooks) + the graph dll's
-    // gemm (m244_set_gemm, the pipeline's gemm_bf16w / gemm_f32w). The twelve BLOOD_M263_* opt-ins must
-    // also be set (to load the Blood dlls the graph route's op hooks point at).
-    if (opt("BLOOD_M244_GRAPH")) {
-        if (!g_blood_ln || !g_blood_gelu || !g_blood_softmax || !g_blood_table || !g_blood_rot || !g_blood_pos ||
-            !g_blood_residual || !g_blood_merge || !g_blood_layout || !g_blood_head_scatter || !g_blood_q_gather || !g_blood_qkv_bias) {
-            delete v; return 0;  // the BLOOD_M244_GRAPH graph route needs the twelve Blood dlls
-        }
-        basalt::vision::g_m244_blood_graph = 1;
-        m244_set_ophooks((uint64_t)(void*)g_blood_ln, (uint64_t)(void*)g_blood_gelu, (uint64_t)(void*)g_blood_softmax,
-                         (uint64_t)(void*)g_blood_table, (uint64_t)(void*)g_blood_rot, (uint64_t)(void*)g_blood_pos,
-                         (uint64_t)(void*)g_blood_residual, (uint64_t)(void*)g_blood_merge, (uint64_t)(void*)g_blood_layout,
-                         (uint64_t)(void*)g_blood_head_scatter, (uint64_t)(void*)g_blood_q_gather, (uint64_t)(void*)g_blood_qkv_bias);
-        m244_set_gemm((uint64_t)(void*)&basalt::vision::gemm_bf16w, (uint64_t)(void*)&basalt::vision::gemm_f32w);
-    }
-    v->ok = true;
-    g_visions.push_back(v);
-    return (int64_t)g_visions.size();
+    // No partially loaded callback is visible on a missing DLL, missing
+    // symbol, graph prerequisite, exception or owner-allocation failure.
+    const uint32_t requested=requested_hooks();
+    if(hooks_ready && requested!=hooks_mask)return 0;
+    PendingHooks pending;
+    if(!hooks_ready && !pending.prepare(requested))return 0;
+    const auto h=g_next_vision;
+    g_visions.emplace(h,std::move(v));
+    if(!hooks_ready)pending.publish(requested);
+    ++g_next_vision;
+    return h;
+    } catch (...) { return 0; }
 }
 
 // One image's bytes -> one GENI record into out. 0 ok; 1 bad handle/args; 2 decode failed; 3
@@ -277,9 +314,11 @@ extern "C" __declspec(dllexport) int64_t m161_vision_open(const char* pack, int 
 // 8 the Blood callback named an error (the m2xx abi codes).
 extern "C" __declspec(dllexport) int m161_vision_encode(int64_t h, const uint8_t* img, int64_t len,
                                                         uint8_t* out, int64_t cap, int64_t* out_len) {
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
     Vision* v = get(h);
-    if (!v || !img || len <= 0 || !out || !out_len) return 1;
+    if (!v || !img || len <= 0 || !out || cap < 0 || !out_len) return 1;
     *out_len = 0;
+    try {
     uint64_t slot_u = 0;
     // M294: the Blood vision input routing (m294_m150.dll). cmd 0 = submit_image (the header guard +
     // the stb decode + the format sniff + the slot push + the seq push); the slot index lands in slot_u.
@@ -314,37 +353,47 @@ extern "C" __declspec(dllexport) int m161_vision_encode(int64_t h, const uint8_t
     if (need < 0) return 6;  // cap < need
     *out_len = need;
     return 0;
+    } catch (...) { *out_len=0; return 5; }
 }
 
 extern "C" __declspec(dllexport) int m171_vision_encode_patches(int64_t h, const float* patches,
         int64_t n_floats, int64_t cw, int64_t ch, uint8_t* out, int64_t cap, int64_t* out_len) {
-    Vision* v = get(h);
-    if (!v || !patches || n_floats <= 0 || cw <= 0 || ch <= 0 || !out || !out_len) return 1;
-    *out_len = 0;
-    int64_t np = (cw / 16) * (ch / 16);
-    if (n_floats != np * 768) return 2;
-    const auto& hp = v->mp.hp();
-    basalt::vision::Size canvas{(int)cw, (int)ch};
-    std::vector<float> pv(patches, patches + n_floats);
-    m263_inject_nan(pv);
-    std::vector<float> emb;
-    basalt::vision::g_m212_err = 0;
-    if (!v->enc.encode(pv, canvas, emb)) return 5;
-    if (basalt::vision::g_m212_err != 0) return 8;
-    if (!m263_geni_finite(emb)) return 7;
-    int64_t rows = (int64_t)emb.size() / hp.proj;
-    // M263: the GENI 20-byte header + embedding bytes marshalling in Blood (the header field selection /
-    // order + the need computation + the marshalling orchestration; the raw memory writes stay in C).
-    m263_set_geni((uint64_t)emb.data(), (uint64_t)emb.size(), (uint64_t)rows, (uint64_t)(cw / 32),
-                  (uint64_t)(ch / 32), (uint64_t)hp.proj, (uint64_t)out, (uint64_t)cap);
-    int64_t need = m263_geni_marshal();
-    if (need < 0) return 6;  // cap < need
-    *out_len = need;
-    return 0;
+    if(!out_len)return 1;
+    *out_len=0;
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
+    Vision* v=get(h);
+    if(!v||!patches||n_floats<=0||cw<=0||ch<=0||cw>131072||ch>131072||
+       cw%32||ch%32||!out||cap<0)return 1;
+    // Fixed M169 patch/merge geometry, bounded before vector construction or signed narrowing.
+    const int64_t rows=(cw/32)*(ch/32);
+    if(rows<1||rows>4096||n_floats!=rows*4*768)return 2;
+    const auto& hp=v->mp.hp();
+    const int64_t proj=hp.proj;
+    if(proj<=0||proj>INT32_MAX)return 2;
+    const uint64_t elems=uint64_t(rows)*uint64_t(proj);
+    const uint64_t need_expected=20+elems*4;
+    if(need_expected>20u+16384ull*2048ull*4ull||need_expected>uint64_t(cap))return 6;
+    try {
+        basalt::vision::Size canvas{int(cw),int(ch)};
+        std::vector<float> pv(patches,patches+n_floats);
+        if(!m263_geni_finite(pv))return 7;
+        m263_inject_nan(pv);
+        std::vector<float> emb;
+        basalt::vision::g_m212_err=0;
+        if(!v->enc.encode(pv,canvas,emb))return 5;
+        if(basalt::vision::g_m212_err!=0)return 8;
+        if(emb.size()!=elems||!m263_geni_finite(emb))return 7;
+        m263_set_geni(uint64_t(emb.data()),uint64_t(emb.size()),uint64_t(rows),uint64_t(cw/32),
+                      uint64_t(ch/32),uint64_t(proj),uint64_t(out),uint64_t(cap));
+        const int64_t need=m263_geni_marshal();
+        if(need<0||uint64_t(need)!=need_expected)return 6;
+        *out_len=need;return 0;
+    } catch(...){return 5;}
 }
 
 extern "C" __declspec(dllexport) int m161_vision_info(int64_t h, int* rows_cap, int* embd_out) {
     (void)rows_cap;
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
     Vision* v = get(h);
     if (!v) return 1;
     if (embd_out) *embd_out = (int)v->mp.hp().proj;
@@ -352,8 +401,42 @@ extern "C" __declspec(dllexport) int m161_vision_info(int64_t h, int* rows_cap, 
 }
 
 extern "C" __declspec(dllexport) void m161_vision_close(int64_t h) {
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
+    g_visions.erase(h);  // destructor also handles open failures; stale IDs are never reused
+}
+
+// M328: the per-request slot budget (the request's image/frame count). The app sets it after open
+// so a video request sampling up to the M303 256-frame cap does not die at the old 8-slot default.
+// 0 ok; 1 bad handle; else the m294 set_budget rc.
+extern "C" __declspec(dllexport) int m161_vision_set_budget(int64_t h, int64_t max_images, int64_t max_image_bytes) {
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
     Vision* v = get(h);
-    if (v) v->ok = false;
+    if (!v) return 1;
+    return (int)m294_m150_run_c(7, v->bridge, 0, max_images, max_image_bytes, 0);
+}
+
+// M328: the alignment record readback (the seq: one -(slot+1) per submitted image, in submit
+// order). Returns the count written; the app verifies it matches its row count + order.
+// -1 bad handle/args; else the m294 seq_get count.
+extern "C" __declspec(dllexport) int64_t m161_vision_align(int64_t h, int64_t* seq_out, int64_t cap) {
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
+    Vision* v = get(h);
+    if (!v || !seq_out || cap < 0) return -1;
+    return m294_m150_run_c(5, v->bridge, 0, (int64_t)(uintptr_t)seq_out, cap, 0);
+}
+
+// M328: the handle's live image-slot count (what the budget bounds). -1 bad handle.
+extern "C" __declspec(dllexport) int64_t m161_vision_image_count(int64_t h) {
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
+    Vision* v = get(h);
+    if (!v) return -1;
+    return m294_image_count(v->bridge);
+}
+
+// M328: live entries only; a closed ID is never reused, and its entry is erased.
+extern "C" __declspec(dllexport) int64_t m263_handle_count() {
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
+    return (int64_t)g_visions.size();
 }
 
 // M263: the callback stats - the six cumulative Blood callback counts (the LN 2*layers+1 per encode,
@@ -363,7 +446,8 @@ extern "C" __declspec(dllexport) void m161_vision_close(int64_t h) {
 extern "C" __declspec(dllexport) int m263_vision_stats(int64_t h, int* ln_calls, int* gelu_calls, int* sm_calls,
                                                         int* table_calls, int* rot_calls, int* pos_calls,
                                                         int* residual_calls, int* merge_calls, int* layout_calls, int* head_scatter_calls, int* q_gather_calls, int* qkv_bias_calls, int* graph_entry_calls, int* err_out) {
-    (void)h;
+    std::lock_guard<std::mutex> lk(g_vision_mtx);
+    if(h!=0 && !get(h))return 1;  // h=0 is documented process telemetry
     // M263: the graph entry count (the number of Blood graph encodes) + the twelve per-op counts.
     // The twelve counts come from the graph dll (m244_read_counts, incremented by the ABI wrappers)
     // when the BLOOD_M244_GRAPH graph route is active, else from the encoder (the M239 C++ control

@@ -1,0 +1,71 @@
+namespace bbm5a
+extern service M329Test {
+    fn png(mut out:[u8])->u64 = "bb_m329_png";
+    fn jpeg(mut out:[u8])->u64 = "bb_m329_jpeg";
+    fn stat(which:u64)->i64 = "bb_m329_stat";
+    fn fail_after(n:i64)->i32 = "bb_m329_fail_after";
+}
+fn fixture_png()->Vec<u8> needs { M329Test } {
+    let img=Vec.filled<u8>(1024u64,0u8);
+    let n=M329Test.png(mut img.items.slice_mut(0u64,1024u64));
+    img.slice(0u64,n)
+}
+fn fixture_jpeg()->Vec<u8> needs { M329Test } {
+    let img=Vec.filled<u8>(1024u64,0u8);
+    let n=M329Test.jpeg(mut img.items.slice_mut(0u64,1024u64));
+    img.slice(0u64,n)
+}
+fn fixture_two()->Vec<Vec<u8>> needs { M329Test } {
+    let imgs:Vec<Vec<u8>>=Vec.new();
+    imgs.push(fixture_png());imgs.push(fixture_jpeg());
+    imgs
+}
+pub fn main()->u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { M171Vision,M169Stb,M329Test } {
+        // Invalid count and geometry are rejected before opening any owner.
+        let too_many:Vec<Vec<u8>>=Vec.new();
+        for i in 0u64..257u64 { too_many.push(fixture_png()); }
+        let (c0,b0,r0,_,_)=m171_blood_encode_images("synthetic-owner-fixture",too_many);
+        if c0==0 || b0.len()!=0u64 || r0.len()!=0u64 || M329Test.stat(2u64)!=0i64 { return 1u8; }
+        let bad:Vec<Vec<u8>>=Vec.new();bad.push(fixture_png());
+        let broken=fixture_png();broken[16]=255u8;broken[17]=255u8;broken[18]=255u8;broken[19]=255u8;
+        bad.push(broken);
+        let (c1,b1,r1,_,_)=m171_blood_encode_images("synthetic-owner-fixture",bad);
+        if c1==0 || b1.len()!=0u64 || r1.len()!=0u64 || M329Test.stat(2u64)!=0i64 { return 2u8; }
+        let huge:Vec<Vec<u8>>=Vec.new();huge.push(Vec.filled<u8>(8388609u64,0u8));
+        let (cb,bb,rb,_,_)=m171_blood_encode_images("synthetic-owner-fixture",huge);
+        if cb==0 || bb.len()!=0u64 || rb.len()!=0u64 || M329Test.stat(2u64)!=0i64 { return 9u8; }
+        let malformed:Vec<Vec<u8>>=Vec.new();malformed.push(Vec.filled<u8>(16u64,0u8));
+        let (cc,bc,rc,_,_)=m171_blood_encode_images("synthetic-owner-fixture",malformed);
+        if cc==0 || bc.len()!=0u64 || rc.len()!=0u64 || M329Test.stat(2u64)!=0i64 { return 10u8; }
+        // Actual two-image Blood route, real stb/canvas/patch and native owner with deterministic embedding fixture.
+        let (c2,b2,r2,e2,why2)=m171_blood_encode_images("synthetic-owner-fixture",fixture_two());
+        if c2!=0 { std.sys.Stdio.write_out(std.bytes.of_str("success path refused: $why2\n"))?;return 3u8; }
+        if e2!=4u64 || r2.len()!=2u64 || r2[0]!=64u64 || r2[1]!=64u64 || b2.len()!=2088u64
+           || m171_u32(b2.view_of(),0u64)!=0x31455653u64 || m171_u32(b2.view_of(),1044u64)!=0x31455653u64
+           || M329Test.stat(0u64)!=0i64 || M329Test.stat(1u64)!=1i64 || M329Test.stat(2u64)!=1i64 || M329Test.stat(3u64)!=2i64 {
+           return 4u8;
+        }
+        // Actual second encode failure after the first image succeeds: no partial result and owner closed.
+        if M329Test.fail_after(4i64)!=0i32 { return 5u8; }
+        let (c3,b3,r3,e3,_)=m171_blood_encode_images("synthetic-owner-fixture",fixture_two());
+        if c3==0 || b3.len()!=0u64 || r3.len()!=0u64 || e3!=0u64 || M329Test.stat(0u64)!=0i64
+           || M329Test.stat(1u64)!=2i64 || M329Test.stat(2u64)!=2i64 || M329Test.stat(3u64)!=4i64 { return 6u8; }
+        if M329Test.fail_after(0i64)!=0i32 { return 7u8; }
+        let (c4,b4,r4,e4,_)=m171_blood_encode_images("synthetic-owner-fixture",fixture_two());
+        if c4!=0 || b4.len()!=2088u64 || r4.len()!=2u64 || e4!=4u64
+           || M329Test.stat(0u64)!=0i64 || M329Test.stat(1u64)!=3i64 || M329Test.stat(2u64)!=3i64 || M329Test.stat(3u64)!=6i64 { return 8u8; }
+        if M329Test.fail_after(-8i64)!=0i32 { return 11u8; }
+        let (c5,b5,r5,e5,_)=m171_blood_encode_images("synthetic-owner-fixture",fixture_two());
+        if c5==0 || b5.len()!=0u64 || r5.len()!=0u64 || e5!=0u64 || M329Test.stat(0u64)!=0i64
+           || M329Test.stat(1u64)!=4i64 || M329Test.stat(2u64)!=4i64 || M329Test.stat(3u64)!=8i64 { return 12u8; }
+        if M329Test.fail_after(0i64)!=0i32 { return 13u8; }
+        let truncated:Vec<Vec<u8>>=Vec.new();truncated.push(fixture_png());
+        let raw=fixture_png();truncated.push(raw.slice(0u64,33u64));
+        let (c6,b6,r6,e6,_)=m171_blood_encode_images("synthetic-owner-fixture",truncated);
+        if c6==0 || b6.len()!=0u64 || r6.len()!=0u64 || e6!=0u64 || M329Test.stat(0u64)!=0i64
+           || M329Test.stat(1u64)!=5i64 || M329Test.stat(2u64)!=5i64 || M329Test.stat(3u64)!=9i64 { return 14u8; }
+        std.sys.Stdio.write_out(std.bytes.of_str("M171 actual Blood PNG/JPEG two-image success/failure/reuse + short encoder/decode output owner PASS (synthetic encoder; actual GENI marshal)\n"))?;
+        0u8
+    }
+}

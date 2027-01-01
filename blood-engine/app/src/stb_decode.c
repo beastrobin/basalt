@@ -31,17 +31,30 @@ static void bb_stbi_assert_failure(const char* expr, int line) {
 #define STBI_NO_STDIO
 #include "stb_image.h"
 
-int64_t bb_m169_decode(const uint8_t* data, int64_t n, uint8_t* out, int64_t out_len, int64_t cap,
-                       uint64_t* got, int64_t got_len) {
-    (void) out_len;
-    if (!data || n < 1 || !out || !got || got_len < 1) return -1;
-    int w = 0, h = 0, c = 0;
-    unsigned char* px = stbi_load_from_memory(data, (int)(n > 0x7fffffff ? 0x7fffffff : n), &w, &h, &c, 3);
-    if (!px) return -4;
-    size_t need = (size_t)w * (size_t)h * 3;
-    if ((int64_t)need > cap) { stbi_image_free(px); return -5; }
-    memcpy(out, px, need);
-    stbi_image_free(px);
-    got[0] = (uint64_t)need;
-    return (int64_t)need;
+/* Header information and exact output extent are validated before pixel allocation.
+ * The checked variant additionally confirms the geometry obtained by Blood. */
+static int64_t decode_checked(const uint8_t* data,int64_t n,uint8_t* out,int64_t out_len,int64_t cap,
+                               int64_t expected_w,int64_t expected_h,uint64_t* got,int64_t got_len){
+    if(!data||n<1||n>8388608||!out||out_len<0||cap<0||cap>out_len||!got||got_len<1)return -1;
+    got[0]=0;
+    int w=0,h=0,c=0;
+    if(!stbi_info_from_memory(data,(int)n,&w,&h,&c))return -4;
+    if(w<=0||h<=0||w>1048576||h>1048576||(uint64_t)w*(uint64_t)h>1048576)return -5;
+    if((expected_w>0&&w!=expected_w)||(expected_h>0&&h!=expected_h))return -5;
+    const size_t need=(size_t)w*(size_t)h*3;
+    if((uint64_t)need>(uint64_t)cap||((expected_w>0||expected_h>0)&&(uint64_t)need!=(uint64_t)cap))return -5;
+    int dw=0,dh=0,dc=0;
+    unsigned char* px=stbi_load_from_memory(data,(int)n,&dw,&dh,&dc,3);
+    if(!px)return -4;
+    if(dw!=w||dh!=h){stbi_image_free(px);return -5;}
+    memcpy(out,px,need);stbi_image_free(px);got[0]=(uint64_t)need;return (int64_t)need;
+}
+int64_t bb_m169_decode(const uint8_t* data,int64_t n,uint8_t* out,int64_t out_len,int64_t cap,
+                      uint64_t* got,int64_t got_len){
+    return decode_checked(data,n,out,out_len,cap,0,0,got,got_len);
+}
+int64_t bb_m169_decode_checked(const uint8_t* data,int64_t n,uint8_t* out,int64_t out_len,int64_t cap,
+                              int64_t expected_w,int64_t expected_h,uint64_t* got,int64_t got_len){
+    if(expected_w<=0||expected_h<=0)return -1;
+    return decode_checked(data,n,out,out_len,cap,expected_w,expected_h,got,got_len);
 }

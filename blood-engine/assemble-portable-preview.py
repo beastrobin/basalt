@@ -18,7 +18,7 @@ MODULES = ('m202_ln', 'm202_gelu', 'm212_table', 'm212_rotation', 'm212_pos',
 ALIASES = {'m161_pipeline.dll', 'm171_pipeline.dll', 'm263_pipeline.dll'}
 MEDIA = {x + suffix for x in MODULES for suffix in ('.dll', '.lib')} | ALIASES | {
     'm263_pipeline.lib', 'm263-host.exe', 'm263-host.lib',
-    'm294_routing_concurrency_test.exe', 'm299_video_routing_test.exe'}
+    'm294_routing_concurrency_test.exe', 'm299_video_routing_test.exe', 'm328_lifecycle_test.exe'}
 # Build-only import libraries and test/host executables are deliberately not shipped.
 RUNTIME = NATIVE | {x + '.dll' for x in MODULES} | ALIASES
 WINDOWS = {'advapi32.dll', 'dxgi.dll', 'kernel32.dll', 'ws2_32.dll'}
