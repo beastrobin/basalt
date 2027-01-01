@@ -86,7 +86,7 @@ typedef struct bb88_limits {
     int gpu_index;              /* nvidia-smi/PCI order; explicit launch-configured host index; no default */
     int idle_min_free_mib;      /* default 22000: the card must hold at least this many free MiB unless force */
     int force;                  /* 1: skip the idle check only; uuid/PCI identity is still checked */
-    int spec;                   /* the verify window; default 5; must be >= 2 */
+    int spec;                   /* native M170: 0 = stock no drafts; legacy default 5; positive >= 2 */
     int64_t prefill_chunk;      /* default 1024 */
     int expert_cache;           /* VRAM expert-tier slots; default 0 */
     const char* expert_profile; /* .prof path; NULL: resolved by the pack's own key under the install roots */

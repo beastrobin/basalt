@@ -1,0 +1,114 @@
+#include "../src/tb_text_prefill.hpp"
+#include "models/qwen4exp/cli/options.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
+#include <cstdio>
+#include <numeric>
+using namespace bb88_tb_text;
+namespace qwen = basalt::models::qwen4exp;
+static int checks=0;
+static void check(bool ok) { ++checks; if(!ok) { std::fprintf(stderr,"FAIL %d\n",checks); std::abort(); } }
+struct MockSession {
+    const std::vector<int32_t>* ids{};
+    std::vector<int32_t> read;
+    int from=0, ends=0, calls=0;
+    bool fault=false, cancel_in_read=false, *cancel=nullptr;
+    bool expect_others=false;
+    void prefill_from(int64_t pos,bool pics) { check(pos==0 && !pics); ++from; }
+    basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) {
+        ++calls;
+        const auto rem=(int64_t)ids->size()-1-r.pos;
+        check(r.tokens==ids->data()+r.pos && r.pos==(int64_t)read.size());
+        check(r.n_tokens>0 && r.n_tokens<=1024 && r.n_tokens<=rem);
+        check(r.total_tokens==rem && r.rows_after==rem-r.n_tokens);
+        check(r.more==(r.rows_after>0) && r.between==r.more);
+        check(!r.beside && r.others==expect_others && !r.images && !r.n_images);
+        check(r.tokens[r.total_tokens]==ids->back());
+        if(cancel_in_read) { *cancel=true; check(r.stop()); return {}; }
+        if(fault) return {basalt::model::Status::Error,"synthetic failure"};
+        read.insert(read.end(), r.tokens,r.tokens+r.n_tokens);
+        return {};
+    }
+    void end_prompt() { ++ends; }
+};
+int main() {
+    for(int slots: {1,2,4,8}) for(bool blood: {false,true}) {
+        auto p=spec_plan(0,slots,blood,false,false,0,false,false);
+        check(p.valid && p.requested==((slots>1&&!blood)?0:5) && p.given==(slots>1&&!blood));
+        for(int n:{2,5,8}) {
+            auto r=spec_plan(n,slots,blood,false,false,0,false,false);
+            check(r.valid && r.requested==n && !r.given);
+            auto g=spec_plan(n,slots,blood,true,true,4,true,true);
+            check(g.valid && g.requested==n && g.given);
+        }
+        check(!spec_plan(1,slots,blood,false,false,0,false,false).valid);
+    }
+    check(!spec_plan(0,4,false,true,false,0,false,false).valid);
+    check(!spec_plan(0,4,false,false,true,0,false,false).valid);
+    check(!spec_plan(0,4,false,false,false,4,false,false).valid);
+    check(!spec_plan(0,4,false,false,false,0,true,false).valid);
+    // Actual stock resolver/normalizer compiled from options.cpp, not copied.
+    for(bool native:{false,true}) {
+        auto p=spec_plan(0,native?4:1,false,false,false,0,false,false);
+        qwen::Options o;
+        o.spec=p.requested; o.spec_given=p.given; o.serve=true;
+        o.dflash2="synthetic"; o.mtp="synthetic"; o.suffix_draft=3;
+        check(!qwen::cli::resolve_model_options(o,false));
+        check(o.spec==(native?0:8));
+        check(qwen::cli::normalize_speculation_options(o)==native);
+        check(native ? (o.spec==1 && o.mtp.empty() && o.dflash2.empty() && o.suffix_draft==0) :
+                       (o.spec>=2 && !o.dflash2.empty() && o.suffix_draft>0));
+    }
+    for(int n:{1,2,65,66,195,1025,1026,2049}) {
+        std::vector<int32_t> ids(n); std::iota(ids.begin(),ids.end(),100);
+        int64_t pos=0,rem=n-1;
+        check(start(true,false,1,pos,rem,64)==(n>65));
+        check(!start(true,true,1,pos,rem,64));
+        check(!start(true,false,4,pos,rem,64));
+        check(!start(false,false,1,pos,rem,64));
+        if(n<=65) continue;
+        ReadState state;
+        MockSession sess; sess.ids=&ids;
+        for (;;) {
+            sess.expect_others=pos>0;
+            auto t=step(sess,state,ids,pos,rem,1024,sess.expect_others,[]{return false;});
+            if(t.status==Status::Done) break;
+            check(t.status==Status::More && state.open && pos>0 && rem>0);
+        }
+        check(pos==n-1 && rem==0 && sess.read==std::vector<int32_t>(ids.begin(),ids.end()-1));
+        check(ids[pos]==ids.back() && sess.from==1 && sess.ends==1 && !state.open);
+        check(sess.calls==(n-1+1023)/1024);
+        close(sess,state); check(sess.ends==1);
+    }
+    for(int mode:{0,1,2,3}) {
+        std::vector<int32_t> ids(1026); std::iota(ids.begin(),ids.end(),500);
+        int64_t pos=0,rem=1025; ReadState state; MockSession sess; sess.ids=&ids; bool cancel=false;
+        sess.cancel=&cancel;
+        if(mode==0) cancel=true;
+        if(mode==1) sess.cancel_in_read=true;
+        if(mode==2) sess.fault=true;
+        if(mode==3) {
+            check(step(sess,state,ids,pos,rem,1024,false,[&]{return cancel;}).status==Status::More);
+            check(pos==1024 && rem==1 && state.open);
+            cancel=true;
+        }
+        auto t=step(sess,state,ids,pos,rem,1024,false,[&]{return cancel;});
+        check(t.status==(mode==2?Status::Failed:Status::Cancelled) && !state.open);
+        check(sess.ends==(mode==0?0:1) && pos==(mode==3?1024:0));
+        close(sess,state); check(sess.ends==(mode==0?0:1));
+        pos=0; rem=1025; sess.read.clear(); sess.cancel_in_read=sess.fault=cancel=false; sess.from=sess.ends=sess.calls=0;
+        check(step(sess,state,ids,pos,rem,1024,false,[&]{return cancel;}).status==Status::More);
+        check(step(sess,state,ids,pos,rem,1024,false,[&]{return cancel;}).status==Status::Done);
+        check(sess.from==1 && sess.ends==1 && pos==1025 && rem==0);
+    }
+    std::vector<int32_t> ids={1,2,3};
+    for(int mode=0;mode<4;++mode) {
+        int64_t pos=mode==0?-1:0,rem=mode==1?3:2,cap=mode==2?0:1024;
+        ReadState state; MockSession sess; sess.ids=&ids;
+        if(mode==3) {pos=1; rem=1;}
+        check(step(sess,state,ids,pos,rem,cap,false,[]{return false;}).status==Status::Failed);
+        check(sess.from==0 && sess.ends==0 && sess.calls==0);
+    }
+    check(token_hash({1,2,3})==0xfd1f0f4381eb0395ULL);
+    check(token_hash({3,2,1})!=token_hash({1,2,3}));
+    std::printf("PASS %d actual policy/stock options/native PrefillRequest contract checks\n",checks);
+}

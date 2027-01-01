@@ -1,0 +1,110 @@
+#pragma once
+
+#include "basalt/model/adapter.hpp"
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace bb88_tb_text {
+
+// The native M170 scheduler has no draft windows. Explicit zero has stock
+// --spec 0 semantics in that lane only; legacy callers still default to five.
+struct SpecPlan {
+    int requested;
+    bool given;
+    bool valid;
+};
+inline SpecPlan spec_plan(int requested, int slots, bool blood_scheduler,
+                          bool speculative, bool adaptive, int override_width,
+                          bool shared_engine, bool legacy_given) {
+    const bool native_tb = slots > 1 && !blood_scheduler;
+    if (native_tb && requested == 0) {
+        // The legacy shared-engine identity does not include this option.
+        // Refuse a conflicting start rather than silently attaching another plan.
+        if (speculative || adaptive || override_width > 0 || shared_engine)
+            return {0, true, false};
+        return {0, true, true};
+    }
+    const int legacy = requested > 0 ? requested : 5;
+    return {legacy, legacy_given, legacy >= 2};
+}
+
+struct ReadState { bool open = false; };
+inline bool start(bool native_explicit_zero, bool has_images, int active,
+                  int64_t pos, int64_t remaining, int64_t short_read) {
+    return native_explicit_zero && !has_images && active == 1 &&
+           pos == 0 && remaining > short_read;
+}
+enum class Status { More, Done, Cancelled, Failed };
+struct StepResult { Status status; std::string error; };
+template<class Session>
+inline void close(Session& session, ReadState& state) {
+    if (!state.open) return;
+    state.open = false;
+    session.end_prompt();
+}
+
+template<class Session, class Stop>
+StepResult step(Session& session, ReadState& state, const std::vector<int32_t>& ids,
+                int64_t& pos, int64_t& remaining, int64_t chunk_cap, bool others, Stop stop) {
+    // Include the final token in the original vector but never in the read:
+    // Qwen slot_read derives ids32=tokens-pos and indexes the decode seed.
+    constexpr auto max_int = (int64_t)std::numeric_limits<int>::max();
+    if (ids.empty() || ids.size() > (size_t)max_int || pos < 0 ||
+        remaining <= 0 || pos > (int64_t)ids.size()-1 ||
+        remaining != (int64_t)ids.size()-1-pos || chunk_cap <= 0 ||
+        chunk_cap > max_int || (!state.open && pos != 0)) {
+        close(session, state);
+        return {Status::Failed, "invalid text prefill span"};
+    }
+    if (stop()) {
+        close(session, state);
+        return {Status::Cancelled, {}};
+    }
+    if (!state.open) {
+        session.prefill_from(0, false);
+        state.open = true;
+    }
+    const int64_t chunk = std::min(chunk_cap, remaining);
+    basalt::model::PrefillRequest pr;
+    pr.tokens = ids.data() + pos;
+    pr.pos = pos;
+    pr.n_tokens = (int)chunk;
+    pr.total_tokens = (int)remaining;
+    pr.rows_after = remaining - chunk;
+    pr.more = pr.rows_after > 0;
+    // Admissions can happen between the bounded passes. Permit the stock
+    // read_pause to settle the loan before any intervening windows. A sole,
+    // complete read (including the 195-token case) has neither flag set.
+    pr.between = pr.more;
+    pr.others = others;
+    pr.stop = stop;
+    const auto r = session.prefill_chunk(pr);
+    if (stop()) {
+        close(session, state);
+        return {Status::Cancelled, {}};
+    }
+    if (!r.ok()) {
+        close(session, state);
+        return {Status::Failed, r.message};
+    }
+    pos += chunk;
+    remaining -= chunk;
+    if (remaining > 0) return {Status::More, {}};
+    close(session, state);
+    return {Status::Done, {}};
+}
+
+inline uint64_t token_hash(const std::vector<int32_t>& ids) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const auto id : ids) {
+        const uint32_t v = (uint32_t)id;
+        for (unsigned bit = 0; bit < 32; bit += 8) {
+            h ^= (v >> bit) & 255u;
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+} // namespace bb88_tb_text

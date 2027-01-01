@@ -1083,7 +1083,7 @@ fn m170_serve_local(path: str, real: bool, alias: str) -> u8
     let lr = BB88Bridge.load(if real { 1u64 } else { 0u64 });
     if lr != 0 { fail Invalid { reason: "m170_bridge_load_rc=$lr" }; }
     let orc = if real {
-        BB88Bridge.open_real(std.bytes.of_str(path), chat_context, M126_CHAT_MAX_NEW_CAP, 22000u64, 5u64, 1024u64, 0u64)
+        BB88Bridge.open_real(std.bytes.of_str(path), chat_context, M126_CHAT_MAX_NEW_CAP, 22000u64, 0u64, 1024u64, 0u64)
     } else {
         BB88Bridge.open_mock(chat_context, M126_CHAT_MAX_NEW_CAP)
     };

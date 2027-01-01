@@ -29,6 +29,7 @@
 //     (session.cpp:800), end_prompt, then one-row decode windows (session.cpp:190, sampling null =
 //     greedy) emitting each token into the bounded ring until the budget or the pack's eos.
 #include "bb88_abi.hpp"
+#include "tb_text_prefill.hpp"
 #include "generic_draft_pack.hpp"
 #include "basalt/core/mf26_mistral5_draft_chain.hpp"
 #include "basalt/core/mf27_gemma4_draft_planning.hpp"
@@ -344,6 +345,8 @@ struct bb88_bridge {
     // tb_own_sessions (heap-owned, they outlive the hook), prepares them, then waits dumbly for
     // quit - Blood drives every pass through bb88_tb_exec / bb88_tb_begin / bb88_tb_end_prompt.
     bool tb_blood = false;
+    bool tb_stock_text = false, tb_trace = false;
+    int64_t tb_short_read = 64, tb_text_cap = 1024;
     int tb_mock_step[8] = {};                                  // the mock exec's per-slot step
     std::vector<std::unique_ptr<qserve::Session>> tb_own_sessions;
     struct cb_slot {
@@ -357,6 +360,7 @@ struct bb88_bridge {
         int32_t prev = 0;
         std::vector<int32_t> gen;
         bool in_prefill = true;
+        bb88_tb_text::ReadState stock_text_read;
         int64_t geni_gen = 0;             // M205/M176: the slot's GENI generation, advancing on every (re)bind
     };
     std::vector<std::unique_ptr<cb_slot>> slots;
@@ -1796,17 +1800,41 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
             std::vector<int> chunks;        // the read window's row count (decode windows: 1)
             std::vector<int32_t> outs((size_t) N, 0);
             ss.reserve((size_t) N); rq.reserve((size_t) N); slot_of.reserve((size_t) N);
+            const int active_at_start = b->cb_active.load(std::memory_order_acquire);
             for (int s = 0; s < N; ++s) {
                 bb88_bridge::cb_slot& sl = *b->slots[s];
                 if (sl.state != 1) continue;
                 any_busy = true;
                 qserve::Session& session = *sessions[s];
                 if (sl.cancel.load() || b->quit.load(std::memory_order_acquire)) {
+                    bb88_tb_text::close(session, sl.stock_text_read);
                     sl.state = 3; b->cb_active.fetch_sub(1); continue;
                 }
                 if (sl.in_prefill && sl.remaining <= 0) { session.end_prompt(); sl.in_prefill = false; }
                 if (sl.in_prefill) {
-                    if (!sl.req.geni_blob.empty()) {
+                    if (sl.stock_text_read.open || bb88_tb_text::start(
+                            b->tb_stock_text, !sl.req.geni_blob.empty(), active_at_start,
+                            sl.pos, sl.remaining, b->tb_short_read)) {
+                        const int64_t at = sl.pos;
+                        const auto tr = bb88_tb_text::step(session, sl.stock_text_read,
+                            sl.req.tokens, sl.pos, sl.remaining, b->tb_text_cap,
+                            active_at_start > 1, [&] {
+                                return sl.cancel.load(std::memory_order_acquire) != 0 ||
+                                       b->quit.load(std::memory_order_acquire);
+                            });
+                        if (b->tb_trace) std::fprintf(stderr,
+                            "b1 tb text read slot=%d pos=%lld next=%lld remaining=%lld state=%d\n",
+                            s, (long long)at, (long long)sl.pos,
+                            (long long)sl.remaining, (int)tr.status);
+                        if (tr.status == bb88_tb_text::Status::Done) sl.in_prefill = false;
+                        else if (tr.status == bb88_tb_text::Status::Cancelled) {
+                            sl.in_prefill = false; sl.state = 3; b->cb_active.fetch_sub(1);
+                        } else if (tr.status == bb88_tb_text::Status::Failed) {
+                            sl.in_prefill = false; sl.state = 2; b->cb_active.fetch_sub(1);
+                            bb88_set_err_locked(b, "tb text prefill: " + tr.error);
+                            tb_fail = b->err;
+                        }
+                    } else if (!sl.req.geni_blob.empty()) {
                         // M205/M176: a VISION slot's prompt read is its OWN prefill_chunk call carrying
                         // the slot's OWN GENI records as PrefillImageSpans - the per-slot fallback. The
                         // M172 batched reading window's DecodeRequest carries no images, so the vision
@@ -1895,7 +1923,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
             }
             // ONE tensor-level batch pass across every decode-ready AND prompt-reading slot (stock's
             // mature batch path). The width counter records the ACTUAL rows per pass.
-            if (!ss.empty()) {
+            if (tb_fail.empty() && !ss.empty()) {
                 b->tb_passes++;
                 b->tb_width_sum += (uint64_t) ss.size();
                 if ((uint64_t) ss.size() > b->tb_width_max) b->tb_width_max = (uint64_t) ss.size();
@@ -1962,11 +1990,20 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                                 sl.ring_count++;
                                 b->stats.emitted++;
                                 sl.gen.push_back(outs[(size_t) slot_of[i]]);
+                                if (b->tb_trace && sl.produced == 0) std::fprintf(stderr,
+                                    "b1 tb first decode slot=%d n=%llu input_hash=%016llx pos=%lld seed=%d first=%d\n",
+                                    slot_of[i], (unsigned long long)sl.req.tokens.size(),
+                                    (unsigned long long)bb88_tb_text::token_hash(sl.req.tokens),
+                                    (long long)sl.p, (int)sl.prev, (int)outs[(size_t) slot_of[i]]);
                                 sl.prev = outs[(size_t) slot_of[i]]; sl.p += 1; sl.produced += 1; sl.step += 1;
                             }
                         }
                     }
                 }
+            }
+            if (!tb_fail.empty() || b->quit.load(std::memory_order_acquire)) {
+                for (int s = 0; s < N; ++s)
+                    bb88_tb_text::close(*sessions[s], b->slots[s]->stock_text_read);
             }
         }
         // M238 fail-fast: the batch decode failed - the REAL underlying error is in b->err (kept
@@ -2416,6 +2453,7 @@ static int bb88_nvml_enum(std::vector<bb88_card>& out, std::string& err) {
 
 struct bb88_cfg {
     int64_t max_context = 4096, max_new_cap = 64, prefill_chunk = 1024;
+    bool spec_given = false;
     int spec = 5, expert_cache = 0, gpu_index = -1, idle_min_free_mib = 22000, force = 0;
     std::string expert_profile, gpu_uuid, gpu_pci;
 };
@@ -3141,7 +3179,9 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
     // unchanged (the verify confirms the argmax regardless of width); only the window width, offered
     // and timing change. Together with M116's draft_end cap (max_window()-1 = 6 here) the bridge's
     // n_drafted reaches 6 and its width profile matches stock's.
-    if (bb88_env_value("BLOOD_M117_SPEC_GIVEN") == "1") o.spec_given = true;
+    if (c.spec_given) o.spec_given = true;
+    if (b->tb_trace) std::fprintf(stderr, "b1 tb options spec=%d given=%d stock_text=%d\n",
+        o.spec, (int)o.spec_given, (int)b->tb_stock_text);
     // M119: stock-equivalent prefill plan (opt-in BLOOD_M119_PREFILL_STOCK=1, default off = the bridge's
     // current prefill_chunk=b->prefill_chunk (1024), prefill_given=true). Stock serves with no explicit
     // --prefill, so resolve_model_options (options.cpp:45-48, !prefill_given) sets prefill_auto=true,
@@ -3169,6 +3209,7 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
     // read_windows; 0 sends every read through the batched read_prompt/MMQ path. Unset = the default 64.
     { const char* m122_sr = std::getenv("BLOOD_M122_SHORT_READ");
       if (m122_sr != nullptr && m122_sr[0]) { const long long m122_sr_v = std::strtoll(m122_sr, nullptr, 10); if (m122_sr_v >= 0) o.short_read = m122_sr_v; } }
+    b->tb_short_read = o.short_read;
     o.greedy = true;
     o.kv = "fp16";       // explicit v0.12 default, match the stock comparator
     o.prompt_cache = 0;  // mailbox rereads each prompt; do not allocate unused stock checkpoints
@@ -3631,30 +3672,41 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     if (b->prefill_chunk > b->max_context) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
 
     bb88_cfg c;
-    c.spec = (lim && lim->spec > 0) ? lim->spec : 5;
-    if (c.spec < 2) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
+    // Resolve the real lane before interpreting zero: native M170 has no draft
+    // windows, while the legacy serial and Blood scheduler ABI default remains 5.
+    b->batch_n = bb88_m164_batch_from_env();
+    b->tb_n = bb88_m170_tb_from_env();
+    b->tb_blood = bb88_env_value("BLOOD_M174_BLOOD_SCHED") == "1";
+    b->tb_text_cap = b->prefill_chunk;
+    const int spec_override = bb88_config_width();
+    const bool spec_mode = bb88_env_value("BLOOD_BB88_SPEC_MODE") == "1";
+    const bool adaptive = bb88_env_value("BLOOD_BB88_ADAPTIVE") == "1";
+    const auto spec = bb88_tb_text::spec_plan(lim ? lim->spec : -1,
+        b->tb_n, b->tb_blood,
+        spec_mode, adaptive, spec_override,
+        m157_shared_on, bb88_env_value("BLOOD_M117_SPEC_GIVEN") == "1");
+    if (!spec.valid) { delete b; if (!m157_will_proxy) g_busy = 0; return BB88_RC_LIMIT; }
+    c.spec = spec.requested;
+    c.spec_given = spec.given;
+    b->tb_stock_text = c.spec == 0 && c.spec_given;
+    b->tb_trace = b->tb_n > 1 && !b->tb_blood && bb88_env_value("BLOOD_B1_TB_TRACE") == "1";
     // M99: the opt-in native speculative mode (the explicit external flag, exactly "1"). Default
     // off = the one-row greedy decode windows; on = the native dflash2 speculative path. The verify
     // window's draft count is the Options.spec (c.spec); BLOOD_BB88_SPEC_WIDTH can narrow it.
     b->spec_width = c.spec;
     {
-        b->spec_mode = bb88_env_value("BLOOD_BB88_SPEC_MODE") == "1";
-        { const int w = bb88_config_width(); if (w > 0) b->spec_width = w; }
+        b->spec_mode = spec_mode;
+        if (spec_override > 0) b->spec_width = spec_override;
         // M100: the opt-in adaptive verify width (on top of spec_mode). Exactly "1" = the DraftPolicy
         // picks each window's width from the drafts' chances; unset = the M99 fixed width.
-        b->adaptive = bb88_env_value("BLOOD_BB88_ADAPTIVE") == "1";
+        b->adaptive = adaptive;
         // M101: the opt-in large logical prompt read. Exactly "1" = one prefill_chunk for the whole
         // span (the stock solo read's shape); unset = the default fixed split.
         b->prefill_large = bb88_env_value("BLOOD_BB88_PREFILL_MODE") == "1";
     }
     // M164: the continuous-batching slot count (BLOOD_M164_BATCH, 1..8). >1 = N serve::Session
     // slots over the ONE Engine (weights loaded once); the serve hook runs bb88_cb_loop.
-    b->batch_n = bb88_m164_batch_from_env();
-    // M170: the tensor-level batched slot count (BLOOD_M170_TENSOR_BATCH, 1..8). >1 wins: the
-    // serve hook runs bb88_tb_loop (ONE stock decode_batch + ONE decode_kept per pass across the
-    // decode-ready slots - the tensor-level batched decode pass).
-    b->tb_n = bb88_m170_tb_from_env();
-    b->tb_blood = bb88_env_value("BLOOD_M174_BLOOD_SCHED") == "1";
+    // M170/M164 lane selection was captured above, before resolving the spec contract.
     const int real_slot_n = b->tb_n > 1 ? b->tb_n : b->batch_n;
     if (real_slot_n > 1) {
         b->slots.reserve((size_t) real_slot_n);
@@ -4034,7 +4086,7 @@ extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, 
     sl.cancel.store(0);
     const int64_t nn = (int64_t) n;
     sl.pos = 0; sl.remaining = nn - 1; sl.p = nn - 1; sl.prev = sl.req.tokens[(size_t)(nn - 1)];
-    sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true;
+    sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true; sl.stock_text_read.open = false;
     // M205/M176: a bare enqueue is a fresh text-only request on this slot - the slot's previous GENI
     // inbox (if any) is cleared, so the slot's prefill carries no stale image spans.
     sl.req.geni_blob.clear(); sl.req.geni_recs.clear(); sl.req.geni_runs.clear();
@@ -4084,7 +4136,7 @@ extern "C" int bb88_tb_enqueue_embeds(bb88_bridge* b, int slot, const int32_t* t
     sl.cancel.store(0);
     const int64_t nn = (int64_t) n;
     sl.pos = 0; sl.remaining = nn - 1; sl.p = nn - 1; sl.prev = sl.req.tokens[(size_t)(nn - 1)];
-    sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true;
+    sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true; sl.stock_text_read.open = false;
     // M205/M176: the slot's OWN GENI inbox - the validated records/runs/starts, the pad id, the
     // slot's generation (geni_gen advances; the inbox is only valid for THIS request).
     sl.req.geni_blob.assign(geni_blob, geni_blob + blob_len);
