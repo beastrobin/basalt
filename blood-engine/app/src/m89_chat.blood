@@ -2355,7 +2355,7 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
 }
 
 fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
-    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, MuseTok, GemmaTok, MistralTok, GlmTok, FlashTok, FamilyUtilTok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, MuseTok, GemmaTok, MistralTok, GlmTok, FlashTok, FamilyUtilTok, Ds41Tok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
     let use_m175 = m175_native_packread();
     let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
@@ -2366,6 +2366,9 @@ fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
     let ink_kv=pack.meta.get_view("gguf_kv")??std.json.Value.Null;
     if (ink_kv.get_view("general.architecture")??std.json.Value.Null).as_str().unwrap_or("")=="inkling2" {
         return m89_inkling_serve_local(path,real,alias)?;
+    }
+    if (ink_kv.get_view("general.architecture")??std.json.Value.Null).as_str().unwrap_or("")=="deepseek41" {
+        return ds41_serve_local(id,pack,path,real,alias)?;
     }
     // M136: the CP1 registry identity of the served pack - the /v1/models row carries it
     let layout_text = "";
@@ -2414,7 +2417,7 @@ fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
     if chat_arch == "glm5next" || chat_arch == "glm5-next" { return m89_glm_serve_local(path, real, alias)?; }
     if chat_arch == "qwen4exp" && flash_shape(pack.meta) { return flash_serve_local(id, pack, path, real, alias)?; }
     if chat_arch != "qwen4exp" {
-        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp, museglimmer, gemma4, qwen35, mistral5, inkling2 or glm5next (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
+        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp, museglimmer, gemma4, qwen35, mistral5, inkling2, deepseek41 or glm5next (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
     }
     let use_blood_reg = m180_blood_reg();
     let reg = m180_make_reg();

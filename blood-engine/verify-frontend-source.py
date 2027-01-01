@@ -11,8 +11,8 @@ def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 TOKEN_WRAPPERS = ["m316_blood_merge_table", "m317_blood_vocab_unspell", "m324_blood_merges_parse"]
 TOKEN_MACROS = ["BLOOD_M316_MERGE_TABLE=1", "BLOOD_M317_VOCAB_UNSPELL=1", "BLOOD_M324_MERGES_PARSE=1"]
 TOKEN_CPP = ["src/program/tokenizer/" + name + ".cpp" for name in
-             ("bpe", "bpe_merge", "pretok_qwen35", "pretok_glm4", "pretok_cased", "unicode_flags")] + ["src/program/json_scan.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
-TOKEN_ARCHIVE = ["include/basalt", "src/program/tokenizer", "src/program/json_scan.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
+             ("bpe", "bpe_merge", "pretok_qwen35", "pretok_glm4", "pretok_cased", "unicode_flags")] + ["src/program/json_scan.cpp", "src/models/deepseek41/tokenizer/pretok_joyai.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
+TOKEN_ARCHIVE = ["include/basalt", "src/program/tokenizer", "src/program/json_scan.cpp", "src/models/deepseek41/adapter.hpp", "src/models/deepseek41/tokenizer/pretok_joyai.cpp"] + ["src/core/"+name+".cpp" for name in TOKEN_WRAPPERS]
 
 def tokenizer_source(repo, commit, snap, nm):
     tok = snap / "tokenizer-source"
@@ -44,7 +44,8 @@ def tokenizer_source(repo, commit, snap, nm):
                  "bb_flash_template_supported","bb_flash_tok_new","bb_flash_text_safe",
                  "bb_flash_tok_vocab","bb_flash_tok_kind","bb_flash_profile_part","bb_flash_approval",
                  "bb_inkling_template_supported","bb_inkling_profile","bb_inkling_text_safe",
-                 "bb_inkling_token_class","bb_inkling_profile_part","bb_inkling_approval"):
+                 "bb_inkling_token_class","bb_inkling_profile_part","bb_inkling_approval",
+                 "pretok_joyai","bb_ds41_tok_new","bb_ds41_text_safe","bb_ds41_tok_kind","bb_ds41_tok_vocab","bb_ds41_profile_part","bb_ds41_approval"):
         if not any(re.search(r"\bT\s+.*"+re.escape(rule),line) for line in symbols.splitlines()):
             raise RuntimeError("tokenizer actual linked object symbol absent: "+rule)
     return files, proof

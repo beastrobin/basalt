@@ -116,6 +116,7 @@ using namespace session_detail;
 class Session final : public model::BatchSession {
 public:
     explicit Session(DsModel& m) : m_(m), g_(m.geo()) {}
+    int64_t bridge_context() const { return batch_context(); } // actual allocated model context for bounded bridge
     // session.cpp
     ~Session() override;
     void free_card(int c);

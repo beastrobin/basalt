@@ -245,9 +245,9 @@ $tokWrappers=@('m316_blood_merge_table','m317_blood_vocab_unspell','m324_blood_m
 $tokFlags=@('BLOOD_M316_MERGE_TABLE=1','BLOOD_M317_VOCAB_UNSPELL=1','BLOOD_M324_MERGES_PARSE=1')
 $tokCpp=@('src/program/tokenizer/bpe.cpp','src/program/tokenizer/bpe_merge.cpp',
     'src/program/tokenizer/pretok_qwen35.cpp','src/program/tokenizer/pretok_glm4.cpp','src/program/tokenizer/pretok_cased.cpp',
-    'src/program/tokenizer/unicode_flags.cpp','src/program/json_scan.cpp')
+    'src/program/tokenizer/unicode_flags.cpp','src/program/json_scan.cpp','src/models/deepseek41/tokenizer/pretok_joyai.cpp')
 $tokCpp+=@($tokWrappers|ForEach-Object {"src/core/$_.cpp"})
-Checked $git (@('-c','core.autocrlf=false','-c','core.eol=lf','-C',$repo,'archive','--format=tar','-o',$archive,$head,'include/basalt','src/program/tokenizer','src/program/json_scan.cpp')+
+Checked $git (@('-c','core.autocrlf=false','-c','core.eol=lf','-C',$repo,'archive','--format=tar','-o',$archive,$head,'include/basalt','src/program/tokenizer','src/program/json_scan.cpp','src/models/deepseek41/adapter.hpp','src/models/deepseek41/tokenizer/pretok_joyai.cpp')+
     @($tokWrappers|ForEach-Object {"src/core/$_.cpp"}))
 Checked (Get-Command tar.exe -ErrorAction Stop).Source @('-xf',$archive,'-C',$tokRoot)
 $tok=Join-Path $tokRoot 'src/program/tokenizer'

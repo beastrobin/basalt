@@ -42,6 +42,8 @@ namespace basalt::core::m312 { uint64_t calls(); }
 #include "flashnext_native.hpp"
 #include "inkling_start_limits.hpp"
 #include "inkling_real_native.hpp"
+#include "ds41_native.hpp"
+#include "models/deepseek41/session_internal.hpp"
 // The native candidate requires model_glm5next; match its unconditional private
 // MF8 definition while including its inline CacheDims::n_pools definition.
 #pragma push_macro("BLOOD_MF8_GLM5NEXT_SESSION")
@@ -221,6 +223,7 @@ struct bb88_bridge {
     // the keep-alive server).
     bool inkling_profile = false; // dedicated, externally approved serial profile
     bool flash_next_profile = false; // dedicated, externally approved serial profile
+    bool ds41_real_profile = false; // dedicated operator-approved serial configuration
     int shared_role = 0;
     bb88_bridge* shared_proxy_to = nullptr;
     int64_t prefill_chunk = 1024;
@@ -460,8 +463,8 @@ extern "C" int bb88_shared_attach_ex(const char* path, int64_t forced_size, uint
             if (out_refcount) *out_refcount = g_shared.refcount;
             return BB88_RC_LIMIT;
         }
-        if ((g_shared.server && g_shared.server->inkling_profile) ||
-            (server_handle && ((bb88_bridge*)(uintptr_t)server_handle)->inkling_profile)) return BB88_RC_LIMIT;
+        if ((g_shared.server && (g_shared.server->inkling_profile || g_shared.server->ds41_real_profile)) ||
+            (server_handle && (((bb88_bridge*)(uintptr_t)server_handle)->inkling_profile || ((bb88_bridge*)(uintptr_t)server_handle)->ds41_real_profile))) return BB88_RC_LIMIT;
         g_shared.refcount++;
         g_shared.hits++;
         if (server_handle == 0) return BB88_RC_ERR;
@@ -470,7 +473,7 @@ extern "C" int bb88_shared_attach_ex(const char* path, int64_t forced_size, uint
         att->shared_proxy_to = g_shared.server;
     } else {
         if (server_handle == 0) return BB88_RC_ERR;
-        if (((bb88_bridge*)(uintptr_t)server_handle)->inkling_profile) return BB88_RC_LIMIT;
+        if ((((bb88_bridge*)(uintptr_t)server_handle)->inkling_profile || ((bb88_bridge*)(uintptr_t)server_handle)->ds41_real_profile)) return BB88_RC_LIMIT;
         g_shared.present = true;
         g_shared.key_path = path;
         g_shared.key_size = size;
@@ -872,7 +875,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                              const std::function<void()>& reset_hook,
                              const std::function<void(const int32_t*, int)>& note_prompt_fn,
                              const char* hostdiag_family=nullptr) {
-    b->dynamic_image_ready=!b->flash_next_profile && hostdiag_family==nullptr && b->mode==BB88_MODE_REAL && b->shared_role==0 && b->batch_n==1 && b->tb_n==1;
+    b->dynamic_image_ready=!b->flash_next_profile && !b->inkling_profile && !b->ds41_real_profile && hostdiag_family==nullptr && b->mode==BB88_MODE_REAL && b->shared_role==0 && b->batch_n==1 && b->tb_n==1;
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     while (true) {
@@ -892,7 +895,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             b->pending = bb88_request();
             // This route clears cancellation at admission, not dequeue,
             // so an immediate client cancel is not lost.
-            if (!b->flash_next_profile && !b->inkling_profile && b->generic_draft == basalt::bridge::generic_draft::Family::None) b->cancel.store(0);
+            if (!b->flash_next_profile && !b->inkling_profile && !b->ds41_real_profile && b->generic_draft == basalt::bridge::generic_draft::Family::None) b->cancel.store(0);
             b->stats.requests++;
             b->stats.resets++;
             bb88_adopt_geni(b, req);   // M173/M158: the request's GENI inbox becomes the bridge's
@@ -909,6 +912,13 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             size_t free_b=0,total_b=0;
             if (cudaMemGetInfo(&free_b,&total_b)!=cudaSuccess || !basalt::flash_profile::ready_floor(free_b)) {
                 bb88_set_err(b,"FlashNext real runtime resource floor");
+                bb88_set_state(b,BB88_STATE_FAILED);return 1;
+            }
+        }
+        if (b->ds41_real_profile) {
+            size_t free_b=0,total_b=0;
+            if (cudaMemGetInfo(&free_b,&total_b)!=cudaSuccess || !basalt::ds41_profile::ready_floor(free_b)) {
+                bb88_set_err(b,"DS41 real runtime resource floor");
                 bb88_set_state(b,BB88_STATE_FAILED);return 1;
             }
         }
@@ -938,7 +948,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
 
         std::string fail;
         const bool generic_draft = b->generic_draft != basalt::bridge::generic_draft::Family::None;
-        bool cancelled = (generic_draft || b->flash_next_profile || b->inkling_profile) && b->cancel.load(std::memory_order_acquire);
+        bool cancelled = (generic_draft || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) && b->cancel.load(std::memory_order_acquire);
         const int64_t n = (int64_t) req.tokens.size();
         int64_t pos = 0, remaining = n - 1;
         // M112: the opt-in stock-equivalent greedy req sampling configuration. Stock serve hands the decode
@@ -1920,7 +1930,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
 #else
     constexpr bool b3_trace = false;
 #endif
-    b->dynamic_image_ready=b->mode==BB88_MODE_REAL && b->shared_role==0 && b->batch_n==1 && !b->tb_blood;
+    b->dynamic_image_ready=!b->ds41_real_profile && b->mode==BB88_MODE_REAL && b->shared_role==0 && b->batch_n==1 && !b->tb_blood;
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     const int N = b->tb_n;
@@ -2912,11 +2922,37 @@ static int64_t bb88_pack_eos(const std::string& pack) {
 // prefill_chunk). The strict card gate already ran (guard_passed); the mask is the pinned single visible
 // device (index 0 under it). No CUDA kernel edits, no stock GPU selection that changes the mask.
 static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card& card, const bp::GpuCard& info,
-                             const std::string& arch, const basalt::inkling_profile::PackPin* ink_pin) {
+                             const std::string& arch, const basalt::inkling_profile::PackPin* ink_pin, basalt::ds41_profile::PackPin* ds41_pack) {
     using namespace basalt::model;
+    namespace ds=basalt::ds41_profile;
+    ds::PackPin ranking_pin,draft_ranking_pin;
+    ds::RamScope ds_ram;
+    std::string ds_profile_dir,ds_ranking,ds_draft_ranking;
+    if (b->ds41_real_profile) {
+        const char* root=std::getenv("BLOOD_BASALT_ROOT");
+        if (arch!="deepseek41" || !ds41_pack || !root || !*root || !ds::scope_env()) {
+            bb88_set_err(b,"DS41 real profile root/architecture refused");
+            bb88_set_state(b,BB88_STATE_FAILED);return;
+        }
+        ds_profile_dir=std::string(root)+"/data/profiles";
+        ds_ranking=ds_profile_dir+"/deepseek41-40x384.prof";
+        ds_draft_ranking=ds_profile_dir+"/deepseek41-dspark-3x128.prof";
+        if(!ds41_pack->same(b->pack) ||
+           !ranking_pin.open_profile(ds_ranking,122900,"4acb3b1defb9a2fc791b7e6a0a86fbec69577903b7df76bcca36e9375bce87c4") ||
+           !draft_ranking_pin.open_profile(ds_draft_ranking,3092,"c19861de959fc354187296dfe07f14524781ca712d7a001610c7e71206294bcd")) {
+            bb88_set_err(b,"DS41 real pinned profile identity refused");
+            bb88_set_state(b,BB88_STATE_FAILED);return;
+        }
+    }
     basalt::models::register_builtin_models();
     namespace gd = basalt::bridge::generic_draft;
     const bool draft = b->spec_mode != 0;
+    if (b->ds41_real_profile && (draft||b->adaptive||b->batch_n!=1||b->tb_n!=1||b->shared_role!=0||
+        c.spec!=0||!c.spec_given||c.expert_cache!=ds::slots||b->max_context!=ds::context||
+        b->max_new_cap!=ds::cap||b->prefill_chunk!=ds::prefill)) {
+        bb88_set_err(b,"DS41 real serial options refused");
+        bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     if (b->adaptive ||
         (draft && (bb88_env_value("BLOOD_BB88_GENERIC_DRAFT") != "1" ||
                    (arch != "gemma4" && arch != "mistral5") ||
@@ -2991,6 +3027,12 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
         bb88_set_state(b,BB88_STATE_FAILED);
         return;
     }
+    if (b->ds41_real_profile && (desc.n_vocab!=ds::vocab || desc.n_layers!=40 ||
+        desc.n_embd!=5120 || desc.n_expert!=384 || desc.n_expert_used!=6 ||
+        desc.n_ff_exp!=2304 || desc.context_length!=1048576)) {
+        bb88_set_err(b,"DS41 real model geometry refused");
+        bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     if (desc.n_vocab <= 0) {
         bb88_set_err(b, "generic: " + arch + " describes no vocabulary");
         bb88_set_state(b, BB88_STATE_FAILED);
@@ -3035,6 +3077,10 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     if(ink_bounded&&(b->eos_ids.size()!=1||b->eos_ids[0]!=basalt::inkling_profile::eos)){
         bb88_set_err(b,"Inkling2 exact EOS refused");bb88_set_state(b,BB88_STATE_FAILED);return;
     }
+    if (b->ds41_real_profile && (b->eos_ids.size()!=1 || b->eos_ids[0]!=1)) {
+        bb88_set_err(b,"DS41 real EOS profile refused");
+        bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     // the geometry the generic route runs with: greedy (spec 0), the bridge's max_context bounded by the
     // model's own, one resident session, the pinned single card.
     std::unique_ptr<bp::CommonOptions> own = adapter->make_options();
@@ -3077,6 +3123,10 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
             bb88_set_err(b,"generic Inkling2: RAM reserve refused");bb88_set_state(b,BB88_STATE_FAILED);return;
         }
         ik::options(o,ink_ram.reserve);o.suffix_draft=0;
+    }
+    if (b->ds41_real_profile && (!ds::bind_options(o,ds_ranking) || !ds_ram.enter())) {
+        bb88_set_err(b,"DS41 real options / RAM reserve refused");
+        bb88_set_state(b,BB88_STATE_FAILED);return;
     }
     if (const auto code = adapter->finish_flags(o); code && *code != 0) {
         bb88_set_err(b, "generic: " + arch + " flag validation failed: " + std::to_string(*code));
@@ -3157,6 +3207,27 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     basalt::model::Result r;
     const Bb88HostGateDiag host_load_diag(arch.c_str());
     try {
+        if (b->ds41_real_profile) {
+            size_t free_b=0,total_b=0;
+            // The exact stock planner may scan F32 router payload. This is only
+            // reachable with separately approved external stock-plan evidence.
+            std::string still_approved;ds::PlanNeed need;
+            if (b->quit.load()||!ds::scope_env()||!ds::approval(still_approved)||!ds::external_plan(still_approved)||
+                !ds::bind_request(o,lreq,ds_profile_dir)||
+                !ds41_pack->same(b->pack)||!ranking_pin.same(ds_ranking)||!draft_ranking_pin.same(ds_draft_ranking)||
+                cudaMemGetInfo(&free_b,&total_b)!=cudaSuccess ||
+                !ds::live_plan(*adapter,o,lreq,model_file,*ds41_pack,(uint64_t)free_b,(uint64_t)total_b,need)) {
+                bb88_set_err(b,"DS41 real live stock plan refused");
+                bb88_set_state(b,BB88_STATE_FAILED);return;
+            }
+            size_t fresh_b=0,fresh_total=0;
+            if (b->quit.load()||!ds::scope_env()||!ds41_pack->same(b->pack)||!ranking_pin.same(ds_ranking)||!draft_ranking_pin.same(ds_draft_ranking)||
+                cudaMemGetInfo(&fresh_b,&fresh_total)!=cudaSuccess||fresh_b<free_b||fresh_total!=total_b||
+                !ds::live_memory(fresh_b,need.host,need.gpu)) {
+                bb88_set_err(b,"DS41 real pinned input/profile or resource changed");
+                bb88_set_state(b,BB88_STATE_FAILED);return;
+            }
+        }
         r = adapter->start(lreq, started);
     } catch (const std::exception& e) {
         bb88_set_err(b, std::string("generic: start threw: ") + e.what());
@@ -3182,6 +3253,12 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
         }
         loaded_context = static_cast<int64_t>(owner->caches().context());
     }
+    auto* ds_owner=b->ds41_real_profile?dynamic_cast<basalt::models::deepseek41::Session*>(session):nullptr;
+    if (b->ds41_real_profile && (b->quit.load()||!ds_owner||started.sessions.size()!=1 || loaded_context!=ds::context ||
+        ds_owner->bridge_context()!=ds::context || session->max_window()!=1)) {
+        bb88_set_err(b,"DS41 real allocated context/session refused");
+        bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     if (loaded_context != 0) b->max_context = std::min(b->max_context, loaded_context);
     if (const basalt::model::Result pr = session->prepare(); !pr.ok()) {
         bb88_set_err(b, "generic: session prepare: " + pr.message);
@@ -3191,6 +3268,14 @@ static void bb88_run_generic(bb88_bridge* b, const bb88_cfg& c, const bb88_card&
     if(ink_bounded){ik::Room after;if(session->max_window()!=1||!ink_sample(after)||!ink::runtime_room(after,ink_ram.reserve)){
         bb88_set_err(b,"generic Inkling2: post-prepare headroom or greedy window refused");bb88_set_state(b,BB88_STATE_FAILED);return;
     }}
+    if (b->ds41_real_profile) {
+        size_t free_b=0,total_b=0;
+        if (b->quit.load()||ds_owner->bridge_context()!=ds::context || session->max_window()!=1 ||
+            cudaMemGetInfo(&free_b,&total_b)!=cudaSuccess || !ds::ready_floor(free_b)) {
+            bb88_set_err(b,"DS41 real post-prepare resource floor refused");
+            bb88_set_state(b,BB88_STATE_FAILED);return;
+        }
+    }
     if(glm_bounded && (basalt::platform::available_memory()<gl::ram_floor ||
                        session->max_window()!=1)) {
         bb88_set_err(b,"generic GLM: post-prepare RAM floor or greedy window refused");
@@ -3231,6 +3316,11 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
     flash::RamScope flash_ram;
     if (b->flash_next_profile && !flash_pack.open(b->pack)) {
         bb88_set_err(b,"FlashNext exact pack identity refused");
+        bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
+    basalt::ds41_profile::PackPin ds41_pack;
+    if (b->ds41_real_profile && !ds41_pack.open(b->pack)) {
+        bb88_set_err(b,"DS41 real exact pack identity refused");
         bb88_set_state(b,BB88_STATE_FAILED);return;
     }
     bb88_card card;
@@ -3482,8 +3572,12 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
     if (b->inkling_profile!=(pack_arch=="inkling2")) {
         bb88_set_err(b,"Inkling2 actual architecture/profile refused");bb88_set_state(b,BB88_STATE_FAILED);return;
     }
+    if (b->ds41_real_profile && pack_arch!="deepseek41") {
+        bb88_set_err(b,"DS41 real architecture refused");
+        bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     if (pack_arch != "qwen4exp") {
-        bb88_run_generic(b, c, card, info, pack_arch, b->inkling_profile?&ink_pack:nullptr);
+        bb88_run_generic(b, c, card, info, pack_arch, b->inkling_profile?&ink_pack:nullptr, b->ds41_real_profile?&ds41_pack:nullptr);
         return;
     }
     // M104: the expert-profile lookup is Qwen-specific (qwen::cli::profile_key over the pack meta); it runs
@@ -4010,6 +4104,8 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     const bool m157_shared_on = bb88_env_value("BLOOD_M139_SHARED_ENGINE") == "1";
     const bool flash_requested = std::getenv("BLOOD_FLASHNEXT_REAL_PROFILE") != nullptr;
     const bool ink_requested = std::getenv("BLOOD_INKLING_REAL_PROFILE") != nullptr;
+    const bool ds41_requested = std::getenv("BLOOD_DS41_REAL_PROFILE") != nullptr;
+    if (int(flash_requested)+int(ink_requested)+int(ds41_requested)>1) return BB88_RC_LIMIT;
     namespace ink=basalt::inkling_profile;
     if (pack_bytes==ink::pack_bytes&&!ink_requested) return BB88_RC_LIMIT;
     if (ink_requested){
@@ -4030,6 +4126,15 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
             (lim->expert_profile && lim->expert_profile[0]) ||
             m157_shared_on || !flash::scope_env()) return BB88_RC_LIMIT;
     }
+    if(pack_bytes==basalt::ds41_profile::pack_bytes && !ds41_requested)return BB88_RC_LIMIT;
+    if(ds41_requested) {
+        namespace ds=basalt::ds41_profile;
+        std::string external_stock;
+        if(!ds::scope_env()||!ds::approval(external_stock)||!ds::external_plan(external_stock)||pack_bytes!=ds::pack_bytes||
+           lim->spec!=0||lim->max_context!=ds::context||lim->max_new_cap!=ds::cap||
+           lim->prefill_chunk!=ds::prefill||lim->expert_cache!=ds::slots||lim->idle_min_free_mib!=92160||
+           (lim->expert_profile&&lim->expert_profile[0])||m157_shared_on||!ds::scope_env())return BB88_RC_LIMIT;
+    }
     bool m157_will_proxy = false;
     if (m157_shared_on) {
         std::lock_guard<std::mutex> g(g_shared.m);
@@ -4046,6 +4151,7 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     b->pack = pack_path;
     b->flash_next_profile = flash_requested;
     b->inkling_profile = ink_requested;
+    b->ds41_real_profile=ds41_requested;
     b->max_context = (lim && lim->max_context > 0) ? lim->max_context : 4096;
     if (b->max_context > kFixtureContextCap) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
     b->max_new_cap = (lim && lim->max_new_cap > 0) ? lim->max_new_cap : 64;
@@ -4064,7 +4170,7 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     const int spec_override = bb88_config_width();
     const bool spec_mode = bb88_env_value("BLOOD_BB88_SPEC_MODE") == "1";
     const bool adaptive = bb88_env_value("BLOOD_BB88_ADAPTIVE") == "1";
-    const auto spec = (b->flash_next_profile||b->inkling_profile)
+    const auto spec = (b->flash_next_profile||b->inkling_profile||b->ds41_real_profile)
         ? bb88_tb_text::SpecPlan{0,true,b->batch_n==1 && b->tb_n==1 && !b->tb_blood &&
                                       !spec_mode && !adaptive && spec_override==0 && !m157_shared_on}
         : bb88_tb_text::spec_plan(lim ? lim->spec : -1,
@@ -4074,7 +4180,7 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     if (!spec.valid) { delete b; if (!m157_will_proxy) g_busy = 0; return BB88_RC_LIMIT; }
     c.spec = spec.requested;
     c.spec_given = spec.given;
-    b->tb_stock_text = !b->flash_next_profile && !b->inkling_profile && c.spec == 0 && c.spec_given;
+    b->tb_stock_text = !b->flash_next_profile && !b->inkling_profile && !b->ds41_real_profile && c.spec == 0 && c.spec_given;
     b->tb_trace = b->tb_n > 1 && !b->tb_blood && bb88_env_value("BLOOD_B1_TB_TRACE") == "1";
     // M99: the opt-in native speculative mode (the explicit external flag, exactly "1"). Default
     // off = the one-row greedy decode windows; on = the native dflash2 speculative path. The verify
@@ -4152,10 +4258,10 @@ extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int ma
         if (tokens[i] < 0 || (int64_t) tokens[i] >= b->vocab) return BB88_RC_LIMIT;
     }
     const bool generic_draft = b->generic_draft != basalt::bridge::generic_draft::Family::None;
-    if ((generic_draft || b->flash_next_profile || b->inkling_profile) && b->ring_count != 0) return BB88_RC_BUSY;  // drain the preceding terminal reply first
+    if ((generic_draft || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) && b->ring_count != 0) return BB88_RC_BUSY;  // drain the preceding terminal reply first
     b->pending.tokens.assign(tokens, tokens + n);
     b->pending.max_new = max_new;
-    if (generic_draft || b->flash_next_profile || b->inkling_profile) b->cancel.store(0);
+    if (generic_draft || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) b->cancel.store(0);
     b->pending_ready = true;
     b->state.store(BB88_STATE_RUNNING);
     b->cv.notify_all();
@@ -4178,7 +4284,7 @@ extern "C" int bb88_encode_image_v1(bb88_bridge* b,uint64_t version,const uint8_
         {
             auto lock=bb88_tb_host_lock(b);
             auto& box=b->vision_box;
-            if(b->mode!=BB88_MODE_REAL||!b->dynamic_image_ready||b->flash_next_profile||b->inkling_profile||b->shared_role!=0||b->batch_n!=1||b->tb_blood||b->quit.load()||b->state.load()==BB88_STATE_FAILED)return BB88_RC_ERR;
+            if(b->mode!=BB88_MODE_REAL||!b->dynamic_image_ready||b->flash_next_profile||b->inkling_profile||b->ds41_real_profile||b->shared_role!=0||b->batch_n!=1||b->tb_blood||b->quit.load()||b->state.load()==BB88_STATE_FAILED)return BB88_RC_ERR;
             if(box.reserved()||b->pending_ready||b->ring_count!=0||b->state.load()==BB88_STATE_RUNNING||b->cb_active.load()!=0)return BB88_RC_BUSY;
             if(b->state.load()!=BB88_STATE_IDLE&&b->state.load()!=BB88_STATE_DONE&&b->state.load()!=BB88_STATE_CANCELLED)return BB88_RC_BUSY;
             if(!idle_slots(b->slots)||!box.submit(input,n,cap))return BB88_RC_BUSY;
@@ -4313,7 +4419,7 @@ extern "C" int bb88_enqueue_embeds(bb88_bridge* b, const int32_t* tokens, int n,
     int vocab_now;
     {
         std::lock_guard<std::mutex> g(b->m);
-        if (b->flash_next_profile || b->inkling_profile) return BB88_RC_LIMIT;
+        if (b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) return BB88_RC_LIMIT;
         vocab_now = (int) b->vocab;
     }
     int vrc = bb88_geni_validate(tokens, n, pad_id, geni_blob, blob_len, vocab_now, recs, runs, starts, verr);

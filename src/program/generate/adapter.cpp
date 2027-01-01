@@ -19,6 +19,8 @@
 #include "basalt/model/session_check.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/model/ds41_router_plan_guard.hpp"
+#include "basalt/core/ds41_pinned_pack.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/platform/clock.hpp"
@@ -438,6 +440,28 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
 }
 
 std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& adapter) {
+    namespace ds=basalt::ds41_profile;
+    const bool requested=std::getenv("BLOOD_DS41_PLAN_ONLY_AUTH")!=nullptr ||
+        std::getenv("BLOOD_DS41_PLAN_ONLY_PROFILE")!=nullptr || std::getenv("BLOOD_DS41_PLAN_ONLY_PACK_HEADER_SHA256")!=nullptr;
+    uint64_t pack_bytes=0;
+    const bool exact=std::string_view(adapter.arch())=="deepseek41"&&
+        basalt::platform::file_size(o.model,pack_bytes)&&pack_bytes==ds::pack_bytes;
+    if(exact&&!requested)return basalt::model::memory_null_json("DS41 exact pack requires bounded one-call planner");
+    ds::PackPin pack_pin,rank_pin,draft_pin;ds::RamScope ram;
+    if(requested) {
+        if(!exact||!ds::plan_only_auth()||!o.serve||!o.greedy||!o.spec_given||o.spec!=0||
+           o.suffix_draft!=0||o.max_context!=ds::context||o.max_new!=ds::cap||o.expert_cache!=ds::slots||
+           o.batch!=1||o.kv!="fp16"||o.gpus.mode!=basalt::program::GpuMode::One||
+           o.gpus.cards.size()!=1||o.gpus.cards[0].device!=0||o.gpus.cards[0].index!=0||
+           !o.plan_reclaim.empty()||o.resident_budget!=0||o.resident_budget_given||
+           o.vision||o.vision_in_engine||!o.adapters.empty()||o.kv_host_vmm||o.kv_host_vmm_auto||
+           o.mmap_experts||o.kv_resident!=0||o.ple_io!="direct"||o.engram_cache_rows!=0||
+           o.kv_floor!=basalt::core::kKvFloorFull||!o.vram_reserve_given||
+           o.vram_reserve_mib!=ds::reserve_mib||o.ram_reserve_mib!=(int64_t)(ds::host_floor>>20)||
+           o.prompt_cache!=0||o.prompt_cache_every!=0||o.conversation_cache_mib!=0||o.conversation_cache_disk_mib!=0||
+           !pack_pin.open(o.model)||!ram.enter())
+            return basalt::model::memory_null_json("DS41 bounded planner-only profile refused");
+    }
     basalt::core::ModelFile file;
     std::string err;
     if (!file.open(o.model, err, true) || !file.load_meta(err) || !file.register_gguf_view(err))
@@ -466,6 +490,34 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
         ask.cards.push_back(r);
     }
     if (!load_request(o, file, adapter, ask.req, err)) return basalt::model::memory_null_json(err);
+    if(requested) {
+        const auto& req=ask.req;
+        const std::string rank=req.expert_profile;
+        const std::string draft_rank=req.profile_dir+"/deepseek41-dspark-3x128.prof";
+        if(!ds::plan_only_auth()||!pack_pin.same(o.model)||ask.cards.size()!=1||
+           ask.cards[0].device!=0||ask.cards[0].reclaimed!=0||!ds::live_memory(ask.cards[0].free)||
+           req.paths.size()!=1||req.paths[0]!=o.model||req.spec!=0||req.draft||req.vision||
+           req.max_context!=ds::context||req.sessions!=1||req.expert_cache!=ds::slots||
+           req.resident_budget!=0||req.kv!="fp16"||req.kv_floor!=basalt::core::kKvFloorFull||
+           req.ple_io!="direct"||req.ple_row_cache!=0||!req.vram_reserve_given||
+           req.vram_reserve_mib!=ds::reserve_mib||!req.adapters.empty()||req.kv_host_vmm||
+           req.kv_host_vmm_auto||req.mmap_experts||req.kv_resident!=0||
+           !rank_pin.open_profile(req.expert_profile,122900,"4acb3b1defb9a2fc791b7e6a0a86fbec69577903b7df76bcca36e9375bce87c4")||
+           !draft_pin.open_profile(draft_rank,3092,"c19861de959fc354187296dfe07f14524781ca712d7a001610c7e71206294bcd"))
+            return basalt::model::memory_null_json("DS41 bounded planner-only load request refused");
+        basalt::model::Ds41RouterReadGuard guard(ds::router_gguf_offset,ds::router_gguf_bytes,
+            [&pack_pin](int fd){return pack_pin.same_fd(fd);});
+        ask.ds41_router_guard=&guard;
+        if(!pack_pin.same(o.model)||!rank_pin.same(req.expert_profile)||!draft_pin.same(draft_rank))
+            return basalt::model::memory_null_json("DS41 bounded planner-only file identity refused");
+        std::string result;
+        try {result=basalt::model::memory_json(adapter,std::move(ask));}
+        catch(...) {return basalt::model::memory_null_json("DS41 bounded planner-only exception");}
+        if(!guard.complete()||!ds::plan_only_auth()||!pack_pin.same(o.model)||
+           !rank_pin.same(rank)||!draft_pin.same(draft_rank))
+            return basalt::model::memory_null_json("DS41 bounded planner-only receipt refused");
+        return result; // never reach session/model start; actual plan-only path.
+    }
     return basalt::model::memory_json(adapter, std::move(ask));
 }
 

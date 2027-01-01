@@ -1,0 +1,310 @@
+namespace bbm5a
+
+// Bounded DeepSeek4.1 plain Chat: mock default, real only exact metadata + approved stock plans.
+const DS41_CONTEXT: u64 = 2048u64
+const DS41_MAX: u64 = 64u64
+const DS41_ALIAS: str = "deepseek41-blood-mock"
+extern service Ds41Tok {
+    fn approval()->i32 = "bb_ds41_approval";
+    fn part(part:u32,bytes:[u8])->i32 = "bb_ds41_profile_part";
+    fn open(v:[u8],m:[u8],t:[u8],bos:u32,eos:u32)->u64 = "bb_ds41_tok_new";
+    fn vocab(h:u64)->u64 = "bb_ds41_tok_vocab";
+    fn safe(h:u64,s:[u8])->i32 = "bb_ds41_text_safe";
+    fn kind(h:u64,id:u32)->i32 = "bb_ds41_tok_kind";
+    fn encode(h:u64,s:[u8],mut ids:[u32])->i32 = "bb_muse_tok_encode";
+    fn decode(h:u64,ids:[u32],mut text:[u8])->i32 = "bb_muse_tok_decode";
+    fn close(h:u64) = "bb_muse_tok_free";
+}
+struct Ds41Req {prompt:str, max_new:u64, stream:bool, usage:bool}
+
+fn ds41_real_requested()->bool needs {Ds41Tok,std.sys.Env} {
+    if Ds41Tok.approval()!=1 {return false;}
+    let raw=std.sys.Env.var("BLOOD_DS41_STOCK_PLAN_JSON").unwrap_or("");
+    if raw.is_empty() || raw.len()>16384u64 {return false;}
+    let v=std.json.Value.parse(raw) ?? std.json.Value.Null;
+    let m=v.get_view("memory") ?? std.json.Value.Null;
+    let cards=m.get_view("cards") ?? std.json.Value.Null;
+    if !cards.is_array() || cards.len()!=1u64 {return false;}
+    let card=cards.at_view(0u64) ?? std.json.Value.Null;
+    let ex=card.get_view("experts") ?? std.json.Value.Null;
+    (v.get_view("arch") ?? std.json.Value.Null).as_str().unwrap_or("")=="deepseek41" &&
+    (v.get_view("spec") ?? std.json.Value.Null).as_u64().unwrap_or(9u64)==0u64 &&
+    (m.get_view("context") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)==DS41_CONTEXT &&
+    (m.get_view("kv") ?? std.json.Value.Null).as_str().unwrap_or("")=="fp16" &&
+    (m.get_view("verdict") ?? std.json.Value.Null).as_str().unwrap_or("")=="ram" &&
+    (m.get_view("planner_calls") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)==1u64 &&
+    (m.get_view("router_budget") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)==314572800u64 &&
+    (m.get_view("routers_admitted") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)==40u64 &&
+    (m.get_view("router_read_requested_bytes") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)>=10485760u64 &&
+    (m.get_view("router_read_requested_bytes") ?? std.json.Value.Null).as_u64().unwrap_or(314572801u64)<=314572800u64 &&
+    (ex.get_view("count") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)==5120u64 &&
+    (ex.get_view("full") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)==5120u64
+}
+fn ds41_shape(meta:std.json.Value)->bool {
+    let kv=meta.get_view("gguf_kv") ?? std.json.Value.Null;
+    if (kv.get_view("general.architecture") ?? std.json.Value.Null).as_str().unwrap_or("")!="deepseek41" ||
+       (kv.get_view("deepseek41.block_count") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)!=40u64 ||
+       (kv.get_view("deepseek41.expert_count") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)!=384u64 {return false;}
+    let emb=(kv.get_view("deepseek41.embedding_length") ?? std.json.Value.Null).as_u64().unwrap_or(0u64);
+    let ff=(kv.get_view("deepseek41.expert_feed_forward_length") ?? std.json.Value.Null).as_u64().unwrap_or(0u64);
+    let used=(kv.get_view("deepseek41.expert_used_count") ?? std.json.Value.Null).as_u64().unwrap_or(0u64);
+    emb>0u64 && emb<=16384u64 && ff>0u64 && ff<=16384u64 && used>0u64 && used<=384u64
+}
+
+// Plain string history only. Stock frontend late_system=false: developer -> system,
+// any later system -> user in place; no trim. Stock chat-mode encoder ignores prior
+// reasoning, inserts Assistant+close after a user only before assistant or at tail.
+fn ds41_render(tok:u64,messages:std.json.Value)->Option<str> needs {Ds41Tok} {
+    if !messages.is_array() || messages.len()<1u64 || messages.len()>16u64 {return .None;}
+    let buf:Vec<u8>=Vec.new();gemma_push(mut buf,"<｜begin▁of▁sentence｜>");
+    let previous="";
+    for i in 0u64..messages.len() {
+        let m=messages.at_view(i) ?? std.json.Value.Null;
+        if !m.is_object() {return .None;}
+        let .Some(rv)=(m.get_view("role") ?? std.json.Value.Null).as_str() else {return .None;};
+        let role=if rv=="developer" || rv=="system" {if i==0u64 {"system"} else {"user"}} else {rv};
+        if role!="system" && role!="user" && role!="assistant" {return .None;}
+        let .Some(text)=(m.get_view("content") ?? std.json.Value.Null).as_str() else {return .None;};
+        if text.len()>16384u64 || text.contains("\0") || Ds41Tok.safe(tok,std.bytes.of_str(text))!=1 {return .None;}
+        let keys=2u64;
+        if m.get_view("reasoning_content") is .Some(rc) {
+            if role!="assistant" {return .None;};
+            let .Some(rs)=rc.as_str() else {return .None;};
+            if rs.len()>16384u64 || rs.contains("\0") || Ds41Tok.safe(tok,std.bytes.of_str(rs))!=1 {return .None;}; keys+=1u64;
+        }
+        if m.len()!=keys {return .None;}
+        let last=i+1u64==messages.len();
+        if last && role!="user" {return .None;} // no assistant prefill
+        if i==0u64 && role=="assistant" {return .None;}
+        if role=="system" {gemma_push(mut buf,"<｜System｜>");}
+        if role=="user" {if previous=="user" {gemma_push(mut buf,"\n\n");} else {gemma_push(mut buf,"<｜User｜>");}}
+        gemma_push(mut buf,text);
+        if role=="assistant" {gemma_push(mut buf,"<｜end▁of▁sentence｜>");}
+        if role=="user" {
+            let next=messages.at_view(i+1u64) ?? std.json.Value.Null;
+            let nr=(next.get_view("role") ?? std.json.Value.Null).as_str().unwrap_or("");
+            if last || nr=="assistant" {gemma_push(mut buf,"<｜Assistant｜></think>");}
+        }
+        previous=role;
+        if buf.len()>262144u64 {return .None;}
+    }
+    .Some(std.text.from_utf8_slice(buf.view_of()) ?? "")
+}
+fn ds41_parse(tok:u64,raw:str,alias:str)->Option<Ds41Req> needs {Ds41Tok} {
+    let v=std.json.Value.parse(raw) ?? std.json.Value.Null;
+    if !v.is_object() || ((v.get_view("model") ?? std.json.Value.Null).as_str() ?? "")!=alias {return .None;}
+    // Explicit no-think; no auto/forced wrap, reasoning budget, tools or media.
+    if ((v.get_view("enable_thinking") ?? std.json.Value.Null).as_bool() ?? true) {return .None;}
+    let keys=3u64;let n=16u64;let stream=false;let usage=false;let has_max=false;
+    if v.get_view("stream") is .Some(x) {let .Some(b)=x.as_bool() else{return .None;};stream=b;keys+=1u64;}
+    if v.get_view("max_tokens") is .Some(x) {n=x.as_u64() ?? 0u64;has_max=true;keys+=1u64;}
+    if v.get_view("max_completion_tokens") is .Some(x) {if has_max{return .None;};n=x.as_u64() ?? 0u64;has_max=true;keys+=1u64;}
+    if v.get_view("temperature") is .Some(x) {if (x.as_f64() ?? -1.0f64)!=0.0f64{return .None;};keys+=1u64;}
+    if v.get_view("stream_options") is .Some(x) {
+        if !x.is_object() || x.len()!=1u64 {return .None;};
+        let .Some(b)=(x.get_view("include_usage") ?? std.json.Value.Null).as_bool() else{return .None;};
+        usage=b;keys+=1u64;
+    }
+    if !has_max || v.get_view("temperature") is .None || v.len()!=keys || n==0u64 || n>DS41_MAX {return .None;}
+    let .Some(prompt)=ds41_render(tok,v.get_view("messages") ?? std.json.Value.Null) else{return .None;};
+    .Some(Ds41Req {prompt,max_new:n,stream,usage:usage&&stream})
+}
+fn ds41_encode(tok:u64,text:str)->Vec<u64> needs {Ds41Tok} fails {Invalid} {
+    let buf=Vec.filled<u32>(DS41_CONTEXT,0u32);
+    let n=Ds41Tok.encode(tok,std.bytes.of_str(text),mut buf.items.slice_mut(0u64,DS41_CONTEXT));
+    if n<=0 || n.to_u64()>DS41_CONTEXT {fail Invalid {reason:"ds41_encode"};}
+    let ids:Vec<u64>=Vec.with_capacity(n.to_u64());for i in 0u64..n.to_u64(){ids.push(buf[i].to_u64());}; ids
+}
+fn ds41_chunk(client:u64,tag:u64,created:u64,alias:str,delta:str,finish:str)->bool needs {ChatHttp} {
+    let aj=std.json.encode(alias);
+    let line="data: {\"id\":\"chatcmpl-ds41-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]}\n\n";
+    ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)==1
+}
+fn ds41_generate(h:u64,prompt:Vec<u64>,req:Ds41Req,tok:u64,client:u64,tag:u64,alias:str,load_ms:u64,real:bool)
+    needs {Ds41Tok,ChatHttp,BB88Bridge} fails {Invalid} {
+    if ChatHttp.connected(client)!=1 {fail Invalid {reason:"client_gone_before_enqueue"};}
+    let created=ChatHttp.epoch();
+    if req.stream {
+        let hdr="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        if ChatHttp.send(client,std.bytes.of_str(hdr),M136_SEND_TIMEOUT_MS)!=1 || !ds41_chunk(client,tag,created,alias,"{\"role\":\"assistant\",\"content\":\"\"}","null") {fail Invalid {reason:"client_gone_before_enqueue"};}
+    }
+    let idbuf=Vec.filled<u32>(prompt.len(),0u32);for i in 0u64..prompt.len(){idbuf[i]=prompt[i].to_u32();}
+    if ChatHttp.connected(client)!=1 {fail Invalid {reason:"client_gone_before_enqueue"};}
+    if BB88Bridge.enqueue(h,idbuf.view_of(),req.max_new)!=0 {fail Invalid {reason:"ds41_enqueue"};}
+    let ids:Vec<u64>=Vec.new();let text:Vec<u8>=Vec.new();let pending:Vec<u8>=Vec.new();
+    let buf=Vec.filled<u32>(64u64,0u32);let done=false;let stop=false;
+    let start=ChatHttp.monotonic_ms();
+    while !done {
+        if ChatHttp.connected(client)!=1 {fail Invalid {reason:"client_gone"};}
+        if ChatHttp.monotonic_ms()-start>(if real {120000u64} else {30000u64}) {fail Invalid {reason:"ds41_timeout"};}
+        let p=BB88Bridge.poll(h,mut buf.items.slice_mut(0u64,64u64));
+        if p<0 {fail Invalid {reason:"ds41_poll"};}
+        let st=p.to_u64()/1000000u64;let n=p.to_u64()%1000000u64;
+        if n>64u64 || n>req.max_new-ids.len() || st<2u64 || st>5u64 {fail Invalid {reason:"ds41_invalid_poll"};}
+        if st==4u64 || st==5u64 {fail Invalid {reason:"ds41_terminal_error"};}
+        for i in 0u64..n {
+            if stop {fail Invalid {reason:"ds41_after_stop"};}
+            let id=buf[i];ids.push(id.to_u64());
+            let kind=Ds41Tok.kind(tok,id);
+            if kind<0 {fail Invalid {reason:"ds41_unsupported_output_token"};}
+            if kind==1 {stop=true;continue;}
+            let one=Vec.filled<u32>(1u64,id);let bytes=Vec.filled<u8>(4096u64,0u8);
+            let bn=Ds41Tok.decode(tok,one.view_of(),mut bytes.items.slice_mut(0u64,4096u64));
+            if bn<0 || bn.to_u64()>4096u64 {fail Invalid {reason:"ds41_decode"};}
+            for j in 0u64..bn.to_u64(){text.push(bytes[j]);pending.push(bytes[j]);}
+            if pending.len()>8192u64 {fail Invalid {reason:"ds41_utf8"};}
+            if pending.len()>0u64 {
+                let s=std.text.from_utf8_slice(pending.view_of()) ?? ""; if !s.is_empty() {
+                    let sj=std.json.encode(s); if req.stream && !ds41_chunk(client,tag,created,alias,"{\"content\":$sj}","null") {fail Invalid {reason:"client_gone"};}
+                    pending=Vec.new();
+                }
+            }
+        }
+        if st==3u64 && n==0u64 {
+            if !stop && ids.len()!=req.max_new {fail Invalid {reason:"ds41_short_done"};}
+            if pending.len()!=0u64 {fail Invalid {reason:"ds41_utf8"};}
+            done=true;
+        }
+    }
+    let fin=if stop {"\"stop\""} else {"\"length\""};
+    let pp=prompt.len();let ct=ids.len();let total=pp+ct;let aj=std.json.encode(alias);
+    let usage="{\"prompt_tokens\":$pp,\"completion_tokens\":$ct,\"total_tokens\":$total,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":0}}";
+    if req.stream {
+        let fin_usage=if req.usage {"null"} else {usage};
+        let final_line="data: {\"id\":\"chatcmpl-ds41-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$fin}],\"usage\":$fin_usage}\n\n";
+        if ChatHttp.send(client,std.bytes.of_str(final_line),M136_SEND_TIMEOUT_MS)!=1 {fail Invalid {reason:"client_gone"};}
+        if req.usage {
+            let line="data: {\"id\":\"chatcmpl-ds41-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$aj,\"choices\":[],\"usage\":$usage}\n\n";
+            if ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)!=1 {fail Invalid {reason:"client_gone"};}
+        }
+        if ChatHttp.send(client,std.bytes.of_str("data: [DONE]\n\n"),M136_SEND_TIMEOUT_MS)!=1 {fail Invalid {reason:"client_gone"};}
+    } else {
+        let s=std.text.from_utf8_slice(text.view_of()) catch {std.Malformed{..}=>{fail Invalid {reason:"ds41_utf8"};}};
+        let cj=if s.is_empty() {"null"} else {std.json.encode(s)};
+        let pj=std.json.encode(prompt);let gj=std.json.encode(ids);let mock=if real {"false"} else {"true"};
+        m85_json_response(client,"200 OK","{\"id\":\"chatcmpl-ds41-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$aj,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$cj},\"finish_reason\":$fin}],\"usage\":$usage,\"x_blood\":{\"mock\":$mock,\"arch\":\"deepseek41\",\"prompt_ids\":$pj,\"generated_ids\":$gj,\"load_ms\":$load_ms}}");
+    }
+}
+fn ds41_turn(h:u64,client:u64,body:str,tok:u64,tag:u64,alias:str,load_ms:u64,path:str,real:bool)->u64 needs {Ds41Tok,ChatHttp,BB88Bridge} {
+    let .Some(req)=ds41_parse(tok,body,alias) else {m85_error(client,"400 Bad Request","DeepSeek4.1 explicit no-thinking plain text subset only");return h;};
+    let prompt=ds41_encode(tok,req.prompt) catch {Invalid{..}=>{m85_error(client,"400 Bad Request","DeepSeek4.1 prompt encoding refused");return h;}};
+    if prompt.len()+req.max_new>DS41_CONTEXT {m85_error(client,"400 Bad Request","DeepSeek4.1 context limit");return h;}
+    ds41_generate(h,prompt,req,tok,client,tag,alias,load_ms,real) catch {
+        Invalid{reason}=>{
+            if reason=="client_gone_before_enqueue" {return h;}
+            if reason!="client_gone" && !req.stream {m85_error(client,"500 Internal Server Error","DeepSeek4.1 generation failed");}
+            // Preserve owned lease through terminal drain; never reopen a real model on failure.
+            if real {
+                if m89_serial_settle_cancel(h,true) {return h;}
+                let _rel=BB88Bridge.release(h);return 0u64;
+            }
+            let (nh,_ok)=m89_serial_after_client_gone(h,path,false,DS41_CONTEXT,DS41_MAX);
+            return nh;
+        }
+    };
+    h
+}
+fn ds41_open_real(path:str)->(u64,u64) needs {Ds41Tok,BB88Bridge,ChatHttp,std.sys.Env} fails {Invalid} {
+    if !ds41_real_requested() {fail Invalid {reason:"ds41_real_admission_not_qualified"};}
+    let t=ChatHttp.monotonic_ms();
+    if BB88Bridge.load(1u64)!=0 {fail Invalid {reason:"ds41_real_bridge_load"};}
+    if BB88Bridge.open_real(std.bytes.of_str(path),DS41_CONTEXT,DS41_MAX,92160u64,0u64,1024u64,5120u64)!=0 {
+        fail Invalid {reason:"ds41_real_bridge_open"};
+    }
+    let h=BB88Bridge.handle();
+    if h==0u64 {fail Invalid {reason:"ds41_real_handle"};}
+    let buf=Vec.filled<u32>(64u64,0u32);
+    while true {
+        let p=BB88Bridge.poll(h,mut buf.items.slice_mut(0u64,64u64));
+        if p==1000000i32 {return (h,ChatHttp.monotonic_ms()-t);}
+        if p!=0i32 || ChatHttp.monotonic_ms()-t>=600000u64 {
+            let _r=BB88Bridge.release(h);fail Invalid {reason:"ds41_real_stock_plan_or_ready_refused"};
+        }
+    }
+    fail Invalid {reason:"ds41_real_unused"}
+}
+fn ds41_serve_local(id:u64,pack:Pack,path:str,real:bool,alias_in:str)->u8
+    needs {PackIO,M175Pack,Ds41Tok,ChatHttp,BB88Bridge,std.sys.Env,NatTransport,std.sys.Stdio} fails {Invalid} {
+    if real {
+        if !ds41_real_requested() {fail Invalid {reason:"ds41_real_admission_not_qualified"};}
+        if m175_native_packread() {fail Invalid {reason:"ds41_real_pack_reader_scope"};}
+        if pack.version!=3u32 || pack.sections.len()!=14u64 || pack.experts.bytes!=132214947840u64 ||
+           !ds41_shape(pack.meta) {fail Invalid {reason:"ds41_real_shape"};}
+        let hdr=range(id,0u64,65536u64)?;
+        let md=tokenizer_table(id,pack,"meta",16777216u64)?;
+        let layout=tokenizer_table(id,pack,"experts.layout",4096u64)?;
+        let idx=tokenizer_table(id,pack,"dense.index",131072u64)?;
+        if Ds41Tok.part(0u32,hdr.view_of())!=1 || Ds41Tok.part(1u32,md.view_of())!=1 ||
+           Ds41Tok.part(2u32,layout.view_of())!=1 || Ds41Tok.part(3u32,idx.view_of())!=1 {
+            fail Invalid {reason:"ds41_real_pack_identity"};
+        }
+    } else {
+        if pack.version!=2u32 || !ds41_shape(pack.meta) {fail Invalid {reason:"ds41_shape"};}
+        // Only a metadata/tokenizer fixture is authorized; no tensor or weight section.
+        if (pack.meta.get_view("tensors") ?? std.json.Value.Null).is_object()==false ||
+           (pack.meta.get_view("tensors") ?? std.json.Value.Null).len()!=0u64 {fail Invalid {reason:"ds41_mock_tensors"};}
+        if pack.sections.len()!=5u64 && pack.sections.len()!=6u64 {fail Invalid {reason:"ds41_mock_sections"};}
+        for sec in pack.sections {
+            if sec.name!="meta" && sec.name!="tokenizer/tokenizer.json" && sec.name!="tokenizer/vocab.json" &&
+               sec.name!="tokenizer/merges.txt" && sec.name!="tokenizer/token_type.json" && sec.name!="tokenizer/chat_template.jinja" {
+                fail Invalid {reason:"ds41_mock_sections"};
+            }
+        }
+    }
+    let kv=pack.meta.get_view("gguf_kv") ?? std.json.Value.Null;
+    let pre=(kv.get_view("tokenizer.ggml.pre") ?? std.json.Value.Null).as_str().unwrap_or("");
+    if pre!="joyai-llm" && pre!="deepseek-v3" && pre!="deepseek3" {fail Invalid {reason:"ds41_profile"};}
+    if kv.get_view("tokenizer.chat_protocol") is .Some(x) {if (x.as_str() ?? "")!="deepseek41" {fail Invalid {reason:"ds41_protocol"};}}
+    let bos=(kv.get_view("tokenizer.ggml.bos_token_id") ?? std.json.Value.Null).as_u64().unwrap_or(4294967296u64);
+    let eos=(kv.get_view("tokenizer.ggml.eos_token_id") ?? std.json.Value.Null).as_u64().unwrap_or(4294967296u64);
+    if bos>2147483647u64 || eos>2147483647u64 || bos==eos {fail Invalid {reason:"ds41_stop_profile"};}
+    let raw=tokenizer_table(id,pack,"tokenizer/tokenizer.json",65536u64)?;
+    let meta=std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
+    if (meta.get_view("pre") ?? std.json.Value.Null).as_str().unwrap_or("")!=pre ||
+       (meta.get_view("model") ?? std.json.Value.Null).as_str().unwrap_or("")!="gpt2" ||
+       ((meta.get_view("add_bos_token") ?? std.json.Value.Null).as_bool() ?? true) {fail Invalid {reason:"ds41_profile"};}
+    if meta.get_view("chat_protocol") is .Some(x) {if (x.as_str() ?? "")!="deepseek41" {fail Invalid {reason:"ds41_protocol"};}}
+    // Stock DeepSeek41 ignores Jinja; real exact template hash is provenance only.
+    if real {
+        let tpl=tokenizer_table(id,pack,"tokenizer/chat_template.jinja",131072u64)?;
+        if Ds41Tok.part(4u32,raw.view_of())!=1 || Ds41Tok.part(5u32,tpl.view_of())!=1 {
+            fail Invalid {reason:"ds41_real_template_profile"};
+        }
+    }
+    let v=tokenizer_table(id,pack,"tokenizer/vocab.json",16777216u64)?;
+    let m=tokenizer_table(id,pack,"tokenizer/merges.txt",16777216u64)?;
+    let t=tokenizer_table(id,pack,"tokenizer/token_type.json",2097152u64)?;
+    if real && (Ds41Tok.part(6u32,v.view_of())!=1 || Ds41Tok.part(7u32,m.view_of())!=1 || Ds41Tok.part(8u32,t.view_of())!=1) {
+        fail Invalid {reason:"ds41_real_token_identity"};
+    }
+    let tok=Ds41Tok.open(v.view_of(),m.view_of(),t.view_of(),bos.to_u32(),eos.to_u32());
+    if tok==0u64 {fail Invalid {reason:"ds41_tokenizer"};}
+    defer {Ds41Tok.close(tok);}
+    if (meta.get_view("vocab_size") ?? std.json.Value.Null).as_u64().unwrap_or(0u64)!=Ds41Tok.vocab(tok) {fail Invalid {reason:"ds41_vocab"};}
+    let (h,load)=if real {ds41_open_real(path)?} else {m89_open_bridge(path,false,DS41_CONTEXT,DS41_MAX)?};
+    let port=m136_resolve_port().to_u64();let listener=if port==0u64 {0u64} else {ChatHttp.listen(port.to_u32())};
+    if listener==0u64 {let _r=BB88Bridge.release(h);fail Invalid {reason:"loopback_listen"};}
+    defer {ChatHttp.close(listener);}
+    let alias=if alias_in.is_empty(){if real {"deepseek41-blood-chat"} else {DS41_ALIAS}}else{alias_in};
+    let tag=0u64;let status=0u8;
+    while true {
+        let client=ChatHttp.accept(listener,0u32);
+        if client==18446744073709551615u64 {break;}
+        if client==0u64 {status=4u8;break;}
+        tag+=1u64;
+        let rbuf:Vec<u8>=Vec.new();let (code,request,_rest)=nt_read_request(client,mut rbuf,port,524288u64);
+        if code!=0 {nt_send_status_error(client,code);}
+        else if request.method=="GET" && request.path=="/v1/models" && request.body.len()==0u64 {
+            if h==0u64 {m85_error(client,"503 Service Unavailable","DeepSeek4.1 unavailable");}
+            else {let aj=std.json.encode(alias);m85_json_response(client,"200 OK","{\"object\":\"list\",\"data\":[{\"id\":$aj,\"object\":\"model\"}]}");}
+        } else if request.method=="POST" && request.path=="/v1/chat/completions" {
+            if h==0u64 {m85_error(client,"503 Service Unavailable","DeepSeek4.1 unavailable");}
+            else {h=ds41_turn(h,client,std.text.from_utf8_slice(request.body.view_of()) ?? "",tok,tag,alias,load,path,real);}
+        } else if request.path=="/v1/models" {nt_405(client,"GET",false);}
+        else if request.path=="/v1/chat/completions" {nt_405(client,"POST",false);}
+        else {m85_error(client,"404 Not Found","route unavailable");}
+        ChatHttp.close(client);
+    }
+    if h!=0u64{let _r=BB88Bridge.release(h);}
+    status
+}

@@ -6,6 +6,8 @@
 #include "basalt/core/flashnext_profile.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "pretok_cased.hpp"
+#include "models/deepseek41/adapter.hpp"
+#include "basalt/core/ds41_profile.hpp"
 #include "basalt/core/m316_blood_merge_table.hpp"
 #include "basalt/core/m317_blood_vocab_unspell.hpp"
 #include "basalt/core/m324_blood_merges_parse.hpp"
@@ -522,4 +524,53 @@ extern "C" int32_t bb_inkling_profile_part(uint32_t part,const char* bytes,size_
 }
 extern "C" int32_t bb_inkling_approval() {
     std::string proof;return basalt::inkling_profile::approval(proof)?1:0;
+}
+
+// DeepSeek4.1 own stock joyai pre-tokenizer with active ordered merges.
+// Only exact single-ID framing controls and metadata BOS/EOS are admitted.
+extern "C" uint64_t bb_ds41_tok_new(const char* v,size_t vn,const char* m,size_t mn,
+    const char* t,size_t tn,uint32_t bos,uint32_t eos) {
+    if(!v||!m||!t||!vn||!mn||!tn||vn>16777216||mn>16777216||tn>2097152||bos>INT32_MAX||eos>INT32_MAX||bos==eos)return 0;
+    try {
+        std::string err;auto tok=std::make_unique<Tokenizer>();
+        tok->set_pretokenize(basalt::models::deepseek41::pretok_joyai);
+        tok->set_ignore_merges(false);
+        if(!tok->load({v,vn},{m,mn},{t,tn},err)||bos>=tok->vocab_size()||eos>=tok->vocab_size())return 0;
+        struct Control {const char* s;int64_t expected;};
+        for(auto c:{Control{"<｜begin▁of▁sentence｜>",bos},Control{"<｜end▁of▁sentence｜>",eos},
+            Control{"<｜System｜>",-1},Control{"<｜User｜>",-1},Control{"<｜Assistant｜>",-1},
+            Control{"<think>",-1},Control{"</think>",-1}}) {
+            std::vector<int32_t> ids;
+            if(!tok->encode(c.s,true,{},{},ids,err)||ids.size()!=1||!tok->is_special(ids[0])||
+               (c.expected>=0&&ids[0]!=c.expected)||tok->token_bytes(ids[0])!=c.s)return 0;
+        }
+        return (uint64_t)(uintptr_t)tok.release();
+    } catch(...) {return 0;}
+}
+extern "C" uint64_t bb_ds41_tok_vocab(uint64_t h) {return h?reinterpret_cast<Tokenizer*>(uintptr_t(h))->vocab_size():0;}
+extern "C" int32_t bb_ds41_text_safe(uint64_t h,const char* b,size_t n) {
+    if(!h||n>16384||(!b&&n))return 0;
+    if(!n)return 1;
+    try {
+        auto* tok=reinterpret_cast<Tokenizer*>(uintptr_t(h));std::string err;std::vector<int32_t> ids;
+        // Reject raw embedded DSML and any control token rather than accidental prompt framing.
+        std::string_view s(b,n);if(s.find("｜DSML｜")!=std::string_view::npos||s.find("<｜deepseek_image｜>")!=std::string_view::npos)return 0;
+        if(!tok->encode(s,true,{},{},ids,err))return 0;
+        for(auto i:ids)if(tok->is_special(i))return 0;
+        return 1;
+    }catch(...){return 0;}
+}
+extern "C" int32_t bb_ds41_tok_kind(uint64_t h,uint32_t id) {
+    if(!h)return -1;
+    auto* tok=reinterpret_cast<Tokenizer*>(uintptr_t(h));
+    if(id>=tok->vocab_size()||tok->token_bytes((int32_t)id).empty())return -1;
+    if(!tok->is_special((int32_t)id))return 0;
+    return tok->token_bytes((int32_t)id)=="<｜end▁of▁sentence｜>"?1:-1;
+}
+
+extern "C" int32_t bb_ds41_profile_part(uint32_t part,const char* bytes,size_t n) {
+    return basalt::ds41_profile::match(part,bytes,n)?1:0;
+}
+extern "C" int32_t bb_ds41_approval() {
+    std::string proof;return basalt::ds41_profile::approval(proof)?1:0;
 }

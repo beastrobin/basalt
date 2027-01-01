@@ -1,5 +1,6 @@
 // src/model/memory_plan.cpp - the dry run's shared driver: the verdict, the largest contexts and the "memory" JSON.
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/model/ds41_router_plan_guard.hpp"
 
 #include <algorithm>
 
@@ -359,13 +360,22 @@ std::string memory_null_json(const std::string& reason) { return "null,\"memory_
 
 std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
     MemoryPlan plan;
+    auto* bounded=ask.ds41_router_guard;
+    if (bounded&&std::string_view(adapter.arch())!="deepseek41")
+        return memory_null_json("bounded router planner requires deepseek41");
     adapter.plan_memory(ask, plan);
     if (!plan.reason.empty()) return memory_null_json(plan.reason);
+    if (bounded&&!bounded->complete()) return memory_null_json("bounded router plan incomplete");
     for (size_t i = 0; i < plan.cards.size() && i < ask.cards.size(); ++i) {
         plan.cards[i].visible = ask.cards[i].visible;
         plan.cards[i].reclaimed = ask.cards[i].reclaimed;
     }
     settle(plan);
+    // The approved DS41 path performs exactly one actual adapter call. Never
+    // repeat its router scan for speculative context estimates.
+    if(bounded) return "{"+plan_json(plan)+",\"planner_calls\":"+num(bounded->calls())+
+        ",\"router_budget\":"+num(kDs41RouterBudget)+",\"router_read_requested_bytes\":"+num(bounded->requested_bytes())+
+        ",\"routers_admitted\":"+num(bounded->admitted())+"}";
     // each KV format's largest contexts, up to the longest the model takes
     std::string largest;
     const KvFormats formats = adapter.kv_formats();

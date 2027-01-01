@@ -3,8 +3,8 @@
 //
 // A model's planner (ModelAdapter::plan_memory) sizes what its start sizes, by the same rules and from the same figures: the
 // pack's header, its meta JSON and its index sections (dense.index, experts.layout), the flags, and each card's free memory
-// read once a context exists there. It allocates nothing and reads no weight section, so it runs on a pack whose weight
-// sections are holes.
+// read once a context exists there. Most planners read metadata only; DeepSeek4.1 may scan F32 router payload.
+// The exact bounded DS41 profile requires a one-call read guard, not the generic largest-context sweep.
 #pragma once
 
 #include <cstdint>
@@ -60,6 +60,7 @@ private:
 /// What the dry run is asked: the flags as the start reads them, the request a session model's start is handed, and the
 /// rooms. `kv` and `context` are what to plan for (the flags' values, or one of the driver's alternatives); a planner reads
 /// them instead of the flags'.
+class Ds41RouterReadGuard;
 struct MemoryAsk {
     const program::CommonOptions* o = nullptr;
     LoadRequest req;
@@ -71,6 +72,7 @@ struct MemoryAsk {
     int64_t context = 0;
     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
     std::shared_ptr<PackReads> reads = std::make_shared<PackReads>();
+    Ds41RouterReadGuard* ds41_router_guard=nullptr; // exact scoped one-call planner only
 };
 
 /// One card's part of the start.

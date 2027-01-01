@@ -1,5 +1,6 @@
 // src/models/deepseek41/pack.cpp - reads the DeepSeek-V4.1 pack's meta section.
 #include "models/deepseek41/pack.hpp"
+#include "basalt/model/ds41_router_plan_guard.hpp"
 
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
@@ -22,36 +23,10 @@ const Json* member(const Json& o, const char* k) { return o.get(k); }
 
 }  // namespace
 
-bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err) {
-    exact = false;
-    if (fd < 0 || bytes == 0 || (bytes % 4) != 0) return true;
-    constexpr size_t kChunk = 256 * 1024;
-    std::vector<uint32_t> buf(kChunk / sizeof(uint32_t));
-    uint64_t done = 0;
-    while (done < bytes) {
-        const size_t want = (size_t) std::min<uint64_t>(kChunk, bytes - done);
-        if (!platform::pread_all(fd, buf.data(), want, off + done)) {
-            err = "failed to read F32 tensor while verifying BF16 representation";
-            return false;
-        }
-        const size_t n = want / sizeof(uint32_t);
-        size_t i = 0;
-        for (; i + 1 < n; i += 2) {
-            uint64_t pair = 0;
-            std::memcpy(&pair, &buf[i], sizeof(pair));
-            if ((pair & 0x0000FFFF0000FFFFull) != 0) {
-                exact = false;
-                return true;
-            }
-        }
-        if (i < n && (buf[i] & 0xFFFFu) != 0) {
-            exact = false;
-            return true;
-        }
-        done += want;
-    }
-    exact = true;
-    return true;
+bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err,
+                       model::Ds41RouterReadGuard* guard) {
+    return model::ds41_f32_probe(fd,off,bytes,exact,err,guard,
+        [](int f,void* dst,uint64_t n,uint64_t at){return platform::pread_all(f,dst,n,at);});
 }
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {

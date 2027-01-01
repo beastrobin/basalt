@@ -2,6 +2,8 @@
 // the pack's table, the context check against what they leave, the session's staging and the expert tier's placement
 // (model::plan_tier) from the tier's own spec and reserve.
 #include "models/deepseek41/model.hpp"
+#include "basalt/core/ds41_profile.hpp"
+#include "basalt/model/ds41_router_plan_guard.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -18,6 +20,16 @@ namespace basalt::models::deepseek41 {
 
 void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
+    auto* router_guard=ask.ds41_router_guard;
+    uint64_t pack_size=0;
+    const bool size_known=!req.paths.empty()&&platform::file_size(req.paths.front(),pack_size);
+    const bool exact=size_known&&pack_size==ds41_profile::pack_bytes;
+    if(exact&&!router_guard){p.reason="DS41 exact pack requires bounded one-call planner";return;}
+    std::string approved_stock;
+    if(router_guard&&(!exact||!ds41_profile::scope_env()||
+        (!ds41_profile::plan_only_auth()&&!ds41_profile::approval(approved_stock))||!router_guard->claim_call())){
+        p.reason="DS41 bounded planner identity or repeated call refused";return;
+    }
     if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX) {
         p.reason = "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count";
         return;
@@ -78,16 +90,40 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     c.reserve = (uint64_t) reserve.mib << 20;
     // load(): every dense tensor to the card, one allocation each; the token embedding and the Engram table stay in the file
+    if(router_guard) {
+        const auto* sec=m.pack_.file.find("gguf");
+        std::vector<model::Ds41RouterRange> ranges;
+        for(const auto& [name,t]:m.pack_.tensors)if(is_router_weight(name)){
+            if(ranges.size()>=model::kDs41RouterCount){router_guard->fail();p.reason="DS41 excess router descriptors";return;}
+            ranges.push_back({name,t.type,t.offset,t.bytes,t.shape});
+        }
+        if(!sec||!router_guard->declare(sec->offset,sec->bytes,ranges)){
+            p.reason="DS41 bounded router descriptor ranges refused";return;
+        }
+    }
     const int rfd = m.pack_.gguf_path.empty() ? -1 : platform::open_fd_utf8(m.pack_.gguf_path);
+    if(router_guard&&!router_guard->open_fd(rfd)){
+        if(rfd>=0)platform::close_fd(rfd);
+        p.reason="DS41 bounded router file identity refused";return;
+    }
     for (const auto& [name, t] : m.pack_.tensors) {
         bool exact_bf16 = false;
         if (rfd >= 0 && t.type == 0 && is_router_weight(name)) {
-            std::string ignored;
-            (void) f32_range_is_bf16(rfd, t.offset, t.bytes, exact_bf16, ignored);
+            std::string err;
+            if(router_guard&&!router_guard->begin_router(name,t.offset,t.bytes,rfd)){
+                platform::close_fd(rfd);p.reason="DS41 bounded router range refused";return;
+            }
+            const bool ok=f32_range_is_bf16(rfd,t.offset,t.bytes,exact_bf16,err,router_guard);
+            if(router_guard&&(!ok||!router_guard->finish_router())){
+                platform::close_fd(rfd);p.reason="DS41 bounded router read failed";return;
+            }
         }
         c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t, exact_bf16));
     }
     if (rfd >= 0) platform::close_fd(rfd);
+    if(router_guard&&!router_guard->complete()){
+        p.reason="DS41 bounded router plan incomplete";return;
+    }
     c.weights += adapters.dense;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     if (m.pack_.engram.present)
