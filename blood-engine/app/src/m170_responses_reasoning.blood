@@ -1,0 +1,112 @@
+namespace bbm5a
+// Stock local replay envelope. Despite the wire field's historical name,
+// basalt.r1 is base64 JSON, NOT encryption or a confidentiality boundary.
+const M170_REASON_PREFIX:str="basalt.r1:";
+struct M170ReasonSettings{enabled:bool,level:str,summary:bool,opaque:bool}
+fn m170_reason_candidate(body:std.json.Value)->bool{
+    if body.get_view("include") is .Some(_){return true;}
+    let r=body.get_view("reasoning")??std.json.Value.Null;
+    let e=(r.get_view("effort")??std.json.Value.Null).as_str().unwrap_or("");
+    let s=(r.get_view("summary")??std.json.Value.Null).as_str().unwrap_or("");
+    if e=="low"||e=="medium"||e=="high"||e=="xhigh"||e=="max"||s=="auto"||s=="concise"||s=="detailed"{return true;}
+    let input=body.get_view("input")??std.json.Value.Null;
+    if input.is_array(){for i in 0u64..input.len(){if ( (input.at_view(i)??std.json.Value.Null).get_view("type")??std.json.Value.Null).as_str().unwrap_or("")=="reasoning"{return true;}}}
+    false
+}
+fn m170_reason_settings(body:std.json.Value)->Option<M170ReasonSettings>{
+    let r=body.get_view("reasoning")??std.json.Value.Null;
+    if !r.is_null()&&!m170_resp_fields(r,"|effort|summary|"){return .None;}
+    let e=r.get_view("effort")??std.json.Value.Null;
+    let raw=if e.is_null(){"high"}else{e.as_str().unwrap_or("")};
+    let lev=if raw=="none"||raw=="off"{"off"}else if raw=="low"{"low"}else if raw=="medium"||raw=="high"{"high"}else if raw=="xhigh"||raw=="max"{"xhigh"}else{return .None;};
+    let s=r.get_view("summary")??std.json.Value.Null;
+    let summ=if s.is_null(){"none"}else{s.as_str().unwrap_or("")};
+    if summ!="none"&&summ!="auto"&&summ!="concise"&&summ!="detailed"{return .None;}
+    let include=body.get_view("include")??std.json.Value.Null;
+    let opaque=false;
+    if !include.is_null(){
+        if !include.is_array()||include.len()>1u64{return .None;}
+        if include.len()==1u64{if (include.at_view(0u64)??std.json.Value.Null).as_str().unwrap_or("")!="reasoning.encrypted_content"{return .None;};opaque=true;}
+    }
+    .Some(M170ReasonSettings{enabled:lev!="off",level:lev,summary:summ!="none",opaque})
+}
+fn m170_reason_b64(text:str)->str{
+    let chars="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b=std.bytes.of_str(text);let out=Vec.with_capacity<u8>(4u64*((b.len()+2u64)/3u64));
+    let i=0u64;
+    while i<b.len(){
+        let n=b.len()-i;let a=b[i].to_u64();let c=if n>1u64{b[i+1u64].to_u64()}else{0u64};let d=if n>2u64{b[i+2u64].to_u64()}else{0u64};
+        out.push(chars.byte(a>>2u64));out.push(chars.byte(((a&3u64)<<4u64)|(c>>4u64)));
+        out.push(if n>1u64{chars.byte(((c&15u64)<<2u64)|(d>>6u64))}else{61u8});
+        out.push(if n>2u64{chars.byte(d&63u64)}else{61u8});i+=3u64;
+    }
+    m85_bytes(out)
+}
+fn m170_reason_parts(v:std.json.Value,kind:str)->Option<(str,bool)>{
+    if v.is_null(){return .Some(("",false));}
+    if !v.is_array()||v.len()>QWEN35_MAX_MESSAGES{return .None;}
+    let out=Vec.with_capacity<u8>(128u64);let found=false;
+    for i in 0u64..v.len(){
+        let p=v.at_view(i)??std.json.Value.Null;
+        if !m170_resp_fields(p,"|type|text|"){return .None;}
+        let ty=(p.get_view("type")??std.json.Value.Null).as_str().unwrap_or("");
+        if ty!=kind&&!(kind=="reasoning_text"&&ty=="text"){return .None;}
+        let .Some(t)=(p.get_view("text")??std.json.Value.Null).as_str() else{return .None;};
+        if !q35_tool_data(t)||t.len()>QWEN35_MAX_CONTENT-out.len(){return .None;};m85_push(mut out,t);found=true;
+    }
+    .Some((m85_bytes(out),found))
+}
+fn m170_reason_replay(item:std.json.Value)->Option<str>{
+    if !m170_resp_fields(item,"|type|id|status|content|summary|encrypted_content|"){return .None;}
+    let .Some((text,found))=m170_reason_parts(item.get_view("content")??std.json.Value.Null,"reasoning_text") else{return .None;};
+    let .Some((summary,has_summary))=m170_reason_parts(item.get_view("summary")??std.json.Value.Null,"summary_text") else{return .None;};
+    if found{return .Some(text);}
+    let ev=item.get_view("encrypted_content")??std.json.Value.Null;
+    if !ev.is_null(){
+        let .Some(e)=ev.as_str() else{return .None;};
+        if e.starts_with(M170_REASON_PREFIX){
+            if e.len()>Q35_UTIL_CAP{return .None;}
+            let tail=Vec.with_capacity<u8>(e.len()-M170_REASON_PREFIX.len());
+            for i in M170_REASON_PREFIX.len()..e.len(){tail.push(e.byte(i));};let enc=m85_bytes(tail);
+            let (rc,bytes)=m161_b64_decode(enc);
+            if rc!=0{return .None;}
+            let raw=std.text.from_utf8_slice(bytes.view_of()) catch{std.Malformed{..}=>{return .None;}};
+            let obj=std.json.Value.parse(raw)??std.json.Value.Null;
+            if !m170_resp_fields(obj,"|text|")||obj.len()!=1u64{return .None;}
+            let .Some(t)=(obj.get_view("text")??std.json.Value.Null).as_str() else{return .None;};
+            if !q35_tool_data(t){return .None;};return .Some(t.clone());
+        }
+        // Foreign opaque data is unavailable. A readable summary can replay,
+        // but never silently pretend an opaque-only history was restored.
+        if !has_summary{return .None;}
+    }
+    .Some(summary)
+}
+fn m170_reason_message(text:str,thought:str)->str{
+    let cj=std.json.encode(text);let rj=std.json.encode(thought);
+    "{\"role\":\"assistant\",\"content\":$cj,\"reasoning_content\":$rj}"
+}
+fn m170_reason_item(id:str,text:str,status:str,cfg:M170ReasonSettings)->str{
+    let tj=std.json.encode(text);let ij=std.json.encode(id);
+    let part=if cfg.summary{"\"summary\":[{\"type\":\"summary_text\",\"text\":$tj}]"}else{"\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":$tj}]"};
+    let opaque=if cfg.opaque&&status!="in_progress"{let payload="{\"text\": $tj}";let enc=m170_reason_b64(payload);",\"encrypted_content\":\"basalt.r1:$enc\""}else{""};
+    "{\"id\":$ij,\"type\":\"reasoning\",\"status\":\"$status\",$part$opaque}"
+}
+fn m170_reason_events(sock:u64,starting_seq:u64,id:str,text:str,item:str,cfg:M170ReasonSettings)->Option<u64> needs {ChatHttp}{
+    // Exactly one stock reasoning channel; buffered until whole native group
+    // validates, so malformed tool output cannot leak partial actions.
+    let seq=starting_seq;let added=m170_reason_item(id,"","in_progress",cfg);
+    if !m89_responses_event(sock,seq,"response.output_item.added","\"output_index\":0,\"item\":$added"){return .None;};seq+=1u64;
+    let ij=std.json.encode(id);let tj=std.json.encode(text);
+    let root="\"item_id\":$ij,\"output_index\":0";
+    if cfg.summary{
+        if !m89_responses_event(sock,seq,"response.reasoning_summary_part.added","$root,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}"){return .None;};seq+=1u64;
+        if !m89_responses_event(sock,seq,"response.reasoning_summary_text.delta","$root,\"summary_index\":0,\"delta\":$tj"){return .None;};seq+=1u64;
+        if !m89_responses_event(sock,seq,"response.reasoning_summary_text.done","$root,\"summary_index\":0,\"text\":$tj"){return .None;};seq+=1u64;
+        if !m89_responses_event(sock,seq,"response.reasoning_summary_part.done","$root,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":$tj}"){return .None;};seq+=1u64;
+    }else{
+        if !m89_responses_event(sock,seq,"response.reasoning_text.delta","$root,\"content_index\":0,\"delta\":$tj"){return .None;};seq+=1u64;
+        if !m89_responses_event(sock,seq,"response.reasoning_text.done","$root,\"content_index\":0,\"text\":$tj"){return .None;};seq+=1u64;
+    }
+    if !m89_responses_event(sock,seq,"response.output_item.done","\"output_index\":0,\"item\":$item"){return .None;};.Some(seq+1u64)
+}

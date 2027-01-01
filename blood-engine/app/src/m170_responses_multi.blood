@@ -3,19 +3,20 @@ namespace bbm5a
 // media and native mailbox ABI remain independently owned.
 const M170_MULTI_MAX:u64=4u64;
 struct M170ResponseMultiReq{
-    specs:Vec<Q35ToolSpec>,segments:Vec<(str,bool)>,mode:u64,first_name:str,parallel:bool
+    specs:Vec<Q35ToolSpec>,segments:Vec<(str,bool)>,mode:u64,first_name:str,parallel:bool,reason:M170ReasonSettings
 }
 struct M170ResponseMultiCtx{
-    specs:Vec<Q35ToolSpec>,marks:Q35ToolMarkers,prefix:Vec<u64>,mode:u64,first_name:str,parallel:bool
+    specs:Vec<Q35ToolSpec>,marks:Q35ToolMarkers,prefix:Vec<u64>,mode:u64,first_name:str,parallel:bool,reason:M170ReasonSettings
 }
 struct M170ResponseMultiCall{name:str,arguments:str}
-struct M170ResponseMultiOut{content:str,calls:Vec<M170ResponseMultiCall>}
+struct M170ResponseMultiOut{content:str,calls:Vec<M170ResponseMultiCall>,thought:str,reason_tokens:u64,reason_closed:bool}
 
 fn m170_multi_index(specs:[Q35ToolSpec],name:str)->i64{
     for i in 0u64..specs.len(){if specs[i].name==name{return i.to_i64();}}
     -1i64
 }
 fn m170_multi_candidate(body:std.json.Value)->bool{
+    if m170_reason_candidate(body){return true;}
     let tools=body.get_view("tools")??std.json.Value.Null;
     if !tools.is_array()||tools.len()==0u64{return false;}
     if tools.len()>1u64||(body.get_view("parallel_tool_calls")??std.json.Value.Null).as_bool().unwrap_or(false){return true;}
@@ -35,7 +36,8 @@ fn m170_multi_candidate(body:std.json.Value)->bool{
 }
 fn m170_multi_specs(body:std.json.Value)->Option<Vec<Q35ToolSpec>>{
     let tools=body.get_view("tools")??std.json.Value.Null;
-    if !tools.is_array()||tools.len()==0u64||tools.len()>M170_MULTI_MAX{return .None;}
+    if tools.is_null(){return .Some(Vec.new());}
+    if !tools.is_array()||tools.len()>M170_MULTI_MAX{return .None;}
     let specs=Vec.with_capacity<Q35ToolSpec>(tools.len());
     for i in 0u64..tools.len(){
         let tool=std.json.encode(tools.at_view(i)??std.json.Value.Null);
@@ -60,9 +62,11 @@ fn m170_multi_choice(v:std.json.Value,specs:[Q35ToolSpec])->Option<(u64,str)>{
     if m170_multi_index(specs,name)<0{return .None;}
     .Some((M170_TOOL_NAMED,name.clone()))
 }
-fn m170_multi_assistant(text:str,calls:[str])->str{
+fn m170_multi_assistant(text:str,calls:[str],thought:str)->str{
     let cj=std.json.encode(text);let out=Vec.with_capacity<u8>(256u64);
-    m85_push(mut out,"{\"role\":\"assistant\",\"content\":$cj,\"tool_calls\":[");
+    let rj=std.json.encode(thought);
+    let rfield=if thought.is_empty(){""}else{",\"reasoning_content\":$rj"};
+    m85_push(mut out,"{\"role\":\"assistant\",\"content\":$cj$rfield,\"tool_calls\":[");
     for i in 0u64..calls.len(){if i!=0u64{m85_push(mut out,",");};m85_push(mut out,calls[i]);}
     m85_push(mut out,"]}");m85_bytes(out)
 }
@@ -70,7 +74,7 @@ fn m170_multi_history(body:std.json.Value,specs:[Q35ToolSpec])->Option<str>{
     let system=(body.get_view("instructions")??std.json.Value.Null).as_str().unwrap_or("");
     if !q35_tool_data(system){return .None;}
     let input=body.get_view("input")??std.json.Value.Null;
-    let messages=Vec.with_capacity<str>(8u64);let pending="";let pend_open=false;
+    let messages=Vec.with_capacity<str>(8u64);let pending="";let pend_open=false;let thought="";
     let group=Vec.with_capacity<str>(M170_MULTI_MAX);let ids=Vec.with_capacity<str>(M170_MULTI_MAX);
     let outputs=Vec.with_capacity<str>(M170_MULTI_MAX);let matched=Vec.with_capacity<bool>(M170_MULTI_MAX);
     let done=0u64;let used=Vec.with_capacity<str>(8u64);let have_user=false;let last="";
@@ -91,7 +95,7 @@ fn m170_multi_history(body:std.json.Value,specs:[Q35ToolSpec])->Option<str>{
                 let .Some(text)=m170_resp_text(item.get_view("content")??std.json.Value.Null) else{return .None;};
                 if pend_open{
                     if pending.trim().is_empty(){return .None;}
-                    messages.push(m170_resp_message("assistant",pending));pending="";pend_open=false;
+                    messages.push(m170_reason_message(pending,thought));pending="";pend_open=false;thought="";
                 }
                 if role=="system"||role=="developer"{
                     if messages.len()!=0u64||have_user{return .None;}
@@ -100,9 +104,18 @@ fn m170_multi_history(body:std.json.Value,specs:[Q35ToolSpec])->Option<str>{
                 }else if role=="assistant"{
                     if !have_user{return .None;};pending=text;pend_open=true;last="assistant";
                 }else if role=="user"{
+                    if !thought.is_empty(){return .None;}
                     if text.trim().is_empty(){return .None;}
                     messages.push(m170_resp_message("user",text));have_user=true;last="user";
                 }else{return .None;}
+            }else if kind=="reasoning"{
+                if !have_user||group.len()!=0u64{return .None;}
+                if pend_open{
+                    if pending.trim().is_empty(){return .None;}
+                    messages.push(m170_reason_message(pending,thought));pending="";pend_open=false;thought="";
+                }
+                let .Some(t)=m170_reason_replay(item) else{return .None;};
+                if t.len()>QWEN35_MAX_CONTENT-thought.len(){return .None;};thought="$thought$t";
             }else if kind=="function_call"{
                 if !have_user||done!=0u64||group.len()>=M170_MULTI_MAX||
                    !m170_resp_fields(item,"|type|id|status|call_id|name|arguments|"){return .None;}
@@ -127,7 +140,7 @@ fn m170_multi_history(body:std.json.Value,specs:[Q35ToolSpec])->Option<str>{
                 let cid=std.json.encode(id);let cj=std.json.encode(text);
                 outputs[k]="{\"role\":\"tool\",\"tool_call_id\":$cid,\"content\":$cj}";
                 if done==group.len(){
-                    messages.push(m170_multi_assistant(if pend_open{pending}else{""},group.view_of()));
+                    messages.push(m170_multi_assistant(if pend_open{pending}else{""},group.view_of(),thought));thought="";
                     // Canonical result order follows the call IDs, regardless
                     // of arrival order, exactly the stock Responses grouping.
                     for result in outputs{messages.push(result.clone());}
@@ -137,7 +150,7 @@ fn m170_multi_history(body:std.json.Value,specs:[Q35ToolSpec])->Option<str>{
             }else{return .None;}
         }
     }
-    if group.len()!=0u64||pend_open||!have_user||(last!="user"&&last!="tool"){return .None;}
+    if group.len()!=0u64||pend_open||!thought.is_empty()||!have_user||(last!="user"&&last!="tool"){return .None;}
     if messages.len()+if system.len()!=0u64{1u64}else{0u64}>QWEN35_MAX_MESSAGES{return .None;}
     let out=Vec.with_capacity<u8>(256u64);m85_push(mut out,"[");let first=true;
     if system.len()!=0u64{m85_push(mut out,m170_resp_message("system",system));first=false;}
@@ -148,9 +161,9 @@ fn m170_multi_history(body:std.json.Value,specs:[Q35ToolSpec])->Option<str>{
     m85_push(mut out,"]");.Some(m85_bytes(out))
 }
 
-fn m170_multi_segments(messages:std.json.Value,specs:[Q35ToolSpec],offer:bool)->Option<Vec<(str,bool)>> {
+fn m170_multi_segments(messages:std.json.Value,specs:[Q35ToolSpec],offer:bool,cfg:M170ReasonSettings)->Option<Vec<(str,bool)>> {
     let segs:Vec<(str,bool)>=Vec.with_capacity(messages.len()*8u64+16u64);
-    let level="off";
+    let level=cfg.level;
     segs.push(("<|im_start|>system\n",true));
     segs.push(("Reasoning effort is set to $level.",false));
     if offer {
@@ -223,7 +236,7 @@ fn m170_multi_segments(messages:std.json.Value,specs:[Q35ToolSpec],offer:bool)->
     }
     segs.push(("<|im_start|>assistant\n",true));
     segs.push(("<think>",true));
-    segs.push(("</think>",true));
+    if !cfg.enabled{segs.push(("</think>",true));}
     let total=0u64;
     for seg in segs{total+=seg.0.len();if total>589824u64{return .None;}}
     .Some(segs)
@@ -232,12 +245,14 @@ fn m170_multi_normalized(body:std.json.Value)->str{
     let out=Vec.with_capacity<u8>(256u64);m85_push(mut out,"{");
     match body{
         std.json.Value.Object{keys,values}=>{
+            let first=true;
             for i in 0u64..keys.len(){
-                if i!=0u64{m85_push(mut out,",");}
+                if keys[i]=="include"{continue;}
+                if !first{m85_push(mut out,",");};first=false;
                 m85_push(mut out,std.json.encode(keys[i]));m85_push(mut out,":");
                 // Reuse current bounded Responses metadata validator, not its
                 // legacy tool/history renderer or normalized choice.
-                let v=if keys[i]=="tool_choice"{"\"auto\""}else if keys[i]=="parallel_tool_calls"{"false"}else{std.json.encode(values[i])};
+                let v=if keys[i]=="tool_choice"{"\"auto\""}else if keys[i]=="parallel_tool_calls"{"false"}else if keys[i]=="reasoning"&&m170_reason_candidate(body){"{\"effort\":\"none\"}"}else{std.json.encode(values[i])};
                 m85_push(mut out,v);
             }
         },_=>{}
@@ -249,9 +264,12 @@ fn m170_responses_owner_request(raw:str,alias:str)->(ResponsesRequest,Option<M17
     if !m170_multi_candidate(body){
         let (rr,tr,err)=m170_responses_request(raw,alias);return (rr,tr,.None,err);
     }
-    if !m170_resp_fields(body,"|model|input|instructions|stream|max_output_tokens|background|store|tools|tool_choice|parallel_tool_calls|temperature|reasoning|text|"){
+    if !m170_resp_fields(body,"|model|input|instructions|stream|max_output_tokens|background|store|tools|tool_choice|parallel_tool_calls|temperature|reasoning|text|include|"){
         return (m89_responses_empty(alias),.None,.None,"unsupported or duplicate Responses parameter");
     }
+    let cfg=if m170_reason_candidate(body){
+        let .Some(c)=m170_reason_settings(body) else{return (m89_responses_empty(alias),.None,.None,"invalid or unsupported reasoning controls");};c
+    }else{M170ReasonSettings{enabled:false,level:"off",summary:false,opaque:false}};
     let pv=body.get_view("parallel_tool_calls")??std.json.Value.Null;
     let parallel=if pv.is_null(){true}else{
         let .Some(b)=pv.as_bool() else{return (m89_responses_empty(alias),.None,.None,"parallel_tool_calls must be boolean");};
@@ -261,18 +279,23 @@ fn m170_responses_owner_request(raw:str,alias:str)->(ResponsesRequest,Option<M17
     let .Some((mode,name))=m170_multi_choice(body.get_view("tool_choice")??std.json.Value.Null,specs.view_of()) else{
         return (m89_responses_empty(alias),.None,.None,"unsupported Responses multi-function tool_choice");
     };
+    if specs.len()==0u64&&m170_tool_forced(mode){return (m89_responses_empty(alias),.None,.None,"forced tools require declared functions");}
     let .Some(messages)=m170_multi_history(body,specs.view_of()) else{
         return (m89_responses_empty(alias),.None,.None,"invalid grouped tool history: every declared function_call needs exactly one matching text output");
     };
     let norm=m170_multi_normalized(body);
     let (rr,err)=m170_responses_parse(norm,alias,true);
     if !err.is_empty(){return (rr,.None,.None,err);}
-    let .Some(segs)=m170_multi_segments(std.json.Value.parse(messages)??std.json.Value.Null,specs.view_of(),mode!=M170_TOOL_NONE) else{
+    let .Some(segs)=m170_multi_segments(std.json.Value.parse(messages)??std.json.Value.Null,specs.view_of(),specs.len()!=0u64&&mode!=M170_TOOL_NONE,cfg) else{
         return (rr,.None,.None,"native Qwen4 multi-tool prompt refused");
     };
     rr.messages_j=messages;rr.tool_choice_j=if body.get_view("tool_choice") is .Some(v){std.json.encode(v)}else{"\"auto\""};
     rr.parallel_calls=parallel;
-    (rr,.None,.Some(M170ResponseMultiReq{specs,segments:segs,mode,first_name:name,parallel}),"")
+    rr.enable_thinking=cfg.enabled;rr.reasoning_effort=cfg.level.clone();
+    let rv=body.get_view("reasoning")??std.json.Value.Null;
+    rr.reasoning_effort_j=std.json.encode(rv.get_view("effort")??std.json.Value.Null);
+    rr.reasoning_summary_j=std.json.encode(rv.get_view("summary")??std.json.Value.Null);
+    (rr,.None,.Some(M170ResponseMultiReq{specs,segments:segs,mode,first_name:name,parallel,reason:cfg}),"")
 }
 fn m170_multi_prepare(reg:[M180Slot],tok:u64,tr:M170ResponseMultiReq)->(Vec<u64>,Option<M170ResponseMultiCtx>,str)
     needs {TextTok,M135Reg,std.sys.Env}{
@@ -281,7 +304,7 @@ fn m170_multi_prepare(reg:[M180Slot],tok:u64,tr:M170ResponseMultiReq)->(Vec<u64>
     let (ids,err)=m85_try_encode_segments(reg,tok,tr.segments);
     if !err.is_empty()||ids.len()==0u64{return (empty,.None,"native multi-tool tokenizer refused");}
     let prefix=Vec.with_capacity<u64>(16u64);
-    if m170_tool_forced(tr.mode){
+    if m170_tool_forced(tr.mode)&&!tr.reason.enabled{
         let name=tr.first_name;
         let opening=if name.is_empty(){"<tool_call>\n"}else{"<tool_call>\n<function=$name>\n"};
         let (forced,e)=q35_util_encode(reg,tok,opening,true);
@@ -293,7 +316,7 @@ fn m170_multi_prepare(reg:[M180Slot],tok:u64,tr:M170ResponseMultiReq)->(Vec<u64>
             prefix.push(id);ids.push(id);
         }
     }
-    (ids,.Some(M170ResponseMultiCtx{specs:tr.specs.clone(),marks,prefix,mode:tr.mode,first_name:tr.first_name.clone(),parallel:tr.parallel}),"")
+    (ids,.Some(M170ResponseMultiCtx{specs:tr.specs.clone(),marks,prefix,mode:tr.mode,first_name:tr.first_name.clone(),parallel:tr.parallel,reason:tr.reason.clone()}),"")
 }
 // Terminal parser may create multiple typed calls, but only real native
 // opener/closer IDs have this power. An incomplete/malformed later call
@@ -304,7 +327,7 @@ fn m170_multi_output(reg:[M180Slot],tok:u64,ctx:M170ResponseMultiCtx,ids:[u64],s
     let m=ctx.marks;
     if m89_is_stop(stops,m.op)||m89_is_stop(stops,m.cl)||m89_is_stop(stops,m.th)||m89_is_stop(stops,m.te){return .None;}
     let data=Vec.with_capacity<u32>(ids.len()+ctx.prefix.len());
-    if m170_tool_forced(ctx.mode){
+    if m170_tool_forced(ctx.mode)&&!ctx.reason.enabled{
         if ctx.prefix.len()<2u64||ctx.prefix[0]!=m.op{return .None;}
         for id in ctx.prefix{if id>=EMBED_VOCAB||m89_is_stop(stops,id){return .None;};data.push(id.to_u32());}
     }else if ctx.prefix.len()!=0u64{return .None;}
@@ -313,10 +336,26 @@ fn m170_multi_output(reg:[M180Slot],tok:u64,ctx:M170ResponseMultiCtx,ids:[u64],s
         if m89_is_stop(stops,id){if i+1u64!=ids.len(){return .None;}}
         else{data.push(id.to_u32());}
     }
+    let thought=Vec.with_capacity<u8>(256u64);let reason_tokens=0u64;let reason_closed=!ctx.reason.enabled;
+    if ctx.reason.enabled{
+        let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
+        let rest=Vec.with_capacity<u32>(data.len());
+        for tid in data{
+            let id=tid.to_u64();
+            if reason_closed{if id==m.th||id==m.te{return .None;};rest.push(tid);continue;}
+            reason_tokens+=1u64;
+            if id==m.te{reason_closed=true;continue;}
+            if id==m.th||id==m.op||id==m.cl{return .None;}
+            let (piece,e)=q35_raw_token(resident,tok,tid);
+            if !e.is_empty()||piece.len()>Q35_UTIL_CAP-thought.len(){return .None;};for b in piece{thought.push(b);}
+        }
+        data=rest;
+    }
+    let thought_text=std.text.from_utf8_slice(thought.view_of()) catch{std.Malformed{..}=>{return .None;}};
     let calls=Vec.with_capacity<M170ResponseMultiCall>(M170_MULTI_MAX);
-    if ctx.mode==M170_TOOL_NONE{
+    if ctx.mode==M170_TOOL_NONE||ctx.specs.len()==0u64{
         let .Some(o)=m170_tools_none_output(reg,tok,m,data.view_of(),false) else{return .None;};
-        return .Some(M170ResponseMultiOut{content:o.content,calls});
+        return .Some(M170ResponseMultiOut{content:o.content,calls,thought:thought_text,reason_tokens,reason_closed});
     }
     let resident=if m180_native(){let (t,e)=m180_get(reg,tok);if !e.is_empty(){return .None;};t}else{m131_empty_tok()};
     let text=Vec.with_capacity<u8>(256u64);let xml=Vec.with_capacity<u8>(256u64);
@@ -352,7 +391,7 @@ fn m170_multi_output(reg:[M180Slot],tok:u64,ctx:M170ResponseMultiCtx,ids:[u64],s
     }
     if phase==1u64||(m170_tool_forced(ctx.mode)&&calls.len()==0u64){return .None;}
     let content=std.text.from_utf8_slice(text.view_of()) catch {std.Malformed{..}=>{return .None;}};
-    .Some(M170ResponseMultiOut{content,calls})
+    .Some(M170ResponseMultiOut{content,calls,thought:thought_text,reason_tokens,reason_closed})
 }
 fn m170_multi_call_id(req:ResponsesRequest,tag:u64,created:u64,allocated:[str])->str{
     let messages=std.json.Value.parse(req.messages_j)??std.json.Value.Null;
@@ -381,12 +420,16 @@ fn m170_multi_finish(reg:[M180Slot],tok:u64,cl:M170Client,ctx:M170ResponseMultiC
     };
     let tag=cl.tag;let created=cl.created;let seq=cl.response_seq;
     let status=if is_stop{"completed"}else{"incomplete"};
-    let has_text=!o.content.is_empty();let first_index=if has_text{1u64}else{0u64};
-    let text_item=if has_text{m89_responses_message_item(tag,0u64,o.content,if o.calls.len()!=0u64{"completed"}else{status})}else{""};
+    let has_reason=!o.thought.is_empty();let text_index=if has_reason{1u64}else{0u64};
+    let reason_id="rs_m170-$created-$tag";
+    let reason_item=if has_reason{m170_reason_item(reason_id,o.thought,if o.reason_closed||is_stop{"completed"}else{"incomplete"},ctx.reason)}else{""};
+    let has_text=!o.content.is_empty();let first_index=text_index+if has_text{1u64}else{0u64};
+    let text_item=if has_text{m89_responses_message_item(tag,text_index,o.content,if o.calls.len()!=0u64{"completed"}else{status})}else{""};
     let ids=Vec.with_capacity<str>(o.calls.len());let call_ids=Vec.with_capacity<str>(o.calls.len());
     let items=Vec.with_capacity<str>(o.calls.len());
     let out=Vec.with_capacity<u8>(256u64);m85_push(mut out,"[");
-    if has_text{m85_push(mut out,text_item);}
+    if has_reason{m85_push(mut out,reason_item);}
+    if has_text{if has_reason{m85_push(mut out,",");};m85_push(mut out,text_item);}
     // Allocate/validate the entire group's IDs and items before any stream
     // output. No first valid call escapes if a following call failed.
     for i in 0u64..o.calls.len(){
@@ -403,22 +446,24 @@ fn m170_multi_finish(reg:[M180Slot],tok:u64,cl:M170Client,ctx:M170ResponseMultiC
     }
     m85_push(mut out,"]");let output=m85_bytes(out);
     let pn=cl.prompt_tokens;let gn=cl.gen.len();let total=pn+gn;
-    let usage="{\"input_tokens\":$pn,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":$gn,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":$total}";
+    let rn=o.reason_tokens;let usage="{\"input_tokens\":$pn,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":$gn,\"output_tokens_details\":{\"reasoning_tokens\":$rn},\"total_tokens\":$total}";
     let completed=if is_stop{std.json.encode(ChatHttp.epoch())}else{"null"};
     let obj=m89_responses_obj(tag,created,model_j,cl.response_req,output,usage,status,completed,"null");
     if cl.stream{
+        if has_reason{let .Some(next)=m170_reason_events(cl.sock,seq,reason_id,o.thought,reason_item,ctx.reason) else{return "cancel";};seq=next;}
         if has_text{
-            if !m89_responses_message_start(cl.sock,seq,tag){return "cancel";}
-            seq+=2u64;if !m89_responses_delta(cl.sock,seq,tag,o.content){return "cancel";}
-            seq+=1u64;
-            let text_id="msg_m89-$tag-0";let cj=std.json.encode(o.content);
-            let d="\"item_id\":\"$text_id\",\"output_index\":0,\"content_index\":0,\"text\":$cj,\"logprobs\":[]";
+            let text_id="msg_m89-$tag-$text_index";let cj=std.json.encode(o.content);
+            let added="{\"id\":\"$text_id\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}";
+            if !m89_responses_event(cl.sock,seq,"response.output_item.added","\"output_index\":$text_index,\"item\":$added"){return "cancel";};seq+=1u64;
+            if !m89_responses_event(cl.sock,seq,"response.content_part.added","\"item_id\":\"$text_id\",\"output_index\":$text_index,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]}"){return "cancel";};seq+=1u64;
+            if !m89_responses_event(cl.sock,seq,"response.output_text.delta","\"item_id\":\"$text_id\",\"output_index\":$text_index,\"content_index\":0,\"delta\":$cj,\"logprobs\":[]"){return "cancel";};seq+=1u64;
+            let d="\"item_id\":\"$text_id\",\"output_index\":$text_index,\"content_index\":0,\"text\":$cj,\"logprobs\":[]";
             if !m89_responses_event(cl.sock,seq,"response.output_text.done",d){return "cancel";}
             seq+=1u64;
-            let d="\"item_id\":\"$text_id\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":$cj,\"annotations\":[],\"logprobs\":[]}";
+            let d="\"item_id\":\"$text_id\",\"output_index\":$text_index,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":$cj,\"annotations\":[],\"logprobs\":[]}";
             if !m89_responses_event(cl.sock,seq,"response.content_part.done",d){return "cancel";}
             seq+=1u64;
-            let d="\"output_index\":0,\"item\":$text_item";
+            let d="\"output_index\":$text_index,\"item\":$text_item";
             if !m89_responses_event(cl.sock,seq,"response.output_item.done",d){return "cancel";}
             seq+=1u64;
         }

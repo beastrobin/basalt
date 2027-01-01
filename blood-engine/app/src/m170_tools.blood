@@ -324,15 +324,22 @@ fn m170_think_token(mut flow:M170ThinkFlow,mut gen:Vec<u64>,tid:u64,marks:Q35Too
 fn m170_think_continue(reg:[M180Slot],tok:u64,ctx:M170ToolCtx,flow:M170ThinkFlow,prompt:[u64],logical:[u64],
                        max_new:u64,chat_context:u64)->(Vec<u32>,Vec<u64>,u64,str)
     needs {TextTok,M135Reg,std.sys.Env}{
+    m170_think_continue_owner(reg,tok,ctx.spec.name,ctx.marks,ctx.thinking,ctx.mode,ctx.prefix.len(),flow,prompt,logical,max_new,chat_context)
+}
+// Shared B6 prefix owner: generic Responses required may force only the real
+// opener, whereas named or single-required keeps the exact function prefix.
+fn m170_think_continue_owner(reg:[M180Slot],tok:u64,name:str,marks:Q35ToolMarkers,thinking:bool,mode:u64,prefix_len:u64,
+                             flow:M170ThinkFlow,prompt:[u64],logical:[u64],max_new:u64,chat_context:u64)->(Vec<u32>,Vec<u64>,u64,str)
+    needs {TextTok,M135Reg,std.sys.Env}{
     let none32=Vec.with_capacity<u32>(0u64);let none64=Vec.with_capacity<u64>(0u64);
-    if !flow.first||!ctx.thinking||!m170_tool_forced(ctx.mode)||ctx.prefix.len()!=0u64{
+    if !flow.first||!thinking||!m170_tool_forced(mode)||prefix_len!=0u64{
         return (none32,none64,0u64,"invalid forced thinking phase");
     }
     let natural=flow.boundary==M170_BOUNDARY_CLOSE;
     if !natural&&flow.boundary!=M170_BOUNDARY_EOS{
         return (none32,none64,0u64,"forced thinking did not reach a supported clean close before the cap");
     }
-    if natural&&(logical.len()==0u64||logical[logical.len()-1u64]!=ctx.marks.te){
+    if natural&&(logical.len()==0u64||logical[logical.len()-1u64]!=marks.te){
         return (none32,none64,0u64,"forced thinking close missing");
     }
     // Stock at_text_boundary requires a complete decoded character. Do not
@@ -349,20 +356,20 @@ fn m170_think_continue(reg:[M180Slot],tok:u64,ctx:M170ToolCtx,flow:M170ThinkFlow
     }
     let utf8_ok=try {let _valid=std.text.from_utf8_slice(text.view_of())?;true} catch{std.Malformed{..}=>false};
     if !utf8_ok{return (none32,none64,0u64,"reasoning ends inside a UTF-8 character");}
-    let name=ctx.spec.name;
     // Qwen4 inherits call_newlines=2. At the actual compact </think> marker,
     // tail ends in the control, not a newline. EOS in thinking instead writes
     // the stock reasoning_close + force as one special-enabled segment.
-    let opening=if natural{"\n\n<tool_call>\n<function=$name>\n"}else{"</think><tool_call>\n<function=$name>\n"};
+    let forced=if name.is_empty(){"<tool_call>\n"}else{"<tool_call>\n<function=$name>\n"};
+    let opening=if natural{"\n\n$forced"}else{"</think>$forced"};
     let (extra,err)=q35_util_encode(reg,tok,opening,true);
     if !err.is_empty()||extra.len()==0u64||logical.len()>=max_new||extra.len()>=max_new-logical.len(){
         return (none32,none64,0u64,"insufficient completion room for forced call continuation");
     }
     let open_n=0u64;let close_n=0u64;
     for id in extra{
-        if id>=EMBED_VOCAB||id==ctx.marks.th||id==ctx.marks.cl{return (none32,none64,0u64,"forced continuation control IDs invalid");}
-        if id==ctx.marks.op{open_n+=1u64;}
-        if id==ctx.marks.te{close_n+=1u64;}
+        if id>=EMBED_VOCAB||id==marks.th||id==marks.cl{return (none32,none64,0u64,"forced continuation control IDs invalid");}
+        if id==marks.op{open_n+=1u64;}
+        if id==marks.te{close_n+=1u64;}
     }
     if open_n!=1u64||close_n!=if natural{0u64}else{1u64}{return (none32,none64,0u64,"forced continuation markers invalid");}
     let remain=max_new-logical.len()-extra.len();

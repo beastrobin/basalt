@@ -55,6 +55,17 @@ struct M170Client {
 
 // An already-started SSE connection gets one error event, no success finish
 // or [DONE]. An unopened/nonstream socket gets a typed HTTP error.
+fn m170_response_think_start(ctx:Option<M170ResponseMultiCtx>)->M170ThinkFlow{
+    let first=if ctx is .Some(t){t.reason.enabled&&m170_tool_forced(t.mode)}else{false};
+    M170ThinkFlow{first,boundary:M170_BOUNDARY_NONE,native_count:0u64,internal_stop:false}
+}
+fn m170_forced_pass_error(cl:M170Client,alias:str,status:str,message:str) needs {ChatHttp}{
+    if cl.response_mode{
+        if cl.stream{let _ok=m89_responses_failed(cl.sock,cl.response_seq,cl.tag,cl.created,std.json.encode(alias),cl.response_req,true,"",false,message);}
+        else{m85_error(cl.sock,status,message);}
+    }else{m170_tools_terminal_error(cl.sock,cl.stream,status,message);}
+}
+
 fn m170_tools_terminal_error(client:u64,stream:bool,status:str,reason:str) needs {ChatHttp} {
     if stream {
         let message=std.json.encode(reason);
@@ -566,7 +577,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             }
                             let cl = M170Client { sock: sock, slot: bound, tag: tag, created: created, stream: rr.stream, gen_sent: 0u64, active: true,
                                 prompt_tokens: ids.len(), prompt_ids: ids, gen: Vec.new(), pending: std.bytes.Bytes.new(), t_req_ns: t_req, t_first_ns: 0u64,
-                                max_new: rr.max_new, response_mode: true, response_req: rr, response_multi: multi_ctx, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_think_start(.None) };
+                                max_new: rr.max_new, response_mode: true, response_req: rr, response_multi: multi_ctx, response_seq: 2u64, response_open: false, response_text: Vec.new(), tool_ctx: tool_ctx,think_flow:m170_response_think_start(multi_ctx) };
                             clients.push(cl);
                         }
                     }
@@ -917,6 +928,8 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                     let tid = tokbuf.items[j].to_u64();
                     if cl.think_flow.first{
                         if cl.tool_ctx is .Some(tc){m170_think_token(mut cl.think_flow,mut cl.gen,tid,tc.marks,stop_ids);}
+                        else if cl.response_multi is .Some(mc){m170_think_token(mut cl.think_flow,mut cl.gen,tid,mc.marks,stop_ids);}
+                        else{cl.think_flow.boundary=M170_BOUNDARY_BAD;}
                     }else{cl.gen.push(tid);}
                     // Tool-bearing output is never emitted or decoded piecemeal;
                     // only the terminal fully drained ID vector may be validated.
@@ -960,8 +973,12 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 if terminal&&cl.sock!=0u64&&cl.think_flow.first{
                     // Recheck the socket AFTER the drain, not only before it.
                     if ChatHttp.connected(cl.sock)!=1{NatTransport.abort(cl.sock);cl.sock=0u64;}
-                    else if (state==2||(state==3&&cl.think_flow.internal_stop))&&cl.tool_ctx is .Some(tc){
-                        let (next,extra,remain,err)=m170_think_continue(reg,tok,tc,cl.think_flow,cl.prompt_ids.view_of(),cl.gen.view_of(),cl.max_new,chat_context);
+                    else if state==2||(state==3&&cl.think_flow.internal_stop){
+                        let (next,extra,remain,err)=if cl.response_multi is .Some(mc){
+                            m170_think_continue_owner(reg,tok,mc.first_name,mc.marks,mc.reason.enabled,mc.mode,mc.prefix.len(),cl.think_flow,cl.prompt_ids.view_of(),cl.gen.view_of(),cl.max_new,chat_context)
+                        }else if cl.tool_ctx is .Some(tc){
+                            m170_think_continue(reg,tok,tc,cl.think_flow,cl.prompt_ids.view_of(),cl.gen.view_of(),cl.max_new,chat_context)
+                        }else{(Vec.with_capacity<u32>(0u64),Vec.with_capacity<u64>(0u64),0u64,"forced thinking context unavailable")};
                         // Preparation may decode/re-encode a long reasoning prefix.
                         // Check ownership again immediately before the native enqueue.
                         if ChatHttp.connected(cl.sock)!=1{NatTransport.abort(cl.sock);cl.sock=0u64;}
@@ -980,13 +997,13 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                 clients2.push(cl);continue;
                             }
                             let why=if err.is_empty(){"forced continuation enqueue refused"}else{err};
-                            m170_tools_terminal_error(cl.sock,cl.stream,"502 Bad Gateway",why);
+                            m170_forced_pass_error(cl,alias,"502 Bad Gateway",why);
                             metrics=nm_finish(metrics,cl_tag,ChatHttp.monotonic_ms()*1_000_000u64,cl.gen.len(),"error");
                             metrics=nm_add_prompt_tokens(metrics,cl_prompt_tokens);
                             ChatHttp.close(cl.sock);slot_busy[cl_slot]=false;cl.active=false;continue;
                         }
                     }else{
-                        m170_tools_terminal_error(cl.sock,cl.stream,if state==4{"503 Service Unavailable"}else{"500 Internal Server Error"},"forced thinking native pass failed");
+                        m170_forced_pass_error(cl,alias,if state==4{"503 Service Unavailable"}else{"500 Internal Server Error"},"forced thinking native pass failed");
                         metrics=nm_finish(metrics,cl_tag,ChatHttp.monotonic_ms()*1_000_000u64,cl.gen.len(),"error");
                         metrics=nm_add_prompt_tokens(metrics,cl_prompt_tokens);
                         ChatHttp.close(cl.sock);slot_busy[cl_slot]=false;cl.active=false;continue;
