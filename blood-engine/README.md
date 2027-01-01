@@ -1,3 +1,5 @@
+> **Source staging checkpoint:** see [B.1 preparation](B1-PREVIEW.md) for the new native build graph and outstanding release gates. The historical build/run description below is retained for the preceding preview; the new checkout is not a published or fully validated package.
+
 # Blood Basalt Engine (experimental, Windows / Blackwell)
 
 A small **Blood 0.0.21** HTTP/SSE frontend with a persistent native inference session, using the existing Basalt **v0.12.0** C/C++/CUDA engine. This is a hybrid implementation, not a rewrite of the GPU kernels into Blood. The native bridge loads the model once and keeps it resident, drives bounded greedy decode or the opt-in Qwen4 native speculative path through the upstream Engine/Session, and exposes a bounded serial C ABI mailbox. The Blood frontend handles the loopback API, tokenizer integration, request validation, streaming and raw fixture requests.

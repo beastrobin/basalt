@@ -1,0 +1,165 @@
+# Build from an x64 Visual Studio developer shell. Source/CPU steps only by
+# default; no model is downloaded or opened, and CUDA devices stay hidden.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$BuildRoot,
+    [string]$CMakeExe='cmake', [string]$NinjaExe='ninja', [string]$PythonExe='python',
+    [string]$BloodExe, [string]$BloodStdStore, [string]$LLVMRoot,
+    [ValidateRange(1,32)][int]$Jobs=4,
+    [switch]$BuildCpuArtifacts,
+    [switch]$BuildBridge
+)
+$ErrorActionPreference='Stop'
+$repo=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$root=[IO.Path]::GetFullPath($BuildRoot)
+$prefix=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'build'))+[IO.Path]::DirectorySeparatorChar
+if(!$root.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $root)){
+    throw 'BuildRoot must be a nonexistent directory below blood-engine/build.'
+}
+if($BuildBridge -and !$BuildCpuArtifacts){throw 'BuildBridge requires fresh BuildCpuArtifacts.'}
+Get-ChildItem Env: | Where-Object Name -like 'BLOOD_*' | ForEach-Object {
+    [Environment]::SetEnvironmentVariable($_.Name,$null,'Process')
+}
+$env:CUDA_VISIBLE_DEVICES='-1'
+function Checked([string]$exe,[string[]]$argv){
+    & $exe @argv
+    if($LASTEXITCODE -ne 0){throw "Build command failed ($LASTEXITCODE): $exe"}
+}
+function NewBuildDirectory([string]$p){New-Item -ItemType Directory -Path $p -Force | Out-Null}
+function CopyBuildFile([string]$src,[string]$dst){
+    if(!(Test-Path -LiteralPath $src -PathType Leaf)){throw "Missing build input/artifact: $src"}
+    Copy-Item -LiteralPath $src -Destination $dst
+}
+$cmake=(Get-Command $CMakeExe -ErrorAction Stop).Source
+$ninja=(Get-Command $NinjaExe -ErrorAction Stop).Source
+$py=(Get-Command $PythonExe -ErrorAction Stop).Source
+$git=(Get-Command git -ErrorAction Stop).Source
+$cl=(Get-Command cl.exe -ErrorAction Stop).Source
+$lib=(Get-Command lib.exe -ErrorAction Stop).Source
+$head=(& $git -C $repo rev-parse HEAD).Trim()
+if($LASTEXITCODE -ne 0 -or !$head -or (& $git -C $repo status --porcelain --untracked-files=no)){
+    throw 'Build requires a clean committed source checkout.'
+}
+$native=Join-Path $root 'native'
+$sidecars=Join-Path $native 'blood-sidecars'
+$app=Join-Path $root 'app'
+NewBuildDirectory (Join-Path $native '.cmake/api/v1/query')
+NewBuildDirectory $sidecars
+NewBuildDirectory $app
+New-Item -ItemType File -Path (Join-Path $native '.cmake/api/v1/query/codemodel-v2') | Out-Null
+$cfg=@('-S',$repo,'-B',$native,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$ninja",
+  '-DCMAKE_BUILD_TYPE=Release','-DCMAKE_CUDA_ARCHITECTURES=120','-DBLOOD_NATIVE_CANDIDATE=ON',
+  "-DBLOOD_NATIVE_SIDECAR_DIR=$sidecars",'-DBASALT_PYTHON_ENV=OFF',
+  '-DBUILD_TESTING=OFF','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
+foreach($g in 'ADAPTER_PLAN','COMMON_SPEC','CONV_RESTORE','GGUF_PARSE','HOST_PLAN','MODEL_CONFIG','PLATFORM_MEMORY'){
+    $cfg+="-DBLOOD_SOL_$g=ON"
+}
+Checked $cmake $cfg
+$verify=Join-Path $PSScriptRoot 'm139-shared-engine/verify-native-candidate.py'
+Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--out',(Join-Path $root 'source-provenance.json'))
+if(!$BuildCpuArtifacts){
+    Write-Output "Configure-only source graph: $native"
+    return
+}
+if(!$BloodExe -or !$BloodStdStore -or !$LLVMRoot){throw 'Specify BloodExe, BloodStdStore and LLVMRoot.'}
+$blood=(Resolve-Path -LiteralPath $BloodExe).Path
+$env:BLOOD_STD_STORE=(Resolve-Path -LiteralPath $BloodStdStore).Path
+$llvm=(Resolve-Path -LiteralPath $LLVMRoot).Path
+$env:BLOOD_CC=Join-Path $llvm 'clang.exe'
+$env:Path="$llvm;$env:Path"
+$nm=Join-Path $llvm 'llvm-nm.exe'
+if((& $blood --version) -notmatch '^blood 0\.0\.21\b'){throw 'Expected Blood 0.0.21.'}
+$components=Join-Path $root 'components'
+NewBuildDirectory $components
+function BuildSidecar([string]$name,[string]$package,[string]$entry,[string[]]$files,[string]$abi,[bool]$import){
+    $dst=Join-Path $components $name
+    NewBuildDirectory (Join-Path $dst 'src')
+    CopyBuildFile (Join-Path $package 'package.blood') (Join-Path $dst 'package.blood')
+    foreach($f in $files){
+        $out=Join-Path (Join-Path $dst 'src') $f
+        NewBuildDirectory (Split-Path $out -Parent)
+        CopyBuildFile (Join-Path $package $f) $out
+    }
+    $abiPath=Join-Path (Join-Path $dst 'src') $abi
+    $text=[IO.File]::ReadAllText($abiPath)
+    if(!$text.Contains('ENTRY_HASH')){throw "Missing entry placeholder: $name"}
+    Push-Location $dst
+    try {
+        # First link can fail at the placeholder, but entry symbol must exist.
+        $prior=$ErrorActionPreference
+        $ErrorActionPreference='Continue'
+        try { & $blood build --release --emit cdylib -o "$name.dll" *> (Join-Path $dst 'pass1.log') }
+        finally {$ErrorActionPreference=$prior}
+        $pattern='T blood\$'+[Regex]::Escape($entry)+'\$([0-9a-fA-F]+)'
+        $hashes=@(Get-ChildItem -LiteralPath (Join-Path $dst '.blood') -Recurse -File -Filter '*.o' |
+            ForEach-Object { & $nm $_.FullName 2>$null } |
+            ForEach-Object {if($_ -match $pattern){$Matches[1]}} | Sort-Object -Unique)
+        if($hashes.Count -ne 1){throw "Expected one defined Blood entry: $name"}
+        [IO.File]::WriteAllText($abiPath,$text.Replace('ENTRY_HASH',$hashes[0]))
+        Checked $blood @('build','--release','--emit','cdylib','-o',"$name.dll")
+    } finally {Pop-Location}
+    CopyBuildFile (Join-Path $dst "$name.dll") (Join-Path $app "$name.dll")
+    if($import){
+        CopyBuildFile (Join-Path $dst "$name.lib") (Join-Path $sidecars "$name.lib")
+        CopyBuildFile (Join-Path $dst "$name.dll") (Join-Path $sidecars "$name.dll")
+    }
+}
+$vision=Join-Path $PSScriptRoot 'm279-stq-vision-merge'
+BuildSidecar 'm287_mmproj' (Join-Path $vision 'm287-mmproj') 'bbm287p_bbm287p.main' @('main.blood','m287_mmproj_abi.c') 'm287_mmproj_abi.c' $true
+BuildSidecar 'm299_video' (Join-Path $vision 'm299-video-routing') 'bbm299v_bbm299v.main' @('main.blood','m299_video_abi.cpp') 'm299_video_abi.cpp' $true
+$files294=@('main.blood','m294_m150_abi.cpp','preprocess.cpp','preprocess_avx2.cpp','preprocess_internal.hpp','stb_image.h','basalt/vision/preprocess.hpp','basalt/platform/compiler.hpp')
+BuildSidecar 'm294_m150' (Join-Path $vision 'm294-m150-routing') 'bbm294m_bbm294m.main' $files294 'm294_m150_abi.cpp' $true
+$m195=Join-Path $components 'm195-input'
+NewBuildDirectory $m195
+CopyBuildFile (Join-Path $PSScriptRoot 'm195-ln/package.blood') (Join-Path $m195 'package.blood')
+CopyBuildFile (Join-Path $PSScriptRoot 'm195-ln/src/main.blood') (Join-Path $m195 'main.blood')
+CopyBuildFile (Join-Path $PSScriptRoot 'm195-ln/src/m195_abi.c') (Join-Path $m195 'm195_abi.c')
+BuildSidecar 'm195' $m195 'bbm195_bbm195.main' @('main.blood','m195_abi.c') 'm195_abi.c' $false
+$m193=Join-Path $components 'm193'
+NewBuildDirectory (Join-Path $m193 'src')
+CopyBuildFile (Join-Path $PSScriptRoot 'm193-lib/package.blood') (Join-Path $m193 'package.blood')
+Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'm193-lib/src') -File -Filter '*.blood' |
+    ForEach-Object { CopyBuildFile $_.FullName (Join-Path (Join-Path $m193 'src') $_.Name) }
+Push-Location $m193
+try {
+    Checked $blood @('--db',(Join-Path $m193 'blood-store'),'check','--all-errors')
+    Checked $blood @('--db',(Join-Path $m193 'blood-store'),'build','bbm5a.main','--emit','cdylib','--emit-header',(Join-Path $m193 'm193.h'),'--release','--opt','1','-o',(Join-Path $m193 'blood_m193.dll'))
+} finally {Pop-Location}
+CopyBuildFile (Join-Path $m193 'blood_m193.dll') (Join-Path $app 'blood_m193.dll')
+# The tokenizer is rebuilt from the pinned public upstream source, never
+# copied from a prebuilt local library.
+$appNative=Join-Path $app 'native'
+$tokRoot=Join-Path $app 'upstream-tokenizer'
+NewBuildDirectory $appNative
+NewBuildDirectory $tokRoot
+NewBuildDirectory (Join-Path $app 'src')
+CopyBuildFile (Join-Path $PSScriptRoot 'app/package.blood') (Join-Path $app 'package.blood')
+Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app/src') -File |
+    ForEach-Object {CopyBuildFile $_.FullName (Join-Path (Join-Path $app 'src') $_.Name)}
+$archive=Join-Path $app 'tokenizer.tar'
+$pin='09a63c28966a905ba28752d74fd99a7ce970c961'
+Checked $git @('-C',$repo,'archive','--format=tar','-o',$archive,$pin,'include/basalt','src/program/tokenizer','src/program/json_scan.cpp')
+Checked (Get-Command tar.exe -ErrorAction Stop).Source @('-xf',$archive,'-C',$tokRoot)
+$tok=Join-Path $tokRoot 'src/program/tokenizer'
+$names=@('bpe','bpe_merge','pretok_qwen35','pretok_cased','unicode_flags')
+$cpp=@($names | ForEach-Object {Join-Path $tok "$_.cpp"})
+$cpp+=(Join-Path $tokRoot 'src/program/json_scan.cpp'),(Join-Path $app 'src/tokenizer_adapter.cpp')
+Checked $cl (@('/nologo','/c','/std:c++20','/EHsc','/MD','/O2','/utf-8',"/I$tokRoot/include","/I$tok","/Fo$appNative/")+$cpp)
+$objs=@(($names+@('json_scan','tokenizer_adapter')) | ForEach-Object {Join-Path $appNative "$_.obj"})
+Checked $lib (@('/nologo',"/OUT:$appNative/bb_qwen_tokenizer.lib")+$objs)
+CopyBuildFile (Join-Path $sidecars 'm299_video.lib') (Join-Path $appNative 'm299_video.lib')
+Push-Location $app
+try {
+    Checked $blood @('--db',(Join-Path $app 'blood-store'),'check')
+    Checked $blood @('--db',(Join-Path $app 'blood-store'),'build','bbm5a.main','--release','--opt','1','-o',(Join-Path $app 'blood-basalt.exe'))
+} finally {Pop-Location}
+Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--require-sidecars','--out',(Join-Path $root 'source-provenance-with-sidecars.json'))
+if($BuildBridge){
+    Checked $cmake @('--build',$native,'--target','bb88_bridge','--parallel',"$Jobs")
+    CopyBuildFile (Join-Path $native 'blood-bin/bb88_bridge.dll') (Join-Path $app 'bb88_bridge.dll')
+}
+$artifacts=@(Get-ChildItem -LiteralPath $app -File | Where-Object Extension -in '.exe','.dll' |
+    ForEach-Object {[ordered]@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()}})
+[ordered]@{source=$head;nativeBridgeBuilt=[bool]$BuildBridge;scope='compile-only; media pipeline closure and packaged real-GPU validation outstanding';artifacts=$artifacts} |
+    ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $root 'artifact-manifest.json')
+Write-Warning 'Not a release: legacy media pipeline dependencies are not built here; no actual inference has run.'
