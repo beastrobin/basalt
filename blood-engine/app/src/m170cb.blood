@@ -264,6 +264,22 @@ fn m170_responses_finish(reg: [M180Slot], tok: u64, mut cl: M170Client, alias: s
     m85_json_response(cl.sock, "200 OK", obj);
     true
 }
+// Native M170 owns the per-slot rings; the global mailbox is never used for
+// generation. Only global IDLE with an empty global ring proves readiness.
+// All other states/poll errors are deliberately not advertised as loaded.
+fn m170_poll_state(packed: i32) -> str {
+    if packed == 1000000i32 { return "loaded"; }
+    if packed == 0i32 { return "loading"; }
+    if packed == 5000000i32 { return "failed"; }
+    return "unavailable";
+}
+
+fn m170_bridge_state(h: u64) -> str needs { BB88Bridge } {
+    if h == 0u64 { return "unavailable"; }
+    let scratch = Vec.filled<u32>(1u64, 0u32);
+    return m170_poll_state(BB88Bridge.poll(h, mut scratch.items.slice_mut(0u64, 1u64)));
+}
+
 fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u64, eos: u64,
                    load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
                    h: u64, batch_n: u64, move metrics: NmMetrics) -> u8
@@ -288,6 +304,11 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                 nt_send_status_error(ac, code);
                 ChatHttp.close(ac);
             } else if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
+                let model_state = m170_bridge_state(h);
+                if model_state != "loaded" {
+                    let unavailable_body = "{\"object\":\"list\",\"data\":[],\"model_state\":\"$model_state\",\"error\":{\"message\":\"tensor-batch model not ready\"}}";
+                    m85_json_response(ac, "503 Service Unavailable", unavailable_body);
+                } else {
                 let alias_j = std.json.encode(alias);
                 let rm_j = std.json.encode(reg_model);
                 let rq_j = std.json.encode(reg_quant);
@@ -299,8 +320,15 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
 }
                 let models_body = "{\"object\":\"list\",\"data\":[{\"id\":$alias_j,\"object\":\"model\",\"created\":0,\"owned_by\":\"local-prototype\",\"x_blood_registry\":{\"model\":$rm_j,\"quant\":$rq_j,\"state\":\"validated\"},\"status\":{\"value\":\"loaded\"},\"x_m170\":{\"batch_n\":$batch_n,\"busy\":$n_busy}}]}";
                 m85_json_response(ac, "200 OK", models_body);
+                }
                 ChatHttp.close(ac);
             } else if req.method == "GET" && req.path == "/health" && req.body.len() == 0u64 {
+                let model_state = m170_bridge_state(h);
+                let mock_json = if real { "false" } else { "true" };
+                if model_state != "loaded" {
+                    let health_body = "{\"status\":\"unavailable\",\"service\":\"m170cb\",\"mock\":$mock_json,\"model_state\":\"$model_state\"}";
+                    nt_json(ac, "503 Service Unavailable", health_body, false);
+                } else {
                 let n_busy = 0u64;
                 let si = 0u64;
                 while si < batch_n {
@@ -351,8 +379,9 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                 // scheduling actually ran on the real lane.
                 let m325_round_calls = m248d[27];
                 let m325_round_status = m248d[28];
-                let health_body = "{\"status\":\"ok\",\"service\":\"m170cb\",\"mock\":true,\"model_state\":\"loaded\",\"batch_n\":$batch_n,\"busy\":$n_busy,\"tb_passes\":$tb_passes,\"tb_width_sum\":$tb_width_sum,\"tb_width_max\":$tb_width_max,\"m248_kvside_entries\":$m248_kvside_ent,\"m248_preempt_room_entries\":$m248_preent_ent,\"m248_kv_fits_after_entries\":$m248_kfaft_ent,\"m248_wrapper_floor\":$m248_w_floor,\"m248_wrapper_preempt\":$m248_w_preempt,\"m248_wrapper_shortfall\":$m248_w_short,\"m248_enabled\":$m248_enabled,\"m248_mode0\":$m248_m0,\"m248_mode1\":$m248_m1,\"m248_mode2\":$m248_m2,\"m248_st_ok\":$m248_st_ok,\"m248_st_dllfail\":$m248_st_dll,\"m248_st_blooderr\":$m248_st_berr,\"m248_st_truncated\":$m248_st_trunc,\"m248_st_exc\":$m248_st_exc,\"m248_st_unsupported\":$m248_st_unsup,\"m248_st_trap\":$m248_st_trap,\"m248_st_threadfail\":$m248_st_thread,\"m248_floor\":$m248_floor,\"m248_preempt\":$m248_preempt,\"m248_shortfall\":$m248_shortfall,\"m248_skip_not_segmented\":$m248_skip_not_seg,\"m248_skip_kv_floor0\":$m248_skip_floor0,\"m248_skip_no_room_pressure\":$m248_skip_noroom,\"m248_skip_no_entry\":$m248_skip_noent,\"m248_calls\":$m248_calls,\"m248_status\":$m248_status,\"m325_round_calls\":$m325_round_calls,\"m325_round_status\":$m325_round_status}";
+                let health_body = "{\"status\":\"ok\",\"service\":\"m170cb\",\"mock\":$mock_json,\"model_state\":\"loaded\",\"batch_n\":$batch_n,\"busy\":$n_busy,\"tb_passes\":$tb_passes,\"tb_width_sum\":$tb_width_sum,\"tb_width_max\":$tb_width_max,\"m248_kvside_entries\":$m248_kvside_ent,\"m248_preempt_room_entries\":$m248_preent_ent,\"m248_kv_fits_after_entries\":$m248_kfaft_ent,\"m248_wrapper_floor\":$m248_w_floor,\"m248_wrapper_preempt\":$m248_w_preempt,\"m248_wrapper_shortfall\":$m248_w_short,\"m248_enabled\":$m248_enabled,\"m248_mode0\":$m248_m0,\"m248_mode1\":$m248_m1,\"m248_mode2\":$m248_m2,\"m248_st_ok\":$m248_st_ok,\"m248_st_dllfail\":$m248_st_dll,\"m248_st_blooderr\":$m248_st_berr,\"m248_st_truncated\":$m248_st_trunc,\"m248_st_exc\":$m248_st_exc,\"m248_st_unsupported\":$m248_st_unsup,\"m248_st_trap\":$m248_st_trap,\"m248_st_threadfail\":$m248_st_thread,\"m248_floor\":$m248_floor,\"m248_preempt\":$m248_preempt,\"m248_shortfall\":$m248_shortfall,\"m248_skip_not_segmented\":$m248_skip_not_seg,\"m248_skip_kv_floor0\":$m248_skip_floor0,\"m248_skip_no_room_pressure\":$m248_skip_noroom,\"m248_skip_no_entry\":$m248_skip_noent,\"m248_calls\":$m248_calls,\"m248_status\":$m248_status,\"m325_round_calls\":$m325_round_calls,\"m325_round_status\":$m325_round_status}";
                 nt_json(ac, "200 OK", health_body, false);
+                }
                 ChatHttp.close(ac);
             } else if req.method == "GET" && req.path.starts_with("/metrics") && req.body.len() == 0u64 {
                 let is_prom = req.path.contains("format=prometheus") || req.path.contains("format=prom") || req.path.contains("format=openmetrics");
@@ -461,10 +490,14 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 // dead engine's cause is visible over HTTP, not only in the runner's log tail.
                 let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8);
                 let _el = BB88Bridge.err(h, mut ebuf.items.slice_mut(0u64, 512u64));
-                let elen = if _el > 0 { _el.to_u64() } else { 0u64 };
-                let bridge_err = if elen > 0 { std.text.from_utf8_slice(ebuf.view_of()[0u64..elen]) ?? "" } else { "" };
+                // Preserve the diagnostic signal without returning native text
+                // that may contain local paths/device identifiers or invalid JSON.
+                let bridge_err = if _el < 0 { "native bridge status unavailable" } else if _el > 0 { "native bridge reported an error" } else { "" };
                 let resp = "{\"object\":\"m170cb.debug\",\"m195_calls\":$m195_calls,\"m195_err\":$m195_err,\"m263_ln_calls\":$m263_ln_calls,\"m263_gelu_calls\":$m263_gelu_calls,\"m263_sm_calls\":$m263_sm_calls,\"m263_table_calls\":$m263_table_calls,\"m263_rot_calls\":$m263_rot_calls,\"m263_pos_calls\":$m263_pos_calls,\"m263_residual_calls\":$m263_residual_calls,\"m263_merge_calls\":$m263_merge_calls,\"m263_layout_calls\":$m263_layout_calls,\"m263_head_scatter_calls\":$m263_head_scatter_calls,\"m263_q_gather_calls\":$m263_q_gather_calls,\"m263_qkv_bias_calls\":$m263_qkv_bias_calls,\"m263_graph_entry_calls\":$m263_graph_entry_calls,\"m263_prep_patchify_calls\":$m263_prep_patchify_calls,\"m263_err\":$m263_err,\"bridge_err\":\"$bridge_err\",\"load_blood\":{\"m204\":$ls_m204,\"m203\":$ls_m203,\"m193\":$ls_m193,\"m197\":$ls_m197,\"m200\":$ls_m200,\"m210\":$ls_m210,\"m213_blood\":$ls_m213b,\"m213_stock\":$ls_m213s,\"m216\":$ls_m216,\"m218\":$ls_m218,\"m222\":$ls_m222,\"m220\":$ls_m220,\"m225\":$ls_m225,\"m228\":$ls_m228,\"m248\":$ls_m248,\"m230\":$ls_m230,\"m233\":$ls_m233,\"m236\":$ls_m236,\"m237\":$ls_m237,\"m241\":$ls_m241,\"m243\":$ls_m243,\"m245\":$ls_m245,\"m247\":$ls_m247,\"m249\":$ls_m249,\"m253\":$ls_m253,\"m258\":$ls_m258,\"m261\":$ls_m261,\"m264\":$ls_m264,\"m267\":$ls_m267,\"m272\":$ls_m272},\"slots\":[{\"slot\":0,\"nrec\":$s0n_v,\"blob_len\":$s0b_v,\"r0start\":$s0r0,\"r0len\":$s0r1},{\"slot\":1,\"nrec\":$s1n_v,\"blob_len\":$s1b_v,\"r0start\":$s1r0,\"r0len\":$s1r1},{\"slot\":2,\"nrec\":$s2n_v,\"blob_len\":$s2b_v,\"r0start\":$s2r0,\"r0len\":$s2r1},{\"slot\":3,\"nrec\":$s3n_v,\"blob_len\":$s3b_v,\"r0start\":$s3r0,\"r0len\":$s3r1}]}";
                 nt_json(ac, "200 OK", resp, req.keep_alive);
+                ChatHttp.close(ac);
+            } else if req.method == "POST" && (req.path == "/v1/responses" || req.path == "/v1/chat/completions") && m170_bridge_state(h) != "loaded" {
+                m85_error(ac, "503 Service Unavailable", "tensor-batch model not ready");
                 ChatHttp.close(ac);
             } else if req.method == "POST" && req.path == "/v1/responses" {
                 let body = std.text.from_utf8_lossy(req.body.view_of());
@@ -1080,6 +1113,7 @@ fn m170_serve_local(path: str, real: bool, alias: str) -> u8
     }
     let chat_context = m126_chat_context();
     // ONE bridge, BLOOD_M170_TENSOR_BATCH=N sessions (the DLL reads the env at open). N must be > 1.
+    let t_open = ChatHttp.monotonic_ms();
     let lr = BB88Bridge.load(if real { 1u64 } else { 0u64 });
     if lr != 0 { fail Invalid { reason: "m170_bridge_load_rc=$lr" }; }
     let orc = if real {
@@ -1089,17 +1123,30 @@ fn m170_serve_local(path: str, real: bool, alias: str) -> u8
     };
     if orc != 0 { fail Invalid { reason: "m170_open_rc=$orc" }; }
     let h = BB88Bridge.handle();
-    let _wi = wait_idle(h);
-    let batch_n = BB88Bridge.m170tb_batch_n(h).to_u64();
-    if batch_n < 2u64 {
-        let _rel = BB88Bridge.release(h);
-        fail Invalid { reason: "m170cb needs BLOOD_M170_TENSOR_BATCH=N with N>1 (got $batch_n); the serial lane is m89chat" };
+    if h == 0u64 { fail Invalid { reason: "m170_no_handle" }; }
+    // Own precisely this handle, including all startup/refusal/loop errors.
+    defer { let _rel = BB88Bridge.release(h); }
+    let timeout_ms = if real { 600000u64 } else { 30000u64 };
+    let t0 = ChatHttp.monotonic_ms();
+    let scratch = Vec.filled<u32>(1u64, 0u32);
+    while true {
+        let model_state = m170_poll_state(BB88Bridge.poll(h, mut scratch.items.slice_mut(0u64, 1u64)));
+        if model_state == "loaded" { break; }
+        if model_state != "loading" { fail Invalid { reason: "m170_bridge_$model_state" }; }
+        if ChatHttp.monotonic_ms() - t0 >= timeout_ms { fail Invalid { reason: "m170_idle_timeout" }; }
     }
+    let load_ms = ChatHttp.monotonic_ms() - t_open;
+    let signed_batch_n = BB88Bridge.m170tb_batch_n(h);
+    // Validate the signed value before converting; a C error is not a huge batch.
+    if signed_batch_n < 2i32 || signed_batch_n > 8i32 {
+        fail Invalid { reason: "m170cb requires a native tensor batch of 2..8 slots" };
+    }
+    let batch_n = signed_batch_n.to_u64();
     let metrics = nm_new(eff_alias.clone(), chat_context, batch_n);
     let port = m136_resolve_port().to_u64();
-    if port == 0u64 { let _rel = BB88Bridge.release(h); fail Invalid { reason: "loopback_listen" }; }
+    if port == 0u64 { fail Invalid { reason: "loopback_listen" }; }
     let listener = ChatHttp.listen(port.to_u32());
-    if listener == 0u64 { let _rel = BB88Bridge.release(h); fail Invalid { reason: "loopback_listen" }; }
+    if listener == 0u64 { fail Invalid { reason: "loopback_listen" }; }
     defer { ChatHttp.close(listener); }
     let arm = if real { "REAL single NVFP4 Engine, weights loaded once, N slots in ONE tensor-level batch decode per pass" } else { "CPU mock, synthetic tokens no CUDA, N slots in ONE synthetic batch round per pass" };
     let banner = "M170 tensor-level batched lane (ONE bridge, BLOOD_M170_TENSOR_BATCH=$batch_n independent sessions/slots over ONE Engine - own KV/GDN/PLE, own ring, own cancel; the tb loop runs every pass's decode-ready slots through ONE stock decode_batch + ONE decode_kept - the tensor-level batched decode pass; prompt reads stay per-slot prefill_chunk (stock's batched prompt-read rounds = the next increment); M164's per-session interleaving (m164cb) and M162's sequential lane (m157shared) untouched; $arm) listening on http://127.0.0.1:$port\n";
@@ -1107,7 +1154,7 @@ fn m170_serve_local(path: str, real: bool, alias: str) -> u8
     output(banner) catch {
         std.sys.IoError { .. } => { printed = false; }
     };
-    if !printed { let _rel = BB88Bridge.release(h); return 4u8; }
-    let status = m170_serve_loop(reg.view_of(), listener, path, real, tok, eos, 0u64, port, eff_alias, rid.model.clone(), rid.quant.clone(), h, batch_n, metrics)?;
+    if !printed { return 4u8; }
+    let status = m170_serve_loop(reg.view_of(), listener, path, real, tok, eos, load_ms, port, eff_alias, rid.model.clone(), rid.quant.clone(), h, batch_n, metrics)?;
     return status;
 }
