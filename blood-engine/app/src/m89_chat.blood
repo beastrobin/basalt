@@ -88,6 +88,7 @@ extern service BB88Bridge {
     fn err(h: u64, mut buf: [u8]) -> i32 = "bb_m89_err";
     fn cancel(h: u64) -> i32 = "bb_m89_cancel";
     fn stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_stats";
+    fn admit_probe(h: u64, mut out: [u64]) -> i32 = "bb_m89_admit_probe";   // P2: the read-only admission snapshot [version, state, ring_count, vocab, pending_ready, cancel]; an old DLL without the symbol -> -1
     fn spec_stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_spec_stats";   // M99: the length-checked draft counters
     fn prefill_stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_prefill_stats";   // M101: the length-checked prompt-read-plan counters
     fn generic_probe(pack: [u8], mut out: [u64], mut arch: [u8], mut err: [u8]) -> i32 = "bb_m89_generic_probe";   // M104
@@ -304,6 +305,28 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     // slot is the busy refusal (the C++ RC_BUSY mirror); the C++ enqueue below
     // stays the authoritative gate.
     if m89_serial_enabled() {
+        // M134-SERIAL P2 close-out: the READ-ONLY witnesses run first - before the
+        // record is taken and before any SSE byte. With a trusted snapshot Blood owns
+        // the pre-admission judgment: a busy mailbox (native LOADING/RUNNING or a pending
+        // request) refuses here with the same m89_slot_busy; the prompt ids are checked against
+        // the bridge's OWN vocabulary (the snapshot's vocab, not the 248320 mirror) exactly
+        // where the C++ gate checks them. Both refusals carry NO bridge side effect: the
+        // caller answers them and keeps the original handle (a healthy engine is never
+        // released and reopened for a refusal). No snapshot (old DLL, symbol NULL) = this
+        // block is inert and the old mirror path stands, byte-identical. The C++ bb88_enqueue
+        // below stays the authoritative final gate - it re-checks under its own lock and its
+        // RC codes still rule; cancel/terminal/queue semantics are unchanged.
+        let (trusted, p_state, _p_ring, p_vocab, p_pending, _p_cancel) = m89_admit_snapshot(h);
+        if trusted {
+            if m89_native_busy(p_state, p_pending) { fail Invalid { reason: "m89_slot_busy" }; }
+            let vbad = false;
+            let vi = 0u64;
+            while vi < prompt.len() {
+                if prompt[vi] >= p_vocab { vbad = true; }
+                vi += 1;
+            }
+            if vbad { fail Invalid { reason: "m89_prompt_vocab" }; }
+        }
         let (s2, ok) = m89_slot_open(slot, tag, "/v1/chat/completions", prompt.len(), ngen);
         slot = s2;
         if !ok { fail Invalid { reason: "m89_slot_busy" }; }
@@ -1015,6 +1038,21 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
             }
             let m = nm_finish(metrics, tag, now_ns, 0u64, "error");
             let m=nm_serial_commit(m,receipt,tag,"/v1/chat/completions",req.stream,ChatHttp.monotonic_ms()*1_000_000u64,"error");
+            // M134-SERIAL P2 close-out: the read-only pre-admission refusals (native busy,
+            // record busy, out-of-vocabulary prompt) carry NO bridge side effect. Answer them
+            // in BOTH modes - the SSE header has not gone out yet, so this is a plain HTTP
+            // error (a stream request no longer ends with a bare connection close) - and keep
+            // the ORIGINAL handle: a healthy engine is not released and reopened for a refusal.
+            // The native enqueue gate's own refusals (m89_enqueue_rc=*) keep the established
+            // fail path below.
+            if reason == "m89_prompt_vocab" {
+                m85_error(client, "400 Bad Request", "prompt token id outside the bridge vocabulary");
+                return (h, true, m, slot_out);
+            }
+            if reason == "m89_slot_busy" {
+                m85_error(client, "500 Internal Server Error", "candidate inference failed: $reason");
+                return (h, true, m, slot_out);
+            }
             if !req.stream {
                 m85_error(client, "500 Internal Server Error", "candidate inference failed: $reason");
             }
@@ -1797,8 +1835,42 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
     } };
     // M134-SERIAL: the single-slot record for the Responses lane.
     if m89_serial_enabled() {
-        let (s_opened, _ok) = m89_slot_open(slot, tag, "/v1/responses", prompt_ids.len(), req.max_new);
+        // M134-SERIAL P2 close-out: the READ-ONLY witnesses run before the record is taken -
+        // the bridge's OWN vocabulary (the snapshot's vocab, not the 248320 mirror), at the
+        // same boundary the C++ gate checks. A vocab refusal answers 400 (with the bound)
+        // while the slot is still IDLE (the record was never opened, so nothing leaks into
+        // the next request), and a busy mailbox (native LOADING/RUNNING or a pending request)
+        // refuses with the busy state before any SSE byte. The open's return is honored: an
+        // occupied record is a busy refusal (the C++ RC_BUSY mirror) - a busy request never
+        // rides another record. No snapshot (old DLL, symbol NULL) = inert, the old path
+        // stands. The C++ bb88_enqueue is still the authoritative final gate.
+        let (trusted, p_state, _p_ring, p_vocab, p_pending, _p_cancel) = m89_admit_snapshot(h);
+        if trusted {
+            if m89_native_busy(p_state, p_pending) {
+                m85_error(client, "503 Service Unavailable", "serial mailbox busy; the running request has not settled");
+                return (h, true, metrics, slot);
+            }
+            let vbad = false;
+            let vi = 0u64;
+            while vi < prompt_ids.len() {
+                if prompt_ids[vi] >= p_vocab { vbad = true; }
+                vi += 1;
+            }
+            if vbad {
+                let e: Vec<u8> = Vec.with_capacity(96u64);
+                m85_push(mut e, "prompt token id outside the bridge vocabulary (");
+                m85_push(mut e, std.json.encode(p_vocab));
+                m85_push(mut e, ")");
+                m85_error(client, "400 Bad Request", m85_bytes(e));
+                return (h, true, metrics, slot);
+            }
+        }
+        let (s_opened, ok) = m89_slot_open(slot, tag, "/v1/responses", prompt_ids.len(), req.max_new);
         slot = s_opened;
+        if !ok {
+            m85_error(client, "503 Service Unavailable", "serial mailbox busy; the running request has not settled");
+            return (h, true, metrics, slot);
+        }
     }
     let stream = req.stream;
     let seq = 0u64;

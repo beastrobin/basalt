@@ -32,6 +32,7 @@ bb88_enqueue_embeds
 bb88_embeds_of
 bb88_geni_layout
     bb88_stats_of
+    bb88_admit_probe
     bb88_spec_stats_of
     bb88_release
     bb88_guard_proof_collect

@@ -4077,6 +4077,19 @@ extern "C" int bb88_open_mock(int64_t max_context, int64_t max_new_cap, bb88_bri
     // M101: the opt-in large logical prompt read. Exactly "1" = one prefill_chunk for the whole span;
     // unset = the default fixed split.
     b->prefill_large = bb88_env_value("BLOOD_BB88_PREFILL_MODE") == "1";
+    // P2 (serial pre-admission test knob): the mock arm's authoritative vocabulary bound is normally
+    // the pack's kVocab (248320). BLOOD_M89_MOCK_VOCAB (a positive whole number) replaces it on the
+    // MOCK arm only, so ordinary small-vocabulary prompt refusals are reachable on HTTP without a
+    // real pack: bb88_enqueue's vocab gate and bb88_admit_probe's vocab witness both read b->vocab.
+    // Unset, empty, malformed, 0 or negative = kVocab unchanged. Set before the worker starts.
+    {
+        const std::string mock_vocab = bb88_env_value("BLOOD_M89_MOCK_VOCAB");
+        if (!mock_vocab.empty()) {
+            char* mock_vocab_end = nullptr;
+            const long long mock_vocab_v = std::strtoll(mock_vocab.c_str(), &mock_vocab_end, 10);
+            if (mock_vocab_end != nullptr && *mock_vocab_end == '\0' && mock_vocab_v >= 1) b->vocab = mock_vocab_v;
+        }
+    }
     // M164: the continuous-batching slot count (BLOOD_M164_BATCH, 1..8). 1 = the serial mailbox
     // verbatim; >1 = N slots over one (mock) Engine, the cb worker interleaving them.
     b->batch_n = bb88_m164_batch_from_env();
@@ -4994,6 +5007,27 @@ extern "C" int bb88_stats_of(bb88_bridge* b, bb88_stats* out) {
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;   // M139: a proxy's op runs on the keep-alive server
     std::lock_guard<std::mutex> g(b->m);
     *out = b->stats;   // 6 x int64 = 48 bytes, verbatim
+    return BB88_RC_OK;
+}
+
+// P2 (serial admission snapshot): the read-only admission witnesses, sampled in ONE lock - the
+// same values bb88_enqueue decides against, read without side effects (no drain, no state change,
+// no cancel). state = the atomic bridge state (0-5), ring_count = the undrained token ring depth,
+// vocab = the per-bridge authoritative vocabulary bound (the value bb88_enqueue validates prompt
+// ids against), pending_ready = the mailbox's pending request, cancel = the cooperative cancel
+// flag. Additive export next to the 48-byte stats ABI (untouched): an old frontend never calls
+// it; the serial lane's Blood owner reads it through the m89 shim, and bb88_enqueue stays the
+// authoritative final gate (it re-checks under its own lock).
+extern "C" int bb88_admit_probe(bb88_bridge* b, int* out_state, int* out_ring_count,
+                                int64_t* out_vocab, int* out_pending_ready, int* out_cancel) {
+    if (b == nullptr) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;   // M139: a proxy's op runs on the keep-alive server
+    std::lock_guard<std::mutex> g(b->m);
+    if (out_state)         *out_state = b->state.load();
+    if (out_ring_count)    *out_ring_count = b->ring_count;
+    if (out_vocab)         *out_vocab = b->vocab;
+    if (out_pending_ready) *out_pending_ready = b->pending_ready ? 1 : 0;
+    if (out_cancel)        *out_cancel = b->cancel.load();
     return BB88_RC_OK;
 }
 

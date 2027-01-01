@@ -45,6 +45,7 @@ typedef int (*fn_enqueue)(bb88_bridge*, const int32_t*, int, int);
 typedef int (*fn_poll)(bb88_bridge*, int32_t*, int, int*, int*, char*, int);
 typedef int (*fn_cancel)(bb88_bridge*);
 typedef int (*fn_stats_of)(bb88_bridge*, uint64_t*);
+typedef int (*fn_admit_probe)(bb88_bridge*, int*, int*, int64_t*, int*, int*);   /* P2: the optional read-only admission snapshot */
 typedef int (*fn_spec_stats_of)(bb88_bridge*, int64_t*, int);   /* M99: the length-checked draft-counter getter */
 typedef int (*fn_prefill_stats_of)(bb88_bridge*, int64_t*, int); /* M101: the length-checked prompt-read-plan getter */
 typedef int (*fn_image_submit_v1)(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint64_t,uint64_t*);
@@ -116,6 +117,7 @@ static fn_m174tb_exec g_m174tb_exec = NULL;
 static fn_m174tb_begin g_m174tb_begin = NULL;
 static fn_m174tb_end_prompt g_m174tb_end_prompt = NULL;
 static fn_stats_of g_stats_of = NULL;
+static fn_admit_probe g_admit_probe = NULL;   /* P2: optional (the probe-era DLL has it; an old DLL leaves it NULL) */
 static fn_spec_stats_of g_spec_stats_of = NULL;   /* M99: the length-checked draft-counter getter */
 static fn_prefill_stats_of g_prefill_stats_of = NULL;   /* M101: the length-checked prompt-read-plan getter */
 static fn_generic_probe g_generic_probe = NULL;   /* M104: the generic architecture probe (optional) */
@@ -349,6 +351,7 @@ int bb_m89_load(uint64_t real) {
     g_m174tb_begin = (fn_m174tb_begin)GetProcAddress(mod, "bb88_tb_begin");
     g_m174tb_end_prompt = (fn_m174tb_end_prompt)GetProcAddress(mod, "bb88_tb_end_prompt");
     g_stats_of = (fn_stats_of)GetProcAddress(mod, "bb88_stats_of");
+    g_admit_probe = (fn_admit_probe)GetProcAddress(mod, "bb88_admit_probe");   /* P2: optional */
     g_spec_stats_of = (fn_spec_stats_of)GetProcAddress(mod, "bb88_spec_stats_of");
     g_prefill_stats_of = (fn_prefill_stats_of)GetProcAddress(mod, "bb88_prefill_stats_of");
     g_generic_probe = (fn_generic_probe)GetProcAddress(mod, "bb88_generic_probe");       /* M104: optional */
@@ -683,6 +686,28 @@ int bb_m89_stats(uint64_t h, uint64_t* out) {
     bb88_bridge* b = m138_b(h);
     if (!g_stats_of || !b || !out) return -1;
     return g_stats_of(b, out);
+}
+
+/* P2: the read-only admission snapshot - [version, state, ring_count, vocab, pending_ready, cancel],
+ * ONE in-lock sample in the DLL (bb88_admit_probe). out = 6 int64 slots; cap < 6 refuses
+ * (BB88_RC_LIMIT=5, writes NOTHING - a short/old buffer is never overrun). out[0] = 1 is the
+ * snapshot layout version. An old DLL without bb88_admit_probe leaves the symbol NULL -> -1: the
+ * Blood serial owner falls back to its mirror path, byte-identical. rc 0 = trusted snapshot. */
+int bb_m89_admit_probe(uint64_t h, int64_t* out, uint64_t cap) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_admit_probe || !b || !out) return -1;
+    if (cap < 6u) return 5;   /* BB88_RC_LIMIT */
+    int state = -1, ring_count = -1, pending_ready = -1, cancel = -1;
+    int64_t vocab = -1;
+    const int rc = g_admit_probe(b, &state, &ring_count, &vocab, &pending_ready, &cancel);
+    if (rc != 0) return rc;
+    out[0] = 1;   /* the snapshot layout version */
+    out[1] = state;
+    out[2] = ring_count;
+    out[3] = vocab;
+    out[4] = pending_ready;
+    out[5] = cancel;
+    return 0;
 }
 
 /* M99: the speculative draft counters (draft_offered, draft_accepted, spec_windows, draft_width_sum), length-checked.

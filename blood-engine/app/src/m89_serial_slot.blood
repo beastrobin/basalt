@@ -50,6 +50,28 @@ fn m89_slot_enqueued(move s: M89SerialSlot) -> M89SerialSlot {
     s
 }
 
+// M134-SERIAL P2: the native admission snapshot - ONE in-lock sample of the bridge's admission
+// truth (bb88_admit_probe through the m89 shim). out layout: [version, state, ring_count, vocab,
+// pending_ready, cancel]; version 1 is this layout. trusted = the DLL exported the symbol AND the
+// bridge answered (rc 0, version 1). Untrusted (an old DLL without the symbol -> -1, a short
+// buffer -> 5, any bridge error) = the caller keeps its mirror path unchanged. The snapshot is a
+// witness, never the final gate: C++ bb88_enqueue re-checks under its own lock and stays the
+// authoritative admission; cancel/terminal/queue semantics are untouched by it.
+fn m89_admit_snapshot(h: u64) -> (bool, u64, u64, u64, u64, u64) needs { BB88Bridge } {
+    let out = Vec.filled<u64>(6, 0u64);
+    let rc = BB88Bridge.admit_probe(h, mut out.items.slice_mut(0u64, 6u64));
+    if rc != 0 || out[0] != 1u64 { return (false, 0u64, 0u64, 0u64, 0u64, 0u64); }
+    (true, out[1], out[2], out[3], out[4], out[5])
+}
+
+// The serial mailbox's native busy witness - the C++ enqueue gate's own predicate read through
+// the snapshot: LOADING(0)/RUNNING(2) state or a pending request in the mailbox. FAILED(5) is
+// NOT busy (the enqueue maps it to ERR and the lane's fail path stands); DONE(3)/CANCELLED(4)/
+// IDLE(1) with no pending are free.
+fn m89_native_busy(state: u64, pending_ready: u64) -> bool {
+    state == 0u64 || state == 2u64 || pending_ready == 1u64
+}
+
 // THE one poll interpretation: bb88_poll packs n + state*1000000; a negative rc
 // is a poll failure (the state-6 sentinel). Every serial-lane poll site reads
 // through here - the five scattered unpacks are consolidated into this point.
