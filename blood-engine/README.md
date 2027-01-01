@@ -1,6 +1,6 @@
 # Blood Basalt Engine (experimental, Windows / Blackwell)
 
-> **Current source preview:** [B.19 scope and validation](B19-PREVIEW.md), following [B.18](B18-PREVIEW.md), [B.17](B17-PREVIEW.md), [B.16](B16-PREVIEW.md), [B.15](B15-PREVIEW.md), [B.14](B14-PREVIEW.md), [B.13](B13-PREVIEW.md), [B.12](B12-PREVIEW.md), [B.11](B11-PREVIEW.md), [B.10](B10-PREVIEW.md), [B.9](B9-PREVIEW.md), [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
+> **Current source preview:** [B.20 scope and validation](B20-PREVIEW.md), following [B.19](B19-PREVIEW.md), [B.18](B18-PREVIEW.md), [B.17](B17-PREVIEW.md), [B.16](B16-PREVIEW.md), [B.15](B15-PREVIEW.md), [B.14](B14-PREVIEW.md), [B.13](B13-PREVIEW.md), [B.12](B12-PREVIEW.md), [B.11](B11-PREVIEW.md), [B.10](B10-PREVIEW.md), [B.9](B9-PREVIEW.md), [B.8](B8-PREVIEW.md), [B.7](B7-PREVIEW.md), [B.6](B6-PREVIEW.md), [B.5](B5-PREVIEW.md), [B.4](B4-PREVIEW.md),
 > [B.3](B3-PREVIEW.md), [B.2](B2-PREVIEW.md) and [B.1](B1-PREVIEW.md). See [all releases](https://github.com/beastrobin/basalt/releases).
 > The old serial build instructions below are historical; use the current-source
 > build procedure instead. This is a source-only experimental release.
@@ -13,9 +13,9 @@ Build from the current clean committed checkout in a Windows x64 Visual Studio
 Use the [native + media build and strict portable assembly procedure](B1-PREVIEW.md#reproducible-native-build-and-assembly)
 with the current checkout and the 0.0.30 executable/matching store instead
 of B.1's historical version, for a complete fresh build, not the older `build.ps1`
-archive workflow. The measured B.19 package uses the ordinary strict assembly
+archive workflow. The measured B.20 package uses the ordinary strict assembly
 with matching native, frontend and media source identities; B.6 was a separate
-frontend-only historical assembly. See [B.19](B19-PREVIEW.md). The
+frontend-only historical assembly. See [B.20](B20-PREVIEW.md). The
 current native build verifies the actual committed tokenizer source closure
 ([B.2](B2-PREVIEW.md)); install the external runtime dependencies separately.
 Run the appropriate model-free CPU checks before any real inference. The
@@ -42,8 +42,10 @@ The concurrent Responses route supports bounded stateless text and typed
 function history; see [B.10](B10-PREVIEW.md) and [B.13](B13-PREVIEW.md) for
 the two-call reasoning-off actual grouped scope. [B.14](B14-PREVIEW.md)
 adds bounded reasoning replay and forced same-slot single-function continuation.
-Real multi-call thinking, Responses media, stored responses and general API
-support are not established. [B.15](B15-PREVIEW.md) adds bounded Qwen4 raw
+Real multi-call thinking, other Responses media, stored responses and general API
+support are not established. [B.20](B20-PREVIEW.md) validates bounded single
+inline image Responses with the default idle-only stock device-worker encoder;
+serial real or simultaneous image encoding is not established. [B.15](B15-PREVIEW.md) adds bounded Qwen4 raw
 text completions on the actual `m170cb` route; serial raw is controlled CPU
 only, not a real concurrency or performance claim. [B.17](B17-PREVIEW.md)
 adds bounded Anthropic token counts and thinking-disabled text Messages to
