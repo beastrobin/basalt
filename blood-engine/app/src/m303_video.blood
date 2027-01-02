@@ -23,6 +23,7 @@ extern service M303Video {
     fn m303_idx_n() -> i64 = "m303_idx_n";
     fn m303_idx_get(i: i64) -> i64 = "m303_idx_get";
     fn m303_f64_bits(v: f64) -> u64 = "m303_f64_bits";
+    fn m303_mp4_label(t_secs:f64,mut out:[u8],cap:i64)->i64 = "m303_mp4_label";
     fn m303_time_label_c(t_secs: f64, mut out: [u8], cap: i64) -> i64 = "m303_time_label_c";
 }
 

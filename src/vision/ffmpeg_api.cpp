@@ -36,6 +36,7 @@ bool bind_functions(const DynLib& u, const DynLib& f, const DynLib& c, const Dyn
     get(u, "av_strerror", out.av_strerror);
     get(u, "av_dict_set", out.av_dict_set);
     get(u, "av_dict_free", out.av_dict_free);
+    out.av_dict_count = u.sym<ff::av_dict_count_fn>("av_dict_count");
     get(u, "av_log_set_level", out.av_log_set_level);
     get(u, "av_frame_clone", out.av_frame_clone);
     get(u, "av_frame_get_side_data", out.av_frame_get_side_data);
@@ -80,13 +81,25 @@ std::string Ffmpeg::error_text(int code) const {
     return buf;
 }
 
-int Ffmpeg::open_video_input(ff::AVFormatContext** fmt, const std::string& path) const {
+int Ffmpeg::open_video_input(ff::AVFormatContext** fmt, const std::string& path, bool strict_mp4) const {
     // Playlists, manifests and scripts can open the files or URLs named within them.
     ff::AVDictionary* opts = nullptr;
-    int r = av_dict_set(&opts, "format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,ogg,flv,asf,"
+    // Strict inline MP4 is an opt-in for the isolated child only. Stock callers
+    // retain their original format list and option behavior.
+    if (strict_mp4 && (!av_dict_count || !avformat_close_input)) return ff::kErrorInval;
+    int r = av_dict_set(&opts, "format_whitelist", strict_mp4 ? "mov,mp4,m4a,3gp,3g2,mj2" :
+                                                 "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,ogg,flv,asf,"
                                                  "mxf,dv,nut,rm,wtv,ivf,obu,h264,hevc,m4v,vc1,gif", 0);
     if (r >= 0) r = av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    // MOV supports data references. Explicitly disable external references and
+    // absolute paths rather than relying on a particular FFmpeg build default.
+    if (strict_mp4 && r >= 0) r = av_dict_set(&opts, "enable_drefs", "0", 0);
+    if (strict_mp4 && r >= 0) r = av_dict_set(&opts, "use_absolute_path", "0", 0);
     if (r >= 0) r = avformat_open_input(fmt, path.c_str(), nullptr, &opts);
+    // A decoder that ignored an option is not a qualified strict decoder.
+    if (strict_mp4 && r >= 0 && av_dict_count(opts) != 0) {
+        avformat_close_input(fmt); r = ff::kErrorInval;
+    }
     av_dict_free(&opts);
     return r;
 }

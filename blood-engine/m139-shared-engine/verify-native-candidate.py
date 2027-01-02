@@ -170,6 +170,15 @@ consumers=[
 ("core/loader.cpp","core","BLOOD_M319_LOADER_READ BLOOD_M320_LOADER_FILE_OPEN BLOOD_M321_LOADER_STAGING BLOOD_M323_LOADER_TASK_DISPATCH")]
 for p,t,flags in consumers:command_ok("src/"+p,t,flags.split())
 command_ok("blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp","bb88_bridge",["BLOOD_B3_OWNER_TRACE"])
+# The compressed video helper is a genuine second Windows executable. The
+# shared CPU preparation TU compiles once in each owner; no other duplicate
+# consumer is allowed, and the helper has no device runtime dependency.
+command_ok("blood-engine/m139-shared-engine/src/bb88_video_prep_main.cpp","blood-video-prep")
+prep="blood-engine/m139-shared-engine/src/bb88_video_prepare.cpp"
+prep_rows=[c.replace("\\","/") for c in commands.get(prep,[])]
+if len(prep_rows)!=2 or any(sum(f"CMakeFiles/{t}.dir/" in r for r in prep_rows)!=1
+                            for t in ("bb88_bridge","blood-video-prep")):
+    errors.append("video preparation expected one compile in each bridge/helper")
 mf39_compiled = mf40_compiled = False
 for p,rows in commands.items():
     if re.search(r"mf39_",p) or any(re.search(r"(?:-D|/D)BLOOD_MF39_",r) for r in rows):
@@ -192,6 +201,17 @@ else:
         found=[x for x in libs if x.lower().endswith(n)]
         if len(found)!=1 or not (build/Path(found[0])).resolve().is_relative_to(build/"blood-sidecars"):
             errors.append("bridge missing build-local sidecar "+n)
+helpers=list(reply.glob("target-blood-video-prep-Release-*.json"))
+if len(helpers)!=1:errors.append("expected one CPU helper Release codemodel")
+else:
+    helper=json.loads(helpers[0].read_text(encoding="utf-8"))
+    dep={p["id"].split("::")[0] for p in helper.get("dependencies",[])}
+    if not {"vision_core","platform"}<=dep or any(t.startswith("model_") and t!="model_file"
+            or t in {"core","models","vision_cuda","engine_session","serve_shared","spec"} or "cuda" in t.lower() for t in dep):
+        errors.append("CPU helper dependency scope mismatch")
+    libs=[x["fragment"].lower() for x in helper["link"]["commandFragments"] if x["role"]=="libraries"]
+    if any(re.search(r"(?:cudart|cublas|nvrtc|nvcuda|cuda\.lib)",x) for x in libs):
+        errors.append("CPU helper has GPU runtime link")
 sidecars={}
 for lib in ("m287_mmproj","m299_video"):
     for ext in (".lib",".dll"):

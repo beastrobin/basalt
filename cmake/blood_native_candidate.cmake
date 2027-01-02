@@ -118,13 +118,14 @@ target_link_libraries(museglimmer_vision_prep PUBLIC "${_sidecar}/m299_video.lib
 # Source-built M139 target: native libraries from this configure only.
 add_library(bb88_bridge SHARED
   blood-engine/m139-shared-engine/src/bb88_bridge_m139.cpp
+  blood-engine/m139-shared-engine/src/bb88_video_prepare.cpp
   blood-engine/m139-shared-engine/v012-bridge-m139.def)
 target_include_directories(bb88_bridge PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/blood-engine/m88/src"
   "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include"
   ${_gpu_include_directories} "${CMAKE_BINARY_DIR}/generated")
 target_compile_definitions(bb88_bridge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(bb88_bridge PRIVATE models serve_shared engine_session spec ${_gpu_runtime_target} advapi32 dxgi)
+target_link_libraries(bb88_bridge PRIVATE models serve_shared engine_session spec ${_gpu_runtime_target} advapi32 dxgi bcrypt)
 # B27-DraftWidthOwner: the product CPU candidate build carries the opt-in generic Blood speculation
 # host module (src/spec/sol_common_spec.cpp + BLOOD_SOL_COMMON_SPEC on the spec unit), so the runtime
 # opt-in BLOOD_SOL_COMMON_SPEC=1 reaches the bridge's DraftPolicy window picks. The top-level option's
@@ -133,6 +134,12 @@ if(NOT BLOOD_SOL_COMMON_SPEC)
   target_sources(spec PRIVATE src/spec/sol_common_spec.cpp)
   target_compile_definitions(spec PRIVATE BLOOD_SOL_COMMON_SPEC)
 endif()
+# CPU-only private subprocess; no CUDA or model runtime libraries.
+add_executable(blood-video-prep blood-engine/m139-shared-engine/src/bb88_video_prep_main.cpp
+    blood-engine/m139-shared-engine/src/bb88_video_prepare.cpp)
+target_compile_definitions(blood-video-prep PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(blood-video-prep PRIVATE vision_core platform advapi32 bcrypt)
+set_target_properties(blood-video-prep PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin")
 set_target_properties(bb88_bridge PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin"
@@ -140,7 +147,7 @@ set_target_properties(bb88_bridge PROPERTIES
 # Declared target manifest; separately verify actual generator compile graph.
 set(_manifest "native-candidate=ON\nsource-root=${CMAKE_CURRENT_SOURCE_DIR}\nsidecar-root=${_sidecar}\n")
 foreach(_target IN ITEMS core_host core tokenizer tiers expert_tier model_qwen4exp model_deepseek41 model_mistral5
-    model_glm5next model_ernie55 model_inkling2 model_qwen35 model_gemma4 bb88_bridge)
+    model_glm5next model_ernie55 model_inkling2 model_qwen35 model_gemma4 bb88_bridge blood-video-prep)
   get_target_property(_sources ${_target} SOURCES)
   get_target_property(_defs ${_target} COMPILE_DEFINITIONS)
   get_target_property(_public ${_target} INTERFACE_COMPILE_DEFINITIONS)

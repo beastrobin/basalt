@@ -250,8 +250,8 @@ struct Reader {
 
     std::string nvdec_why;   // why NVDEC was not asked, when it was wanted
 
-    bool open(const std::string& path, std::string& err, int gpu = -1, void* cuda_context = nullptr, int64_t spare = -1) {
-        int r = F.open_video_input(&fmt, path);
+    bool open(const std::string& path, std::string& err, int gpu = -1, void* cuda_context = nullptr, int64_t spare = -1, bool strict_inline_mp4 = false) {
+        int r = F.open_video_input(&fmt, path, strict_inline_mp4);
         if (r < 0) {
             fmt = nullptr;   // a format off the list is refused as an invalid argument
             err = r == ff::kErrorInval ? "the video is not in a container read here (MP4, MOV, Matroska, WebM, AVI, MPEG-TS and "
@@ -556,6 +556,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
 
 bool read_video(const std::string& path, const VideoOptions& o, Video& out, std::string& err) {
     err.clear();   // an empty `err` is how the decode below knows that nothing failed
+    if (o.strict_inline_mp4 && (o.gpu >= 0 || o.cuda_context || o.sample || o.canvas || o.resize)) { err = "strict inline MP4 requires the stock CPU processor"; return false; }
     if (read_video_once(path, o, out, err)) return true;
     // only a failure of the decode itself is tried again: a guard or an unreadable file fails the same way twice
     const bool decoding = err.rfind("FFmpeg cannot decode", 0) == 0 || err.rfind("copying a decoded frame", 0) == 0;
@@ -580,7 +581,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     if (F == nullptr) { err = "this process cannot read video: " + why; return false; }
     const ff::AbiRow& a = F->abi;
     Reader rd(*F);
-    if (!rd.open(path, err, o.gpu, o.cuda_context, o.gpu_spare)) return false;
+    if (!rd.open(path, err, o.gpu, o.cuda_context, o.gpu_spare, o.strict_inline_mp4)) return false;
     const ff::AVRational tb = ff::field<ff::AVRational>(rd.st, a.st_time_base);
     const ff::AVCodecParameters* par = ff::field<ff::AVCodecParameters*>(rd.st, a.st_codecpar);
     const int pw = ff::field<int>(par, a.par_width), ph = ff::field<int>(par, a.par_height);
@@ -616,7 +617,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     int64_t total = nb_frames > 0 ? nb_frames : seconds > 0 && rated ? (int64_t) std::llround(seconds * fps) : 0;
     if (total <= 0) {   // neither the container nor the length gives a count: decode once to count
         Reader count(*F);
-        if (!count.open(path, err)) return false;
+        if (!count.open(path, err, -1, nullptr, -1, o.strict_inline_mp4)) return false;
         int r;
         while ((r = count.next(err)) == 1) {
             core::progress_beat();

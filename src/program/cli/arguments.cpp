@@ -12,6 +12,8 @@
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
+#include "models/ernie55/metadata_plan.hpp"
+#include "models/hy4flash/metadata_plan.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -20,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <string_view>
 
 namespace basalt::program::cli {
 namespace {
@@ -358,12 +361,19 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
     const char* arch = adapter != nullptr ? adapter->arch() : nullptr;
+    // The bounded metadata-only planner of a one-slot model (ERNIE/HY4) runs its own native CLI spelling, whose fixed
+    // args() include the slot flags the table excepts from a one-slot model. Under the planner's env-verified scope
+    // (one call, exact argv, a 40-character GPU UUID mask, no DS41 override) the table reads those common flags for
+    // the model too; outside the scope the table's behavior is unchanged.
+    const bool bounded = adapter != nullptr &&
+        ((std::string_view(adapter->arch()) == "ernie55" && basalt::models::ernie55::metadata_plan::scope()) ||
+         (std::string_view(adapter->arch()) == "hy4flash" && basalt::models::hy4flash::metadata_plan::scope()));
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         model::FlagArgs args(argc, argv, i);
         // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
         // tokens would look like a working run.  A flag another model takes is unknown to this one.
-        const model::FlagRow* row = model::find_flag(a, arch);
+        const model::FlagRow* row = model::find_flag(a, arch, bounded);
         if (row == nullptr) {
             basalt::log::error("basalt", "unknown argument: %s", a.c_str());
             usage();

@@ -87,6 +87,7 @@ extern service BB88Bridge {
     fn enqueue_with_plan(h: u64, tokens: [u32], max_new: u64, calls: u64, chunk: u64, large: u64) -> i32 = "bb_m89_enqueue_with_plan";   // B27-plan-bind: the typed enqueue - the plan is bound to THIS request inside the DLL's admission critical section; an old DLL without the symbol -> -1
     fn plan_abi(h: u64) -> i32 = "bb_m89_plan_abi";   // B27-plan-bind: 1 = the DLL has the typed ABI, 0 = an old DLL (the round-1 submit-then-enqueue fallback stands)
     fn poll(h: u64, mut toks: [u32]) -> i32 = "bb_m89_poll";
+    fn state(h:u64)->i32 = "bb_m89_state";
     fn err(h: u64, mut buf: [u8]) -> i32 = "bb_m89_err";
     fn cancel(h: u64) -> i32 = "bb_m89_cancel";
     fn stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_stats";
@@ -104,7 +105,9 @@ extern service BB88Bridge {
     fn image_submit_v1(h:u64,img:[u8],cap:u64,mut ticket:[u64])->i32 = "bb_m89_image_submit_v1";
     fn image_poll_v1(h:u64,ticket:u64,mut out:[u8],mut got:[u64])->i32 = "bb_m89_image_poll_v1";
     fn image_abandon_v1(h:u64,ticket:u64)->i32 = "bb_m89_image_abandon_v1";
+    fn encode_video_v1(h:u64,client:u64,data:[u8],frames:u64,rows:u64,fps_bits:u64,mut out:[u8],mut got:[u64],mut times:[u64],mut groups:[u64])->i32 = "bb_m89_encode_video_v1";
     fn encode_image_v1(h:u64,img:[u8],mut out:[u8],mut got:[u64])->i32 = "bb_m89_encode_image_v1";
+    fn vram_status_v1(h:u64,mut out:[u64])->i32 = "bb_m89_vram_status_v1";
     fn enqueue_embeds(h: u64, tokens: [u32], max_new: u64, pad_id: u64, blob: [u8], blob_len: u64) -> i32 = "bb_m89_enqueue_embeds";   // M173/M161: the GENI embeddings enqueue
     fn embeds_of(h: u64, mut out: [u8], cap: u64, mut got: [u64]) -> i32 = "bb_m89_embeds_of";   // M173/M161: the owned-blob readback
     fn geni_layout(h: u64, mut out: [u64], cap: u64, mut n: [u64]) -> i32 = "bb_m89_geni_layout";   // M173/M161: the injection layout
@@ -1040,6 +1043,10 @@ fn m89_chat_turn(reg: [M180Slot], h: u64, client: u64, body: str, path: str, rea
     // sampling via m303_sample_frames -> m299v_sample_frames_c + the real m161 image-pipeline encode
     // of the selected frames + the two-frame groups with their timestamps). A body with a video part
     // takes this arm before the image arm; a body without one falls through to it untouched.
+    if q4_mp4_candidate(tool_body) {
+        let (mh,m_alive,mmetrics,m_slot)=q4_mp4_turn(reg,h,client,tool_body,path,real,tok,tag,eos,load_ms,alias,metrics,slot);
+        return (mh,m_alive,mmetrics,m_slot);
+    }
     let (vishas, viscode, _viframes, _vifps_bits, _visrcfps_bits, _vismaxf, _vistemp, vireason) = m303_qwen4_scan_video(body);
     if viscode != 0 {
         m85_error(client, "400 Bad Request", vireason);
@@ -2276,6 +2283,8 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                     let status_body = nm_status_json(.None,ChatHttp.monotonic_ms(),0u64);
                     nt_json(client, "200 OK", status_body, false);
                     ChatHttp.close(client);
+                } else if nm_vram_route(req.path) {
+                    nm_vram_serve(client,req.method,req.body.len(),h,real,loaded&&!bridge_dead&&!paused);ChatHttp.close(client);
                 } else if nm_monitor_route(req.path) {
                     metrics=nm_monitor_serve(client,req.method,req.path,req.body.view_of(),metrics,true);ChatHttp.close(client);
                 } else if nm_read_route(req.path) {
@@ -2628,6 +2637,16 @@ fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
     if (ink_kv.get_view("general.architecture")??std.json.Value.Null).as_str().unwrap_or("")=="deepseek41" {
         return ds41_serve_local(id,pack,path,real,alias)?;
     }
+    // ERNIE's bounded owner owns the same explicit real refusal. Avoid
+    // the generic layout read, but preserve its prior opt-in M191 gate
+    // for the mock route.
+    if (ink_kv.get_view("general.architecture")??std.json.Value.Null).as_str().unwrap_or("")=="ernie55" {
+        if !real && m191_preflight_enabled() {
+            let (st,_d,refused)=m191_preflight(pack.meta);
+            if st==M191_ST_REFUSED { fail Invalid { reason: refused }; }
+        }
+        return ernie_serve_local(path,real,alias)?;
+    }
     // M136: the CP1 registry identity of the served pack - the /v1/models row carries it
     let layout_text = "";
     for entry in pack.sections {
@@ -2675,7 +2694,7 @@ fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
     if chat_arch == "glm5next" || chat_arch == "glm5-next" { return m89_glm_serve_local(path, real, alias)?; }
     if chat_arch == "qwen4exp" && flash_shape(pack.meta) { return flash_serve_local(id, pack, path, real, alias)?; }
     if chat_arch != "qwen4exp" {
-        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp, museglimmer, gemma4, qwen35, mistral5, inkling2, deepseek41 or glm5next (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
+        fail Invalid { reason: "m89_chat_arch: the chat arm serves qwen4exp, museglimmer, gemma4, qwen35, mistral5, inkling2, deepseek41, glm5next or ernie55 (this pack names '$chat_arch'); use the raw /bench/generate arm (m89benchreal) for other architectures" };
     }
     let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();

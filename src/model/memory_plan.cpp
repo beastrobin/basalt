@@ -361,6 +361,12 @@ std::string memory_null_json(const std::string& reason) { return "null,\"memory_
 std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
     MemoryPlan plan;
     auto* bounded=ask.ds41_router_guard;
+    if (int(bounded != nullptr) + int(ask.ernie55_metadata_only) + int(ask.hy4_metadata_only) > 1)
+        return memory_null_json("bounded planner modes are mutually exclusive");
+    if (ask.hy4_metadata_only && std::string_view(adapter.arch()) != "hy4flash")
+        return memory_null_json("HY4 bounded plan requires hy4flash");
+    if(ask.ernie55_metadata_only&&std::string_view(adapter.arch())!="ernie55")
+        return memory_null_json("ERNIE bounded plan requires ernie55");
     if (bounded&&std::string_view(adapter.arch())!="deepseek41")
         return memory_null_json("bounded router planner requires deepseek41");
     adapter.plan_memory(ask, plan);
@@ -376,6 +382,29 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
     if(bounded) return "{"+plan_json(plan)+",\"planner_calls\":"+num(bounded->calls())+
         ",\"router_budget\":"+num(kDs41RouterBudget)+",\"router_read_requested_bytes\":"+num(bounded->requested_bytes())+
         ",\"routers_admitted\":"+num(bounded->admitted())+"}";
+    if(ask.ernie55_metadata_only){
+        const auto& e=plan.ernie55_metadata;
+        if(!e.bounded||plan.cards.size()!=1||plan.cards[0].weights!=e.dense_upper)return memory_null_json("ERNIE bounded metadata result missing");
+        // Exactly one selected adapter plan. No largest-context sweeps and no
+        // implied startup certificate: other memory and placement remain estimates.
+        return "{"+plan_json(plan)+",\"ernie55_metadata_only\":true,\"capacity_attested\":false,\"planner_calls\":1,\"weight_payload_bytes_read\":0"
+            +std::string(",\"dense_stock_assumed_bf16\":")+num(e.dense_stock)+",\"dense_full_f32_upper\":"+num(e.dense_upper)+",\"dense_descriptor_complete\":false,\"dense_upper_declared_only\":true"+
+            ",\"router_descriptors\":"+num(e.routers)+",\"dense_tensors\":"+num(e.tensors)+",\"mapped_embedding_bytes\":"+num(e.embedding_mapped)+
+            ",\"context_cache_is_stock_estimate\":true,\"resident_budget\":0,\"resident_budget_auto\":true,\"main_home_slots_per_layer\":"+inum(e.main_home_slots)+
+            ",\"ram_slots_per_layer\":"+inum(e.ram_slots)+",\"file_slots_per_layer\":"+inum(e.file_slots)+
+            ",\"tier_copies_reserve\":"+num(e.tier_copies)+",\"tier_homes_reserve\":"+num(e.tier_homes)+
+            ",\"tier_beside_homes_reserve\":"+num(e.tier_beside_homes)+",\"tier_modules\":"+num(e.tier_modules)+"}";
+    }
+    if(ask.hy4_metadata_only){
+        const auto& h=plan.hy4_metadata;
+        if(!h.bounded||plan.cards.size()!=1||plan.cards[0].weights!=h.dense_upper)return memory_null_json("HY4 bounded result missing");
+        // No largest-context sweeps and no startup/capacity certificate.
+        return "{"+plan_json(plan)+",\"hy4_metadata_only\":true,\"capacity_attested\":false,\"planner_calls\":1,\"weight_payload_bytes_read\":0"
+            +std::string(",\"dense_stock_assumed_bf16\":")+num(h.dense_stock)+",\"dense_full_f32_upper\":"+num(h.dense_upper)+
+            ",\"dense_descriptor_complete\":false,\"dense_upper_declared_only\":true,\"router_descriptors\":"+num(h.routers)+
+            ",\"dense_tensors\":"+num(h.tensors)+",\"pinned_embedding_bytes\":"+num(h.embedding_pinned)+
+            ",\"engram_file_only_bytes\":63360615936,\"context_cache_is_stock_estimate\":true,\"resident_budget_auto\":true}";
+    }
     // each KV format's largest contexts, up to the longest the model takes
     std::string largest;
     const KvFormats formats = adapter.kv_formats();

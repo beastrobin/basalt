@@ -70,8 +70,10 @@ struct MemoryAsk {
     std::optional<uint64_t> host_pinnable;  ///< page-locked RAM available now (platform::known_pinnable_memory); nullopt: unknown
     std::string kv;
     int64_t context = 0;
+    bool ernie55_metadata_only = false; // bounded selected-plan diagnostic, no load approval
     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
     std::shared_ptr<PackReads> reads = std::make_shared<PackReads>();
+    bool hy4_metadata_only=false; // one selected metadata-only plan, not startup authorization
     Ds41RouterReadGuard* ds41_router_guard=nullptr; // exact scoped one-call planner only
 };
 
@@ -122,8 +124,15 @@ struct MemoryPlan {
     HostMemory host;
     /// "fits": it starts and all routed experts stay on the cards through the whole context.
     /// "ram": it starts with experts off the cards at start or at full context. "no": the start refuses.
+    struct Hy4Metadata {bool bounded=false;uint64_t dense_stock=0,dense_upper=0,embedding_pinned=0,routers=0,tensors=0;} hy4_metadata;
     std::string verdict;
     std::string why;               ///< for "no": what is short, in the start's own words
+    struct Ernie55Metadata {
+        bool bounded=false;
+        uint64_t dense_stock=0,dense_upper=0,embedding_mapped=0,routers=0,tensors=0;
+        uint64_t tier_copies=0,tier_homes=0,tier_beside_homes=0,tier_modules=0;
+        int ram_slots=0,file_slots=0,main_home_slots=0;
+    } ernie55_metadata; // selected estimate evidence, not a real allocation/residency attestation
     /// Whether every expert stays on the cards with the whole context in use.
     bool fits_full() const;
 };

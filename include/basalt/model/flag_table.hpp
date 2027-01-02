@@ -56,7 +56,9 @@ const char* flag_name(Flag id);
 
 /// The row of the argument `word` ("--name", its short form, or "--name=VALUE" where the flag reads that) when the
 /// model `arch` takes the flag, else null. A null `arch` is a start with no model open: the flags every model takes.
-const FlagRow* find_flag(const std::string& word, const char* arch);
+/// `bounded_metadata`: the model's bounded metadata-only planner scope is active (its env-verified one-call contract):
+/// the common flags the table excepts from a one-slot model are read here too, as the planner's own args() fix them.
+const FlagRow* find_flag(const std::string& word, const char* arch, bool bounded_metadata = false);
 
 /// Reads `text`, the value of flag `name`, as a number of `kind` (Int, I64 or F64) into `value`. False when it is not
 /// one: the table's error line is logged ("--x needs an integer within range", "--x needs a finite number") and

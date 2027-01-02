@@ -63,6 +63,7 @@ using av_frame_apply_cropping_fn = int (*)(AVFrame*, int flags);
 using av_strerror_fn = int (*)(int errnum, char* buf, size_t size);
 using av_dict_set_fn = int (*)(AVDictionary** pm, const char* key, const char* value, int flags);
 using av_dict_free_fn = void (*)(AVDictionary** m);
+using av_dict_count_fn = int (*)(const AVDictionary* m);
 using av_log_set_level_fn = void (*)(int level);
 using av_frame_clone_fn = AVFrame* (*)(const AVFrame* src);
 using av_frame_get_side_data_fn = AVFrameSideData* (*)(const AVFrame* frame, int type);

@@ -117,5 +117,7 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
 /// Opens the pack and fills `p`. False with `err` when it is not a Hy4-flash pack, is malformed or has a layout this
 /// engine does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
+// No file opens or reads: callers must already pin and verify the selected metadata/layout.
+bool open_pack_verified(const core::ModelFile& file, const std::string& meta, const std::string& layout, Pack& p, std::string& err);
 
 }  // namespace basalt::models::hy4flash

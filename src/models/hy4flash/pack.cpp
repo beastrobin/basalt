@@ -124,8 +124,7 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
     return true;
 }
 
-bool open_pack(const std::string& path, Pack& p, std::string& err) {
-    if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
+static bool parse_pack(const std::string& path, Pack& p, std::string& err,const std::string* meta_raw=nullptr,const std::string* layout=nullptr) {
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
     if (!arch || !arch->is_string() || arch->s != "hy4flash") {
@@ -242,8 +241,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
-    if (!p.file.read("experts.layout", text, err)) return false;
-    if (!parse_experts_layout(std::string(text.begin(), text.end()), g, p.experts_range.bytes, p.experts, err))
+    if (!layout && !p.file.read("experts.layout", text, err)) return false;
+    if (!parse_experts_layout(layout ? *layout : std::string(text.begin(), text.end()), g, p.experts_range.bytes, p.experts, err))
         return false;
 
     if (const Json* ej = meta.get("engram"); ej && ej->is_object()) {
@@ -291,14 +290,24 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             }
         }
         std::vector<uint8_t> raw;
-        if (!p.file.read("meta", raw, err)) return false;
-        if (!int_array(std::string(raw.begin(), raw.end()), "hy_v4_flash.engram.token_map", e.token_map) ||
+        if (!meta_raw && !p.file.read("meta", raw, err)) return false;
+        if (!int_array(meta_raw ? *meta_raw : std::string(raw.begin(), raw.end()), "hy_v4_flash.engram.token_map", e.token_map) ||
             e.pad_token_id < 0 || (size_t) e.pad_token_id >= e.token_map.size()) {
             err = path + ": the Engram token map is missing";
             return false;
         }
     }
     return true;
+}
+
+bool open_pack(const std::string& path,Pack& p,std::string& err){
+    if(!p.file.open(path,err)||!p.file.load_meta(err))return false;
+    return parse_pack(path,p,err);
+}
+bool open_pack_verified(const core::ModelFile& file,const std::string& meta,const std::string& layout,Pack& p,std::string& err){
+    const auto* m=file.find("meta");const auto* l=file.find("experts.layout");
+    if(!m||!l||meta.size()!=m->bytes||layout.size()!=l->bytes){err="verified pack metadata size mismatch";return false;}
+    p.file=file;return parse_pack(file.path(),p,err,&meta,&layout);
 }
 
 }  // namespace basalt::models::hy4flash

@@ -2,6 +2,8 @@
 // pack's table, the context check against what they leave, the caches a session backs at start and the expert tier's
 // placement (model::plan_tier) from the tier's own spec and reserve.
 #include "models/hy4flash/model.hpp"
+#include "models/hy4flash/metadata_plan.hpp"
+#include "models/hy4flash/metadata_plan_pin.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -17,7 +19,16 @@
 namespace basalt::models::hy4flash {
 
 void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+    namespace hym=metadata_plan;
+    const bool bounded=ask.hy4_metadata_only;
+    if(bounded!=hym::requested()){p.reason="HY4 scoped metadata request mismatch";return;}
     const model::LoadRequest& req = ask.req;
+    if(bounded){
+        platform::HostMemory live;
+        if(!hym::selected(ask)||!platform::host_available_memory(live)||!hym::host_room(live,platform::ram_reserve())||
+           !ask.file||!hym::process_pin.same(req.paths.front())||!hym::process_pin.same_file(*ask.file)||!hym::exact_meta(*ask.file)||
+           !hym::exact_layout(hym::process_pin.layout())){p.reason="HY4 scoped metadata plan refused";return;}
+    }
     if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer) {
         p.reason = "hy4flash: the dry run covers one card and gpu-mode peer";
         return;
@@ -28,7 +39,8 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         bool ok = false;
     };
     const Read& read = ask.reads->get<Read>([&](Read& r) {
-        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if(bounded)r.ok=open_pack_verified(*ask.file,hym::process_pin.meta(),hym::process_pin.layout(),r.pack,r.err);
+        else r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
         if (req.paths.empty()) r.err = "no model path";
     });
     if (!read.ok) {
@@ -63,7 +75,13 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) m.vram_reserve().mib << 20;
     // plan(): every dense tensor to the card, one allocation each with the bytes its products read past the end; the token
     // embedding in host memory, the Engram table in the file (or RAM)
-    for (const auto& [name, t] : m.pack_.tensors) {
+    if(bounded){
+        hym::DenseBound d;
+        if(!hym::dense(m.pack_,d,[](int type,int64_t width){return prefill::mmq::supported(type)?prefill::mmq::read_past_bytes(type,width):0;})){
+            p.reason="HY4 scoped declared dense arithmetic refused";return;}
+        c.weights=d.upper;p.host.pinned=d.embedding_pinned;
+        p.hy4_metadata={true,d.stock,d.upper,d.embedding_pinned,d.routers,d.tensors};
+    }else for (const auto& [name, t] : m.pack_.tensors) {
         if (name == "token_embd.weight") {
             p.host.pinned += t.bytes;
             continue;

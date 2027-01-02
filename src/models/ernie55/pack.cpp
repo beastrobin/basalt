@@ -1,6 +1,7 @@
 // src/models/ernie55/pack.cpp - reads an ERNIE-5.5-Flash .basalt pack's meta and experts.layout sections.
 #include "models/ernie55/pack.hpp"
 #include "models/ernie55/dspark_preflight.hpp"
+#include "models/ernie55/metadata_plan.hpp"
 
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -338,8 +339,13 @@ bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::s
     return true;
 }
 
-bool open_pack(const std::string& path, Pack& p, std::string& err) {
-    if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
+bool open_pack(const std::string& path, Pack& p, std::string& err, const core::ModelFile* bounded_metadata) {
+    if(bounded_metadata){
+        if(bounded_metadata->path()!=path||!metadata_plan::exact_meta(*bounded_metadata)){
+            err="ernie55: bounded metadata profile refused";return false;
+        }
+        p.file=*bounded_metadata; // same already-read metadata and retained file handle; no reopen
+    }else if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
     if (!arch || !arch->is_string() || arch->s != "ernie55") {
@@ -461,6 +467,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     std::vector<uint8_t> layout_raw;
     if (!p.file.read("experts.layout", layout_raw, err)) return false;
+    if(bounded_metadata&&!metadata_plan::exact_layout(std::string(layout_raw.begin(),layout_raw.end()))){
+        err="ernie55: bounded uniform MXFP4 expert layout refused";return false;
+    }
     if (!parse_experts_layout(std::string(layout_raw.begin(), layout_raw.end()), g, p.experts_range.bytes, p.experts, err)) {
         err = path + ": " + err;
         return false;
@@ -468,6 +477,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     // Optional bundled DSpark speculative drafter section (`dspark`)
     p.dspark = DsparkPack{};
+    // Scoped spec=0 estimate has no drafter. This intentionally does not certify
+    // optional DSpark metadata or payload for eventual real loader admission.
+    if(bounded_metadata)return true;
     const core::ModelFile::Section* dsec = p.file.find("dspark");
     const Json* dj = meta.get("dspark");
     if (dsec != nullptr || (dj != nullptr && dj->is_object())) {

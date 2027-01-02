@@ -224,7 +224,7 @@ fn ds41_open_real(path:str)->(u64,u64) needs {Ds41Tok,BB88Bridge,ChatHttp,std.sy
     fail Invalid {reason:"ds41_real_unused"}
 }
 fn ds41_serve_local(id:u64,pack:Pack,path:str,real:bool,alias_in:str)->u8
-    needs {PackIO,M175Pack,Ds41Tok,ChatHttp,BB88Bridge,std.sys.Env,NatTransport,std.sys.Stdio} fails {Invalid} {
+    needs {PackIO,M175Pack,Ds41Tok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,NatTransport,std.sys.Stdio} fails {Invalid} {
     if real {
         if !ds41_real_requested() {fail Invalid {reason:"ds41_real_admission_not_qualified"};}
         if m175_native_packread() {fail Invalid {reason:"ds41_real_pack_reader_scope"};}
@@ -302,6 +302,11 @@ fn ds41_serve_local(id:u64,pack:Pack,path:str,real:bool,alias_in:str)->u8
             else {h=ds41_turn(h,client,std.text.from_utf8_slice(request.body.view_of()) ?? "",tok,tag,alias,load,path,real);}
         } else if request.path=="/v1/models" {nt_405(client,"GET",false);}
         else if request.path=="/v1/chat/completions" {nt_405(client,"POST",false);}
+        else if family_util_route(request.path) {
+            // Bounded CPU text utilities on the owner's own tokenizer/renderer.
+            if request.method=="POST" {ds41_util_turn(tok,client,request.path,request.body.view_of(),alias);}
+            else {nt_405(client,"POST",false);}
+        }
         else {m85_error(client,"404 Not Found","route unavailable");}
         ChatHttp.close(client);
     }

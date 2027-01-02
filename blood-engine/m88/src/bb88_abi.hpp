@@ -158,6 +158,16 @@ int bb88_encode_image_v1(bb88_bridge*,uint64_t version,const uint8_t* input,uint
 int bb88_image_submit_v1(bb88_bridge*,uint64_t version,const uint8_t*,uint64_t n,uint64_t cap,uint64_t* ticket);
 int bb88_image_poll_v1(bb88_bridge*,uint64_t version,uint64_t ticket,uint8_t*,uint64_t cap,uint64_t* got);
 int bb88_image_abandon_v1(bb88_bridge*,uint64_t version,uint64_t ticket);
+/* B.28: bounded inline MP4 decode+sample owner. One video stream only; audio
+ * excluded; corrupted/unsupported input refused with rc!=0. */
+// Video-only result: owned device job abandoned but still running; caller must settle/reopen its own bridge.
+enum { BB88_RC_VIDEO_CANCEL_PENDING=6 };
+int bb88_encode_video_v1(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint32_t,uint32_t,double,uint64_t,int32_t(*)(uint64_t),uint8_t*,uint64_t,uint64_t*,double*,uint64_t,uint64_t*);
+/* Read-only NVML v2 on this bridge's verified device only. Version 1, exactly
+ * six u64: total, free, used (includes reserved), driver reserved (bytes,
+ * subset of used), GPU percent,
+ * observed compute process count. Failure writes nothing. No resize or IDs. */
+int bb88_vram_status_v1(bb88_bridge*,uint64_t version,uint64_t* out,uint64_t cap);
 
 
 /* The boundary's identity. */

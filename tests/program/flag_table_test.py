@@ -78,6 +78,26 @@ CASES = [
     ("-", ["--max-new"], 2, "--max-new needs a value"),
 ]
 
+# The bounded metadata-only planner scope (BLOOD_*_METADATA_PLAN=1 and a 40-character GPU UUID mask): the one-slot
+# model's native CLI spelling includes the slot flags the table excepts from it, so under the scope the parser reads
+# them for the model; outside it (the CASES above) the table's behavior is unchanged. Each family gets its own env:
+# HY4's scope refuses while ERNIE's plan env is set, and the two are mutually exclusive at startup.
+_MASK = "GPU-00000000-0000-0000-0000-000000000000"
+BOUNDED_ENV_ERNE = {**os.environ, "CUDA_VISIBLE_DEVICES": _MASK, "BLOOD_ERNIE55_METADATA_PLAN": "1"}
+BOUNDED_ENV_HY4 = {**os.environ, "CUDA_VISIBLE_DEVICES": _MASK, "BLOOD_HY4_METADATA_PLAN": "1"}
+BOUNDED_CASES_ERNE = [
+    ("ernie55", ["--max-running", "1"], None, "max_running=1"),                       # the planner's fixed spelling
+    ("ernie55", ["--kv-pool", "full"], None, "kv_floor=-1"),
+    ("ernie55", ["--prompt-cache", "0"], None, "prompt_cache=0"),
+    ("ernie55", ["--max-running", "1", "--kv-pool", "full", "--prompt-cache", "0"], None, "max_running=1"),
+    ("qwen4exp", ["--max-running", "2"], None, "max_running=2"),                      # a model the scope leaves alone
+]
+BOUNDED_CASES_HY4 = [
+    ("hy4flash", ["--gpu-plan", "--spec", "0", "--suffix-draft", "0", "--max-running", "1", "--ple-row-cache", "0"], None, "engram_cache_rows=0"),
+    ("hy4flash", ["--gpu-plan", "--spec", "0", "--suffix-draft", "0", "--ple-io", "direct"], None, 'ple_io="direct"'),
+    ("hy4flash", ["--gpu-plan", "--spec", "0", "--suffix-draft", "0", "--ple-row-cache", "1048576"], None, "engram_cache_rows=1048576"),
+]
+
 
 # a default in words that the parse does not hold: --prefill's is set once the flags are read, --drafter's is the pack's
 AFTER_THE_PARSE = {"prefill", "drafter"}
@@ -123,11 +143,11 @@ def word_defaults(dump: str, env: dict) -> list[str]:
     return wrong
 
 
-def main() -> int:
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+def run_cases(dump: str, cases: list, env: dict) -> tuple[int, int]:
+    """One pass of cases: the number run and the number that failed."""
     failed = 0
-    for arch, words, code, text in CASES:
-        r = subprocess.run([sys.argv[1], arch, *words], capture_output=True, text=True, env=env, timeout=60)
+    for arch, words, code, text in cases:
+        r = subprocess.run([dump, arch, *words], capture_output=True, text=True, env=env, timeout=60)
         lines = r.stdout.splitlines()
         if "this build has no model" in r.stderr:
             continue
@@ -136,7 +156,18 @@ def main() -> int:
         if not ok:
             failed += 1
             print(f"FAIL {arch} {' '.join(words)}: code={got}, want {code} and {text!r}\n{r.stderr[-300:]}")
-    print(f"{len(CASES) - failed}/{len(CASES)} cases")
+    return len(cases), failed
+
+
+def main() -> int:
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    run, failed = run_cases(sys.argv[1], CASES, env)
+    print(f"{run - failed}/{run} cases")
+    for name, cases, bounded_env in (("bounded ERNIE", BOUNDED_CASES_ERNE, BOUNDED_ENV_ERNE),
+                                     ("bounded HY4", BOUNDED_CASES_HY4, BOUNDED_ENV_HY4)):
+        run, bad = run_cases(sys.argv[1], cases, bounded_env)
+        failed += bad
+        print(f"{run - bad}/{run} {name} scope cases")
     wrong = [f"the table's default is not the options': {line}" for line in word_defaults(sys.argv[1], env)]
     wrong += [f"a flag of the table that nothing stores: {line}" for line in unstored(sys.argv[1], env)]
     print("\n".join("FAIL " + line for line in wrong), end="\n" if wrong else "")

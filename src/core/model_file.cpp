@@ -524,7 +524,14 @@ bool ModelFile::load_meta(std::string& err) {
     if (meta_loaded_) return true;
     std::vector<uint8_t> raw;
     if (!read("meta", raw, err)) return false;
-    if (!parse_json((const char*) raw.data(), raw.size(), meta_, err)) { err = path_ + ": meta: " + err; return false; }
+    return load_meta_verified(std::string_view((const char*)raw.data(),raw.size()),err);
+}
+
+bool ModelFile::load_meta_verified(std::string_view raw, std::string& err) {
+    if(meta_loaded_)return true;
+    const auto* sec=find("meta");
+    if(!sec||raw.size()!=sec->bytes){err="meta size mismatch";return false;}
+    if (!parse_json(raw.data(), raw.size(), meta_, err)) { err = path_ + ": meta: " + err; return false; }
     if (!meta_.is_object()) { err = path_ + ": meta is not a JSON object"; return false; }
     meta_loaded_ = true;
     return true;

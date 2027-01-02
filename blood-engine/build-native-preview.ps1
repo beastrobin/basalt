@@ -275,8 +275,9 @@ Checked $py @('-B',$verify,'--src',$repo,'--build',$native,'--commit',$head,'--r
 if($BuildBridge){
     $env:Path=$developerPath
     if((Get-Command cl.exe -ErrorAction Stop).Source -ine $cl){throw 'MSVC host compiler discovery changed before native build.'}
-    Checked $cmake @('--build',$native,'--target','bb88_bridge','--parallel',"$Jobs")
+    Checked $cmake @('--build',$native,'--target','bb88_bridge','blood-video-prep','--parallel',"$Jobs")
     CopyBuildFile (Join-Path $native 'blood-bin/bb88_bridge.dll') (Join-Path $app 'bb88_bridge.dll')
+    CopyBuildFile (Join-Path $native 'blood-bin/blood-video-prep.exe') (Join-Path $app 'blood-video-prep.exe')
 }
 $artifacts=@(Get-ChildItem -LiteralPath $app -File | Where-Object Extension -in '.exe','.dll' |
     ForEach-Object {[ordered]@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()}})

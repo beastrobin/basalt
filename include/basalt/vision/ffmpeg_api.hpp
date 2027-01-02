@@ -27,6 +27,7 @@ struct Ffmpeg {
     ff::av_strerror_fn av_strerror = nullptr;
     ff::av_dict_set_fn av_dict_set = nullptr;
     ff::av_dict_free_fn av_dict_free = nullptr;
+    ff::av_dict_count_fn av_dict_count = nullptr;  ///< optional strict-inline MP4 option-consumption guard
     ff::av_log_set_level_fn av_log_set_level = nullptr;
     ff::av_frame_clone_fn av_frame_clone = nullptr;
     ff::av_frame_get_side_data_fn av_frame_get_side_data = nullptr;
@@ -68,7 +69,7 @@ struct Ffmpeg {
     std::string error_text(int code) const;
 
     /// Opens only a local video in an allowed container, and fails if either restriction cannot be installed.
-    int open_video_input(ff::AVFormatContext** fmt, const std::string& path) const;
+    int open_video_input(ff::AVFormatContext** fmt, const std::string& path, bool strict_mp4 = false) const;
 };
 
 /// Tries each row of `rows` in order and fills `out` from the first whose four libraries load and agree. False

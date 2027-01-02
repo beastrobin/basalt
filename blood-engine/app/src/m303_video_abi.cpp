@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <cmath>
+#include <locale.h>
 
 extern "C" {
 
@@ -71,4 +72,13 @@ M303_EXPORT int64_t m303_time_label_c(double t_secs, uint8_t* out, int64_t cap) 
     return n;
 }
 
+M303_EXPORT int64_t m303_mp4_label(double secs,uint8_t* out,int64_t cap) {
+    if(!out||cap<24||cap>64||!std::isfinite(secs)||secs<0||secs>30)return -1;
+    // Decimal formatting in a private C locale; never mutate the process locale.
+    _locale_t loc=_create_locale(LC_NUMERIC,"C");
+    if(!loc)return -1;
+    const int n=_snprintf_l((char*)out,(size_t)cap,"<%.1f seconds>",loc,secs);
+    _free_locale(loc);
+    return n>0&&n<cap?n:-1;
+}
 }  // extern "C"

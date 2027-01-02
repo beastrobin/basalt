@@ -68,9 +68,14 @@ const FlagRow* row_of(Flag id) {
     return nullptr;
 }
 
-bool takes(const FlagRow& row, const char* arch) {
+bool takes(const FlagRow& row, const char* arch, bool bounded) {
     if (arch == nullptr) return row.common;
-    const bool named = (row.models & model_bit(arch, std::strlen(arch))) != 0;
+    const uint32_t bit = model_bit(arch, std::strlen(arch));
+    const bool named = (row.models & bit) != 0;
+    // The bounded metadata-only planner of a one-slot model runs its own native CLI spelling: the common flags the
+    // table excepts from that model are the planner's contract (its args() fix them), so under the planner's
+    // env-verified scope they are read here too. The model's own flags stay the table's.
+    if (bounded && row.common) return true;
     return row.common ? !named : named;
 }
 
@@ -89,16 +94,16 @@ bool is_choice(const FlagRow& row, const char* text) {
 
 const char* flag_name(Flag id) { return kNames[(int) id].name; }
 
-const FlagRow* find_flag(const std::string& word, const char* arch) {
+const FlagRow* find_flag(const std::string& word, const char* arch, bool bounded_metadata) {
     for (const Name& s : kShort)
         if (word == s.name) {
             const FlagRow* row = row_of(s.id);
-            return row != nullptr && takes(*row, arch) ? row : nullptr;
+            return row != nullptr && takes(*row, arch, bounded_metadata) ? row : nullptr;
         }
     for (const FlagRow& row : kRows) {
         const size_t n = std::strlen(row.name);
         const bool same = word == row.name || (row.eq && word.size() > n && word[n] == '=' && word.compare(0, n, row.name) == 0);
-        if (same) return takes(row, arch) ? &row : nullptr;
+        if (same) return takes(row, arch, bounded_metadata) ? &row : nullptr;
     }
     return nullptr;
 }

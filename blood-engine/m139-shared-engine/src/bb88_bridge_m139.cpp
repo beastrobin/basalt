@@ -37,6 +37,7 @@ namespace basalt::core::m312 { uint64_t calls(); }
 #endif
 #include "tb_text_prefill.hpp"
 #include "bb88_dynamic_image.hpp"
+#include "bb88_video_device.hpp"
 #include "generic_draft_pack.hpp"
 #include "glm_chat_limits.hpp"
 #include "flashnext_native.hpp"
@@ -143,6 +144,7 @@ namespace basalt::core { namespace m193 { uint64_t call_count(); } }   // M219: 
 #include "basalt/platform/dynlib.hpp"                // DynLib::open_nvml
 #include "basalt/models/builtin.hpp"                 // register_builtin_models (the composition root)
 #include <nvml.h>
+#include "bb88_vram_status.hpp"
 #include <windows.h>
 
 #include <atomic>
@@ -283,6 +285,7 @@ struct bb88_bridge {
     bool pending_ready = false;
     bb88_dynamic_image::Box vision_box;
     uint64_t vision_async_id=0, vision_async_next=0; // one ticket, under the admission mutex
+    bool video_preparing=false; // at most one bounded CPU child per owner, under m
     int dynamic_host_calls=0; // accepted synchronous caller lifetime, under m
     std::atomic<bool> dynamic_image_ready{false}; // published by the actual Qwen4 device worker only
     int64_t dynamic_serial_hold=0; // conservative prior committed prompt/decode positions
@@ -308,6 +311,7 @@ struct bb88_bridge {
     std::string err;
     std::string stderr_text;        // the engine's log when REAL mode pipes it (the load-phase timings)
     std::atomic<bool> guard_passed{false};   // REAL only: the card gate passed (uuid/PCI, idle, mask read back)
+    bb88_vram::Pin vram_pin; // immutable after guard_passed release publication
     // M91R: the pre/post-DLL-load bracket proof handed in through bb88_limits.proof (deep-copied
     // at open_real on the calling thread - the worker reads it asynchronously). has_proof = 0:
     // the empty-list exemption above the 32 MiB floor fails closed.
@@ -982,22 +986,37 @@ struct Bb88HostGateDiag {
 };
 
 // Called under the same admission lock, ONLY by the existing device worker.
-template<class Encode>
-static bool bb88_dynamic_image_run_with(bb88_bridge* b,
+template<class Session,class Encode>
+static bool bb88_dynamic_image_run_with(bb88_bridge* b,Session& session,
+    const std::vector<basalt::model::ModelSession::ImageKvHold>& holds,
     std::unique_lock<std::mutex>& lock, Encode encode, bb88_dynamic_image::ActiveProof* proof=nullptr) {
     using namespace bb88_dynamic_image;
     auto& box=b->vision_box;
     if(box.phase!=Phase::Queued)return true;
     const auto cap=box.cap;auto input=box.take();
     if(proof)proof_event("begin",proof->ticket,proof->active,proof->mask,proof->produced);
+    auto video=std::move(box.video);const auto video_request=box.video_request;
+    std::vector<double> times;
     lock.unlock();
     Result result;
-    try{result=encode(input,cap);}catch(...){result.fatal=true;}
+    try {
+        if(!video.patches.empty()){
+            // Only the actual Qwen4 device Session owns the checked loan
+            // retirement. A generic virtual void cleanup is not proof.
+            auto* qsession=dynamic_cast<qserve::Session*>(&session);
+            if(!qsession)result.rc=BB88_RC_LIMIT;
+            else {
+                auto v=bb88_video_device::encode(*qsession,holds,video_request,video,cap);
+                result.rc=v.rc;result.fatal=v.fatal;result.blob=std::move(v.blob);times=std::move(v.times);
+            }
+        } else result=encode(input,cap);
+    } catch(...){result.fatal=true;}
     lock.lock();
     if(result.fatal){b->state.store(BB88_STATE_FAILED);b->err="dynamic image encoder cleanup or execution failed";}
     const auto before=box.phase;const auto bytes=result.blob.size();
     box.complete(std::move(result.blob),result.rc,b->quit.load());
     if(proof)proof_done(*proof,result.rc,result.fatal,bytes,before,box.phase);
+    if(box.phase==Phase::Ready&&result.rc==0)box.times=std::move(times);
     b->cv.notify_all();
     return !result.fatal;
 }
@@ -1005,7 +1024,7 @@ static bool bb88_dynamic_image_run_with(bb88_bridge* b,
 template<class Session>
 static bool bb88_dynamic_image_run(bb88_bridge* b,Session& session,std::unique_lock<std::mutex>& lock,
     const std::vector<basalt::model::ModelSession::ImageKvHold>& holds) {
-    return bb88_dynamic_image_run_with(b,lock,[&](const auto& input,uint64_t cap){return bb88_dynamic_image::encode(session,holds,input,cap);});
+    return bb88_dynamic_image_run_with(b,session,holds,lock,[&](const auto& input,uint64_t cap){return bb88_dynamic_image::encode(session,holds,input,cap);});
 }
 
 // The actual device worker owns every live slot until terminalized, including
@@ -2156,7 +2175,7 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                     }
                 }
                 const bool ok=b->vision_async_id
-                    ?bb88_dynamic_image_run_with(b,g,[&](const auto& input,uint64_t cap){return bb88_dynamic_image::encode_active(*sessions[0],holds,input,cap,proof);},proof)
+                    ?bb88_dynamic_image_run_with(b,*sessions[0],holds,g,[&](const auto& input,uint64_t cap){return bb88_dynamic_image::encode_active(*sessions[0],holds,input,cap,proof);},proof)
                     :bb88_dynamic_image_run(b,*sessions[0],g,holds);
                 if(!ok){for(int i=0;i<N;++i)bb88_tb_text::terminalize(*sessions[i],*b->slots[i],b->cb_active,5);
                     b->state.store(BB88_STATE_FAILED);b->cv.notify_all();return 1;}
@@ -3808,6 +3827,9 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
             return;
         }
     }
+    // The worker now has actual CUDA masked UUID/PCI/name verification.
+    // Keep only its verified identity for a subsequent read-only NVML query.
+    b->vram_pin.bind(card.index,card.uuid,card.pci,card.vram);
     b->guard_passed.store(true);
 
     // M104: the pack's architecture picks the route. qwen4exp keeps the dedicated serve::Engine/Session path
@@ -4730,6 +4752,87 @@ extern "C" int bb88_image_abandon_v1(bb88_bridge* b,uint64_t version,uint64_t ti
     b->cv.notify_all();return BB88_RC_OK;
 }
 
+#if defined(_WIN32)
+// Compressed bytes never enter the device worker. One CPU child is allowed
+// while the bridge reference stays live; after validated preparation recheck
+// exclusivity before publishing the private typed video job.
+extern "C" int bb88_encode_video_v1(bb88_bridge* b,uint64_t version,const uint8_t* data,uint64_t size,
+    uint32_t frames,uint32_t rows,double fps,uint64_t client,int32_t(*connected)(uint64_t),
+    uint8_t* out,uint64_t cap,uint64_t* got,double* times,uint64_t times_cap,uint64_t* groups) {
+    using namespace bb88_dynamic_image;
+    namespace vp=bb88_video_prepare;
+    if(!got||!groups)return BB88_RC_ERR;*got=0;*groups=0;
+    if(!b||version!=vp::version||!data||!connected||!out||!times||times_cap<8||times_cap>8||
+       size>vp::max_input||cap>bb88_video_device::max_blob||cap<20+2048*4)return BB88_RC_LIMIT;
+    vp::Request req;req.bytes=(uint32_t)size;req.frames=frames;req.rows=rows;req.fps=fps;
+    if(!vp::request_ok(req)||cap<uint64_t(rows)*2048*4+((frames+1)/2)*20)return BB88_RC_LIMIT;
+    struct Call {
+        bb88_bridge* b;bool active=false,submitted=false;
+        ~Call(){if(active){std::lock_guard<std::mutex> lock(b->m);b->video_preparing=false;--b->dynamic_host_calls;b->cv.notify_all();}}
+    } call{b};
+    const auto disconnected=[&]{return b->quit.load()||connected(client)!=1;};
+    // spec_width is read only by the spec_mode decode branch (the greedy default ignores it),
+    // and the serial lane's hardcoded spec=5 (m89_chat.blood open_real) makes spec_width==0
+    // unreachable there - the image path serves this exact session shape with no spec gate.
+    // Keep the real exclusivity (no speculative windows) instead of the inert width check.
+    const auto available=[&]{
+        return b->mode==BB88_MODE_REAL&&b->dynamic_image_ready&&!b->flash_next_profile&&!b->inkling_profile&&
+            b->generic_draft==basalt::bridge::generic_draft::Family::None&&b->shared_role==0&&b->batch_n==1&&b->tb_n==1&&
+            !b->tb_blood&&!b->spec_mode&&b->max_context>0&&rows<(uint64_t)b->max_context&&
+            !b->quit.load()&&b->state.load()!=BB88_STATE_FAILED;
+    };
+    const auto idle=[&]{
+        return !b->vision_box.reserved()&&!b->pending_ready&&!b->ring_count&&!b->cb_active.load()&&
+            (b->state.load()==BB88_STATE_IDLE||b->state.load()==BB88_STATE_DONE||b->state.load()==BB88_STATE_CANCELLED)&&idle_slots(b->slots);
+    };
+    try{
+        if(bb88_env_value("BLOOD_Q4_COMPRESSED_VIDEO")!="1"||disconnected())return BB88_RC_ERR;
+        wchar_t exe[32768],codec[32768];
+        DWORD n=GetModuleFileNameW(nullptr,exe,32768),m=GetEnvironmentVariableW(L"BLOOD_VIDEO_FFMPEG_ROOT",codec,32768);
+        if(!n||n>=32768||!m||m>=32768)return BB88_RC_ERR;
+        std::wstring helper(exe,n);const auto slash=helper.find_last_of(L"\\/");
+        if(slash==std::wstring::npos)return BB88_RC_ERR;
+        helper.resize(slash+1);helper+=L"blood-video-prep.exe";
+        {
+            auto lock=bb88_tb_host_lock(b);
+            if(!available())return BB88_RC_ERR;
+            if(!idle()||b->video_preparing)return BB88_RC_BUSY;
+            b->video_preparing=true;++b->dynamic_host_calls;call.active=true;
+        }
+        vp::Prepared prepared;const std::atomic<bool> cancel{false};
+        const auto rc=vp::run(helper,std::wstring(codec,m),req,data,prepared,cancel,20000,disconnected);
+        if(rc!=vp::Ok||disconnected())return rc==vp::Invalid||rc==vp::Bounds||rc==vp::Decoder?BB88_RC_LIMIT:BB88_RC_ERR;
+        {
+            auto lock=bb88_tb_host_lock(b);
+            if(!available())return BB88_RC_ERR;
+            if(!idle()||disconnected()||!b->vision_box.submit_video(req,std::move(prepared),cap))return BB88_RC_BUSY;
+            call.submitted=true;b->cv.notify_all();
+        }
+        std::unique_lock<std::mutex> lock(b->m);auto& box=b->vision_box;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(120);
+        auto ready=[&]{return box.phase==Phase::Ready||b->quit.load()||b->state.load()==BB88_STATE_FAILED;};
+        while(!ready()&&!disconnected()&&std::chrono::steady_clock::now()<deadline)
+            b->cv.wait_for(lock,std::chrono::milliseconds(20),ready);
+        if(disconnected()||box.phase!=Phase::Ready){
+            const bool pending=box.phase==Phase::Running;
+            box.abandon();call.submitted=false;b->cv.notify_all();
+            return pending?BB88_RC_VIDEO_CANCEL_PENDING:BB88_RC_ERR;
+        }
+        auto tt=std::move(box.times);
+        const bool failed=b->quit.load()||b->state.load()==BB88_STATE_FAILED||tt.empty()||tt.size()>times_cap;
+        const int code=box.consume(out,cap,*got,failed);
+        call.submitted=false;b->cv.notify_all();
+        if(code==BB88_RC_OK){std::copy(tt.begin(),tt.end(),times);*groups=tt.size();}
+        return code;
+    }catch(...){
+        bool pending=false;
+        if(call.submitted){std::lock_guard<std::mutex> lock(b->m);pending=b->vision_box.phase==Phase::Running;
+            b->vision_box.abandon();b->cv.notify_all();}
+        return pending?BB88_RC_VIDEO_CANCEL_PENDING:BB88_RC_ERR;
+    }
+}
+#endif
+
 // ---- M158: the GENI embeddings inbox ----
 static uint64_t bb88_fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     const uint8_t* b = (const uint8_t*)p;
@@ -5519,6 +5622,27 @@ extern "C" int bb88_release(bb88_bridge* b) {
     else if (g_busy.load() == 1) g_busy = 0;
     delete b;
     return BB88_RC_OK;
+}
+
+// This API does not select a device, touch a Session, or forward to another
+// bridge. The normal frontend retains its own handle for this whole call.
+// Pin data was published before guard_passed; no mailbox lock or CUDA call.
+extern "C" int bb88_vram_status_v1(bb88_bridge* b,uint64_t version,uint64_t* out,uint64_t cap) {
+    if(!b||!out||version!=bb88_vram::version||cap!=bb88_vram::fields)return BB88_RC_LIMIT;
+    const auto ready=[&]{
+        const int state=b->state.load(std::memory_order_acquire);
+        return b->mode==BB88_MODE_REAL&&b->guard_passed.load(std::memory_order_acquire)&&
+            b->hook_reached.load(std::memory_order_acquire)&&!b->quit.load(std::memory_order_acquire)&&
+            state>=BB88_STATE_IDLE&&state<=BB88_STATE_CANCELLED;
+    };
+    if(!ready()||!b->vram_pin.ok())return BB88_RC_GUARD;
+    try {
+        const auto lib=basalt::platform::DynLib::open_nvml();
+        bb88_vram::Values got{};
+        if(!lib||!bb88_vram::query(bb88_vram::resolve(lib),b->vram_pin,got)||!ready())return BB88_RC_GUARD;
+        std::memcpy(out,got.data(),sizeof(uint64_t)*bb88_vram::fields);
+        return BB88_RC_OK;
+    }catch(...){return BB88_RC_GUARD;}
 }
 
 // M91R: collect a fresh NVML bracket snapshot of the pinned card. The pre_ and post_ halves are

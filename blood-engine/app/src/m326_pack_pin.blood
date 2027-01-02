@@ -1,0 +1,304 @@
+namespace bbm5a
+
+// M326: the Blood-native FlashNext pinned-part admission pre-verification.
+//
+// The C++ side (flashnext_profile.hpp parts[] + flash_profile::sha256_hex, consumed by
+// PackPin::open in bb88_worker_real and by bb_flash_profile_part) verifies the nine bounded
+// metadata/tokenizer/index ranges of the exact Flash-Next NVFP4-DQ8 cohort against a fixed
+// digest table. This module moves that CPU policy into Blood: the same fixed table (transcribed
+// verbatim), a pure Blood SHA-256 (u32 lanes in u64, wrapping add via 16-bit halves - the m214
+// pattern; no multiplication anywhere), and the M175 read chain (offset-overflow guard, >16MiB
+// chunking, short-read aggregation) for the part reads.
+//
+// Opt-in: BLOOD_M326_BLOOD_PACKPIN=1 makes the FlashNext real entry (flash_serve_local) walk
+// the table itself before the C++ part checks. The native PackPin::open in bb88_worker_real
+// stays the final authority and is untouched; the C++ bb_flash_profile_part checks stay too.
+// Default (flag unset): zero behaviour change.
+//
+// Scope: metadata/tokenizer/index ranges only (the largest pinned part is 8,096,261 bytes;
+// never the weight blob). No GPU, no new model recipe, no algorithm change - the digest is the
+// existing SHA-256, cross-checked against flash_profile::sha256_hex and Python hashlib.
+
+const M326_PACK_BYTES: u64 = 132367747589u64
+
+struct M326Part { name: str, offset: u64, size: u64, digest: str }
+
+fn m326_packpin_enabled() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M326_BLOOD_PACKPIN").unwrap_or("");
+    v == "1"
+}
+
+// ---- pure Blood SHA-256 (FIPS 180-4), u64 lanes masked to u32. ----
+
+const M326_MASK: u64 = 0xffffffffu64
+const M326_K0: u64 = 0x428a2f98u64
+const M326_K1: u64 = 0x71374491u64
+const M326_K2: u64 = 0xb5c0fbcfu64
+const M326_K3: u64 = 0xe9b5dba5u64
+const M326_K4: u64 = 0x3956c25bu64
+const M326_K5: u64 = 0x59f111f1u64
+const M326_K6: u64 = 0x923f82a4u64
+const M326_K7: u64 = 0xab1c5ed5u64
+const M326_K8: u64 = 0xd807aa98u64
+const M326_K9: u64 = 0x12835b01u64
+const M326_K10: u64 = 0x243185beu64
+const M326_K11: u64 = 0x550c7dc3u64
+const M326_K12: u64 = 0x72be5d74u64
+const M326_K13: u64 = 0x80deb1feu64
+const M326_K14: u64 = 0x9bdc06a7u64
+const M326_K15: u64 = 0xc19bf174u64
+const M326_K16: u64 = 0xe49b69c1u64
+const M326_K17: u64 = 0xefbe4786u64
+const M326_K18: u64 = 0x0fc19dc6u64
+const M326_K19: u64 = 0x240ca1ccu64
+const M326_K20: u64 = 0x2de92c6fu64
+const M326_K21: u64 = 0x4a7484aau64
+const M326_K22: u64 = 0x5cb0a9dcu64
+const M326_K23: u64 = 0x76f988dau64
+const M326_K24: u64 = 0x983e5152u64
+const M326_K25: u64 = 0xa831c66du64
+const M326_K26: u64 = 0xb00327c8u64
+const M326_K27: u64 = 0xbf597fc7u64
+const M326_K28: u64 = 0xc6e00bf3u64
+const M326_K29: u64 = 0xd5a79147u64
+const M326_K30: u64 = 0x06ca6351u64
+const M326_K31: u64 = 0x14292967u64
+const M326_K32: u64 = 0x27b70a85u64
+const M326_K33: u64 = 0x2e1b2138u64
+const M326_K34: u64 = 0x4d2c6dfcu64
+const M326_K35: u64 = 0x53380d13u64
+const M326_K36: u64 = 0x650a7354u64
+const M326_K37: u64 = 0x766a0abbu64
+const M326_K38: u64 = 0x81c2c92eu64
+const M326_K39: u64 = 0x92722c85u64
+const M326_K40: u64 = 0xa2bfe8a1u64
+const M326_K41: u64 = 0xa81a664bu64
+const M326_K42: u64 = 0xc24b8b70u64
+const M326_K43: u64 = 0xc76c51a3u64
+const M326_K44: u64 = 0xd192e819u64
+const M326_K45: u64 = 0xd6990624u64
+const M326_K46: u64 = 0xf40e3585u64
+const M326_K47: u64 = 0x106aa070u64
+const M326_K48: u64 = 0x19a4c116u64
+const M326_K49: u64 = 0x1e376c08u64
+const M326_K50: u64 = 0x2748774cu64
+const M326_K51: u64 = 0x34b0bcb5u64
+const M326_K52: u64 = 0x391c0cb3u64
+const M326_K53: u64 = 0x4ed8aa4au64
+const M326_K54: u64 = 0x5b9cca4fu64
+const M326_K55: u64 = 0x682e6ff3u64
+const M326_K56: u64 = 0x748f82eeu64
+const M326_K57: u64 = 0x78a5636fu64
+const M326_K58: u64 = 0x84c87814u64
+const M326_K59: u64 = 0x8cc70208u64
+const M326_K60: u64 = 0x90befffau64
+const M326_K61: u64 = 0xa4506cebu64
+const M326_K62: u64 = 0xbef9a3f7u64
+const M326_K63: u64 = 0xc67178f2u64
+
+// wrapping u32 add via 16-bit halves: native + traps on overflow (integer_overflow), and
+// a,b < 2^32 by construction, so both halves and the carry sum stay below 2^17 and never
+// overflow the native add.
+fn m326_add32(a: u64, b: u64) -> u64 {
+    let lo = (a & 0xffffu64) + (b & 0xffffu64);
+    let carry = lo >> 16u64;
+    let hi = (a >> 16u64) + (b >> 16u64) + carry;
+    return (lo & 0xffffu64) | ((hi & 0xffffu64) << 16u64);
+}
+
+// rotate right on a u32 lane (x < 2^32; the left shift stays below 2^63 in u64).
+fn m326_rotr32(x: u64, n: u64) -> u64 {
+    return ((x >> n) | (x << (32u64 - n))) & M326_MASK;
+}
+
+fn m326_k(i: u64) -> u64 {
+    if i == 0u64 { return M326_K0; }
+    else if i == 1u64 { return M326_K1; }
+    else if i == 2u64 { return M326_K2; }
+    else if i == 3u64 { return M326_K3; }
+    else if i == 4u64 { return M326_K4; }
+    else if i == 5u64 { return M326_K5; }
+    else if i == 6u64 { return M326_K6; }
+    else if i == 7u64 { return M326_K7; }
+    else if i == 8u64 { return M326_K8; }
+    else if i == 9u64 { return M326_K9; }
+    else if i == 10u64 { return M326_K10; }
+    else if i == 11u64 { return M326_K11; }
+    else if i == 12u64 { return M326_K12; }
+    else if i == 13u64 { return M326_K13; }
+    else if i == 14u64 { return M326_K14; }
+    else if i == 15u64 { return M326_K15; }
+    else if i == 16u64 { return M326_K16; }
+    else if i == 17u64 { return M326_K17; }
+    else if i == 18u64 { return M326_K18; }
+    else if i == 19u64 { return M326_K19; }
+    else if i == 20u64 { return M326_K20; }
+    else if i == 21u64 { return M326_K21; }
+    else if i == 22u64 { return M326_K22; }
+    else if i == 23u64 { return M326_K23; }
+    else if i == 24u64 { return M326_K24; }
+    else if i == 25u64 { return M326_K25; }
+    else if i == 26u64 { return M326_K26; }
+    else if i == 27u64 { return M326_K27; }
+    else if i == 28u64 { return M326_K28; }
+    else if i == 29u64 { return M326_K29; }
+    else if i == 30u64 { return M326_K30; }
+    else if i == 31u64 { return M326_K31; }
+    else if i == 32u64 { return M326_K32; }
+    else if i == 33u64 { return M326_K33; }
+    else if i == 34u64 { return M326_K34; }
+    else if i == 35u64 { return M326_K35; }
+    else if i == 36u64 { return M326_K36; }
+    else if i == 37u64 { return M326_K37; }
+    else if i == 38u64 { return M326_K38; }
+    else if i == 39u64 { return M326_K39; }
+    else if i == 40u64 { return M326_K40; }
+    else if i == 41u64 { return M326_K41; }
+    else if i == 42u64 { return M326_K42; }
+    else if i == 43u64 { return M326_K43; }
+    else if i == 44u64 { return M326_K44; }
+    else if i == 45u64 { return M326_K45; }
+    else if i == 46u64 { return M326_K46; }
+    else if i == 47u64 { return M326_K47; }
+    else if i == 48u64 { return M326_K48; }
+    else if i == 49u64 { return M326_K49; }
+    else if i == 50u64 { return M326_K50; }
+    else if i == 51u64 { return M326_K51; }
+    else if i == 52u64 { return M326_K52; }
+    else if i == 53u64 { return M326_K53; }
+    else if i == 54u64 { return M326_K54; }
+    else if i == 55u64 { return M326_K55; }
+    else if i == 56u64 { return M326_K56; }
+    else if i == 57u64 { return M326_K57; }
+    else if i == 58u64 { return M326_K58; }
+    else if i == 59u64 { return M326_K59; }
+    else if i == 60u64 { return M326_K60; }
+    else if i == 61u64 { return M326_K61; }
+    else if i == 62u64 { return M326_K62; }
+    return M326_K63;
+}
+
+// the existing SHA-256, byte-for-byte the algorithm of flash_profile::sha256_hex: big-endian
+// message schedule, the same K, the same padding (0x80, zero pad to 56 mod 64, big-endian
+// 64-bit bit length), lowercase hex out.
+pub fn m326_sha256_hex(data: [u8]) -> str {
+    let n = data.len();
+    let msg = Vec.with_capacity<u8>(n + 72u64);
+    for i in 0u64..n { msg.push(data[i]); }
+    msg.push(0x80u8);
+    while msg.len() % 64u64 != 56u64 { msg.push(0u8); }
+    let bits = n * 8u64;
+    let i = 8u64;
+    while i > 0u64 {
+        i -= 1u64;
+        msg.push(((bits >> (8u64 * i)) & 0xffu64).to_u8());
+    }
+    let h = Vec.filled<u64>(8u64, 0u64);
+    h.items[0u64] = 0x6a09e667u64; h.items[1u64] = 0xbb67ae85u64;
+    h.items[2u64] = 0x3c6ef372u64; h.items[3u64] = 0xa54ff53au64;
+    h.items[4u64] = 0x510e527fu64; h.items[5u64] = 0x9b05688cu64;
+    h.items[6u64] = 0x1f83d9abu64; h.items[7u64] = 0x5be0cd19u64;
+    let w = Vec.filled<u64>(64u64, 0u64);
+    let v = Vec.filled<u64>(8u64, 0u64);
+    let off = 0u64;
+    while off < msg.len() {
+        for i in 0u64..16u64 {
+            let o = off + 4u64 * i;
+            w.items[i] = (msg[o].to_u64() << 24u64) | (msg[o + 1u64].to_u64() << 16u64) |
+                (msg[o + 2u64].to_u64() << 8u64) | msg[o + 3u64].to_u64();
+        }
+        for i in 16u64..64u64 {
+            let s0 = m326_rotr32(w.items[i - 15u64], 7u64) ^ m326_rotr32(w.items[i - 15u64], 18u64) ^
+                (w.items[i - 15u64] >> 3u64);
+            let s1 = m326_rotr32(w.items[i - 2u64], 17u64) ^ m326_rotr32(w.items[i - 2u64], 19u64) ^
+                (w.items[i - 2u64] >> 10u64);
+            w.items[i] = m326_add32(m326_add32(w.items[i - 16u64], s0), m326_add32(w.items[i - 7u64], s1));
+        }
+        for i in 0u64..8u64 { v.items[i] = h.items[i]; }
+        for i in 0u64..64u64 {
+            let s1 = m326_rotr32(v.items[4u64], 6u64) ^ m326_rotr32(v.items[4u64], 11u64) ^
+                m326_rotr32(v.items[4u64], 25u64);
+            let ch = (v.items[4u64] & v.items[5u64]) ^ ((v.items[4u64] ^ M326_MASK) & v.items[6u64]);
+            let t1 = m326_add32(m326_add32(m326_add32(v.items[7u64], s1), ch), m326_add32(m326_k(i), w.items[i]));
+            let s0 = m326_rotr32(v.items[0u64], 2u64) ^ m326_rotr32(v.items[0u64], 13u64) ^
+                m326_rotr32(v.items[0u64], 22u64);
+            let maj = (v.items[0u64] & v.items[1u64]) ^ (v.items[0u64] & v.items[2u64]) ^ (v.items[1u64] & v.items[2u64]);
+            let t2 = m326_add32(s0, maj);
+            // the stock copy_backward shift: v[7..0] -> v[8..1], then v[4] += t1, v[0] = t1 + t2.
+            v.items[7u64] = v.items[6u64]; v.items[6u64] = v.items[5u64]; v.items[5u64] = v.items[4u64];
+            v.items[4u64] = m326_add32(v.items[3u64], t1);
+            v.items[3u64] = v.items[2u64]; v.items[2u64] = v.items[1u64]; v.items[1u64] = v.items[0u64];
+            v.items[0u64] = m326_add32(t1, t2);
+        }
+        for i in 0u64..8u64 { h.items[i] = m326_add32(h.items[i], v.items[i]); }
+        off += 64u64;
+    }
+    let out = Vec.with_capacity<u8>(64u64);
+    for i in 0u64..8u64 {
+        let j = 8u64;
+        while j > 0u64 {
+            j -= 1u64;
+            let nib = (h.items[i] >> (4u64 * j)) & 0xfu64;
+            out.push(if nib < 10u64 { (48u64 + nib).to_u8() } else { (87u64 + nib).to_u8() });
+        }
+    }
+    return std.text.from_utf8_slice(out.view_of()) ?? "";
+}
+
+// ---- the fixed FlashNext digest table, transcribed verbatim from flashnext_profile.hpp. ----
+
+fn m326_flashnext_table() -> Vec<M326Part> {
+    let t = Vec.with_capacity<M326Part>(9u64);
+    t.push(M326Part { name: "header", offset: 0u64, size: 65536u64, digest: "49cba263f5e1ae43e7e42041cffc7c307ef95386e53d01716e75c2184c164726" });
+    t.push(M326Part { name: "meta", offset: 132359651328u64, size: 8096261u64, digest: "e2dfc9b63c86e678dea6837cd07746f3bf0cb2eeb13d9b64ade315e8a3eea476" });
+    t.push(M326Part { name: "experts.layout", offset: 69510103040u64, size: 1506u64, digest: "d235deba3304a90659cf748d429d6e641259c19ac4781a7ec69900464bef98d7" });
+    t.push(M326Part { name: "dense.index", offset: 1558183936u64, size: 93552u64, digest: "07c7eddb0414b9efc540fac14e403cfb8b78f5ebde5aeb92ca9f65d99ebe569b" });
+    t.push(M326Part { name: "tokenizer/tokenizer.json", offset: 10485760u64, size: 531u64, digest: "47f715795cdd20c65e7c6198a58d8a9b70618e210d4f1368fcb3705abf062aa0" });
+    t.push(M326Part { name: "tokenizer/chat_template.jinja", offset: 2097152u64, size: 8952u64, digest: "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041" });
+    t.push(M326Part { name: "tokenizer/vocab.json", offset: 12582912u64, size: 5737005u64, digest: "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4" });
+    t.push(M326Part { name: "tokenizer/merges.txt", offset: 4194304u64, size: 3353258u64, digest: "4ba698529766c7a2f5052083ea10cdf2485577f5237a332ee291054eb11e3332" });
+    t.push(M326Part { name: "tokenizer/token_type.json", offset: 8388608u64, size: 744960u64, digest: "5088c8c298fc06af8382ddb3b76c888703ac2634e82263b97eedcc2ad202738b" });
+    t
+}
+
+// ---- the walk. rc: 0 = all parts match; 10+i = part i digest mismatch; 100+i = part i
+// range fail (offset+size overflow or past EOF); 200+i = part i short read; 500+i = part i
+// digest table malformed (length != 64). ----
+
+fn m326_pack_pin_walk(id: u64, file_size: u64, table: Vec<M326Part>) -> u64 needs { M175Pack } {
+    let count = table.len();
+    for i in 0u64..count {
+        let p = table.items[i].clone();
+        if p.digest.len() != 64u64 { return 500u64 + i; }
+        // overflow-safe end: the native u64 + traps on wrap, so the guard must not add
+        // first. size > maxu - offset is exactly offset + size > maxu (offset <= maxu
+        // always, so the subtraction never overflows).
+        let maxu = 0xffffffffffffffffu64;
+        let ovf = p.size > maxu - p.offset;
+        if ovf { return 100u64 + i; }
+        let end = p.offset + p.size;
+        if end > file_size { return 100u64 + i; }
+        let short = false;
+        let data = m175_read(id, p.offset, p.size) catch { Invalid { .. } => { short = true; Vec.with_capacity<u8>(0u64) } };
+        if short { return 200u64 + i; }
+        let hex = m326_sha256_hex(data.view_of());
+        if hex != p.digest { return 10u64 + i; }
+    }
+    return 0u64;
+}
+
+// The size-gated entry: open the pack read-only through the M175 chain, gate the exact
+// expected size (the native PackPin::open gate), walk the fixed table, close.
+pub fn m326_pack_pin_open(path: [u8], expect_size: u64) -> u64 needs { M175Pack } {
+    let id = m175_open(path);
+    if id == 0u64 { return 1u64; }
+    let file_size = m175_size(id);
+    let rc = if file_size != expect_size { 2u64 } else { m326_pack_pin_walk(id, file_size, m326_flashnext_table()) };
+    let _c = m175_close(id);
+    return rc;
+}
+
+// The FlashNext fixed-table entry with the native pack_bytes gate.
+pub fn m326_pack_pin_flashnext(path: [u8]) -> u64 needs { M175Pack } {
+    return m326_pack_pin_open(path, M326_PACK_BYTES);
+}

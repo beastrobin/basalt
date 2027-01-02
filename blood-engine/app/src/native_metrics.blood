@@ -673,3 +673,27 @@ fn nm_render_json(m: NmMetrics) -> str {
     let queue_refused_timeout = m.queue_refused_timeout;
     "{\"engine\":{\"model\":\"$model\",\"max_context\":$max_context},\"live\":{\"state\":\"$state\",\"queued\":$waiting,\"slots\":{\"total\":$slots,\"active\":$running,\"queue_depth\":$waiting},\"tok_s\":$tok_s},\"totals\":{\"requests\":$requests_done,\"prompt\":$prompt_tokens,\"reused\":$reused_tokens,\"written\":$generation_tokens,\"prompt_ms\":$prompt_ms,\"decode_ms\":$decode_ms,\"since\":0},\"peaks\":{\"running\":$running_peak,\"waiting\":$waiting_peak},\"queue_limits\":{\"refused\":{\"full\":$queue_refused_full,\"timeout\":$queue_refused_timeout}}}"
 }
+
+// Blood read-only extension, NOT stock POST /v1/vram reserve control.
+// Existing authenticated loopback transport checked the request before here.
+fn nm_vram_route(path:str)->bool{path=="/vram"||path=="/v1/vram"}
+fn nm_vram_serve(client:u64,method:str,body_len:u64,h:u64,real:bool,ready:bool)
+    needs {NatTransport,BB88Bridge} {
+    if method!="GET"{nt_405(client,"GET",false);return;}
+    if body_len!=0u64{nt_json_error(client,"400 Bad Request","read-only VRAM status requires empty body",false);return;}
+    let reason=if !real{"mock"}else if !ready||h==0u64{"not_ready"}else{""};
+    let values=Vec.filled<u64>(6u64,0u64);
+    if reason.is_empty(){
+        let rc=BB88Bridge.vram_status_v1(h,mut values.items.slice_mut(0u64,6u64));
+        if rc!=0{reason="native_unavailable";}
+        else if values[0]==0u64||values[1]>values[0]||values[2]>values[0]-values[1]||
+            values[3]>values[2]||values[4]>100u64||values[5]>1048576u64{reason="native_unavailable";}
+    }
+    if !reason.is_empty(){
+        nt_json(client,"503 Service Unavailable","{\"status\":\"unavailable\",\"scope\":\"bridge_owned_device\",\"read_only\":true,\"reason\":\"$reason\"}",false);return;
+    }
+    // NVML v2 used_bytes includes driver_reserved_bytes (not additive).
+    let total=values[0];let free=values[1];let used=values[2];let reserved=values[3];let util=values[4];let procs=values[5];
+    let json="{\"status\":\"available\",\"scope\":\"bridge_owned_device\",\"read_only\":true,\"source\":\"nvml_v2\",\"total_bytes\":$total,\"free_bytes\":$free,\"used_bytes\":$used,\"driver_reserved_bytes\":$reserved,\"gpu_utilization_percent\":$util,\"compute_process_count\":$procs}";
+    nt_json(client,"200 OK",json,false);
+}

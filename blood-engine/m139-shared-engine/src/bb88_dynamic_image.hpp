@@ -1,5 +1,6 @@
 #pragma once
 #include "basalt/model/adapter.hpp"
+#include "bb88_video_prepare.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include <algorithm>
 #include <cmath>
@@ -51,13 +52,20 @@ inline void proof_done(const ActiveProof& p,int rc,bool fatal,uint64_t bytes,Pha
 struct Box {
     Phase phase=Phase::Idle;
     std::vector<uint8_t> input, output;
+    bb88_video_prepare::Request video_request{};
+    bb88_video_prepare::Prepared video;
+    std::vector<double> times;
     uint64_t cap=0;
     int rc=1;
     bool reserved() const { return phase!=Phase::Idle; }
-    void clear() { phase=Phase::Idle;input.clear();output.clear();cap=0;rc=1; }
+    void clear() { phase=Phase::Idle;input.clear();output.clear();video={};times.clear();cap=0;rc=1; }
     bool submit(const uint8_t* p,uint64_t n,uint64_t limit) {
         if(reserved())return false;
         input.assign(p,p+n);cap=limit;rc=1;phase=Phase::Queued;return true;
+    }
+    bool submit_video(const bb88_video_prepare::Request& req,bb88_video_prepare::Prepared&& prepared,uint64_t limit) {
+        if(reserved())return false;
+        video_request=req;video=std::move(prepared);cap=limit;rc=1;phase=Phase::Queued;return true;
     }
     std::vector<uint8_t> take() {phase=Phase::Running;return std::move(input);}
     void abandon() {if(phase==Phase::Running)phase=Phase::Abandoned;else if(phase==Phase::Queued||phase==Phase::Ready)clear();}

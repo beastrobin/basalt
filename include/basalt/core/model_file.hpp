@@ -121,6 +121,8 @@ public:
 
     /// Parses the `meta` section (once).
     bool load_meta(std::string& err);
+    // Selected scoped planner supplies previously digest-verified bytes. No file read.
+    bool load_meta_verified(std::string_view raw, std::string& err);
     const Json& meta() const { return meta_; }
 
     /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section (read from the

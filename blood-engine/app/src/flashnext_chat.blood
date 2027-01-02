@@ -223,6 +223,15 @@ fn flash_serve_local(id:u64,pack:Pack,path:str,real:bool,alias_in:str)->u8
     if (kv.get_view("tokenizer.ggml.pre") ?? std.json.Value.Null).as_str().unwrap_or("")!="qwen35" {fail Invalid {reason:"flashnext_profile"};}
     if kv.get_view("tokenizer.chat_protocol") is .Some(x) {if (x.as_str() ?? "")!="qwen" {fail Invalid {reason:"flashnext_protocol"};}}
     if real {
+        // M326: the Blood-native pinned-part pre-verification. The fixed FlashNext digest table
+        // is walked here over the M175 read chain (offset-overflow guard, >16MiB chunking,
+        // short-read aggregation included) BEFORE the C++ part checks below. The native
+        // PackPin::open in bb88_worker_real and the bb_flash_profile_part checks stay the
+        // final authority; this is an additive pre-verification, opt-in only.
+        if m326_packpin_enabled() {
+            let rc = m326_pack_pin_flashnext(std.bytes.of_str(path));
+            if rc != 0u64 { fail Invalid { reason: "flashnext_real_pack_pin_blood" }; }
+        }
         let hdr=if m175_native_packread(){m175_read(id,0u64,65536u64)?}else{range(id,0u64,65536u64)?};
         let md=tokenizer_table(id,pack,"meta",16777216u64)?;
         let lay=tokenizer_table(id,pack,"experts.layout",4096u64)?;

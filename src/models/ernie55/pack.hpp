@@ -128,7 +128,7 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
                           std::vector<ExpertLayer>& out, std::string& err);
 
 /// Opens an ERNIE-5.5 .basalt pack and fills `p`. False with `err` on mismatch or corruption.
-bool open_pack(const std::string& path, Pack& p, std::string& err);
+bool open_pack(const std::string& path, Pack& p, std::string& err, const core::ModelFile* bounded_metadata=nullptr);
 
 /// Checks whether every F32 element in `[off, off + bytes)` of `fd` has zero low 16 bits (an exact BF16 value).
 bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err);

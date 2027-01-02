@@ -56,6 +56,8 @@ typedef int (*fn_enqueue_with_plan)(bb88_bridge*, const int32_t*, int, int, int6
 typedef int (*fn_image_submit_v1)(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint64_t,uint64_t*);
 typedef int (*fn_image_poll_v1)(bb88_bridge*,uint64_t,uint64_t,uint8_t*,uint64_t,uint64_t*);
 typedef int (*fn_image_abandon_v1)(bb88_bridge*,uint64_t,uint64_t);
+typedef int (*fn_encode_video_v1)(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint32_t,uint32_t,double,uint64_t,int32_t(*)(uint64_t),uint8_t*,uint64_t,uint64_t*,double*,uint64_t,uint64_t*);
+typedef int (*fn_vram_status_v1)(bb88_bridge*,uint64_t,uint64_t*,uint64_t);
 typedef int (*fn_encode_image_v1)(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint8_t*,uint64_t,uint64_t*);
  typedef int (*fn_enqueue_embeds)(bb88_bridge*, const int32_t*, int, int32_t, const uint8_t*, int64_t, int);   /* M173/M161: optional */
 typedef int (*fn_embeds_of)(bb88_bridge*, uint8_t*, int64_t, int64_t*);             /* M173/M161: optional */
@@ -116,6 +118,8 @@ static fn_encode_image_v1 g_encode_image_v1 = NULL;
 static fn_image_submit_v1 g_image_submit_v1=NULL;
 static fn_image_poll_v1 g_image_poll_v1=NULL;
 static fn_image_abandon_v1 g_image_abandon_v1=NULL;
+static fn_encode_video_v1 g_encode_video_v1 = NULL;
+static fn_vram_status_v1 g_vram_status_v1 = NULL;
 static fn_enqueue_embeds g_enqueue_embeds = NULL;   /* M173/M161: optional */
 static fn_embeds_of g_embeds_of = NULL;             /* M173/M161: optional */
 static fn_geni_layout g_geni_layout = NULL;          /* M173/M161: optional */
@@ -181,12 +185,29 @@ typedef struct m91_proof_st {
 // External launch configuration is required for any NVML proof or real open.
 static char g_pin_uuid[128], g_pin_pci[128];
 static uint64_t g_pin_index;
+/* M327: the first launch-env condition read_pin missed (0 = ok), in the order the checks run:
+ * 1 auth unset, 2 auth != "1", 3 uuid unset, 4 uuid length != 40, 5 uuid prefix != "GPU-",
+ * 6 pci unset, 7 pci length != 16, 8 idx unset/empty, 9 idx length > 4, 11 mask unset,
+ * 12 mask != uuid, 10 idx not all digits. A -5 refusal names the miss, which separates a
+ * stale or masked launch value from a CRT-snapshot vs Win32-block divergence in one run. */
+static int g_pin_fail;
 static int read_pin(void) {
     const char* uuid=getenv("BLOOD_GPU_UUID"), *pci=getenv("BLOOD_GPU_PCI"), *idx=getenv("BLOOD_GPU_INDEX");
     const char* auth=getenv("BLOOD_BB88_REAL_AUTH"), *mask=getenv("CUDA_VISIBLE_DEVICES");
-    if (!auth || strcmp(auth,"1") || !uuid || strlen(uuid)!=40 || strncmp(uuid,"GPU-",4) ||
-        !pci || strlen(pci)!=16 || !idx || !idx[0] || strlen(idx)>4 || !mask || strcmp(mask,uuid)) return 0;
-    uint64_t n=0; for (const char* p=idx;*p;++p) { if (*p<'0'||*p>'9') return 0; n=n*10+(uint64_t)(*p-'0'); }
+    g_pin_fail = 0;
+    if (!auth) g_pin_fail = 1;
+    else if (strcmp(auth,"1")) g_pin_fail = 2;
+    else if (!uuid) g_pin_fail = 3;
+    else if (strlen(uuid)!=40) g_pin_fail = 4;
+    else if (strncmp(uuid,"GPU-",4)) g_pin_fail = 5;
+    else if (!pci) g_pin_fail = 6;
+    else if (strlen(pci)!=16) g_pin_fail = 7;
+    else if (!idx || !idx[0]) g_pin_fail = 8;
+    else if (strlen(idx)>4) g_pin_fail = 9;
+    else if (!mask) g_pin_fail = 11;
+    else if (strcmp(mask,uuid)) g_pin_fail = 12;
+    if (g_pin_fail) return 0;
+    uint64_t n=0; for (const char* p=idx;*p;++p) { if (*p<'0'||*p>'9') { g_pin_fail = 10; return 0; } n=n*10+(uint64_t)(*p-'0'); }
     memcpy(g_pin_uuid,uuid,41); memcpy(g_pin_pci,pci,17); g_pin_index=n;
     return 1;
 }
@@ -312,7 +333,35 @@ int bb_m89_load(uint64_t real) {
     // Host-only mode must have devices hidden before process startup.
     const char* mask = getenv("CUDA_VISIBLE_DEVICES");
     if ((real != 0 && !read_pin()) ||
-        (real == 0 && (!mask || strcmp(mask,"-1") != 0))) return -5;
+        (real == 0 && (!mask || strcmp(mask,"-1") != 0))) {
+        /* Release-candidate diagnostics: the stable condition code (pin_fail) plus
+         * per-var equal/missing booleans and lengths only - no raw env bytes in the
+         * log. Both views stay independent: the CRT snapshot (getenv) and the live
+         * Win32 block (GetEnvironmentVariableA) are each reported as set/length, and
+         * views_equal compares them in memory without printing the values. auth keeps
+         * its explicit true-value check (auth_eq_1); the host arm names its mask state
+         * (mask_eq_m1). The raw dual-value dump lives on at 58c1700be for local use. */
+        static const char* nm[5] = { "BLOOD_BB88_REAL_AUTH", "BLOOD_GPU_UUID", "BLOOD_GPU_PCI",
+                                     "BLOOD_GPU_INDEX", "CUDA_VISIBLE_DEVICES" };
+        fprintf(stderr, "[m89] bb_m89_load -5 real=%llu %s\n", (unsigned long long)real,
+                real ? "(real arm: launch-env pin)"
+                     : "(host arm: CUDA_VISIBLE_DEVICES must be exactly \"-1\")");
+        if (real) fprintf(stderr, "[m89]   pin_fail=%d\n", g_pin_fail);
+        for (int i = 0; i < 5; i++) {
+            const char* c = getenv(nm[i]);
+            char w[320];
+            DWORD wl = GetEnvironmentVariableA(nm[i], w, (DWORD)sizeof w);
+            int w_set = wl > 0;
+            int eq = (wl >= sizeof w) ? -1
+                   : (!c ? (wl == 0 ? 1 : 0) : (w_set && strcmp(c, w) == 0 ? 1 : 0));
+            fprintf(stderr, "[m89]   %s crt_set=%d crt_len=%d win32_set=%d win32_len=%lu views_equal=%d",
+                    nm[i], c ? 1 : 0, c ? (int)strlen(c) : -1, w_set, (unsigned long)wl, eq);
+            if (i == 0) fprintf(stderr, " auth_eq_1=%d", (c && strcmp(c, "1") == 0) ? 1 : 0);
+            if (i == 4 && !real) fprintf(stderr, " mask_eq_m1=%d", (c && strcmp(c, "-1") == 0) ? 1 : 0);
+            fprintf(stderr, "\n");
+        }
+        return -5;
+    }
     if (g_m89_mod) return 0;
     wchar_t file[MAX_PATH];
     DWORD len = GetModuleFileNameW(NULL, file, MAX_PATH);
@@ -356,6 +405,8 @@ int bb_m89_load(uint64_t real) {
     g_image_submit_v1=(fn_image_submit_v1)GetProcAddress(mod,"bb88_image_submit_v1");
     g_image_poll_v1=(fn_image_poll_v1)GetProcAddress(mod,"bb88_image_poll_v1");
     g_image_abandon_v1=(fn_image_abandon_v1)GetProcAddress(mod,"bb88_image_abandon_v1");
+    g_encode_video_v1 = (fn_encode_video_v1)GetProcAddress(mod,"bb88_encode_video_v1");
+    g_vram_status_v1 = (fn_vram_status_v1)GetProcAddress(mod,"bb88_vram_status_v1");
     g_enqueue_embeds = (fn_enqueue_embeds)GetProcAddress(mod, "bb88_enqueue_embeds");   /* M173/M161: optional */
     g_embeds_of = (fn_embeds_of)GetProcAddress(mod, "bb88_embeds_of");                   /* M173/M161: optional */
     g_geni_layout = (fn_geni_layout)GetProcAddress(mod, "bb88_geni_layout");          /* M173/M161: optional */
@@ -518,6 +569,15 @@ int bb_m89_poll(uint64_t h, uint32_t* out, uint64_t cap) {
     return n + state * 1000000;
 }
 
+/* Read owner state without draining a single token; the exact existing
+ * poll(0) contract is also used by bb_m89_err. */
+int bb_m89_state(uint64_t h) {
+    bb88_bridge* b=m138_b(h);
+    if(!g_poll||!b)return -1;
+    int32_t scratch[1]={0};int n=0,state=-1;
+    if(g_poll(b,scratch,0,&n,&state,NULL,0)!=0||n!=0||state<0||state>5)return -1;
+    return state;
+}
 /* The bridge's failure reason (empty when none), truncated to the buffer. */
 int bb_m89_err(uint64_t h, char* out, uint64_t cap) {
     bb88_bridge* b = m138_b(h);
@@ -625,6 +685,28 @@ int bb_m89_image_poll_v1(uint64_t h,uint64_t ticket,uint8_t* out,uint64_t cap,ui
 }
 int bb_m89_image_abandon_v1(uint64_t h,uint64_t ticket){
     bb88_bridge* b=m138_b(h);return g_image_abandon_v1&&b?g_image_abandon_v1(b,1,ticket):1;
+}
+/* B.28: bounded inline MP4 -> temporal GENI records. client/nt_connected let the
+ * native worker notice a gone client mid-decode. rc 5 = bounded-input refusal. */
+extern int32_t nt_connected(uint64_t client);
+int bb_m89_encode_video_v1(uint64_t h,uint64_t client,const uint8_t* data,uint64_t n,
+ uint64_t frames,uint64_t rows,uint64_t fps_bits,uint8_t* out,uint64_t cap,uint64_t* got,uint64_t got_n,
+ uint64_t* times,uint64_t times_n,uint64_t* groups,uint64_t groups_n) {
+    if(!got||got_n!=1||!groups||groups_n!=1)return 1;*got=0;*groups=0;
+    bb88_bridge* b=m138_b(h);
+    if(!g_encode_video_v1||!b||!data||n>337500||!out||cap>8388768||!times||times_n!=8||
+       frames<4||frames>16||rows<1||rows>1024)return 5;
+    double fps,tt[8];memcpy(&fps,&fps_bits,8);
+    int rc=g_encode_video_v1(b,1,data,n,(uint32_t)frames,(uint32_t)rows,fps,client,nt_connected,
+                              out,cap,got,tt,8,groups);
+    if(rc!=0||*groups<1||*groups>8||!*got||*got>cap){*got=0;*groups=0;return rc?rc:1;}
+    memcpy(times,tt,(size_t)*groups*8);return 0;
+}
+/* Read-only NVML v2 getter; optional in the DLL (older DLLs simply lack the export). */
+int bb_m89_vram_status_v1(uint64_t h,uint64_t* out,uint64_t cap) {
+    if(!h||!out||cap!=6)return 5;
+    if(!g_vram_status_v1)return 4; // optional new native getter; an older DLL is unavailable
+    return g_vram_status_v1(m138_b(h),1,out,cap);
 }
 int bb_m89_encode_image_v1(uint64_t h,const uint8_t* img,uint64_t n,uint8_t* out,uint64_t cap,uint64_t* got,uint64_t got_n) {
     bb88_bridge* b=m138_b(h);

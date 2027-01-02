@@ -17,6 +17,10 @@
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/options.hpp"
+#include "models/ernie55/metadata_plan.hpp"
+#include "models/ernie55/metadata_plan_pin.hpp"
+#include "models/hy4flash/metadata_plan.hpp"
+#include "models/hy4flash/metadata_plan_pin.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -33,7 +37,19 @@ namespace {
 std::optional<int> resolve_adapter(const std::string& path, const model::ModelAdapter*& adapter,
                                    program::PackIdentity& identity, core::ModelFile& file, bool quiet = false) {
     std::string err;
-    if (!file.open(path, err, true) || !file.load_meta(err)) {
+    namespace em = basalt::models::ernie55::metadata_plan;
+    namespace hm = basalt::models::hy4flash::metadata_plan;
+    const bool ernie = em::requested();
+    const bool hy4 = hm::requested();
+    if (!file.open(path, err, !ernie && !hy4) ||
+        (ernie && (!em::process_pin.same(path) || !em::process_pin.same_file(file) || !em::cap_file(file))) ||
+        (hy4 && (!hm::process_pin.same(path) || !hm::process_pin.same_file(file) || !hm::cap_file(file))) ||
+        (hy4 ? !file.load_meta_verified(hm::process_pin.meta(), err) : !file.load_meta(err)) ||
+        (ernie && !em::exact_meta(file)) || (hy4 && !hm::exact_meta(file))) {
+        if (ernie || hy4) {
+            basalt::log::error("basalt", "%s bounded metadata profile refused", ernie ? "ERNIE" : "HY4");
+            return 2;
+        }
         if (quiet) return std::nullopt;
         basalt::log::error("basalt", "--model: %s", err.c_str());
         return 2;
@@ -47,7 +63,8 @@ std::optional<int> resolve_adapter(const std::string& path, const model::ModelAd
         basalt::log::error("basalt", "--model: %s", model::unavailable_architecture(name).c_str());
         return 2;
     }
-    identity = program::identify_pack(file);
+    identity = hy4 ? program::identify_pack_meta(file.meta(), hm::process_pin.layout())
+                   : program::identify_pack(file);
     return std::nullopt;
 }
 
@@ -124,6 +141,24 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    namespace em = basalt::models::ernie55::metadata_plan;
+    namespace hm = basalt::models::hy4flash::metadata_plan;
+    const bool ds41 = em::ds41_requested();
+    const bool ernie = em::requested();
+    const bool hy4 = hm::requested();
+    if (int(ds41) + int(ernie) + int(hy4) > 1) {
+        basalt::log::error("basalt", "bounded planner modes are mutually exclusive");
+        return 2;
+    }
+    if (ernie && (!em::args(argc, argv) || !em::process_pin.open_pack(em::model_arg(argc, argv)))) {
+        basalt::log::error("basalt", "ERNIE metadata plan-only scope/identity refused");
+        return 2;
+    }
+    if (hy4 && (!hm::args(argc, argv) || !hm::process_pin.open_pack(hm::model_arg(argc, argv)) ||
+                !hm::exact_layout(hm::process_pin.layout()))) {
+        basalt::log::error("basalt", "HY4 metadata plan-only scope/identity refused");
+        return 2;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
         // the release and the commit it was built from (none outside a git checkout); the server reads both from here
         if (std::strcmp(BASALT_BENCH_GIT, "unknown") == 0) std::printf("v%s\n", BASALT_VERSION);
@@ -175,6 +210,13 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     }
     CommonOptions& o = *out;
+    if(ernie&&(!adapter||std::string_view(adapter->arch())!="ernie55"||!o.gpu_plan||
+        !o.serve||o.max_context!=em::context||o.max_new!=em::output||!o.spec_given||o.spec!=0||o.suffix_draft!=0)){
+        basalt::log::error("basalt","ERNIE selected plan-only options refused");return 2;
+    }
+    if(hy4&&(!adapter||std::string_view(adapter->arch())!="hy4flash"||!o.gpu_plan||
+        !o.serve||o.max_context!=hm::context||o.max_new!=hm::output||!o.spec_given||o.spec!=0||o.suffix_draft!=0)){
+        basalt::log::error("basalt","HY4 selected plan-only options refused");return 2;}
     // the dry run (--gpu-plan) generates nothing: no token ids and no grammar forms
     if (adapter != nullptr && o.gpu_plan) {
         o.plan_spec = adapter->planned_spec(o);

@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 OVERLAP = ('m287_mmproj', 'm294_m150', 'm299_video')
-NATIVE = {'blood-basalt.exe', 'bb88_bridge.dll', 'blood_m193.dll', 'm195.dll',
+NATIVE = {'blood-basalt.exe', 'blood-video-prep.exe', 'bb88_bridge.dll', 'blood_m193.dll', 'm195.dll',
           *(x + '.dll' for x in OVERLAP)}
 MODULES = ('m202_ln', 'm202_gelu', 'm212_table', 'm212_rotation', 'm212_pos',
            'm217_sm', 'm223_residual', 'm223_merge', 'm227_layout', 'm229_hs',
@@ -21,7 +21,7 @@ MEDIA = {x + suffix for x in MODULES for suffix in ('.dll', '.lib')} | ALIASES |
     'm294_routing_concurrency_test.exe', 'm299_video_routing_test.exe', 'm328_lifecycle_test.exe'}
 # Build-only import libraries and test/host executables are deliberately not shipped.
 RUNTIME = NATIVE | {x + '.dll' for x in MODULES} | ALIASES
-WINDOWS = {'advapi32.dll', 'dxgi.dll', 'kernel32.dll', 'ws2_32.dll'}
+WINDOWS = {'bcrypt.dll', 'advapi32.dll', 'dxgi.dll', 'kernel32.dll', 'ws2_32.dll'}
 VC_RUNTIME = {'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'}
 TOKEN_WRAPPERS = ('m316_blood_merge_table','m317_blood_vocab_unspell','m324_blood_merges_parse')
 TOKEN_MACROS = ['BLOOD_M316_MERGE_TABLE=1','BLOOD_M317_VOCAB_UNSPELL=1','BLOOD_M324_MERGES_PARSE=1']
@@ -340,7 +340,8 @@ def main():
               'overlap_bitwise_equal': list(OVERLAP), 'artifacts': {name: row for name, (_, row) in sorted(files.items())},
               'external_pe_imports': sorted(external),
               'other_runtime_requirements': ['compatible NVIDIA driver/CUDA 13.3 runtime libraries (dynamically loaded)',
-                                             'compatible user-supplied model pack; none included'],
+                                             'compatible user-supplied model pack; none included',
+                                             'optional compressed MP4 uses a separate bundled CPU helper and user-supplied compatible FFmpeg shared DLLs; codecs not included'],
               'runtime_acceptance': 'not performed by assembly'}
     (out / 'portable-manifest.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(f'Assembled {len(files)} runtime files; SHA-256 manifest written; no inference executed.')

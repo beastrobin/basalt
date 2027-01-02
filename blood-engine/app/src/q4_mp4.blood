@@ -1,0 +1,188 @@
+namespace bbm5a
+
+// Opt-in compressed MP4 on the serial Qwen4 Chat owner only. No remote
+// sources, local paths, file IDs, tools, Responses, or mixed media.
+fn q4_mp4_candidate(b:std.json.Value)->bool {
+    let ms=b.get_view("messages")??std.json.Value.Null;
+    if !ms.is_array(){return false;}
+    for i in 0u64..ms.len(){
+        let m=ms.at_view(i)??std.json.Value.Null;
+        let c=m.get_view("content")??std.json.Value.Null;
+        if !c.is_array(){continue;}
+        for j in 0u64..c.len(){
+            let p=c.at_view(j)??std.json.Value.Null;
+            let k=(p.get_view("type")??std.json.Value.Null).as_str()??"";
+            if k=="video_url"||k=="input_video"{return true;}
+        }
+    }
+    false
+}
+
+struct Q4Mp4Request {
+    text:str,first:bool,raw:Vec<u8>,fps:f64,frames:u64,max_new:u64
+}
+fn q4_mp4_parse(b:std.json.Value,alias:str)->Option<Q4Mp4Request> {
+    if !b.is_object()||((b.get_view("model")??std.json.Value.Null).as_str()??"")!=alias{return .None;}
+    let fields=5u64;
+    let maxv=b.get_view("max_tokens")??std.json.Value.Null;
+    let max_new=maxv.as_u64()??0u64;
+    if max_new<1u64||max_new>256u64||std.json.encode(maxv)!="$max_new"{return .None;}
+    let tv=std.json.encode(b.get_view("temperature")??std.json.Value.Null);
+    if tv!="0"&&tv!="0.0"{return .None;}
+    if (b.get_view("enable_thinking")??std.json.Value.Null).as_bool() != .Some(false){return .None;}
+    if b.get_view("stream") is .Some(s){fields+=1u64;if s.as_bool()!=.Some(false){return .None;}}
+    if b.get_view("reasoning_effort") is .Some(s){fields+=1u64;if (s.as_str()??"")!="off"{return .None;}}
+    if fields!=b.len(){return .None;}
+    let ms=b.get_view("messages")??std.json.Value.Null;
+    if !ms.is_array()||ms.len()!=1u64{return .None;}
+    let m=ms.at_view(0u64)??std.json.Value.Null;
+    if !m.is_object()||m.len()!=2u64||((m.get_view("role")??std.json.Value.Null).as_str()??"")!="user"{return .None;}
+    let c=m.get_view("content")??std.json.Value.Null;
+    if !c.is_array()||c.len()!=2u64{return .None;}
+    let text="";let url="";let frames=0u64;let fps=0.0f64;let first=false;
+    for i in 0u64..2u64{
+        let p=c.at_view(i)??std.json.Value.Null;
+        if !p.is_object(){return .None;}
+        let k=(p.get_view("type")??std.json.Value.Null).as_str()??"";
+        if k=="text"{
+            if p.len()!=2u64||!text.is_empty(){return .None;}
+            text=((p.get_view("text")??std.json.Value.Null).as_str()??"").clone();
+            if text.is_empty()||!q4_ri_text(text){return .None;}
+        }else if k=="video_url"||k=="input_video"{
+            if p.len()!=4u64||!url.is_empty(){return .None;}
+            let v=p.get_view("video_url")??p.get_view("input_video")??std.json.Value.Null;
+            if k=="video_url"&&p.get_view("input_video") is .Some(_x){return .None;}
+            if v.is_str(){url=(v.as_str()??"").clone();}
+            else if v.is_object()&&v.len()==1u64{url=((v.get_view("url")??std.json.Value.Null).as_str()??"").clone();}
+            else{return .None;}
+            let fv=p.get_view("max_frames")??std.json.Value.Null;
+            frames=fv.as_u64()??0u64;
+            if frames<4u64||frames>16u64||std.json.encode(fv)!="$frames"{return .None;}
+            fps=(p.get_view("fps")??std.json.Value.Null).as_f64()??0.0f64;
+            if !(fps>=0.25f64&&fps<=8.0f64){return .None;}
+            first=i==0u64;
+        }else{return .None;}
+    }
+    let prefix="data:video/mp4;base64,";
+    if text.is_empty()||!url.starts_with(prefix)||url.len()>prefix.len()+450000u64{return .None;}
+    let (rc,raw)=m161_b64_decode(url[prefix.len()..url.len()]);
+    if rc!=0||raw.len()<16u64||raw.len()>337500u64{return .None;}
+    .Some(Q4Mp4Request{text,first,raw,fps,frames,max_new})
+}
+
+fn q4_mp4_prompt(reg:[M180Slot],tok:u64,req:Q4Mp4Request,rows:Vec<u64>,times:[u64])->(Vec<u64>,str)
+    needs {TextTok,M135Reg,M303Video,std.sys.Env} {
+    if rows.len()!=times.len()||rows.len()>8u64{return(Vec.new(),"invalid video groups");}
+    let seg:Vec<(str,bool)>=Vec.new();
+    seg.push(("<|im_start|>system\n",true));seg.push(("Reasoning effort is set to off.",false));seg.push(("<|im_end|>\n",true));
+    seg.push(("<|im_start|>user\n",true));
+    if !req.first{seg.push((req.text.clone(),false));}
+    // Stock Qwen4 dialect: outer vision delimiters, then exactly one
+    // timestamp and merged temporal-patch GENI run per group.
+    let group:Vec<u8>=Vec.with_capacity(33000u64);
+    m85_push(mut group,"<|vision_start|>");
+    for i in 0u64..rows.len(){
+        let buf=Vec.filled<u8>(64u64,0u8);
+        let n=M303Video.m303_mp4_label(std.f64.from_bits(times[i]),mut buf.items.slice_mut(0u64,64u64),64i64);
+        if n<=0i64||n>=64i64||rows[i]==0u64||rows[i]>1024u64{return(Vec.new(),"invalid video geometry");}
+        let label=std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])??"";
+        if label.is_empty(){return(Vec.new(),"invalid video timestamp");}
+        m85_push(mut group,label);m85_push(mut group,"<|vision_start|>");
+        for j in 0u64..rows[i]{m85_push(mut group,"<|video_pad|>");}
+        m85_push(mut group,"<|vision_end|>");
+    }
+    m85_push(mut group,"<|vision_end|>");
+    seg.push((m85_bytes(group),true));
+    if req.first{seg.push((req.text.clone(),false));}
+    seg.push(("<|im_end|>\n",true));seg.push(("<|im_start|>assistant\n",true));seg.push(("<think>",true));seg.push(("</think>",true));
+    m85_try_encode_segments(M180_FAM_QWEN4,reg,tok,seg)
+}
+
+fn q4_mp4_recovery_needed(state:i32,rc:i32)->bool {
+    state<0||state==5||rc==6
+}
+fn q4_mp4_recover_owner(h:u64,path:str,real:bool,ctx:u64)->(u64,bool)
+    needs {ChatHttp,BB88Bridge,std.sys.Env} {
+    if h==0u64||BB88Bridge.release(h)!=0{return(0u64,false);}
+    let(new_h,_load)=m89_open_bridge(path,real,ctx,M126_CHAT_MAX_NEW_CAP) catch{Invalid{..}=>{return(0u64,false);}};
+    (new_h,true)
+}
+
+fn q4_mp4_turn(reg:[M180Slot],h:u64,client:u64,b:std.json.Value,path:str,real:bool,tok:u64,tag:u64,
+ eos:u64,load_ms:u64,alias:str,move metrics:NmMetrics,move slot:M89SerialSlot)->(u64,bool,NmMetrics,M89SerialSlot)
+ needs {TextTok,M135Reg,ChatHttp,BB88Bridge,M303Video,std.sys.Env} {
+    let .Some(req)=q4_mp4_parse(b,alias) else{
+        m85_error(client,"400 Bad Request","bounded inline MP4 requires one user text, explicit fps/max_frames, greedy max_tokens 1..256, thinking off, nonstream");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);
+    };
+    if !real||std.sys.Env.var("BLOOD_Q4_COMPRESSED_VIDEO").unwrap_or("")!="1"{
+        m85_error(client,"400 Bad Request","compressed MP4 requires opt-in real Qwen4 serial worker");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);
+    }
+    let marks:Vec<(str,bool)>=Vec.new();
+    marks.push(("<|vision_start|>",true));marks.push(("<|video_pad|>",true));marks.push(("<|vision_end|>",true));
+    let (ids,err)=m85_try_encode_segments(M180_FAM_QWEN4,reg,tok,marks);
+    if !err.is_empty()||ids.len()!=3u64||ids[0]!=248053u64||ids[1]!=248057u64||ids[2]!=248054u64{
+        m85_error(client,"400 Bad Request","Qwen4 video marker profile mismatch");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);
+    }
+    let ctx=m126_chat_context();let (base,be)=q4_mp4_prompt(reg,tok,req,Vec.new(),[]);
+    // Reserve more than the UTF-8 byte ceiling of each label and delimiter,
+    // before allowing the device worker to allocate any temporal embedding.
+    let overhead=((req.frames+1u64)/2u64)*64u64+8u64;
+    if !be.is_empty()||base.len()+req.max_new+overhead>=ctx{
+        m85_error(client,"400 Bad Request","insufficient video context");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);
+    }
+    let rows_cap=ctx-base.len()-req.max_new-overhead;
+    if rows_cap>1024u64{rows_cap=1024u64;}
+    let cap=rows_cap*8192u64+((req.frames+1u64)/2u64)*20u64;
+    let out=Vec.filled<u8>(cap,0u8);let got=Vec.filled<u64>(1u64,0u64);
+    let times=Vec.filled<u64>(8u64,0u64);let count=Vec.filled<u64>(1u64,0u64);
+    if ChatHttp.connected(client)!=1{return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"cancel"),slot);}
+    let rc=BB88Bridge.encode_video_v1(h,client,req.raw.view_of(),req.frames,rows_cap,M303Video.m303_f64_bits(req.fps),
+        mut out.items.slice_mut(0u64,cap),mut got.items.slice_mut(0u64,1u64),mut times.items.slice_mut(0u64,8u64),mut count.items.slice_mut(0u64,1u64));
+    let connected=ChatHttp.connected(client)==1;
+    let native_state=BB88Bridge.state(h);
+    // A checked loan restore failure poisons the real worker. The distinct
+    // video-private pending-cancel result also means we own a quarantined
+    // asynchronous job: release joins it before attempting the same reopen.
+    if q4_mp4_recovery_needed(native_state,rc){
+        if connected{m85_error(client,"503 Service Unavailable","compressed video device owner unavailable; recovering session");}
+        let done=nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,if connected{"error"}else{"cancel"});
+        let(new_h,alive)=q4_mp4_recover_owner(h,path,real,ctx);
+        return(new_h,alive,done,slot);
+    }
+    if !connected{return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"cancel"),slot);}
+    if rc!=0||got[0]<20u64||got[0]>cap||count[0]==0u64||count[0]>(req.frames+1u64)/2u64{
+        m85_error(client,if rc==5{"400 Bad Request"}else{"503 Service Unavailable"},"compressed video refused or unavailable");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);
+    }
+    let blob=Vec.with_capacity<u8>(got[0]);for i in 0u64..got[0]{blob.push(out[i]);}
+    let rows:Vec<u64>=Vec.new();let at=0u64;let total=0u64;
+    for i in 0u64..count[0]{
+        if got[0]-at<20u64{m85_error(client,"500 Internal Server Error","invalid video GENI");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);}
+        let r=m171_u32(blob.view_of(),at+4u64);
+        if r==0u64||r>rows_cap-total||r*8192u64>got[0]-at-20u64{
+            m85_error(client,"500 Internal Server Error","invalid video GENI extent");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);
+        }
+        rows.push(r);total+=r;at+=20u64+r*8192u64;
+    }
+    if at!=got[0]{m85_error(client,"500 Internal Server Error","invalid video GENI trailing bytes");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);}
+    let max_new=req.max_new;
+    let (prompt,pe)=q4_mp4_prompt(reg,tok,req,rows,times.view_of()[0u64..count[0]]);
+    let valid=m185_geni_validate(prompt.view_of(),prompt.len(),248057i64,248320i64,blob.view_of(),blob.len(),8u64,rows_cap,cap);
+    if !pe.is_empty()||prompt.len()+max_new>ctx||!valid.ok||valid.nrec!=count[0]{
+        m85_error(client,"400 Bad Request","video prompt/GENI validation failed");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);
+    }
+    for r in valid.recs{if r.embd!=2048u64{m85_error(client,"500 Internal Server Error","invalid video embedding width");return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"error"),slot);}}
+    if ChatHttp.connected(client)!=1{return(h,true,nm_finish(metrics,tag,ChatHttp.monotonic_ms()*1000000u64,0u64,"cancel"),slot);}
+    let untracked=nm_serial_receipt();
+    let (_pl,_gc,_fin,gm,_end,_slot_out)=m89_bb88_generate(reg,h,prompt,max_new,tok,client,tag,ChatHttp.epoch(),false,false,eos,load_ms,false,Vec.new(),alias,blob,248057u64,metrics.clone(),mut untracked,slot) catch{
+        Invalid{reason}=>{
+            // M134-SERIAL: the record is reconstructed on the fail path (the move died with generate).
+            let (s_err,_o_err)=m89_slot_open(m89_slot_idle(),tag,"/v1/chat/completions",prompt.len(),max_new);
+            if reason=="client_gone"{let(nh,alive)=m89_serial_after_client_gone(h,path,real,ctx,M126_CHAT_MAX_NEW_CAP);let slot_out=m89_slot_retire(s_err,"cancel");return(nh,alive,metrics,slot_out);}
+            m85_error(client,"500 Internal Server Error","video inference failed");
+            let _r=BB88Bridge.release(h);let(nh,_l)=m89_open_bridge(path,real,ctx,M126_CHAT_MAX_NEW_CAP) catch{Invalid{..}=>{let slot_out=m89_slot_retire(s_err,"error");return(0u64,false,metrics,slot_out);}};
+            let slot_out=m89_slot_retire(s_err,"error");
+            return(nh,true,metrics,slot_out);
+        }
+    };
+    (h,true,gm,_slot_out)
+}

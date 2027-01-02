@@ -4,6 +4,8 @@
 // (model::plan_tier) from the tier's own spec and reserve.
 #include "models/ernie55/dspark.hpp"
 #include "models/ernie55/model.hpp"
+#include "models/ernie55/metadata_plan.hpp"
+#include "models/ernie55/metadata_plan_pin.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -19,6 +21,13 @@ namespace basalt::models::ernie55 {
 
 void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
+    const bool bounded=ask.ernie55_metadata_only;
+    platform::HostMemory scoped_room;
+    if(bounded&&(!metadata_plan::selected(ask)||!ask.file||!metadata_plan::process_pin.same_file(*ask.file)||
+        !metadata_plan::process_pin.same(req.paths.front())||!metadata_plan::exact_meta(*ask.file)||
+        !platform::host_available_memory(scoped_room)||!metadata_plan::host_room(scoped_room,platform::ram_reserve()))){
+        p.reason="ernie55: bounded selected metadata plan refused";return;
+    }
     if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer) {
         p.reason = "ernie55: the dry run covers one card and gpu-mode peer";
         return;
@@ -29,7 +38,7 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
         bool ok = false;
     };
     const Read& read = ask.reads->get<Read>([&](Read& r) {
-        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err, bounded ? ask.file : nullptr);
         if (req.paths.empty()) r.err = "no model path";
     });
     if (!read.ok) {
@@ -68,7 +77,19 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     c.reserve = (uint64_t) reserve.mib << 20;
     // plan(): every dense tensor to the card, one allocation each with the bytes its products read past the end; the token
     // embedding mapped from the file
-    for (const auto& [name, t] : m.pack_.tensors) {
+    if(bounded){
+        metadata_plan::DenseBound dense;
+        const auto past=[](int type,int64_t cols)->uint64_t{
+            return prefill::mmq::supported(type)?prefill::mmq::read_past_bytes(type,cols):0;
+        };
+        if(!metadata_plan::dense(m.pack_,dense,past)){
+            p.reason="ernie55: invalid or overflowing dense descriptor bounds";return;
+        }
+        auto& proof=p.ernie55_metadata;
+        proof.bounded=true;proof.dense_stock=dense.stock;proof.dense_upper=dense.upper;
+        proof.embedding_mapped=dense.mapped_embedding;proof.routers=dense.routers;proof.tensors=dense.tensors;
+        c.weights=dense.upper; // actual stock placement sees worst-case router bytes
+    }else for (const auto& [name, t] : m.pack_.tensors) {
         if (name == "token_embd.weight") continue;
         const uint64_t bytes = tensor_dev_bytes(name, t);
         const int type = bytes != t.bytes ? (name == "output.weight" ? 8 : 30) : t.type;
@@ -110,6 +131,10 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     const core::ExpertTierSpec spec = m.tier_spec(0);
     const core::ExpertTier::Reserve r = ErnieSession::planned_reserve(m);
     model::TierAsk t;
+    if(bounded){
+        p.ernie55_metadata.tier_copies=r.copies;p.ernie55_metadata.tier_homes=r.homes;
+        p.ernie55_metadata.tier_beside_homes=r.beside_homes;p.ernie55_metadata.tier_modules=r.modules;
+    }
     // the KV floor (--kv-pool full|N), held by the first session before any session backs its base (which then comes out
     // of it), out of what the card has beyond the weights, that session's HCA rows and the tier's least placement
     if (p.why.empty()) {
@@ -129,6 +154,7 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / n_moe : -1;
+    if(bounded)t.resident_budget=req.resident_budget; // explicit zero; not a no-spill assertion
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
         t.host_available = hm.shared_room(true);
@@ -147,7 +173,11 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
     for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
-    model::plan_tier_card(c, t, n_moe, "ernie55: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    const auto placement=model::plan_tier_card(c, t, n_moe, "ernie55: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    if(bounded){
+        p.ernie55_metadata.ram_slots=placement.ram;p.ernie55_metadata.file_slots=placement.file;
+        p.ernie55_metadata.main_home_slots=placement.main;
+    }
 }
 
 }  // namespace basalt::models::ernie55

@@ -6,11 +6,13 @@
 #include "basalt/log.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/program/options.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/meta.hpp"
+#include "models/hy4flash/metadata_plan.hpp"
 #include "models/hy4flash/model.hpp"
 
 #include <string_view>
@@ -127,6 +129,15 @@ public:
     int max_slots() const override { return kBatchRows; }   // one row each of a batch window
     // the latent caches and the slots' state back from each card's KV pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
+    // the n-gram row cache is the Engram table's own: the bounded metadata-only planner fixes it at 0 (off), and the
+    // table gives this model the flag (data/flags.toml ple-row-cache), so the adapter stores it like DeepSeek's does
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::ple_row_cache) {
+            o.engram_cache_rows = value.number;
+            return true;
+        }
+        return false;
+    }
     // a prompt reads alone: its chunks lend the expert tier and the CPU pool that the windows use
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
@@ -142,7 +153,8 @@ public:
             basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
-        dfly_finish_flags(o);
+        if(!metadata_plan::requested())dfly_finish_flags(o);
+        else if(!metadata_plan::scope()||!o.gpu_plan||!o.spec_given||o.spec!=0||o.suffix_draft!=0)return 2;
         int top_k = 0;
         if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {   // the routed experts per token, from the pack
             core::ModelFile file;

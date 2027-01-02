@@ -42,6 +42,7 @@ struct VideoOptions {
     std::function<std::vector<int64_t>(int64_t total, double src_fps)> sample;
     std::function<Size(int w, int h)> canvas;
     std::function<Image(Image frame, Size canvas)> resize;
+    bool strict_inline_mp4 = false; ///< private CPU child: MOV-only, no external data references
 };
 
 /// The source indices to sample from a video of `total` frames at `src_fps` (no fps: 24).

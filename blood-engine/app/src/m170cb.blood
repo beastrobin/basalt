@@ -495,6 +495,8 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                 let status_body_s=nm_status_json(latest,ChatHttp.monotonic_ms(),m170_status_quarantine(slot_busy.view_of(),views.len()));
                 nt_json(ac, "200 OK", status_body_s, false);
                 ChatHttp.close(ac);
+            } else if nm_vram_route(req.path) {
+                nm_vram_serve(ac,req.method,req.body.len(),h,real,true);ChatHttp.close(ac);
             } else if nm_monitor_route(req.path) {
                 metrics=nm_monitor_serve(ac,req.method,req.path,req.body.view_of(),metrics,false);ChatHttp.close(ac);
             } else if nm_read_route(req.path) {

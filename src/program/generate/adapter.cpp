@@ -19,6 +19,10 @@
 #include "basalt/model/session_check.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "models/ernie55/metadata_plan.hpp"
+#include "models/ernie55/metadata_plan_pin.hpp"
+#include "models/hy4flash/metadata_plan.hpp"
+#include "models/hy4flash/metadata_plan_pin.hpp"
 #include "basalt/model/ds41_router_plan_guard.hpp"
 #include "basalt/core/ds41_pinned_pack.hpp"
 #include "basalt/core/on_device.hpp"
@@ -443,6 +447,16 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     namespace ds=basalt::ds41_profile;
     const bool requested=std::getenv("BLOOD_DS41_PLAN_ONLY_AUTH")!=nullptr ||
         std::getenv("BLOOD_DS41_PLAN_ONLY_PROFILE")!=nullptr || std::getenv("BLOOD_DS41_PLAN_ONLY_PACK_HEADER_SHA256")!=nullptr;
+    namespace em=basalt::models::ernie55::metadata_plan;
+    const bool ernie=em::requested();
+    namespace hm = basalt::models::hy4flash::metadata_plan;
+    const bool hy4 = hm::requested();
+    if (int(requested) + int(ernie) + int(hy4) > 1)
+        return basalt::model::memory_null_json("bounded planner modes are mutually exclusive");
+    if(ernie&&(!em::scope()||std::string_view(adapter.arch())!="ernie55"||!em::process_pin.same(o.model)))
+        return basalt::model::memory_null_json("ERNIE bounded planner identity refused");
+    if(hy4&&(!hm::scope()||std::string_view(adapter.arch())!="hy4flash"||!hm::process_pin.same(o.model)))
+        return basalt::model::memory_null_json("HY4 bounded planner identity refused");
     uint64_t pack_bytes=0;
     const bool exact=std::string_view(adapter.arch())=="deepseek41"&&
         basalt::platform::file_size(o.model,pack_bytes)&&pack_bytes==ds::pack_bytes;
@@ -464,12 +478,19 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     }
     basalt::core::ModelFile file;
     std::string err;
-    if (!file.open(o.model, err, true) || !file.load_meta(err) || !file.register_gguf_view(err))
-        return basalt::model::memory_null_json("--model: " + err);
+    if (!file.open(o.model, err, !ernie && !hy4) ||
+        (ernie && (!em::process_pin.same_file(file) || !em::cap_file(file))) ||
+        (hy4 && (!hm::process_pin.same_file(file) || !hm::cap_file(file))) ||
+        (hy4 ? !file.load_meta_verified(hm::process_pin.meta(), err) : !file.load_meta(err)) ||
+        (ernie && !em::exact_meta(file)) || (hy4 && !hm::exact_meta(file)) || !file.register_gguf_view(err))
+        return basalt::model::memory_null_json(ernie ? "ERNIE bounded metadata plan refused"
+                                              : hy4 ? "HY4 bounded metadata plan refused" : "--model: " + err);
     o.native_shards = {o.model};
     basalt::model::MemoryAsk ask;
     ask.o = &o;
     ask.file = &file;
+    ask.ernie55_metadata_only=ernie;
+    ask.hy4_metadata_only=hy4;
     ask.kv = o.kv.empty() ? basalt::model::kv_default(adapter.kv_formats()) : o.kv;
     ask.context = o.max_context;
     ask.host_available = basalt::platform::available_memory();
@@ -517,6 +538,31 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
            !rank_pin.same(rank)||!draft_pin.same(draft_rank))
             return basalt::model::memory_null_json("DS41 bounded planner-only receipt refused");
         return result; // never reach session/model start; actual plan-only path.
+    }
+    if(ernie){
+        em::MetadataPin rank;
+        const std::string profile=ask.req.expert_profile;
+        if(!em::selected(ask)||!em::process_pin.same(o.model)||!em::process_pin.same_file(file)||
+           !rank.open_profile(profile))
+            return basalt::model::memory_null_json("ERNIE bounded planner rank/file identity refused");
+        std::string result;
+        try {result=basalt::model::memory_json(adapter,std::move(ask));}
+        catch(...){return basalt::model::memory_null_json("ERNIE bounded planner exception");}
+        if(!em::process_pin.same(o.model)||!em::process_pin.same_file(file)||!rank.same(profile))
+            return basalt::model::memory_null_json("ERNIE bounded planner receipt identity refused");
+        return result;
+    }
+    if(hy4){
+        hm::MetadataPin rank;
+        const std::string profile=ask.req.expert_profile;
+        if(!hm::selected(ask)||!hm::process_pin.same(o.model)||!hm::process_pin.same_file(file)||!rank.open_profile(profile))
+            return basalt::model::memory_null_json("HY4 bounded planner rank/file identity refused");
+        std::string result;
+        try {result=basalt::model::memory_json(adapter,std::move(ask));}
+        catch(...){return basalt::model::memory_null_json("HY4 bounded planner exception");}
+        if(!hm::scope()||!hm::process_pin.same(o.model)||!hm::process_pin.same_file(file)||!rank.same(profile))
+            return basalt::model::memory_null_json("HY4 bounded planner receipt identity refused");
+        return result;
     }
     return basalt::model::memory_json(adapter, std::move(ask));
 }

@@ -45,7 +45,7 @@ def tokenizer_source(repo, commit, snap, nm):
                  "bb_flash_tok_vocab","bb_flash_tok_kind","bb_flash_profile_part","bb_flash_approval",
                  "bb_inkling_template_supported","bb_inkling_profile","bb_inkling_text_safe",
                  "bb_inkling_token_class","bb_inkling_profile_part","bb_inkling_approval",
-                 "pretok_joyai","bb_ds41_tok_new","bb_ds41_text_safe","bb_ds41_tok_kind","bb_ds41_tok_vocab","bb_ds41_profile_part","bb_ds41_approval"):
+                 "pretok_joyai","bb_ds41_tok_new","bb_ds41_text_safe","bb_ds41_tok_kind","bb_ds41_tok_vocab","bb_ds41_profile_part","bb_ds41_approval","bb_ernie_tok_new","bb_ernie_tok_plain"):
         if not any(re.search(r"\bT\s+.*"+re.escape(rule),line) for line in symbols.splitlines()):
             raise RuntimeError("tokenizer actual linked object symbol absent: "+rule)
     return files, proof
