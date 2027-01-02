@@ -614,7 +614,24 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                 // Preserve the diagnostic signal without returning native text
                 // that may contain local paths/device identifiers or invalid JSON.
                 let bridge_err = if _el < 0 { "native bridge status unavailable" } else if _el > 0 { "native bridge reported an error" } else { "" };
-                let resp = "{\"object\":\"m170cb.debug\",\"m195_calls\":$m195_calls,\"m195_err\":$m195_err,\"m263_ln_calls\":$m263_ln_calls,\"m263_gelu_calls\":$m263_gelu_calls,\"m263_sm_calls\":$m263_sm_calls,\"m263_table_calls\":$m263_table_calls,\"m263_rot_calls\":$m263_rot_calls,\"m263_pos_calls\":$m263_pos_calls,\"m263_residual_calls\":$m263_residual_calls,\"m263_merge_calls\":$m263_merge_calls,\"m263_layout_calls\":$m263_layout_calls,\"m263_head_scatter_calls\":$m263_head_scatter_calls,\"m263_q_gather_calls\":$m263_q_gather_calls,\"m263_qkv_bias_calls\":$m263_qkv_bias_calls,\"m263_graph_entry_calls\":$m263_graph_entry_calls,\"m263_prep_patchify_calls\":$m263_prep_patchify_calls,\"m263_err\":$m263_err,\"bridge_err\":\"$bridge_err\",\"load_blood\":{\"m204\":$ls_m204,\"m203\":$ls_m203,\"m193\":$ls_m193,\"m197\":$ls_m197,\"m200\":$ls_m200,\"m210\":$ls_m210,\"m213_blood\":$ls_m213b,\"m213_stock\":$ls_m213s,\"m216\":$ls_m216,\"m218\":$ls_m218,\"m222\":$ls_m222,\"m220\":$ls_m220,\"m225\":$ls_m225,\"m228\":$ls_m228,\"m248\":$ls_m248,\"m230\":$ls_m230,\"m233\":$ls_m233,\"m236\":$ls_m236,\"m237\":$ls_m237,\"m241\":$ls_m241,\"m243\":$ls_m243,\"m245\":$ls_m245,\"m247\":$ls_m247,\"m249\":$ls_m249,\"m253\":$ls_m253,\"m258\":$ls_m258,\"m261\":$ls_m261,\"m264\":$ls_m264,\"m267\":$ls_m267,\"m272\":$ls_m272},\"slots\":[{\"slot\":0,\"nrec\":$s0n_v,\"blob_len\":$s0b_v,\"r0start\":$s0r0,\"r0len\":$s0r1},{\"slot\":1,\"nrec\":$s1n_v,\"blob_len\":$s1b_v,\"r0start\":$s1r0,\"r0len\":$s1r1},{\"slot\":2,\"nrec\":$s2n_v,\"blob_len\":$s2b_v,\"r0start\":$s2r0,\"r0len\":$s2r1},{\"slot\":3,\"nrec\":$s3n_v,\"blob_len\":$s3b_v,\"r0start\":$s3r0,\"r0len\":$s3r1}]}";
+                // B27-M170: the plan-consumption witness (the bridge's bb88_prefill_plan_of, shared
+                // with the serial lane by construction). Opt-in gated the same way as the serial
+                // lane's wire keys: opt-in off = the debug JSON is byte-identical to before (no plan
+                // keys); on + trusted = prefill_plan {enabled, trusted, calls_last, chunk_last,
+                // source, blood}. source: 0 native default / 1 Blood consumed / 2 native fallback;
+                // blood = the cumulative consumed count (each consumed tb request adds exactly one;
+                // the mock tb worker decides it at the request's first busy pass, the REAL tb_loop at
+                // its first prefill pass). An old DLL (untrusted) keeps the old shape - the witness
+                // is simply absent.
+                let pp_en = m89_blood_plan_enabled();
+                let (pp_trusted, pp_calls_last, pp_chunk_last, pp_src, pp_blood) =
+                    if pp_en { m89_plan_witness(h) } else { (false, 0u64, 0u64, 0u64, 0u64) };
+                let plan_keys = if pp_en && pp_trusted {
+                    ",\"prefill_plan\":{\"enabled\":true,\"trusted\":true,\"calls_last\":$pp_calls_last,\"chunk_last\":$pp_chunk_last,\"source\":$pp_src,\"blood\":$pp_blood}"
+                } else if pp_en {
+                    ",\"prefill_plan\":{\"enabled\":true,\"trusted\":false}"
+                } else { "" };
+                let resp = "{\"object\":\"m170cb.debug\",\"m195_calls\":$m195_calls,\"m195_err\":$m195_err,\"m263_ln_calls\":$m263_ln_calls,\"m263_gelu_calls\":$m263_gelu_calls,\"m263_sm_calls\":$m263_sm_calls,\"m263_table_calls\":$m263_table_calls,\"m263_rot_calls\":$m263_rot_calls,\"m263_pos_calls\":$m263_pos_calls,\"m263_residual_calls\":$m263_residual_calls,\"m263_merge_calls\":$m263_merge_calls,\"m263_layout_calls\":$m263_layout_calls,\"m263_head_scatter_calls\":$m263_head_scatter_calls,\"m263_q_gather_calls\":$m263_q_gather_calls,\"m263_qkv_bias_calls\":$m263_qkv_bias_calls,\"m263_graph_entry_calls\":$m263_graph_entry_calls,\"m263_prep_patchify_calls\":$m263_prep_patchify_calls,\"m263_err\":$m263_err,\"bridge_err\":\"$bridge_err\",\"load_blood\":{\"m204\":$ls_m204,\"m203\":$ls_m203,\"m193\":$ls_m193,\"m197\":$ls_m197,\"m200\":$ls_m200,\"m210\":$ls_m210,\"m213_blood\":$ls_m213b,\"m213_stock\":$ls_m213s,\"m216\":$ls_m216,\"m218\":$ls_m218,\"m222\":$ls_m222,\"m220\":$ls_m220,\"m225\":$ls_m225,\"m228\":$ls_m228,\"m248\":$ls_m248,\"m230\":$ls_m230,\"m233\":$ls_m233,\"m236\":$ls_m236,\"m237\":$ls_m237,\"m241\":$ls_m241,\"m243\":$ls_m243,\"m245\":$ls_m245,\"m247\":$ls_m247,\"m249\":$ls_m249,\"m253\":$ls_m253,\"m258\":$ls_m258,\"m261\":$ls_m261,\"m264\":$ls_m264,\"m267\":$ls_m267,\"m272\":$ls_m272},\"slots\":[{\"slot\":0,\"nrec\":$s0n_v,\"blob_len\":$s0b_v,\"r0start\":$s0r0,\"r0len\":$s0r1},{\"slot\":1,\"nrec\":$s1n_v,\"blob_len\":$s1b_v,\"r0start\":$s1r0,\"r0len\":$s1r1},{\"slot\":2,\"nrec\":$s2n_v,\"blob_len\":$s2b_v,\"r0start\":$s2r0,\"r0len\":$s2r1},{\"slot\":3,\"nrec\":$s3n_v,\"blob_len\":$s3b_v,\"r0start\":$s3r0,\"r0len\":$s3r1}]}$plan_keys";
                 nt_json(ac, "200 OK", resp, req.keep_alive);
                 ChatHttp.close(ac);
             } else if image_pending is .Some(_) && req.method=="POST" && (req.path=="/v1/responses"||req.path=="/v1/chat/completions"||req.path=="/v1/completions"||(q4_an_path(req.path)&&!req.path.ends_with("/count_tokens"))) {
@@ -645,7 +662,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             if ChatHttp.connected(ac)!=1{NatTransport.abort(ac);continue;}
                             let bound=18446744073709551615u64;let si=0u64;
                             while si<batch_n&&bound==18446744073709551615u64{
-                                if !slot_busy[si]&&BB88Bridge.m170tb_enqueue(h,si,ids32.view_of(),rr.max_new)==0{slot_busy[si]=true;bound=si;}
+                                if !slot_busy[si]&&m170tb_text_enqueue(h,si,ids32.view_of(),ids.len(),rr.max_new)==0{slot_busy[si]=true;bound=si;}
                                 si+=1u64;
                             }
                             if bound==18446744073709551615u64{
@@ -683,7 +700,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         if ChatHttp.connected(ac)!=1{NatTransport.abort(ac);continue;}
                         let bound=18446744073709551615u64;let si=0u64;
                         while si<batch_n&&bound==18446744073709551615u64{
-                            if !slot_busy[si]&&BB88Bridge.m170tb_enqueue(h,si,ids32.view_of(),rr.max_new)==0{
+                            if !slot_busy[si]&&m170tb_text_enqueue(h,si,ids32.view_of(),ids.len(),rr.max_new)==0{
                                 slot_busy[si]=true;bound=si;
                             }
                             si+=1u64;
@@ -769,7 +786,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                             if !slot_busy[si] {
                                 let rc = if is_image{
                                     BB88Bridge.m170tb_enqueue_embeds(h,si,ids32.view_of(),M161_IMAGE_PAD,image_blob.view_of(),rr.max_new)
-                                }else{BB88Bridge.m170tb_enqueue(h, si, ids32.view_of(), rr.max_new)};
+                                }else{m170tb_text_enqueue(h, si, ids32.view_of(), ids.len(), rr.max_new)};
                                 if rc == 0 { slot_busy[si] = true; bound = si; }
                             }
                             si += 1u64;
@@ -1021,7 +1038,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                                 let erc = if vis_any {
                                     BB88Bridge.m170tb_enqueue_embeds(h, si2, prompt_u32.view_of(), vis_pad_id, vis_blob.view_of()[0..vis_blob.len()], qmax_new)
                                 } else {
-                                    BB88Bridge.m170tb_enqueue(h, si2, prompt_u32.view_of(), qmax_new)
+                                    m170tb_text_enqueue(h, si2, prompt_u32.view_of(), prompt_ids.len(), qmax_new)
                                 };
                                 if erc == 0 {
                                     slot_busy[si2] = true;
@@ -1253,7 +1270,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
                         // Check ownership again immediately before the native enqueue.
                         if ChatHttp.connected(cl.sock)!=1{NatTransport.abort(cl.sock);cl.sock=0u64;}
                         else{
-                            if err.is_empty()&&BB88Bridge.m170tb_enqueue(h,cl_slot,next.view_of(),remain)==0{
+                            if err.is_empty()&&m170tb_text_enqueue(h,cl_slot,next.view_of(),next.len(),remain)==0{
                                 if trace_forced_next{
                                     let boundary=cl.think_flow.boundary;let original=cl.prompt_ids.len();
                                     let accepted=cl.gen.len();let injected=extra.len();let second=next.len();

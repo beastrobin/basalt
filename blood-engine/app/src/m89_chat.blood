@@ -130,6 +130,12 @@ extern service BB88Bridge {
     // n + state*1000000.
     fn m170tb_batch_n(h: u64) -> i32 = "bb_m170tb_batch_n";
     fn m170tb_enqueue(h: u64, slot: u64, tokens: [u32], max_new: u64) -> i32 = "bb_m170tb_enqueue";
+    // B27-M170: the typed tb enqueue - the Blood owner's prompt-read plan (calls, chunk, large) is
+    // bound to THIS slot's request inside bb88_tb_enqueue's own admission critical section (the
+    // serial lane's bb_m89_enqueue_with_plan shape). An old DLL without the symbol -> -1: the caller
+    // rides the plain enqueue (the native plan computation stands).
+    fn m170tb_enqueue_with_plan(h: u64, slot: u64, tokens: [u32], max_new: u64, calls: u64, chunk: u64, large: u64) -> i32 = "bb_m170tb_enqueue_with_plan";
+    fn m170tb_plan_abi(h: u64) -> i32 = "bb_m170tb_plan_abi";   // B27-M170: 1 = the DLL has the typed tb ABI, 0 = an old DLL
     // M201/M195: the per-slot GENI tb enqueue - binds the slot to its prompt AND sets the bridge-level
     // GENI inbox (the tb mode readback the /v1/m170cb/debug endpoint reports). pad_id + the owned blob.
     fn m170tb_enqueue_embeds(h: u64, slot: u64, tokens: [u32], pad_id: u64, blob: [u8], max_new: u64) -> i32 = "bb_m170tb_enqueue_embeds";

@@ -451,6 +451,12 @@ struct bb88_bridge {
         bool in_prefill = true;
         bb88_tb_text::ReadState stock_text_read, vision_read;
         int64_t geni_gen = 0;             // M205/M176: the slot's GENI generation, advancing on every (re)bind
+        // B27-M170: the slot request's prompt-read plan decision state. plan_decided marks the
+        // decision made once per request (the first prefill pass / the mock tb worker's first busy
+        // pass); plan_src is that request's source (0 native default / 1 Blood consumed / 2 native
+        // fallback). Both reset on every (re)bind - the serial lane's per-request discipline.
+        bool plan_decided = false;
+        int plan_src = 0;
     };
     std::vector<std::unique_ptr<cb_slot>> slots;
     std::atomic<int64_t> cb_next_id{1};
@@ -2173,14 +2179,56 @@ static int bb88_tb_loop(bb88_bridge* b, std::vector<std::unique_ptr<qserve::Sess
                     bb88_tb_text::terminalize(session, sl, b->cb_active, 3);
                     continue;
                 }
+                // B27-M170: the plan decision, once per request at the first prefill pass. The slot's
+                // bound plan (bb88_tb_enqueue_with_plan) is validated against the bridge's config with
+                // the serial lane's shared bb88_plan_consume (fixed-split chunk == prefill_chunk, large
+                // flag == prefill_large, calls == the M101 arithmetic). Consumption additionally
+                // requires the stock text read's shape - tb_stock_text on, no images, the sole active
+                // slot, pos 0, a span above tb_short_read - because that is the read the plan's
+                // chunk/call arithmetic drives (the step loop's per-call chunk = min(cap, remaining),
+                // cap = tb_text_cap == prefill_chunk == the plan's chunk on a fixed split). A slot
+                // whose read rides a different shape (the M251 batched reading window, the vision
+                // slot's own prefill_chunk call, a short prompt below tb_short_read) falls back to
+                // the native computation - the same source-2 exit the serial lane uses. The bridge's
+                // plan counters (prefill_calls / chunk_last / last_src / blood) are the witness
+                // bb88_prefill_plan_of reads, shared with the serial lane by construction.
+                if (sl.in_prefill && !sl.plan_decided) {
+                    sl.plan_decided = true;
+                    const int64_t tb_prompt_n = (int64_t) sl.req.tokens.size();
+                    int64_t pf_calls = 0, pf_chunk = 0;
+                    int plan_src = bb88_plan_consume(sl.req, b, tb_prompt_n, &pf_calls, &pf_chunk);
+                    const bool stock_shape = b->tb_stock_text && sl.req.geni_blob.empty() &&
+                                             active_at_start == 1 && sl.pos == 0 &&
+                                             sl.remaining > b->tb_short_read;
+                    if (plan_src == 1 && !stock_shape) plan_src = 2;
+                    if (plan_src != 1) {
+                        if (bb88_prefill_plan(tb_prompt_n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk) == BB88_RC_OK) {
+                            plan_src = sl.req.plan_valid ? 2 : 0;
+                        } else {
+                            pf_calls = 0;
+                            pf_chunk = 0;
+                            plan_src = sl.req.plan_valid ? 2 : 0;
+                        }
+                    }
+                    sl.plan_src = plan_src;
+                    b->prefill_calls += pf_calls;
+                    b->prefill_chunk_last = pf_chunk;
+                    b->prefill_calls_last = pf_calls;
+                    b->prefill_plan_last_src = plan_src;
+                    if (plan_src == 1) b->prefill_plan_blood += 1;
+                }
                 if (sl.in_prefill && sl.remaining <= 0) { session.end_prompt(); sl.in_prefill = false; }
                 if (sl.in_prefill) {
                     if (sl.stock_text_read.open || bb88_tb_text::start(
                             b->tb_stock_text, !sl.req.geni_blob.empty(), active_at_start,
                             sl.pos, sl.remaining, b->tb_short_read)) {
                         const int64_t at = sl.pos;
+                        // B27-M170: a consumed large-read plan is ONE call for the whole span; the
+                        // fixed-split plan's chunk equals tb_text_cap (validated at the decision), so
+                        // the cap is unchanged there.
+                        const int64_t step_cap = (sl.plan_src == 1 && sl.req.plan_large != 0) ? sl.remaining : b->tb_text_cap;
                         const auto tr = bb88_tb_text::step(session, sl.stock_text_read,
-                            sl.req.tokens, sl.pos, sl.remaining, b->tb_text_cap,
+                            sl.req.tokens, sl.pos, sl.remaining, step_cap,
                             active_at_start > 1, [&] {
                                 return sl.cancel.load(std::memory_order_acquire) != 0 ||
                                        b->quit.load(std::memory_order_acquire);
@@ -2471,6 +2519,31 @@ static void bb88_worker_mock_tb(bb88_bridge* b) {
                 any_busy = true;
                 width++;
                 if (sl.cancel.load() || b->quit.load(std::memory_order_acquire)) { sl.state = 3; b->cb_active.fetch_sub(1); continue; }
+                // B27-M170: the plan decision, once per request (the serial mock worker's block
+                // mirrored: the mock has no real prefill_chunk (no device read), so the calls counted
+                // are the plan's call count - the SAME plan the REAL arm's tb_loop consumes; the
+                // validation and the source-2 native fallback are the shared bb88_plan_consume).
+                if (!sl.plan_decided) {
+                    sl.plan_decided = true;
+                    const int64_t tb_mock_n = (int64_t) sl.req.tokens.size();
+                    int64_t pf_calls = 0, pf_chunk = 0;
+                    int plan_src = bb88_plan_consume(sl.req, b, tb_mock_n, &pf_calls, &pf_chunk);
+                    if (plan_src != 1) {
+                        if (bb88_prefill_plan(tb_mock_n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk) == BB88_RC_OK) {
+                            plan_src = sl.req.plan_valid ? 2 : 0;
+                        } else {
+                            pf_calls = 0;
+                            pf_chunk = 0;
+                            plan_src = sl.req.plan_valid ? 2 : 0;
+                        }
+                    }
+                    sl.plan_src = plan_src;
+                    b->prefill_calls += pf_calls;
+                    b->prefill_chunk_last = pf_chunk;
+                    b->prefill_calls_last = pf_calls;
+                    b->prefill_plan_last_src = plan_src;
+                    if (plan_src == 1) b->prefill_plan_blood += 1;
+                }
                 const int32_t tok = bb88_mock_token(sl.req, (int) sl.step);
                 while (sl.ring_count == kRingCap && !b->quit.load(std::memory_order_acquire)) b->cv.wait(g);
                 sl.ring[(sl.ring_head + sl.ring_count) % kRingCap] = tok;
@@ -4956,9 +5029,14 @@ extern "C" int bb88_tb_batch_n(const bb88_bridge* b) {
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
     return b->tb_n;
 }
-extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, int n, int max_new) {
-    if (b == nullptr || tokens == nullptr || n < 1 || slot < 0) return BB88_RC_ERR;
-    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+// B27-M170: the shared tb admission body of bb88_tb_enqueue / bb88_tb_enqueue_with_plan (one check
+// set, two entries - the serial lane's bb88_enqueue_admit shape). Binds the slot to its new request
+// and resets the slot's per-request state; has_plan stores the Blood plan on the request itself -
+// bound at admission, in this critical section, atomically with the tokens (no global pending slot,
+// no cross-request pickup, no residue after a refused admission). A bare (re)bind writes the plan
+// fields false/0 so the binding never depends on the slot's freshness.
+static int bb88_tb_admit(bb88_bridge* b, int slot, const int32_t* tokens, int n, int max_new,
+                         bool has_plan, int64_t plan_calls, int64_t plan_chunk, int plan_large) {
     if (b->tb_n <= 1) return BB88_RC_LIMIT;   // tb mode only (BLOOD_M170_TENSOR_BATCH>1)
     if (slot >= b->tb_n) return BB88_RC_ERR;
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
@@ -4978,6 +5056,12 @@ extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, 
     const int64_t nn = (int64_t) n;
     sl.pos = 0; sl.remaining = nn - 1; sl.p = nn - 1; sl.prev = sl.req.tokens[(size_t)(nn - 1)];
     sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true; sl.stock_text_read.open = false; sl.vision_read.open = false;
+    // B27-M170: the plan decision restarts with the request; the plan fields ride with it.
+    sl.plan_decided = false; sl.plan_src = 0;
+    sl.req.plan_valid = has_plan;
+    sl.req.plan_calls = plan_calls;
+    sl.req.plan_chunk = plan_chunk;
+    sl.req.plan_large = plan_large;
     // M205/M176: a bare enqueue is a fresh text-only request on this slot - the slot's previous GENI
     // inbox (if any) is cleared, so the slot's prefill carries no stale image spans.
     sl.req.geni_blob.clear(); sl.req.geni_recs.clear(); sl.req.geni_runs.clear();
@@ -4988,6 +5072,28 @@ extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, 
     b->stats.requests++; b->stats.resets++; b->stats.prompt_tokens += nn;
     b->cv.notify_all();
     return BB88_RC_OK;
+}
+
+extern "C" int bb88_tb_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, int n, int max_new) {
+    if (b == nullptr || tokens == nullptr || n < 1 || slot < 0) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    return bb88_tb_admit(b, slot, tokens, n, max_new, false, 0, 0, 0);
+}
+
+// B27-M170: the typed tb enqueue - the Blood owner's prompt-read plan (the M101 shape the serial
+// lane's owner computes with the same m89_plan_shape mirror) is bound to THIS slot's request inside
+// bb88_tb_enqueue's own admission critical section. Additive export next to bb88_tb_enqueue: an old
+// frontend never calls it. The plan fields carry the same sanity as bb88_enqueue_with_plan
+// (calls/chunk >= 0, large in {0,1}); the full M101 validation (fixed-split chunk == prefill_chunk,
+// large flag == prefill_large, calls == the derived count) happens at the slot's plan decision (the
+// REAL tb_loop's first prefill pass / the mock tb worker), with the serial lane's shared
+// bb88_plan_consume and the same source-2 native fallback. A refused admission writes nothing.
+extern "C" int bb88_tb_enqueue_with_plan(bb88_bridge* b, int slot, const int32_t* tokens, int n, int max_new,
+                                         int64_t plan_calls, int64_t plan_chunk, int plan_large) {
+    if (b == nullptr || tokens == nullptr || n < 1 || slot < 0) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    if (plan_calls < 0 || plan_chunk < 0 || (plan_large != 0 && plan_large != 1)) return BB88_RC_ERR;
+    return bb88_tb_admit(b, slot, tokens, n, max_new, true, plan_calls, plan_chunk, plan_large);
 }
 // M205/M176: the per-slot GENI tb enqueue - binds the slot to its prompt AND the slot's OWN GENI
 // inbox (sl.req.geni_*), with the slot's generation (geni_gen) + the request id (req_id) keeping it
@@ -5030,6 +5136,10 @@ extern "C" int bb88_tb_enqueue_embeds(bb88_bridge* b, int slot, const int32_t* t
     const int64_t nn = (int64_t) n;
     sl.pos = 0; sl.remaining = nn - 1; sl.p = nn - 1; sl.prev = sl.req.tokens[(size_t)(nn - 1)];
     sl.produced = 0; sl.step = 0; sl.gen.clear(); sl.in_prefill = true; sl.stock_text_read.open = false; sl.vision_read.open = false;
+    // B27-M170: a vision (re)bind carries NO Blood plan - the slot's previous plan never survives
+    // into the new request; the vision slot's prefill stays on the native computation.
+    sl.plan_decided = false; sl.plan_src = 0;
+    sl.req.plan_valid = false; sl.req.plan_calls = 0; sl.req.plan_chunk = 0; sl.req.plan_large = 0;
     // M205/M176: the slot's OWN GENI inbox - the validated records/runs/starts, the pad id, the
     // slot's generation (geni_gen advances; the inbox is only valid for THIS request).
     sl.req.geni_blob.assign(geni_blob, geni_blob + blob_len);

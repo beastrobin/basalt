@@ -75,6 +75,7 @@ typedef int (*fn_m164_cancel)(bb88_bridge*, int);                               
 typedef int (*fn_m164_state)(bb88_bridge*, int);                                   /* M164 */
 typedef int (*fn_m170tb_batch_n)(bb88_bridge*);                                    /* M170 */
 typedef int (*fn_m170tb_enqueue)(bb88_bridge*, int, const int32_t*, int, int);     /* M170 */
+typedef int (*fn_m170tb_enqueue_with_plan)(bb88_bridge*, int, const int32_t*, int, int, int64_t, int64_t, int); /* B27-M170: the typed tb enqueue-with-plan (optional) */
 typedef int (*fn_m170tb_enqueue_embeds)(bb88_bridge*, int, const int32_t*, int, int32_t, const uint8_t*, int64_t, int);  /* M201/M195: per-slot GENI tb enqueue */
 typedef int (*fn_m170tb_geni_layout)(bb88_bridge*, int, int64_t*, int, int*);      /* M205/M176: the slot's injection layout */
 typedef int (*fn_blood_load_stats)(uint64_t*, uint64_t);   /* M219: the load-path Blood call counters (read-only) */
@@ -102,6 +103,7 @@ static fn_m164_cancel g_m164_cancel = NULL;
 static fn_m164_state g_m164_state = NULL;
 static fn_m170tb_batch_n g_m170tb_batch_n = NULL;
 static fn_m170tb_enqueue g_m170tb_enqueue = NULL;
+static fn_m170tb_enqueue_with_plan g_m170tb_enqueue_with_plan = NULL;   /* B27-M170: optional (an old DLL leaves it NULL) */
 static fn_m170tb_enqueue_embeds g_m170tb_enqueue_embeds = NULL;   /* M201/M195 */
 static fn_m170tb_geni_layout g_m170tb_geni_layout = NULL;         /* M205/M176 */
 static fn_blood_load_stats g_blood_load_stats = NULL;             /* M219 */
@@ -341,6 +343,7 @@ int bb_m89_load(uint64_t real) {
     g_m164_state = (fn_m164_state)GetProcAddress(mod, "bb88_m164_state");
     g_m170tb_batch_n = (fn_m170tb_batch_n)GetProcAddress(mod, "bb88_tb_batch_n");
     g_m170tb_enqueue = (fn_m170tb_enqueue)GetProcAddress(mod, "bb88_tb_enqueue");
+    g_m170tb_enqueue_with_plan = (fn_m170tb_enqueue_with_plan)GetProcAddress(mod, "bb88_tb_enqueue_with_plan");   /* B27-M170: optional */
     g_m170tb_enqueue_embeds = (fn_m170tb_enqueue_embeds)GetProcAddress(mod, "bb88_tb_enqueue_embeds");
     g_m170tb_geni_layout = (fn_m170tb_geni_layout)GetProcAddress(mod, "bb88_tb_geni_layout");
     g_blood_load_stats = (fn_blood_load_stats)GetProcAddress(mod, "bb88_blood_load_stats");   /* M219 */
@@ -586,6 +589,26 @@ int bb_m170tb_enqueue(uint64_t h, uint64_t slot, const uint32_t* tokens, uint64_
     int32_t buf[66661];
     for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
     return g_m170tb_enqueue(b, (int)slot, buf, (int)n, (int)max_new);
+}
+/* B27-M170: the typed tb enqueue - the Blood owner's prompt-read plan (calls, chunk, large) is bound
+ * to THIS slot's request inside the DLL's own admission critical section (bb88_tb_enqueue_with_plan):
+ * no global pending slot, no cross-request pickup, no residue after a refused admission. An old DLL
+ * without the symbol -> -1: the caller rides the plain enqueue (the native plan computation stands,
+ * the same fallback shape as the serial lane's plan_abi). */
+int bb_m170tb_enqueue_with_plan(uint64_t h, uint64_t slot, const uint32_t* tokens, uint64_t n, uint64_t max_new,
+                                int64_t calls, int64_t chunk, int64_t large) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_enqueue_with_plan || !b || !tokens || n < 1 || n > 66661) return -1;
+    int32_t buf[66661];
+    for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
+    return g_m170tb_enqueue_with_plan(b, (int)slot, buf, (int)n, (int)max_new, calls, chunk, (int)large);
+}
+/* B27-M170: 1 when the DLL exported the typed tb enqueue-with-plan, 0 when an old DLL leaves the
+ * caller on the plain native enqueue. Pure symbol query. */
+int bb_m170tb_plan_abi(uint64_t h) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_m170tb_enqueue_with_plan || !b) return 0;
+    return 1;
 }
 /* M201/M195: the per-slot GENI tb enqueue - binds the slot to its prompt AND sets the bridge-level
  * GENI inbox (the tb mode readback). pad_id + the owned GENI blob ride along. */

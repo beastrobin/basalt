@@ -113,6 +113,26 @@ fn m89_plan_submit_legacy(h: u64, tokens: [u32], n: u64, ngen: u64) -> i32 needs
     return BB88Bridge.enqueue(h, tokens, ngen);
 }
 
+// B27-M170: the tb lane's text enqueue with the SAME per-request Blood plan bind (the serial lane's
+// typed shape, one shape source: m89_plan_shape). Opt-in BLOOD_M89_BLOOD_PREFILL_PLAN=1 (exactly,
+// the same gate as the serial lane) + the DLL has the typed tb symbol -> the plan (calls, chunk,
+// large) is bound to THIS slot's request inside bb88_tb_enqueue's own admission critical section;
+// opt-in off = the plain enqueue stands (the native bb88_prefill_plan computation, byte-identical);
+// an old DLL without the typed symbol (-1) falls back to the plain enqueue too (the native plan
+// computation stands - the same fallback shape as the serial lane's plan_abi). A non-(-1) rc is the
+// DLL's own admission answer (busy/refused/ok) and rides back untouched - the lane's slot binding
+// logic (slot_busy / bound) decides what it means. Vision (m170tb_enqueue_embeds) enqueues keep the
+// untouched native plan, exactly as the serial lane's embed_blob arm.
+fn m170tb_text_enqueue(h: u64, slot: u64, ids: [u32], n: u64, ngen: u64) -> i32 needs { BB88Bridge, std.sys.Env } {
+    if !m89_blood_plan_enabled() { return BB88Bridge.m170tb_enqueue(h, slot, ids, ngen); }
+    if BB88Bridge.m170tb_plan_abi(h) == 1 {
+        let (calls, chunk, large) = m89_plan_shape(n);
+        let rc = BB88Bridge.m170tb_enqueue_with_plan(h, slot, ids, ngen, calls, chunk, large);
+        if rc != -1 { return rc; }
+    }
+    return BB88Bridge.m170tb_enqueue(h, slot, ids, ngen);
+}
+
 // the plan-consumption witness after a turn settles: (trusted, calls_last, chunk_last, source,
 // blood_consumed). trusted = the DLL exported the symbol AND the bridge answered (rc 0, version 1);
 // untrusted (old DLL -> -1, short buffer -> 5) = the witness is simply absent (the debug endpoint

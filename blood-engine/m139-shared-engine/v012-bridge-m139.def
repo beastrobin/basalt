@@ -13,6 +13,7 @@ EXPORTS
     bb88_m164_state
 bb88_tb_batch_n
 bb88_tb_enqueue
+bb88_tb_enqueue_with_plan
 bb88_tb_poll
 bb88_tb_cancel
 bb88_tb_state
