@@ -85,6 +85,24 @@ Qwen4 image route, use `m89real` with the same device guard and auth, and see
 The same serial route accepts the bounded predecoded PNG frame request in
 [B.9](B9-PREVIEW.md); it is not an MP4/URL decoder.
 
+## Host trace and cache controls
+
+The serial Qwen4, tensor-batched Qwen4, and ERNIE owner routes expose
+`POST /v1/trace` with a configured API key. Set `BLOOD_HC_TRACE_S` to an
+integer from 1 to 60 when starting the service. Leave it unset or set it to
+`0` to disable recording. Set `BLOOD_HC_TRACE_DIR` to an operator-controlled
+directory under an existing parent, or use `blood-hc-traces` in the working
+directory. The request accepts an empty JSON object and returns the path to
+the saved trace. It reports a conflict when tracing is disabled or a dump
+cannot be written.
+
+The bounded trace contains accepted HTTP intake events for selected routes,
+with a fixed route label, request counter, and monotonic timestamp. It omits
+request bodies, credentials, token IDs, and device state. It does not trace
+native model execution. `POST /v1/cache/clear` reports
+`501 engine_cache_clear_unsupported` on a loaded model because this bridge
+does not expose an engine cache controller. No cache counts are reported.
+
 ## Historical serial prototype (reference only)
 
 The rest of this document records older package-specific build/run and

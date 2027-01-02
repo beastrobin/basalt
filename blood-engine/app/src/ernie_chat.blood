@@ -190,7 +190,7 @@ fn ernie_turn(tok:u64,nv:u64,stops:Vec<u32>,h:u64,client:u64,path:str,real:bool,
 }
 
 fn ernie_serve_local(path:str,real:bool,alias:str)->u8
-    needs {PackIO,M175Pack,TextTok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError}{
+    needs {PackIO,M175Pack,TextTok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport,HcOwner} fails {Invalid,std.sys.IoError}{
     // Real ERNIE capacity/peer mode is not established for this frontend.
     // Keep the real route closed; never relax the existing native pin or load gate.
     if real{fail Invalid{reason:"ERNIE real chat capacity validation pending"};}
@@ -223,6 +223,7 @@ fn ernie_serve_local(path:str,real:bool,alias:str)->u8
     defer{ChatHttp.close(listener);}
     let name=if alias.is_empty(){"ernie55-blood-chat"}else{alias};
     let tag=0u64;let result=0u8;
+    let trace_on = hc_rec_boot() == 1;
     while true{
         let c=ChatHttp.accept(listener,0u32);
         if c==18446744073709551615u64{break;}
@@ -230,6 +231,7 @@ fn ernie_serve_local(path:str,real:bool,alias:str)->u8
         tag+=1u64;
         let buf=Vec.with_capacity<u8>(0u64);
         let(code,req,_rest)=nt_read_request(c,mut buf,port,524288u64);
+        if code==0 { hc_record_request(trace_on, tag, req.method, req.path); }
         if code!=0{nt_send_status_error(c,code);}
         else if req.path=="/v1/models"{
             if req.method!="GET"{nt_405(c,"GET",false);}else{let nj=std.json.encode(name);m85_json_response(c,"200 OK","{\"object\":\"list\",\"data\":[{\"id\":$nj,\"object\":\"model\",\"owned_by\":\"local-prototype\"}]}");}
@@ -239,6 +241,9 @@ fn ernie_serve_local(path:str,real:bool,alias:str)->u8
         }else if family_util_route(req.path){
             if req.method=="POST"{ernie_util_turn(tok,nv,c,req.path,req.body.view_of(),name);}
             else{nt_405(c,"POST",false);}
+        }else if hc_control_route(req.path){
+            let hc_state=if h==0u64{"unloaded"}else{"loaded"};
+            hc_control_serve(c,req.method,req.path,req.body.view_of(),hc_state);
         }else{m85_error(c,"404 Not Found","route unavailable");}
         ChatHttp.close(c);
     }

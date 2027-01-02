@@ -318,8 +318,9 @@ fn m170_status_quarantine(occupied:[bool],present:u64)->u64{
 fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u64, eos: u64,
                    load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str,
                    h: u64, batch_n: u64, move metrics: NmMetrics) -> u8
-    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport, HcOwner } fails { Invalid } {
     let started_epoch=ChatHttp.epoch();let started_ms=ChatHttp.monotonic_ms();
+    let trace_on = hc_rec_boot() == 1;
     let trace_forced_next = std.sys.Env.var("BLOOD_M170_TRACE_FORCED_NEXT").unwrap_or("") == "1";
     let chat_context = m126_chat_context();
     let stop_ids = m89_stop_ids(reg, tok)?;
@@ -403,6 +404,7 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
             let tag = st.tag;
             if code == -1 { NatTransport.abort(ac); continue; }
             let req = st.req;
+            if code == 0 { hc_record_request(trace_on, tag, req.method, req.path); }
             if code != 0 {
                 nt_send_status_error(ac, code);
                 ChatHttp.close(ac);
@@ -499,6 +501,10 @@ fn m170_serve_loop(reg: [M180Slot], listener: u64, path: str, real: bool, tok: u
                 nm_vram_serve(ac,req.method,req.body.len(),h,real,true);ChatHttp.close(ac);
             } else if nm_monitor_route(req.path) {
                 metrics=nm_monitor_serve(ac,req.method,req.path,req.body.view_of(),metrics,false);ChatHttp.close(ac);
+            } else if hc_control_route(req.path) {
+                let hc_state = m170_bridge_state(h);
+                hc_control_serve(ac, req.method, req.path, req.body.view_of(), hc_state);
+                ChatHttp.close(ac);
             } else if nm_read_route(req.path) {
                 let views=m170_status_views(clients.view_of(),slot_busy.view_of(),alias);
                 // TB parent ring is empty by contract, all generated tokens are
@@ -1486,7 +1492,7 @@ let m263_ln_buf: Vec<u64> = Vec.filled<u64>(1u64, 0u64);
 }
 
 fn m170_serve_local(path: str, real: bool, alias: str) -> u8
-    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, MuseTok, GemmaTok, MistralTok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M195Stats, M263Stats, MuseTok, GemmaTok, MistralTok, std.sys.Stdio, std.sys.Env, NatTransport, HcOwner } fails { Invalid, std.sys.IoError } {
     let use_m175 = m175_native_packread();
     let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }

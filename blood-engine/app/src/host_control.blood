@@ -1,0 +1,84 @@
+// Host HTTP control. The bridge has no engine trace or conversation cache
+// control export. This recorder captures authenticated intake on this host.
+namespace bbm5a
+
+extern service HcOwner {
+    fn rec_start(sec: i64, dir: [u8]) -> i64 = "bb_hc_rec_start";
+    fn rec_event(tag: i64, route: i64) -> i64 = "bb_hc_rec_event";
+    fn rec_dump(mut out: [u8]) -> i64 = "bb_hc_rec_dump";
+}
+
+fn hc_control_route(path: str) -> bool { path == "/v1/trace" || path == "/v1/cache/clear" }
+
+fn hc_auth_ok() -> bool needs { NatTransport } {
+    let key = std.bytes.of_str("BLOOD_M89_API_KEY");
+    let out = Vec.filled<u8>(1024u64, 0u8);
+    let n = NatTransport.get_env(key.view_of(), mut out.items.slice_mut(0u64, 1024u64));
+    n > 0i64 && n <= 1024i64
+}
+
+fn hc_body_code(body: [u8]) -> i32 {
+    if body.len() > 1024u64 { return 413; }
+    if body.len() > 0u64 {
+        let text = std.text.from_utf8_slice(body) ?? "";
+        let value = std.json.Value.parse(text) ?? std.json.Value.Null;
+        if !value.is_object() || value.len() != 0u64 { return 400; }
+    }
+    0
+}
+
+// Explicit startup opt-in. Requests cannot enable tracing or pick a directory.
+fn hc_rec_boot() -> i32 needs { std.sys.Env, NatTransport, HcOwner } {
+    if !hc_auth_ok() { return 0; }
+    let .Some(raw) = std.sys.Env.var("BLOOD_HC_TRACE_S") else { return 0; };
+    let seconds = try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 };
+    if seconds == 0u64 || seconds > 60u64 { return 0; }
+    let dir = std.sys.Env.var("BLOOD_HC_TRACE_DIR").unwrap_or("blood-hc-traces");
+    if HcOwner.rec_start(seconds.to_i64(), std.bytes.of_str(dir)) == 0i64 { return 1; }
+    0
+}
+
+// Only a finite route identifier and host request counter enter the recorder.
+fn hc_record_request(enabled: bool, tag: u64, method: str, path: str) -> i32 needs { HcOwner } {
+    if !enabled { return 0; }
+    let route = if method == "GET" && path == "/v1/models" { 1i64 }
+        else if method == "POST" && path == "/v1/chat/completions" { 2i64 }
+        else if method == "POST" && path == "/v1/completions" { 3i64 }
+        else if method == "POST" && path == "/v1/responses" { 4i64 }
+        else if method == "POST" && path == "/v1/messages" { 5i64 }
+        else { 0i64 };
+    if route != 0i64 { HcOwner.rec_event(tag.to_i64(), route); }
+    0
+}
+
+fn hc_control_serve(client: u64, method: str, path: str, body: [u8], model_state: str) -> i32
+    needs { ChatHttp, NatTransport, HcOwner } {
+    if method != "POST" { nt_405(client, "POST", false); return 0; }
+    if !hc_auth_ok() { m85_error(client, "403 Forbidden", "host controls require configured API authentication"); return 0; }
+    let body_code = hc_body_code(body);
+    if body_code == 413 { m85_error(client, "413 Payload Too Large", "control body too large"); return 0; }
+    if body_code == 400 { m85_error(client, "400 Bad Request", "control accepts an empty JSON object"); return 0; }
+    if path == "/v1/cache/clear" {
+        if model_state == "unloaded" || model_state == "paused" {
+            m85_error(client, "409 Conflict", "the model is unloaded or paused");
+        } else if model_state == "failed" {
+            m85_error(client, "503 Service Unavailable", "the engine is not running");
+        } else {
+            nt_json(client, "501 Not Implemented", "{\"error\":{\"code\":\"engine_cache_clear_unsupported\",\"message\":\"This bridge has no engine cache-clear export; no cache was changed.\"}}", false);
+        }
+        return 0;
+    }
+    let out = Vec.filled<u8>(1024u64, 0u8);
+    let rc = HcOwner.rec_dump(mut out.items.slice_mut(0u64, 1024u64));
+    if rc != 0i64 {
+        let why = if rc == -7i64 { "host trace is disabled or not running" } else { "the host recorder could not write the dump" };
+        m85_error(client, "409 Conflict", why);
+        return 0;
+    }
+    let length = 0u64;
+    while length < out.len() && out.items[length] != 0u8 { length += 1u64; }
+    let name = std.text.from_utf8_slice(out.items.slice(0u64, length)) ?? "";
+    let path_json = std.json.encode(name);
+    nt_json(client, "200 OK", "{\"path\":$path_json}", false);
+    0
+}

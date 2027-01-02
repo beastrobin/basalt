@@ -2235,7 +2235,7 @@ fn m89_responses_turn(reg: [M180Slot], h: u64, client: u64, req: ResponsesReques
 // each chat turn is one mailbox request. Returns the process status.
 fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bool, tok: u64, eos: u64,
                       load_ms: u64, port: u64, alias: str, reg_model: str, reg_quant: str) -> u8
-    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid } {
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, PackIO, M175Pack, std.sys.Stdio, std.sys.Env, NatTransport, HcOwner } fails { Invalid } {
     let started_epoch=ChatHttp.epoch();let started_ms=ChatHttp.monotonic_ms();
     let h = h_in;
     let tag = 0u64;
@@ -2251,6 +2251,7 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
     let status = 0u8;
     let model_name = "$alias";
     let metrics = nm_new(model_name, m126_chat_context(), 1u64);
+    let trace_on = hc_rec_boot() == 1;
     while true {
         let client = ChatHttp.accept(listener, 0u32);
         if client == 18446744073709551615u64 { status = 0u8; break; }
@@ -2262,6 +2263,7 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
             nt_send_status_error(client, code);
             ChatHttp.close(client);
         } else {
+                hc_record_request(trace_on, tag, req.method, req.path);
                 if req.method == "GET" && req.path == "/v1/models" && req.body.len() == 0u64 {
                     let alias_j = std.json.encode(alias);
                     let rm_j = std.json.encode(reg_model);
@@ -2305,6 +2307,10 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                     nm_vram_serve(client,req.method,req.body.len(),h,real,loaded&&!bridge_dead&&!paused);ChatHttp.close(client);
                 } else if nm_monitor_route(req.path) {
                     metrics=nm_monitor_serve(client,req.method,req.path,req.body.view_of(),metrics,true);ChatHttp.close(client);
+                } else if hc_control_route(req.path) {
+                    let hc_state = if !loaded { "unloaded" } else if bridge_dead || h == 0u64 { "failed" } else if paused { "paused" } else { "loaded" };
+                    hc_control_serve(client, req.method, req.path, req.body.view_of(), hc_state);
+                    ChatHttp.close(client);
                 } else if nm_read_route(req.path) {
                     // Serial owner can answer only between turns. Its existing
                     // Responses path does not feed all lifetime metrics; omit
@@ -2638,7 +2644,7 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
 }
 
 fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
-    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, MuseTok, GemmaTok, MistralTok, GlmTok, FlashTok, FamilyUtilTok, Ds41Tok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
+    needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, MuseTok, GemmaTok, MistralTok, GlmTok, FlashTok, FamilyUtilTok, Ds41Tok, std.sys.Stdio, std.sys.Env, NatTransport, HcOwner } fails { Invalid, std.sys.IoError } {
     // B28: the Qwen4 promotion - the serial chat entry (m89chat/m89real) loads through the Blood
     // m175 reader by default (Blood-first, measured native fallback); =1 stays the verbatim
     // all-family opt-in, =0 demotes to the native path. The chat-mode admission args are the same
