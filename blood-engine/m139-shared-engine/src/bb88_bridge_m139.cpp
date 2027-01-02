@@ -70,6 +70,7 @@ namespace basalt::core::m312 { uint64_t calls(); }
 #include "basalt/core/m324_blood_merges_parse.hpp"
 #include "basalt/core/m325_blood_staged_batch.hpp"
 #include "basalt/core/sol_filereads_buffered.hpp"
+#include "basalt/core/m330_blood_spec_reply.hpp"
 
 #include "models/qwen4exp/adapter.hpp"               // run_engine (src/models/qwen4exp/adapter.hpp:13)
 #include "models/qwen4exp/load/context.hpp"          // generate::Context (the load phase's view)
@@ -345,6 +346,13 @@ struct bb88_bridge {
     int64_t prefill_calls_last = 0;
     int prefill_plan_last_src = 0;
     int64_t prefill_plan_blood = 0;
+    // B27-SpecReplyOwner: the spec-reply decision witnesses. spec_reply_blood = the cumulative count
+    // of decode windows whose reply decision came from the Blood m330 export (the opt-in consumed);
+    // spec_reply_last_src = the LAST request's last window's source (0 = the native default, 1 = the
+    // Blood decision consumed, 2 = the native fallback: opt-in on but the Blood decision unavailable
+    // or not exactly the M99 arithmetic). Read only through bb88_spec_reply_of.
+    int64_t spec_reply_blood = 0;
+    int spec_reply_last_src = 0;
     // M120/M121: single-slot exact-prefix reuse (opt-in BLOOD_M120_PREFIX_REUSE=1, qwen4exp raw requests
     // ONLY - M121 restricts it to the qwen4exp path; the generic route's ModelSession state differs).
     // m120_H is the committed token history of the last cleanly-completed request = its prompt +
@@ -671,6 +679,33 @@ static bb88_spec_win bb88_spec_window_reply(const int32_t* window, const int32_t
     const bool ends = emit > 0 && (eos || produced + emit >= max_new);
     const int keep = ends ? emit : a + 1;
     return { emit, eos, ends, keep, a };
+}
+
+// B27-SpecReplyOwner: the per-window reply decision, Blood-owned under the opt-in. The native M99
+// arithmetic runs first (the ground truth); under BLOOD_M330_SPEC_REPLY=1 the Blood m330 export
+// decides the same window and is consumed ONLY when it is exactly the native decision (all five
+// fields equal) - source 1. A Blood failure (a missing sidecar, a bad input, a trap) or a mismatch
+// falls back to the native decision - source 2. Opt-in off: the native computation stands, source 0,
+// byte-identical. *src_out reports the source; the caller tallies the consumed windows per request.
+// The decision is pure host arithmetic over the window's own numbers - no Session, no KV, no
+// untrusted length reaches the session beyond the M99-validated window itself.
+static bb88_spec_win bb88_spec_reply_decide(const int32_t* window, const int32_t* outv, int Tw,
+                                            int tree_acc, int64_t produced, int64_t max_new,
+                                            const std::vector<int64_t>& eos_ids, int* src_out) {
+    const bb88_spec_win native = bb88_spec_window_reply(window, outv, Tw, tree_acc, produced, max_new, eos_ids);
+    *src_out = 0;
+    if (!basalt::core::m330::blood_spec_reply_enabled()) return native;
+    const basalt::core::m330::SpecReplyM br = basalt::core::m330::blood_spec_reply(
+        window, outv, Tw, tree_acc, produced, max_new,
+        eos_ids.empty() ? nullptr : eos_ids.data(), (int) eos_ids.size());
+    if (br.ok && br.emit == native.emit && (br.eos ? 1 : 0) == (native.eos ? 1 : 0)
+        && (br.ends ? 1 : 0) == (native.ends ? 1 : 0) && br.keep == native.keep
+        && br.accepted == native.accepted) {
+        *src_out = 1;
+        return bb88_spec_win{ (int) br.emit, br.eos, br.ends, (int) br.keep, (int) br.accepted };
+    }
+    *src_out = 2;
+    return native;
 }
 
 // M99: the same arithmetic over the C ABI, so the contract runner and any CPU-side test can exercise
@@ -1261,6 +1296,8 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             int64_t draft_offered = 0, draft_accepted = 0;
             int64_t width_sum = 0;   // M100: the sum of the real window rows (Tw)
             int spec_windows = 0;
+            int64_t spec_blood_local = 0;   // B27-SpecReplyOwner: windows whose decision the Blood m330 export made
+            int spec_src_last = 0;          // B27-SpecReplyOwner: the last window's decision source (0/1/2)
             // M108: optional aggregate native phase timers (BLOOD_M108_PHASE_TIMERS=1, default off). Per-request
             // cumulative nanoseconds for each phase of the spec decode loop, reported as ONE stderr line per
             // request after the m93 decode-end line. No per-token logging. The clock reads and int64
@@ -1498,8 +1535,11 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                         }
                         if (!r.ok()) { fail = "decode_window: " + r.message; break; }
                         if (m122_row_hash) m122_log_logits(spec_windows, p, Tw, outv[0]);   // M122: per-window first-next logits
-                        const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, tree_acc,
-                                                                          produced, req.max_new, b->eos_ids);
+                        int spec_reply_src = 0;
+                        const bb88_spec_win rr = bb88_spec_reply_decide(window, outv, Tw, tree_acc,
+                                                                          produced, req.max_new, b->eos_ids, &spec_reply_src);
+                        spec_blood_local += (spec_reply_src == 1) ? 1 : 0;
+                        spec_src_last = spec_reply_src;
                         basalt::model::ModelSession* kept_ss[1] = { &session };
                         const int kept[1] = { rr.keep };
                         m118mark(-1);
@@ -1605,8 +1645,11 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                         }
                         if (!r.ok()) { fail = "decode_window: " + r.message; break; }
                         if (m122_row_hash) m122_log_logits(spec_windows, p, Tw, outv[0]);   // M122: per-window first-next logits
-                        const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, tree_acc,
-                                                                          produced, req.max_new, b->eos_ids);
+                        int spec_reply_src = 0;
+                        const bb88_spec_win rr = bb88_spec_reply_decide(window, outv, Tw, tree_acc,
+                                                                          produced, req.max_new, b->eos_ids, &spec_reply_src);
+                        spec_blood_local += (spec_reply_src == 1) ? 1 : 0;
+                        spec_src_last = spec_reply_src;
                         basalt::model::ModelSession* kept_ss[1] = { &session };
                         const int kept[1] = { rr.keep };
                         m118mark(-1);
@@ -1766,6 +1809,8 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                 b->draft_accepted += draft_accepted;
                 b->spec_windows += spec_windows;
                 b->spec_width_sum += width_sum;
+                b->spec_reply_blood += spec_blood_local;   // B27-SpecReplyOwner
+                b->spec_reply_last_src = spec_src_last;    // B27-SpecReplyOwner
             }
             if (fail.empty() && !cancelled && !eos_hit && p > b->max_context) fail = "the window passed max_context";
             // M121 (fixes M120's off-by-one): record the committed history for the next request's prefix
@@ -4004,6 +4049,8 @@ static void bb88_worker_mock(bb88_bridge* b) {
         int64_t draft_offered = 0, draft_accepted = 0;
         int64_t width_sum = 0;   // M100: the sum of the real window rows (Tw)
         int spec_windows = 0;
+        int64_t spec_blood_local = 0;   // B27-SpecReplyOwner: windows whose decision the Blood m330 export made
+        int spec_src_last = 0;          // B27-SpecReplyOwner: the last window's decision source (0/1/2)
         // M101: the prompt-read plan. The mock has no real prefill_chunk (no device read), so the
         // calls counted are the plan's call count - the SAME plan the REAL arm's loop runs (one call
         // for the large read, ceil((n-1)/prefill_chunk) for the fixed split). SYNTHETIC.
@@ -4090,8 +4137,11 @@ static void bb88_worker_mock(bb88_bridge* b) {
                     for (int i = 0; i < a; ++i) outv[i] = window[1 + i];              // the accepted drafts
                     outv[a] = bb88_mock_token(req, step + 1000 + spec_windows);       // the bonus token
                     for (int i = a + 1; i < Tw; ++i) outv[i] = bb88_mock_token(req, step + 2000 + i);  // corrections
-                    const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, a, produced,
-                                                                      req.max_new, b->eos_ids);
+                    int spec_reply_src = 0;
+                    const bb88_spec_win rr = bb88_spec_reply_decide(window, outv, Tw, a, produced,
+                                                                      req.max_new, b->eos_ids, &spec_reply_src);
+                    spec_blood_local += (spec_reply_src == 1) ? 1 : 0;
+                    spec_src_last = spec_reply_src;
                     const double round_ms = (double) Tw;   // synthetic (the mock has no device timing)
                     b->policy->observe_window(conf, Tw, rr.accepted, round_ms);
                     draft_offered += (Tw - 1);
@@ -4125,8 +4175,11 @@ static void bb88_worker_mock(bb88_bridge* b) {
                     for (int i = 0; i < a; ++i) outv[i] = window[1 + i];              // the accepted drafts
                     outv[a] = bb88_mock_token(req, step + 1000 + spec_windows);       // the bonus token
                     for (int i = a + 1; i < Tw; ++i) outv[i] = bb88_mock_token(req, step + 2000 + i);  // corrections
-                    const bb88_spec_win rr = bb88_spec_window_reply(window, outv, Tw, a, produced,
-                                                                      req.max_new, b->eos_ids);
+                    int spec_reply_src = 0;
+                    const bb88_spec_win rr = bb88_spec_reply_decide(window, outv, Tw, a, produced,
+                                                                      req.max_new, b->eos_ids, &spec_reply_src);
+                    spec_blood_local += (spec_reply_src == 1) ? 1 : 0;
+                    spec_src_last = spec_reply_src;
                     draft_offered += (Tw - 1);
                     draft_accepted += rr.accepted;
                     width_sum += Tw;
@@ -4155,6 +4208,8 @@ static void bb88_worker_mock(bb88_bridge* b) {
             b->draft_accepted += draft_accepted;
             b->spec_windows += spec_windows;
             b->spec_width_sum += width_sum;
+            b->spec_reply_blood += spec_blood_local;   // B27-SpecReplyOwner
+            b->spec_reply_last_src = spec_src_last;    // B27-SpecReplyOwner
         }
         if (cancelled) {
             b->stats.cancelled++;
@@ -5246,6 +5301,22 @@ extern "C" int bb88_prefill_plan_of(bb88_bridge* b, int64_t* out, int cap) {
     out[3] = b->prefill_plan_last_src;
     out[4] = b->prefill_plan_blood;
     out[5] = b->prefill_large;
+    return BB88_RC_OK;
+}
+
+// B27-SpecReplyOwner: the spec-reply decision witness, length-checked like bb88_prefill_plan_of.
+// out layout (3 int64): [version, last_src, blood_windows]. version 1 is this layout; last_src =
+// the last request's last window's source (0 native default, 1 Blood consumed, 2 native fallback),
+// blood_windows = the cumulative count of windows decided by the Blood m330 export. cap < 3:
+// BB88_RC_LIMIT, writes NOTHING (an old/short buffer is never overrun).
+extern "C" int bb88_spec_reply_of(bb88_bridge* b, int64_t* out, int cap) {
+    if (b == nullptr || out == nullptr) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    if (cap < 3) return BB88_RC_LIMIT;
+    std::lock_guard<std::mutex> g(b->m);
+    out[0] = 1;
+    out[1] = b->spec_reply_last_src;
+    out[2] = b->spec_reply_blood;
     return BB88_RC_OK;
 }
 

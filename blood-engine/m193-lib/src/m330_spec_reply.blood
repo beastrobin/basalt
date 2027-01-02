@@ -1,0 +1,96 @@
+namespace bbm5a
+
+// M330 / B27-SpecReplyOwner: the pure reply decision of one Qwen4 serial speculative-decode window
+// (M99) in pure Blood - the decode_loop's accept_drafts + reply_rows + draft counters
+// (bb88_spec_window_reply in bb88_bridge_m139.cpp), no engine state. window[0] is the anchor (the
+// carried-over token), window[1..Tw-1] the drafts; outv[i] the pick after row i; tree_acc the
+// accepted-draft count the session verified (-1 when it did not verify a tree, then the leading-
+// match count decides, exactly accept_drafts' fallback). The export returns the emit/keep/eos
+// decision and the accepted count. The C++ mailbox loop consumes it under the BLOOD_M330_SPEC_REPLY=1
+// opt-in ONLY when it is exactly the native M99 decision for the same window (mismatch or a Blood
+// error -> the native decision stands). CUDA verifier, draft generation, Session/KV commit and
+// scheduling stay native.
+//
+// Flat uint64 little-endian ABI, one export:
+//   inp: [0] Tw  [8] tree_acc  [16] produced  [24] max_new  [32] eos_n
+//        [40 .. 40+257*8) window[]  [2096 .. 2096+257*8) outv[]  [4152 .. 4152+eos_n*8) eos_ids[]
+//        (window/outv carry the i32 token ids sign-extended into u64; eos_ids the i64 stop ids;
+//         the buffers are the fixed 257-row cap, the tail past Tw/eos_n is unread)
+//   out: [0] emit  [8] eos  [16] ends  [24] keep  [32] accepted
+//   rc 0 = the decision written; 1 = a bad input (the M99 range checks, err named); 2 = short buffer.
+
+fn m330_rd(b: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64));
+        i += 1u64;
+    }
+    v
+}
+
+fn m330_wr(mut b: [u8], at: u64, v: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        b[at + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8();
+        i += 1u64;
+    }
+}
+
+@export("m330_spec_reply")
+pub fn m330_spec_reply(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
+    if inp.len() < 4280u64 || out.len() < 40u64 { m193_write_str(mut err, "m330: buffer too short"); return 2u64; }
+    let tw = m330_rd(inp, 0u64);
+    let tac = m330_rd(inp, 8u64);            // tree_acc (two's complement; -1 = the fallback)
+    let tai = tac.to_i64();
+    let produced = m330_rd(inp, 16u64);
+    let max_new = m330_rd(inp, 24u64);
+    let eos_n = m330_rd(inp, 32u64);
+    // the M99 range checks (bb88_spec_reply's own validation, mirrored).
+    if tw.to_i64() < 1i64 || tw > 257u64 { m193_write_str(mut err, "m330: Tw out of range"); return 1u64; }
+    if tai < -1i64 || tai > tw.to_i64() - 1i64 { m193_write_str(mut err, "m330: tree_acc out of range"); return 1u64; }
+    if produced.to_i64() < 0i64 || max_new.to_i64() < 0i64 { m193_write_str(mut err, "m330: negative counter"); return 1u64; }
+    if eos_n.to_i64() < 0i64 || eos_n > 16u64 { m193_write_str(mut err, "m330: eos_n out of range"); return 1u64; }
+    // a: the accepted-draft count. tree_acc >= 0: the session verified it; else the leading-match
+    // count decides (accept_drafts' fallback): window[a+1] == outv[a] while a < Tw - 1.
+    let a = 0u64;
+    if tai >= 0i64 {
+        a = tac;
+    } else {
+        a = 0u64;
+        let i = 0u64;
+        while i < tw - 1u64 {
+            let wv = m330_rd(inp, 40u64 + (i + 1u64) * 8u64);    // window[i+1]
+            let ov = m330_rd(inp, 2096u64 + i * 8u64);           // outv[i]
+            i += 1u64;
+            if wv == ov { a += 1u64; } else { i = tw - 1u64; }   // a mismatch ends the count
+        }
+    }
+    // the emit loop: i <= a while produced + emit < max_new; emit the pick, stop on an end token.
+    let emit = 0u64;
+    let eos = false;
+    let i = 0u64;
+    while i <= a {
+        if produced + emit >= max_new {
+            i = a + 1u64;   // the cap reached: the loop condition fails from here on
+        } else {
+            emit += 1u64;
+            let oi = m330_rd(inp, 2096u64 + (emit - 1u64) * 8u64);   // outv[i], i = emit - 1
+            let found = false;
+            let j = 0u64;
+            while j < eos_n {
+                if m330_rd(inp, 4152u64 + j * 8u64) == oi { found = true; j = eos_n; }
+                j += 1u64;
+            }
+            if found { eos = true; i = a + 1u64; } else { i += 1u64; }
+        }
+    }
+    let ends = emit > 0u64 && (eos || produced + emit >= max_new);
+    let keep = if ends { emit } else { a + 1u64 };
+    m330_wr(mut out, 0u64, emit);
+    m330_wr(mut out, 8u64, if eos { 1u64 } else { 0u64 });
+    m330_wr(mut out, 16u64, if ends { 1u64 } else { 0u64 });
+    m330_wr(mut out, 24u64, keep);
+    m330_wr(mut out, 32u64, a);
+    return 0u64;
+}

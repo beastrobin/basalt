@@ -232,6 +232,15 @@ int bb88_spec_reply(const int32_t* window, const int32_t* outv, int Tw, int tree
                     int64_t produced, int64_t max_new, const int64_t* eos_ids, int eos_n,
                     int* emit_out, int* eos_out, int* ends_out, int* keep_out, int* accepted_out);
 
+/* B27-SpecReplyOwner: the spec-reply decision witness, length-checked. cap = the caller's out
+ * buffer's int64 slots. cap < 3: BB88_RC_LIMIT, writes NOTHING. cap >= 3: writes
+ * [version=1, last_src, blood_windows] - last_src = the LAST request's last window's decision
+ * source (0 = the native default, 1 = the Blood m330 export's decision consumed, 2 = the native
+ * fallback: the opt-in BLOOD_M330_SPEC_REPLY=1 is on but the Blood decision was unavailable or not
+ * exactly the M99 arithmetic), blood_windows = the cumulative count of windows whose decision came
+ * from the Blood export. */
+int bb88_spec_reply_of(bb88_bridge* b, int64_t* out, int cap);
+
 /* M101: the prompt-read plan, pure. A prompt of n tokens reads the span [0, n-1) (the last token
  * feeds the first decode window). large_read (the opt-in BLOOD_BB88_PREFILL_MODE=*** one
  * Session::prefill_chunk call for the whole span - the stock solo read's shape, read_to with

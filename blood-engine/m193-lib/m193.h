@@ -102,6 +102,7 @@ extern uint64_t m324_merges_parse_plan_v3(uint8_t *inp_ptr, size_t inp_len, uint
 extern uint32_t m324_merges_parse_plan_v3_abi(void);
 extern uint64_t m325_staged_batch_step_v2(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint32_t m325_staged_batch_step_v2_abi(void);
+extern uint64_t m330_spec_reply(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf10_inkling2_session(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf11_qwen35_session(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);
 extern uint64_t mf12_mistral5_execution_host(uint8_t *inp_ptr, size_t inp_len, uint8_t *out_ptr, size_t out_len, uint8_t *err_ptr, size_t err_len);

@@ -95,6 +95,7 @@ extern service BB88Bridge {
     fn prefill_stats(h: u64, mut out: [u64]) -> i32 = "bb_m89_prefill_stats";   // M101: the length-checked prompt-read-plan counters
     fn prefill_plan_submit(h: u64, calls: u64, chunk: u64, large: u64) -> i32 = "bb_m89_prefill_plan_submit";   // B27: the Blood plan submission; an old DLL without the symbol -> -1
     fn prefill_plan_of(h: u64, mut out: [u64]) -> i32 = "bb_m89_prefill_plan_of";   // B27: the plan-consumption witness [version, calls_last, chunk_last, source, blood_consumed, prefill_large]
+    fn spec_reply_of(h: u64, mut out: [u64]) -> i32 = "bb_m89_spec_reply_of";   // B27-SpecReplyOwner: the spec-reply decision witness [version, last_source, blood_windows]; an old DLL without the symbol -> -1
     fn generic_probe(pack: [u8], mut out: [u64], mut arch: [u8], mut err: [u8]) -> i32 = "bb_m89_generic_probe";   // M104
     fn adapter_names(mut out: [u8]) -> i32 = "bb_m89_adapter_names";   // M104
     fn release(h: u64) -> i32 = "bb_m89_release";
@@ -523,6 +524,13 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     // old shape - the witness is simply absent.
     let (plan_trusted, _plan_calls_last, _plan_chunk_last, plan_src, plan_blood) =
         if m89_blood_plan_enabled() { m89_plan_witness(h) } else { (false, 0u64, 0u64, 0u64, 0u64) };
+    // B27-SpecReplyOwner: the spec-reply decision witness (the bridge's bb88_spec_reply_of). The
+    // wire keys are opt-in gated the same way: opt-in off = the x_blood shape is byte-identical;
+    // on + trusted = spec_reply_source (0 native / 1 Blood consumed / 2 native fallback) +
+    // spec_reply_blood (the cumulative consumed window count). An old DLL (untrusted) keeps the
+    // old shape - the witness is simply absent.
+    let (spec_trusted, spec_src, spec_blood) =
+        if m89_spec_reply_enabled() { m89_spec_reply_witness(h) } else { (false, 0u64, 0u64) };
     // ---- the tail: the stream final flush + the final chunk + [DONE], or the one non-stream
     // JSON reply with usage (the M85 shape verbatim) ----
     let prompt_len = prompt.len();
@@ -574,8 +582,12 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
         let model_j = std.json.encode(alias);
         // B27-PrefillOwner: the opt-in plan keys ride the stream's x_blood (the default shape is
         // byte-identical: no plan keys when the opt-in is off or the witness is untrusted).
-        let xb = if plan_trusted {
+        let xb = if plan_trusted && spec_trusted {
+            "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood}"
+        } else if plan_trusted {
             "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood}"
+        } else if spec_trusted {
+            "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood}"
         } else {
             "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}"
         };
@@ -630,8 +642,12 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     let model_j = std.json.encode(alias);
     // B27-PrefillOwner: the opt-in plan keys ride the non-stream reply's x_blood.stats (the default
     // shape is byte-identical: no plan keys when the opt-in is off or the witness is untrusted).
-    let stats_j = if plan_trusted {
+    let stats_j = if plan_trusted && spec_trusted {
+        "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood}"
+    } else if plan_trusted {
         "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood}"
+    } else if spec_trusted {
+        "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood}"
     } else {
         "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}"
     };
@@ -2530,18 +2546,27 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                     // B27-PrefillOwner: under the plan opt-in (and a trusted witness) the JSON
                     // carries the plan-consumption keys; the default shape is byte-identical.
                     let dbg_s = m89_slot_debug_json(serial_slot, true);
-                    if m89_blood_plan_enabled() {
-                        let (ptrusted, pcl, pchl, psrc, pblood) = m89_plan_witness(h);
-                        if ptrusted {
-                            let cut = dbg_s.len() - 1u64;   // the object's closing brace
-                            let head_s = dbg_s[0..cut].clone();
-                            let outb: Vec<u8> = Vec.with_capacity(dbg_s.len() + 160u64);
-                            m85_push(mut outb, head_s);
-                            m85_push(mut outb, ",\"prefill_plan_calls_last\":$pcl,\"prefill_plan_chunk_last\":$pchl,\"prefill_plan_source\":$psrc,\"prefill_plan_blood\":$pblood}");
-                            m85_json_response(client, "200 OK", std.text.from_utf8_lossy(outb.view_of()));
-                            ChatHttp.close(client);
-                            continue;
+                    // B27-SpecReplyOwner: under the spec-reply opt-in (and a trusted witness) the
+                    // JSON carries the decision-source keys too; the default shape is byte-identical.
+                    let (dptrusted, pcl, pchl, psrc, pblood) =
+                        if m89_blood_plan_enabled() { m89_plan_witness(h) } else { (false, 0u64, 0u64, 0u64, 0u64) };
+                    let (dstrusted, dssrc, dsblood) =
+                        if m89_spec_reply_enabled() { m89_spec_reply_witness(h) } else { (false, 0u64, 0u64) };
+                    if (m89_blood_plan_enabled() && dptrusted) || (m89_spec_reply_enabled() && dstrusted) {
+                        let cut = dbg_s.len() - 1u64;   // the object's closing brace
+                        let head_s = dbg_s[0..cut].clone();
+                        let outb: Vec<u8> = Vec.with_capacity(dbg_s.len() + 220u64);
+                        m85_push(mut outb, head_s);
+                        if m89_blood_plan_enabled() && dptrusted {
+                            m85_push(mut outb, ",\"prefill_plan_calls_last\":$pcl,\"prefill_plan_chunk_last\":$pchl,\"prefill_plan_source\":$psrc,\"prefill_plan_blood\":$pblood");
                         }
+                        if m89_spec_reply_enabled() && dstrusted {
+                            m85_push(mut outb, ",\"spec_reply_source\":$dssrc,\"spec_reply_blood\":$dsblood");
+                        }
+                        m85_push(mut outb, "}");
+                        m85_json_response(client, "200 OK", std.text.from_utf8_lossy(outb.view_of()));
+                        ChatHttp.close(client);
+                        continue;
                     }
                     m85_json_response(client, "200 OK", dbg_s);
                     ChatHttp.close(client);

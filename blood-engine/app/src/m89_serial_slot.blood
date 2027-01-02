@@ -124,6 +124,28 @@ fn m89_plan_witness(h: u64) -> (bool, u64, u64, u64, u64) needs { BB88Bridge } {
     (true, out[1], out[2], out[3], out[4])
 }
 
+// ============================ B27-SpecReplyOwner: the Blood-owned spec-window reply decision ============================
+// M99's per-window pure reply arithmetic (the accepted-draft count, emit/keep, EOS, the remaining
+// token cap) lives in Blood (m330_spec_reply, blood_m193.dll); the bridge's mailbox loop consumes
+// it under BLOOD_M330_SPEC_REPLY=1 (exactly) ONLY when it is exactly the native M99 decision for
+// the same window - mismatch or a Blood failure falls back to the native decision (the bridge's
+// bb88_spec_reply_decide). Unset = the native bb88_spec_window_reply computation stands
+// (byte-identical, no Blood call). The witness mirrors the plan's: trusted = the DLL exported the
+// symbol AND the bridge answered (rc 0, version 1); untrusted (old DLL -> -1, short buffer -> 5) =
+// the witness is simply absent.
+fn m89_spec_reply_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_M330_SPEC_REPLY").unwrap_or("") == "1"
+}
+
+// the spec-reply decision witness: (trusted, last_source, blood_windows). last_source: 0 = the
+// native decision, 1 = the Blood m330 decision consumed, 2 = the native fallback.
+fn m89_spec_reply_witness(h: u64) -> (bool, u64, u64) needs { BB88Bridge } {
+    let out = Vec.filled<u64>(3, 0u64);
+    let rc = BB88Bridge.spec_reply_of(h, mut out.items.slice_mut(0u64, 3u64));
+    if rc != 0 || out[0] != 1u64 { return (false, 0u64, 0u64); }
+    (true, out[1], out[2])
+}
+
 fn m89_slot_idle() -> M89SerialSlot {
     M89SerialSlot { tag: 0u64, route: "", prompt_len: 0u64, max_new: 0u64, gen_count: 0u64,
                     state: 0u64, phase: MSS_IDLE, cancel_sent: false, cancel_mark: false, terminal: "" }
