@@ -246,9 +246,41 @@ fn q4_raw_serial_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:boo
     if ChatHttp.connected(client)!=1{return(h,true,metrics,slot);}
     let t_req=ChatHttp.monotonic_ms()*1_000_000u64;
     // M134-SERIAL: the single-slot record for the raw lane (route /v1/completions).
+    // B28 default flip: the same P2 read-only witnesses as the Responses lane run before the
+    // record is taken and before any SSE byte - a trusted snapshot lets Blood own the
+    // pre-admission judgment: a busy mailbox refuses 503 (the responses-lane shape, the raw
+    // lane's old busy status class), an out-of-vocabulary prompt refuses 400 with the bound
+    // (the responses-lane shape). Both carry NO bridge side effect and keep the handle. The
+    // open's return is honored: an occupied record is a busy refusal. No snapshot (old DLL)
+    // or explicit BLOOD_M134_SERIAL="0" = the old flat 503 enqueue-refusal path stands.
     if m89_serial_enabled(){
-        let (s_opened,_ok)=m89_slot_open(slot,tag,"/v1/completions",ids.len(),req.max_new);
+        let (trusted, p_state, _p_ring, p_vocab, p_pending, _p_cancel) = m89_admit_snapshot(h);
+        if trusted {
+            if m89_native_busy(p_state, p_pending) {
+                m85_error(client,"503 Service Unavailable","serial mailbox busy; the running request has not settled");
+                return(h,true,metrics,slot);
+            }
+            let vbad = false;
+            let vi = 0u64;
+            while vi < ids.len() {
+                if ids[vi] >= p_vocab { vbad = true; }
+                vi += 1;
+            }
+            if vbad {
+                let e: Vec<u8> = Vec.with_capacity(96u64);
+                m85_push(mut e, "prompt token id outside the bridge vocabulary (");
+                m85_push(mut e, std.json.encode(p_vocab));
+                m85_push(mut e, ")");
+                m85_error(client,"400 Bad Request",m85_bytes(e));
+                return(h,true,metrics,slot);
+            }
+        }
+        let (s_opened, ok) = m89_slot_open(slot,tag,"/v1/completions",ids.len(),req.max_new);
         slot=s_opened;
+        if !ok {
+            m85_error(client,"503 Service Unavailable","serial mailbox busy; the running request has not settled");
+            return(h,true,metrics,slot);
+        }
     }
     if BB88Bridge.enqueue(h,ib.view_of(),req.max_new)!=0{
         if m89_serial_enabled(){
