@@ -196,7 +196,9 @@ pub fn m285_mtp_draft(mut inp: [u8], mut out: [u8], mut err: [u8]) -> u64 {
             let in_place = m285_rd(inp, in_place_at + i * 8u64) != 0u64;
             let work_holds = m285_rd(inp, work_holds_at + i * 8u64) != 0u64;
             let view_ok = m285_rd(inp, view_ok_at + i * 8u64) != 0u64;
-            let bad = T < 1u64 || T > t_max || a >= T || !in_place || !work_holds || !view_ok;
+            // the per-slot window / position checks, as the stock slots.cpp:126-127 runs them: the slot's
+            // store held in the working K/V (work_holds) is a failure, not a pass condition.
+            let bad = T < 1u64 || T > t_max || a >= T || !in_place || work_holds || !view_ok;
             if bad {
                 m285_wr(mut out, 0u64, 0u64);
                 m285_wr(mut out, 8u64, 3u64);
