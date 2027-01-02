@@ -734,11 +734,11 @@ fn m89_parse_fixture() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
 // must hand the literal back to the reply parser. Output: {ids, decoded, malformed, finish_reason,
 // content, tool_calls}.
 fn m89_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
-    let use_m175 = m175_native_packread();
-    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
-    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    // B28: the Qwen4 promotion - Blood-first default with the measured native fallback
+    // (mode 0/1 verbatim; the chain marks every native retry on stdout).
+    let mode = m175_packread_mode();
+    let (use_m175, id, pack) = m175_promotion_open_inspect(std.bytes.of_str(path), mode, false, false, false, false)?;
     defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
-    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
     let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();
     let tok = tokenizer_for(mut reg, id, pack)?;
@@ -798,11 +798,10 @@ fn m89_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, 
 // printed raw (data: lines, no socket). The stream counterpart of m89tok - it proves the buffered
 // tool_calls lane on the real tokenizer without a GPU.
 fn m89_stream_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
-    let use_m175 = m175_native_packread();
-    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
-    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    // B28: the Qwen4 promotion chain (see m89_tok_fixture).
+    let mode = m175_packread_mode();
+    let (use_m175, id, pack) = m175_promotion_open_inspect(std.bytes.of_str(path), mode, false, false, false, false)?;
     defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
-    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
     let use_blood_reg = m180_blood_reg(M180_FAM_QWEN4);
     let reg = m180_make_reg();
     let tok = tokenizer_for(mut reg, id, pack)?;
@@ -2616,11 +2615,13 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
 
 fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
     needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, MuseTok, GemmaTok, MistralTok, GlmTok, FlashTok, FamilyUtilTok, Ds41Tok, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
-    let use_m175 = m175_native_packread();
-    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
-    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    // B28: the Qwen4 promotion - the serial chat entry (m89chat/m89real) loads through the Blood
+    // m175 reader by default (Blood-first, measured native fallback); =1 stays the verbatim
+    // all-family opt-in, =0 demotes to the native path. The chat-mode admission args are the same
+    // for both readers (the c1500c5bb mirror): flash_chat=true, real, real && flash_real_requested().
+    let mode = m175_packread_mode();
+    let (use_m175, id, pack) = m175_promotion_open_inspect(std.bytes.of_str(path), mode, true, true, real, real && flash_real_requested())?;
     defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
-    let pack = if use_m175 { m175_inspect_chat_mode(id,true,real,real && flash_real_requested())? } else { inspect_chat_mode(id,true,real,real && flash_real_requested())? };
     // Inkling has its own strict metadata/layout/tokenizer owner. Dispatch before
     // generic registry layout reads (which have no scoped size proof).
     let ink_kv=pack.meta.get_view("gguf_kv")??std.json.Value.Null;
@@ -2985,11 +2986,11 @@ fn m89_bench_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, re
 
 fn m89_bench_serve_local(path: str, real: bool) -> u8
     needs { PackIO, M175Pack, TextTok, M135Reg, ChatHttp, BB88Bridge, M161Pipeline, M171Vision, M169Stb, M303Video, M263SerialStats, std.sys.Stdio, std.sys.Env, NatTransport } fails { Invalid, std.sys.IoError } {
-    let use_m175 = m175_native_packread();
-    let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
-    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    // B28: the Qwen4 promotion chain (see m89_chat_serve_local) - the raw bench arm is part of
+    // the Qwen4 chain (its tokenizer_for gate is pre=qwen4).
+    let mode = m175_packread_mode();
+    let (use_m175, id, pack) = m175_promotion_open_inspect(std.bytes.of_str(path), mode, false, false, false, false)?;
     defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
-    let pack = if use_m175 { m175_inspect(id)? } else { inspect(id)? };
     // M332: the bench context is the named validated opt-in (BLOOD_M89_BENCH_CONTEXT, default the legacy
     // 66661 unchanged). It is propagated through open/reopen + the request bound, so the native effective
     // context (o.max_context, which the engine logs) agrees with the bench arm - setting it to 4096 makes

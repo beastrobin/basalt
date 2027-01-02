@@ -112,13 +112,88 @@ fn m175_read(id: u64, offset: u64, length: u64) -> Vec<u8> needs { M175Pack } fa
     data
 }
 
-// m175_inspect_chat_mode: the pack.blood inspect()/inspect_chat_mode() parse, verbatim, on the m175
-// reader. Same BASALTMF header gate, same section table walk (name NUL+padding, offset>=ALIGN+
-// aligned+<=file_size, bytes<=file_size-offset, duplicate/overlap), same meta JSON + flash_chat
-// admission branch (the real gate + the mock tokenizer-only whitelist) + qwen4exp geometry +
-// experts.layout directory check + the generic path. The serial Chat entry (m89_chat_serve_local)
-// drives inspect_chat_mode(id,true,...); under BLOOD_M175_NATIVE_PACKREAD it must get the SAME
-// admission, not the plain inspect() shape.
+// B28 Qwen4 promotion: the Qwen4 chain's normal entry is the Blood m175 reader. The mode selector
+// keeps the two pre-existing flag states verbatim (=1 the global all-family opt-in, unset/anything
+// else-but-0 the pre-B28 default) and adds the promotion stage: with BLOOD_M175_NATIVE_PACKREAD
+// unset the Qwen4 entries (m89chat serial, m89tok, m89stream, m135tok, m89bench) load through the
+// Blood m175 reader by default; BLOOD_M175_NATIVE_PACKREAD=0 explicitly demotes the whole chain
+// back to the native pack_file.c path. BLOOD_M175_FALLBACK_WITNESS=1 forces the promotion stage's
+// Blood-first open to fail so the measured native fallback is exercised on demand (promotion stage
+// only; =1 and =0 keep their verbatim paths).
+fn m175_qwen4_promotion() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M175_NATIVE_PACKREAD").unwrap_or("");
+    v != "0"
+}
+
+fn m175_fallback_witness() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M175_FALLBACK_WITNESS").unwrap_or("");
+    v == "1"
+}
+
+// 0 = native (demoted), 1 = Blood opt-in (=1, verbatim), 2 = Qwen4 promotion (Blood-first default).
+fn m175_packread_mode() -> u64 needs { std.sys.Env } {
+    if m175_native_packread() { return 1u64; }
+    if m175_qwen4_promotion() { return 2u64; }
+    return 0u64;
+}
+
+// The promotion chain: one handle at a time, Blood-first with the measured native fallback. Mode 0
+// and mode 1 are the pre-B28 paths verbatim (open failure -> pack_open; parse refusal propagates).
+// Mode 2: a Blood open failure retries native before the entry fails; a Blood parse refusal closes
+// the Blood handle, reopens native and re-parses there - the native cause is what propagates (the
+// parse is a verbatim mirror, so a same-file refusal is the same-cause error the default path gives).
+// Every native retry marks stdout once, so the fallback is greppable in the arm logs.
+fn m175_promotion_open_inspect(path: [u8], mode: u64, chat_mode: bool, flash_chat: bool, real: bool, real_approved: bool) -> (bool, u64, Pack)
+    needs { PackIO, M175Pack, std.sys.Stdio } fails { Invalid } {
+    if mode == 0u64 {
+        let nid = PackIO.open(path);
+        if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
+        let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
+        return (false, nid, npack);
+    }
+    if mode == 1u64 {
+        let bid = m175_open(path);
+        if bid == 0u64 { fail Invalid { reason: "pack_open" }; }
+        let bpack = if chat_mode { m175_inspect_chat_mode(bid,flash_chat,real,real_approved)? } else { m175_inspect(bid)? };
+        return (true, bid, bpack);
+    }
+    if m175_fallback_witness() {
+        let nid = PackIO.open(path);
+        if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
+        let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
+        output("[m175-promotion] blood-first forced down, native fallback\n") catch { std.sys.IoError { .. } => {} };
+        return (false, nid, npack);
+    }
+    let bid = m175_open(path);
+    if bid == 0u64 {
+        let nid = PackIO.open(path);
+        if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
+        let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
+        output("[m175-promotion] blood open refused, native fallback\n") catch { std.sys.IoError { .. } => {} };
+        return (false, nid, npack);
+    }
+    let bpack = try {
+        let p = if chat_mode { m175_inspect_chat_mode(bid,flash_chat,real,real_approved)? } else { m175_inspect(bid)? };
+        (true, bid, p)
+    } catch {
+        Invalid { blood_reason } => {
+            let _fc = m175_close(bid);
+            let nid = PackIO.open(path);
+            if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
+            let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
+            output("[m175-promotion] blood parse refused ($blood_reason), native fallback\n") catch { std.sys.IoError { .. } => {} };
+            (false, nid, npack)
+        }
+    };
+    (true, bid, bpack)
+}
+
+// m175_inspect_chat_mode: the pack.blood inspect_chat_mode() parse, verbatim, on the m175 reader
+// (the c1500c5bb serial-admission mirror). Same BASALTMF header gate, same section table walk
+// (name NUL+padding, offset>=ALIGN+aligned+<=file_size, bytes<=file_size-offset, duplicate/overlap),
+// same meta JSON, same flash_chat admission (real: the pinned 132367747589/18-section/67948118016
+// gate; mock: the six-section tokenizer-only whitelist), same qwen4exp geometry + experts.layout
+// directory check, same generic path.
 fn m175_inspect_chat_mode(id: u64, flash_chat: bool, real: bool, real_approved: bool) -> Pack needs { M175Pack } fails { Invalid } {
     let file_size = M175Pack.size(id);
     let buffer = m175_read(id, 0u64, HEADER)?;
