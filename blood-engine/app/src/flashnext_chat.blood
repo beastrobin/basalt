@@ -223,7 +223,7 @@ fn flash_serve_local(id:u64,pack:Pack,path:str,real:bool,alias_in:str)->u8
     if (kv.get_view("tokenizer.ggml.pre") ?? std.json.Value.Null).as_str().unwrap_or("")!="qwen35" {fail Invalid {reason:"flashnext_profile"};}
     if kv.get_view("tokenizer.chat_protocol") is .Some(x) {if (x.as_str() ?? "")!="qwen" {fail Invalid {reason:"flashnext_protocol"};}}
     if real {
-        let hdr=range(id,0u64,65536u64)?;
+        let hdr=if m175_native_packread(){m175_read(id,0u64,65536u64)?}else{range(id,0u64,65536u64)?};
         let md=tokenizer_table(id,pack,"meta",16777216u64)?;
         let lay=tokenizer_table(id,pack,"experts.layout",4096u64)?;
         let idx=tokenizer_table(id,pack,"dense.index",131072u64)?;

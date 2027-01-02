@@ -2509,7 +2509,7 @@ fn m89_chat_serve_local(path: str, real: bool, alias: str) -> u8
     let id = if use_m175 { m175_open(std.bytes.of_str(path)) } else { PackIO.open(std.bytes.of_str(path)) };
     if id == 0u64 { fail Invalid { reason: "pack_open" }; }
     defer { if use_m175 { let _f = m175_close(id); } else { let _f = PackIO.close(id); } }
-    let pack = if use_m175 { m175_inspect(id)? } else { inspect_chat_mode(id,true,real,real && flash_real_requested())? };
+    let pack = if use_m175 { m175_inspect_chat_mode(id,true,real,real && flash_real_requested())? } else { inspect_chat_mode(id,true,real,real && flash_real_requested())? };
     // Inkling has its own strict metadata/layout/tokenizer owner. Dispatch before
     // generic registry layout reads (which have no scoped size proof).
     let ink_kv=pack.meta.get_view("gguf_kv")??std.json.Value.Null;
