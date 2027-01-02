@@ -320,3 +320,91 @@ fn ernie_util_turn(tok:u64,vocab:u64,client:u64,path:str,raw:[u8],alias:str)
     let .Some(ids)=family_util_encode(tok,prompt,true,vocab) else{m85_error(client,"400 Bad Request","tokenizer refused prompt");return;};
     m85_json_response(client,"200 OK","{\"input_tokens\":${ids.len()}}");
 }
+
+// B.29: DeepSeek4.1's bounded CPU text utilities. The registered DS41 text owner
+// (ds41_chat.blood) holds the stock joyai tokenizer (pretok_joyai, ordered merges,
+// validated DSML framing specials, metadata BOS/EOS) and the same plain no-think
+// renderer as its chat lane (ds41_render). These utilities render/count only -
+// they never call generation, enqueue a slot or touch the bridge.
+fn ds41_util_messages(tok:u64,messages:std.json.Value,count:bool)->bool needs {Ds41Tok} {
+    if !messages.is_array()||messages.len()==0u64||messages.len()>16u64{return false;}
+    let total=0u64;
+    for i in 0u64..messages.len(){
+        let m=messages.at_view(i)??std.json.Value.Null;
+        if !m.is_object(){return false;}
+        // Owner's own normalization: developer/later system -> user in place.
+        let rv=(m.get_view("role")??std.json.Value.Null).as_str()??"";
+        let role=if rv=="developer"||rv=="system"{if i==0u64{"system"}else{"user"}}else{rv};
+        if role!="system"&&role!="user"&&role!="assistant"{return false;}
+        if count&&role=="system"{return false;}
+        if i+1u64==messages.len()&&role!="user"{return false;}
+        if i==0u64&&role=="assistant"{return false;}
+        let .Some(t)=(m.get_view("content")??std.json.Value.Null).as_str() else{return false;};
+        if t.len()>FAMILY_UTIL_CAP-total||t.contains("\0")||!family_util_literal_safe(t)||Ds41Tok.safe(tok,std.bytes.of_str(t))!=1{return false;}
+        total+=t.len();
+        let keys=2u64;
+        if m.get_view("reasoning_content") is .Some(rc){
+            if role!="assistant"{return false;}
+            let .Some(rs)=rc.as_str() else{return false;}
+            if rs.len()>FAMILY_UTIL_CAP-total||rs.contains("\0")||!family_util_literal_safe(rs)||Ds41Tok.safe(tok,std.bytes.of_str(rs))!=1{return false;}
+            total+=rs.len();
+            keys+=1u64;
+        }
+        if m.len()!=keys{return false;}
+    }
+    true
+}
+fn ds41_util_render(tok:u64,body:std.json.Value,alias:str,count:bool)->(Option<str>,str) needs {Ds41Tok} {
+    let messages=body.get_view("messages")??std.json.Value.Null;
+    if !messages.is_array(){return(.None,"not-array");}
+    if !ds41_util_messages(tok,messages,count){return(.None,"messages-refused");}
+    let fields=1u64;
+    if body.get_view("model") is .Some(model){
+        fields+=1u64;if (model.as_str()?? "")!=alias{return(.None,"model-mismatch");}
+    }
+    if count{
+        fields+=1u64;
+        let t=body.get_view("thinking")??std.json.Value.Null;
+        if !t.is_object()||t.len()!=1u64||((t.get_view("type")??std.json.Value.Null).as_str()?? "")!="disabled"{return(.None,"thinking-not-disabled");}
+        if body.get_view("system") is .Some(sys){
+            fields+=1u64;
+            let .Some(s)=sys.as_str() else{return(.None,"system-not-str");}
+            if s.len()>FAMILY_UTIL_CAP||s.contains("\0")||!family_util_literal_safe(s)||s.starts_with("x-anthropic-billing-header:")||Ds41Tok.safe(tok,std.bytes.of_str(s))!=1{return(.None,"system-refused");}
+            if !s.is_empty(){
+                if messages.len()==16u64{return(.None,"system-no-room");}
+                let parts:Vec<u8>=Vec.new();
+                let q=std.json.encode(s);
+                m85_push(mut parts,"[{\"role\":\"system\",\"content\":$q},");
+                let rest=std.json.encode(messages);
+                m85_push(mut parts,std.text.from_utf8_slice(std.bytes.of_str(rest)[1u64..rest.len()])??"");
+                messages=std.json.Value.parse(std.text.from_utf8_slice(parts.view_of())?? "")??std.json.Value.Null;
+                if !ds41_util_messages(tok,messages,false){return(.None,"system-history-refused");}
+            }
+        }
+    }else{
+        // /apply-template: the owner's own explicit no-think control. The DS41
+        // plain lane has no thinking mode: enable_thinking must be present and false.
+        let .Some(t)=body.get_view("enable_thinking") else{return(.None,"no-explicit-thinking-control");};
+        fields+=1u64;
+        let .Some(x)=t.as_bool() else{return(.None,"thinking-not-bool");}
+        if x{return(.None,"thinking-not-disabled");}
+    }
+    if body.len()!=fields{return(.None,"field-count");}
+    let .Some(prompt)=ds41_render(tok,messages) else{return(.None,"render-refused");}
+    if prompt.len()>FAMILY_UTIL_CAP{return(.None,"prompt-oversize");}
+    (.Some(prompt),"ok")
+}
+fn ds41_util_turn(tok:u64,client:u64,path:str,raw:[u8],alias:str)
+    needs {Ds41Tok,FamilyUtilTok,ChatHttp} {
+    let vocab=Ds41Tok.vocab(tok);
+    let text=std.text.from_utf8_slice(raw) catch {std.Malformed{..}=>{m85_error(client,"400 Bad Request","invalid UTF-8");return;}};
+    let body=std.json.Value.parse(text)??std.json.Value.Null;
+    if !body.is_object(){m85_error(client,"400 Bad Request","JSON object required");return;}
+    if path=="/tokenize"||path=="/detokenize"{family_util_raw_turn(tok,vocab,client,path,body);return;}
+    let count=path!="/apply-template";
+    let (prompt,reason)=ds41_util_render(tok,body,alias,count);
+    let .Some(prompt)=prompt else{m85_error(client,"400 Bad Request","DS41 util refused: ${reason}");return;};
+    if !count{let out=std.json.encode(prompt);m85_json_response(client,"200 OK","{\"prompt\":$out}");return;}
+    let .Some(ids)=family_util_encode(tok,prompt,true,vocab) else{m85_error(client,"400 Bad Request","tokenizer refused prompt");return;};
+    m85_json_response(client,"200 OK","{\"input_tokens\":${ids.len()}}");
+}
