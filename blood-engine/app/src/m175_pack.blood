@@ -144,7 +144,7 @@ fn m175_packread_mode() -> u64 needs { std.sys.Env } {
 // parse is a verbatim mirror, so a same-file refusal is the same-cause error the default path gives).
 // Every native retry marks stdout once, so the fallback is greppable in the arm logs.
 fn m175_promotion_open_inspect(path: [u8], mode: u64, chat_mode: bool, flash_chat: bool, real: bool, real_approved: bool) -> (bool, u64, Pack)
-    needs { PackIO, M175Pack, std.sys.Stdio } fails { Invalid } {
+    needs { PackIO, M175Pack, std.sys.Stdio, std.sys.Env } fails { Invalid } {
     if mode == 0u64 {
         let nid = PackIO.open(path);
         if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
