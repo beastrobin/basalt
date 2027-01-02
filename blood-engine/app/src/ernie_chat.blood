@@ -1,0 +1,234 @@
+namespace bbm5a
+
+// First bounded ERNIE5.5 text owner. It has its own stock tokenizer profile,
+// no Qwen template/IDs, no tool execution, media, or multi-slot claims.
+struct ErnieTextRequest {prompt:str,max_new:u64,stream:bool,thinking:bool}
+
+fn ernie_data(tok:u64,s:str)->bool needs {TextTok}{
+    if s.len()>8192u64||s.contains("\0")||s.contains("<|")||s.contains("<ernie:")||s.contains("</ernie:")||
+       s.contains("<think>")||s.contains("</think>")||s.contains("<tool_call>")||s.contains("</tool_call>")||
+       s.contains("<tool_response>")||s.contains("</tool_response>"){return false;}
+    s.is_empty()||TextTok.ernie_plain(tok,std.bytes.of_str(s))==1
+}
+
+fn ernie_text_req(tok:u64,raw:str,alias:str)->Option<ErnieTextRequest> needs {TextTok}{
+    let b=std.json.Value.parse(raw)??std.json.Value.Null;
+    if !b.is_object(){return .None;}
+    let ms=b.get_view("messages")??std.json.Value.Null;
+    if !ms.is_array()||ms.len()==0u64||ms.len()>16u64{return .None;}
+    let fields=1u64;let thinking=true;let effort="high";let stream=false;let max_new=0u64;
+    if b.get_view("model") is .Some(m){fields+=1u64;if (m.as_str()??"")!=alias{return .None;}}
+    if b.get_view("enable_thinking") is .Some(v){fields+=1u64;let .Some(x)=v.as_bool() else{return .None;};thinking=x;}
+    if b.get_view("reasoning_effort") is .Some(v){fields+=1u64;let .Some(x)=v.as_str() else{return .None;};
+        if x=="none"{thinking=false;}else if x=="high"||x=="medium"||x=="low"{effort=x.clone();}else{return .None;}
+    }
+    if b.get_view("stream") is .Some(v){fields+=1u64;let .Some(x)=v.as_bool() else{return .None;};stream=x;}
+    if b.get_view("temperature") is .Some(v){fields+=1u64;if (v.as_f64()??-1.0f64)!=0.0f64{return .None;}}
+    if b.get_view("n") is .Some(v){fields+=1u64;if std.json.encode(v)!="1"{return .None;}}
+    if b.get_view("max_tokens") is .Some(v){fields+=1u64;max_new=v.as_u64()??0u64;if std.json.encode(v)!="$max_new"{return .None;}}
+    if b.get_view("max_completion_tokens") is .Some(v){fields+=1u64;if b.get_view("max_tokens") is .Some(_){return .None;};
+        max_new=v.as_u64()??0u64;if std.json.encode(v)!="$max_new"{return .None;}
+    }
+    if b.get_view("temperature") is .None{return .None;}
+    if b.len()!=fields||max_new==0u64||max_new>256u64{return .None;}
+    let last=ms.at_view(ms.len()-1u64)??std.json.Value.Null;
+    if ((last.get_view("role")??std.json.Value.Null).as_str()??"")!="user"{return .None;}
+    let header=Vec.with_capacity<u8>(256u64);let body=Vec.with_capacity<u8>(512u64);
+    m85_push(mut header,"<|ERNIE_MASK|><|ernie:im_start|>system\n");
+    let total=0u64;
+    for i in 0u64..ms.len(){
+        let m=ms.at_view(i)??std.json.Value.Null;
+        if !m.is_object()||m.len()!=2u64{return .None;}
+        let role=(m.get_view("role")??std.json.Value.Null).as_str()??"";
+        let .Some(text)=(m.get_view("content")??std.json.Value.Null).as_str() else{return .None;};
+        if text.len()>8192u64-total||!ernie_data(tok,text){return .None;};total+=text.len();
+        if role=="system"&&i==0u64{
+            m85_push(mut header,"<ernie:system_setting>\n");m85_push(mut header,text);m85_push(mut header,"\n</ernie:system_setting>\n");
+        }else if role=="user"||role=="assistant"||role=="system"{
+            // ERNIE's stock OpenAI normalization remaps a later system to user.
+            let r=if role=="system"{"user"}else{role};
+            if body.len()>0u64{m85_push(mut body,"\n");}
+            m85_push(mut body,"<|ernie:im_start|>");m85_push(mut body,r);m85_push(mut body,"\n");
+            if r=="assistant"{m85_push(mut body,"<ernie:think></ernie:think>");}
+            m85_push(mut body,text);m85_push(mut body,"<|ernie:im_end|>");
+        }else{return .None;}
+    }
+    m85_push(mut header,"<ernie:global_setting>");
+    if thinking{m85_push(mut header,"\nreasoning_effort=");m85_push(mut header,effort);}
+    m85_push(mut header,"\n</ernie:global_setting><|ernie:im_end|>\n");
+    for x in body{header.push(x);}
+    m85_push(mut header,"\n<|ernie:im_start|>assistant\n<ernie:think>");
+    if !thinking{m85_push(mut header,"</ernie:think>");}
+    if header.len()>8192u64{return .None;}
+    .Some(ErnieTextRequest{prompt:m85_bytes(header),max_new,stream,thinking})
+}
+
+fn ernie_encode(tok:u64,text:str)->(Vec<u32>,bool) needs {TextTok}{
+    let buf=Vec.filled<u32>(8192u64,0u32);
+    let n=TextTok.encode_chat(tok,std.bytes.of_str(text),mut buf.items.slice_mut(0u64,8192u64));
+    let out=Vec.with_capacity<u32>(0u64);
+    if n<=0||n.to_u64()>8192u64{return(out,false);}
+    for i in 0u64..n.to_u64(){out.push(buf[i]);}
+    (out,true)
+}
+
+struct ErnieReply {utf:Q35RawUtf8,held:Vec<u8>,content:Vec<u8>,reason:Vec<u8>,thinking:bool,stop:bool,logical:u64}
+fn ernie_emit(mut st:ErnieReply,bytes:[u8],client:u64,stream:bool,tag:u64,created:u64,alias:str)->bool needs {ChatHttp}{
+    if bytes.len()==0u64{return true;}
+    if bytes.len()>1048576u64-st.content.len()-st.reason.len(){return false;}
+    if st.thinking{for x in bytes{st.reason.push(x);}}else{for x in bytes{st.content.push(x);}}
+    if !stream{return true;}
+    let j=std.json.encode(std.text.from_utf8_lossy(bytes));
+    let d=if st.thinking{"{\"reasoning_content\":$j}"}else{"{\"content\":$j}"};
+    m85_sse_chunk(client,tag,created,d,alias)
+}
+
+// Stock no-tools ERNIE parser recognizes literal think delimiters incrementally,
+// including reopened reasoning and markers split across ordinary token bytes.
+fn ernie_feed(mut st:ErnieReply,bytes:[u8],final:bool,client:u64,stream:bool,tag:u64,created:u64,alias:str)->bool needs {ChatHttp}{
+    let a=std.bytes.of_str("<ernie:think>");let z=std.bytes.of_str("</ernie:think>");
+    let all=Vec.with_capacity<u8>(st.held.len()+bytes.len());
+    for x in st.held{all.push(x);};for x in bytes{all.push(x);};st.held.clear();
+    let p=0u64;let start=0u64;
+    while p<all.len(){
+        let left=all.len()-p;
+        let op=left>=a.len()&&q4_raw_at(all.view_of(),p,a,a.len());
+        let cl=left>=z.len()&&q4_raw_at(all.view_of(),p,z,z.len());
+        if op||cl{
+            if !ernie_emit(mut st,all.view_of()[start..p],client,stream,tag,created,alias){return false;}
+            if cl{st.thinking=false;p+=z.len();}else{st.thinking=true;p+=a.len();}
+            start=p;
+        }else if !final&&((left<a.len()&&q4_raw_at(all.view_of(),p,a,left))||(left<z.len()&&q4_raw_at(all.view_of(),p,z,left))){
+            if !ernie_emit(mut st,all.view_of()[start..p],client,stream,tag,created,alias){return false;}
+            for x in all.view_of()[p..all.len()]{st.held.push(x);};return true;
+        }else{p+=1u64;}
+    }
+    ernie_emit(mut st,all.view_of()[start..all.len()],client,stream,tag,created,alias)
+}
+
+fn ernie_finish(st:ErnieReply,client:u64,req:ErnieTextRequest,tag:u64,created:u64,alias:str,np:u64)->bool needs {ChatHttp}{
+    let f=if st.stop{"\"stop\""}else{"\"length\""};
+    let n=st.logical;let sum=np+n;let mj=std.json.encode(alias);
+    let usage="{\"prompt_tokens\":$np,\"completion_tokens\":$n,\"total_tokens\":$sum}";
+    if req.stream{
+        let line="data: {\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":$mj,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":$f}],\"usage\":$usage}\n\n";
+        return ChatHttp.send(client,std.bytes.of_str(line),M136_SEND_TIMEOUT_MS)==1&&ChatHttp.send(client,std.bytes.of_str("data: [DONE]\n\n"),M136_SEND_TIMEOUT_MS)==1;
+    }
+    let c=if st.content.len()==0u64{"null"}else{std.json.encode(std.text.from_utf8_lossy(st.content.view_of()))};
+    let r=std.json.encode(std.text.from_utf8_lossy(st.reason.view_of()));
+    let rr=if st.reason.len()>0u64{",\"reasoning_content\":$r"}else{""};
+    let j="{\"id\":\"chatcmpl-m85-$tag\",\"object\":\"chat.completion\",\"created\":$created,\"model\":$mj,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$c$rr},\"finish_reason\":$f}],\"usage\":$usage}";
+    m85_json_response(client,"200 OK",j);true
+}
+
+fn ernie_turn(tok:u64,nv:u64,stops:Vec<u32>,h:u64,client:u64,path:str,real:bool,body:[u8],tag:u64,alias:str)->(u64,bool)
+    needs {TextTok,ChatHttp,BB88Bridge,std.sys.Env}{
+    let raw=std.text.from_utf8_slice(body)??"";
+    let .Some(req)=ernie_text_req(tok,raw,alias) else{m85_error(client,"400 Bad Request","unsupported ERNIE bounded plain text request");return(h,true);};
+    let (ids,ok)=ernie_encode(tok,req.prompt);let ctx=m126_chat_context();
+    if !ok||ctx<8u64||ids.len()>ctx-8u64||req.max_new>ctx-8u64-ids.len(){m85_error(client,"400 Bad Request","ERNIE prompt exceeds context or encode failed");return(h,true);}
+    if ChatHttp.connected(client)!=1{return(h,true);}
+    if BB88Bridge.enqueue(h,ids.view_of(),req.max_new)!=0{m85_error(client,"503 Service Unavailable","ERNIE native enqueue refused");return(h,true);}
+    let created=ChatHttp.epoch();
+    let st=ErnieReply{utf:Q35RawUtf8{pending:Vec.with_capacity<u8>(4u64),want:0u64},held:Vec.new(),content:Vec.new(),reason:Vec.new(),thinking:req.thinking,stop:false,logical:0u64};
+    let gone=req.stream&&(!q4_raw_header(client)||!m85_sse_chunk(client,tag,created,"{\"role\":\"assistant\"}",alias));
+    let failed=false;let drained=false;let native_n=0u64;let progress=ChatHttp.monotonic_ms();let last_send=progress;
+    let scratch=Vec.filled<u32>(64u64,0u32);let bytes=Vec.filled<u8>(65536u64,0u8);let one=Vec.filled<u32>(1u64,0u32);
+    while !gone&&!failed&&!drained{
+        if ChatHttp.connected(client)!=1{gone=true;break;}
+        let rc=BB88Bridge.poll(h,mut scratch.items.slice_mut(0u64,64u64));
+        if rc<0{failed=true;break;}
+        let state=rc.to_u64()/1000000u64;let n=rc.to_u64()%1000000u64;
+        if state<2u64||state>4u64||n>64u64||native_n>req.max_new||n>req.max_new-native_n{failed=true;break;}
+        if n>0u64{progress=ChatHttp.monotonic_ms();last_send=progress;}
+        if ChatHttp.monotonic_ms()-progress>120000u64{failed=true;break;}
+        for i in 0u64..n{
+            native_n+=1u64;
+            let tid=scratch[i];
+            if !failed&&!gone&&!st.stop{
+                if tid.to_u64()>=nv{failed=true;}
+                else{
+                    st.logical+=1u64;
+                    if tid==stops[0]||tid==stops[1]{st.stop=true;}
+                    else{
+                        one[0]=tid;
+                        let q=TextTok.decode_raw(tok,one.view_of(),mut bytes.items.slice_mut(0u64,65536u64));
+                        if q<0||q.to_u64()>65536u64{failed=true;}
+                        else{
+                            let complete=q35_raw_utf8(mut st.utf,bytes.view_of()[0u64..q.to_u64()]);
+                            if !ernie_feed(mut st,complete.view_of(),false,client,req.stream,tag,created,alias){if ChatHttp.connected(client)!=1{gone=true;}else{failed=true;}}
+                        }
+                    }
+                }
+            }
+        }
+        if gone||failed{break;}
+        if (state==3u64||state==4u64)&&n==0u64{
+            drained=true;
+            if state==4u64||(!st.stop&&native_n!=req.max_new){failed=true;}
+        }else if req.stream&&ChatHttp.monotonic_ms()-last_send>=2000u64{
+            if ChatHttp.send(client,std.bytes.of_str(": keep-alive\n\n"),M136_SEND_TIMEOUT_MS)!=1{gone=true;}
+            else{last_send=ChatHttp.monotonic_ms();}
+        }
+    }
+    if !gone&&!failed&&drained{
+        let empty=Vec.with_capacity<u8>(0u64);
+        if ernie_feed(mut st,empty.view_of(),true,client,req.stream,tag,created,alias){let _sent=ernie_finish(st,client,req,tag,created,alias,ids.len());}
+    }else if !gone{m170_tools_terminal_error(client,req.stream,"502 Bad Gateway","ERNIE native generation failed");}
+    if drained{return(h,true);}
+    m89_serial_after_client_gone(h,path,real,ctx,256u64)
+}
+
+fn ernie_serve_local(path:str,real:bool,alias:str)->u8
+    needs {PackIO,M175Pack,TextTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError}{
+    // Real ERNIE capacity/peer mode is not established for this frontend.
+    // Keep the real route closed; never relax the existing native pin or load gate.
+    if real{fail Invalid{reason:"ERNIE real chat capacity validation pending"};}
+    let use_m175=m175_native_packread();let id=if use_m175{m175_open(std.bytes.of_str(path))}else{PackIO.open(std.bytes.of_str(path))};
+    if id==0u64{fail Invalid{reason:"ERNIE metadata unavailable"};}
+    defer{if use_m175{let _x=m175_close(id);}else{let _x=PackIO.close(id);}}
+    let pack=if use_m175{m175_inspect(id)?}else{inspect(id)?};
+    let kv=pack.meta.get_view("gguf_kv")??std.json.Value.Null;
+    let nv=(kv.get_view("ernie55.vocab_size")??std.json.Value.Null).as_u64()??0u64;
+    if ((kv.get_view("general.architecture")??std.json.Value.Null).as_str()??"")!="ernie55"||nv<256u64||nv>524288u64{fail Invalid{reason:"ERNIE metadata invalid"};}
+    let raw=tokenizer_table(id,pack,"tokenizer/tokenizer.json",65536u64)?;
+    let m=std.json.Value.parse(utf8(raw.view_of())?)??std.json.Value.Null;
+    if ((m.get_view("pre")??std.json.Value.Null).as_str()??"")!="ernie55"||((m.get_view("model")??std.json.Value.Null).as_str()??"")!="gpt2"||
+       ((m.get_view("vocab_size")??std.json.Value.Null).as_u64()??0u64)!=nv||((m.get_view("add_bos_token")??std.json.Value.Null).as_bool()??true){fail Invalid{reason:"ERNIE tokenizer profile"};}
+    let vocab=tokenizer_table(id,pack,"tokenizer/vocab.json",16777216u64)?;
+    let merges=tokenizer_table(id,pack,"tokenizer/merges.txt",16777216u64)?;
+    let types=tokenizer_table(id,pack,"tokenizer/token_type.json",2097152u64)?;
+    let tok=TextTok.open_ernie(vocab.view_of(),merges.view_of(),types.view_of(),nv);
+    if tok==0u64{fail Invalid{reason:"ERNIE tokenizer load"};}
+    defer{TextTok.close(tok);}
+    let (a,ao)=ernie_encode(tok,"<|ernie:im_end|>");let(z,zo)=ernie_encode(tok,"<|ERNIE_MASK|>");
+    if !ao||!zo||a.len()!=1u64||z.len()!=1u64||a[0]==z[0]{fail Invalid{reason:"ERNIE stop tokens"};}
+    let stops=Vec.with_capacity<u32>(2u64);stops.push(a[0]);stops.push(z[0]);
+    let ctx=m126_chat_context();let(h0,_load)=m89_open_bridge(path,real,ctx,256u64)?;
+    let h=h0;
+    let port=m136_resolve_port().to_u64();
+    if port==0u64{let _r=BB88Bridge.release(h);fail Invalid{reason:"loopback_listen"};}
+    let listener=ChatHttp.listen(port.to_u32());
+    if listener==0u64{let _r=BB88Bridge.release(h);fail Invalid{reason:"loopback_listen"};}
+    defer{ChatHttp.close(listener);}
+    let name=if alias.is_empty(){"ernie55-blood-chat"}else{alias};
+    let tag=0u64;let result=0u8;
+    while true{
+        let c=ChatHttp.accept(listener,0u32);
+        if c==18446744073709551615u64{break;}
+        if c==0u64{result=4u8;break;}
+        tag+=1u64;
+        let buf=Vec.with_capacity<u8>(0u64);
+        let(code,req,_rest)=nt_read_request(c,mut buf,port,524288u64);
+        if code!=0{nt_send_status_error(c,code);}
+        else if req.path=="/v1/models"{
+            if req.method!="GET"{nt_405(c,"GET",false);}else{let nj=std.json.encode(name);m85_json_response(c,"200 OK","{\"object\":\"list\",\"data\":[{\"id\":$nj,\"object\":\"model\",\"owned_by\":\"local-prototype\"}]}");}
+        }else if req.path=="/v1/chat/completions"{
+            if req.method!="POST"{nt_405(c,"POST",false);}else if h==0u64{m85_error(c,"503 Service Unavailable","ERNIE bridge unavailable");}
+            else{let(nh,alive)=ernie_turn(tok,nv,stops.clone(),h,c,path,real,req.body.view_of(),tag,name);h=nh;if !alive{h=0u64;}}
+        }else{m85_error(c,"404 Not Found","route unavailable");}
+        ChatHttp.close(c);
+    }
+    if h!=0u64{let _r=BB88Bridge.release(h);}
+    result
+}

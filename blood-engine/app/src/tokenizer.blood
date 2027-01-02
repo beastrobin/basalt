@@ -5,6 +5,8 @@ namespace bbm5a
 // behind the M135 facade + the C slot registry). Both backends share the u64 handle shape and the
 // post-M126 caps; the fixtures and the chat lanes dispatch on the same flag.
 extern service TextTok {
+    fn open_ernie(vocab:[u8],merges:[u8],types:[u8],expected:u64)->u64 = "bb_ernie_tok_new";
+    fn ernie_plain(handle:u64,text:[u8])->i32 = "bb_ernie_tok_plain";
     fn open(vocab: [u8], merges: [u8], types: [u8]) -> u64 = "bb_qwen_tok_new";
     fn encode(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode";
     fn encode_chat(handle: u64, text: [u8], mut ids: [u32]) -> i32 = "bb_qwen_tok_encode_chat";

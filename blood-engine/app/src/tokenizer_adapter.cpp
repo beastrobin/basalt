@@ -6,6 +6,7 @@
 #include "basalt/core/flashnext_profile.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "pretok_cased.hpp"
+#include "unicode_flags.hpp"
 #include "models/deepseek41/adapter.hpp"
 #include "basalt/core/ds41_profile.hpp"
 #include "basalt/core/m316_blood_merge_table.hpp"
@@ -573,4 +574,47 @@ extern "C" int32_t bb_ds41_profile_part(uint32_t part,const char* bytes,size_t n
 }
 extern "C" int32_t bb_ds41_approval() {
     std::string proof;return basalt::ds41_profile::approval(proof)?1:0;
+}
+
+// ERNIE5.5 uses the exact stock Right3Direct rule, regular ranked BPE (not Qwen ignore_merges).
+namespace {
+void pretok_ernie55_frontend(const char* text, size_t size, std::vector<size_t>& ends) {
+    basalt::program::tokenizer::pretok_cjk_words(text,size,ends,basalt::program::tokenizer::CjkWordMode::Right3Direct);
+}
+}
+extern "C" uint64_t bb_ernie_tok_new(const char* vocab,size_t nv,const char* merges,size_t nm,
+                                     const char* types,size_t nt,uint64_t expected) {
+    if(!vocab||!merges||!types||!nv||!nm||!nt||nv>16u*1024*1024||nm>16u*1024*1024||
+       nt>2u*1024*1024||expected<256||expected>524288) return 0;
+    try {
+        auto tok=std::make_unique<Tokenizer>();
+        tok->set_pretokenize(pretok_ernie55_frontend);
+        tok->set_ignore_merges(false);
+        std::string err;
+        if(!tok->load({vocab,nv},{merges,nm},{types,nt},err)||tok->vocab_size()!=expected) return 0;
+        // Validate real template framing/delivery markers before owning a session.
+        const char* markers[]={"<|ERNIE_MASK|>","<|ernie:im_start|>","<|ernie:im_end|>",
+            "<ernie:system_setting>","</ernie:system_setting>","<ernie:global_setting>",
+            "</ernie:global_setting>","<ernie:think>","</ernie:think>"};
+        std::vector<int32_t> seen;
+        for(const auto* m:markers) {
+            std::vector<int32_t> ids;
+            if(!tok->encode(m,true,{}, {},ids,err)||ids.size()!=1||!tok->is_special(ids[0])||
+               tok->token_bytes(ids[0])!=m) return 0;
+            for(auto prev:seen) if(prev==ids[0]) return 0;
+            seen.push_back(ids[0]);
+        }
+        return (uint64_t)(uintptr_t)tok.release();
+    } catch(...) {return 0;}
+}
+// A quoted pack-specific control must stay plain. This first bounded owner
+// refuses such input rather than changing the stock renderer's plain spans.
+extern "C" int32_t bb_ernie_tok_plain(uint64_t id,const char* text,size_t size) {
+    if(!id||!text||!size||size>8192||std::memchr(text,0,size))return 0;
+    try{
+        auto* tok=reinterpret_cast<Tokenizer*>(uintptr_t(id));
+        std::vector<int32_t> plain,special;std::string err;
+        return tok->encode({text,size},false,{{0,size}},{},plain,err)&&
+               tok->encode({text,size},true,{}, {},special,err)&&plain==special ? 1:0;
+    }catch(...){return 0;}
 }
