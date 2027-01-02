@@ -283,18 +283,28 @@ fn nt_parse_head(buf: Vec<u8>, head_end: u64, port: u64, max_body: u64) -> (i32,
     }
     if code != 0 { return (code, empty, 0u64); }
     if hosts != 1u64 { return (400, empty, 0u64); }
-    // Auth is checked on the actual received bytes before reading the body. Default: the whole
-    // decision is one C call (nt_auth_decide), the validated path. Opt-in BLOOD_M89_BLOOD_AUTH=***
-    // the Blood policy above picks the candidate span and the C primitive (nt_auth_check) only
-    // reads the configured key and runs the stock fixed compare: 1 = exact match, 0 = refuse,
-    // 2 = auth disabled (configured key unset or empty - allow regardless of the candidate).
+    // Auth is checked on the actual received bytes before reading the body. DEFAULT: the Blood
+    // policy above picks the candidate span and the C primitive (nt_auth_check) only reads the
+    // configured key and runs the stock fixed compare: 1 = exact match, 0 = refuse, 2 = auth
+    // disabled (configured key unset or empty - allow regardless of the candidate). Explicit off
+    // BLOOD_M89_BLOOD_AUTH=*** the validated whole-decision C call (nt_auth_decide) again.
+    // A refusal (0) is the stock result and stands unchanged; an outcome outside {0,1,2} (a
+    // primitive/param anomaly) falls back to the original native decision, and a missing required
+    // validation there keeps refusing. The flip changes only which of the two proven-equivalent
+    // paths is default - the per-entry credential contract (bare / Bearer / x-api-key, duplicate
+    // refusal, control-byte refusal, Authorization-over-x-api-key preference) is untouched.
     let key_name = std.bytes.of_str("BLOOD_M89_API_KEY");
-    let blood_auth = std.sys.Env.var("BLOOD_M89_BLOOD_AUTH").unwrap_or("") == "1";
+    let blood_auth=std.sys.Env.var("BLOOD_M89_BLOOD_AUTH").unwrap_or("") != "0";
     if blood_auth {
         let (from, to) = nt_auth_candidate(buf.view_of(), head_end);
         let auth_ok = NatTransport.auth_check(buf.view_of(), head_end, from, to, key_name.view_of());
-        if auth_ok != 1i32 && auth_ok != 2i32 {
+        if auth_ok == 0i32 {
             return (401, empty, 0u64);
+        } else if auth_ok != 1i32 && auth_ok != 2i32 {
+            let native_ok = NatTransport.auth_decide(buf.view_of(), head_end, key_name.view_of());
+            if native_ok != 1i32 {
+                return (401, empty, 0u64);
+            }
         }
     } else {
         let auth_ok = NatTransport.auth_decide(buf.view_of(), head_end, key_name.view_of());

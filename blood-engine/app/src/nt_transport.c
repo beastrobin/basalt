@@ -107,7 +107,8 @@ int32_t nt_auth_decide(const uint8_t *raw, uint64_t raw_len, uint64_t hlen,
     return diff == 0 ? 1 : 0;
 }
 
-/* M136 auth policy in Blood (opt-in BLOOD_M89_BLOOD_AUTH=*** Blood picks the presented-credential
+/* M136 auth policy in Blood (default; BLOOD_M89_BLOOD_AUTH=*** drops back to the whole-decision
+ * nt_auth_decide) - Blood picks the presented-credential
  * candidate span with its own header scan (duplicate refusal, control-byte refusal and the stock
  * Authorization-over-x-api-key preference included) and passes it here; this primitive only reads
  * the configured key and runs the stock fixed rules. Returns 1 = exact match, 0 = refuse (no
