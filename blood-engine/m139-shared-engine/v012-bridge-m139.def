@@ -3,6 +3,8 @@ EXPORTS
     bb88_abi_info
     bb88_open_mock
     bb88_open_real
+    bb88_open_real_lora_v1
+    bb88_enqueue_lora_v1
     bb88_enqueue
     bb88_poll
     bb88_cancel

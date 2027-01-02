@@ -189,6 +189,12 @@ int bb88_open_mock(int64_t max_context, int64_t max_new_cap, bb88_bridge** out);
  * actual weights load. The dispatch hook is installed only here, and the hook itself re-checks that
  * the bridge is REAL and gate-passed. */
 int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb88_bridge** out);
+/* Optional serial Qwen4 local GGUF LoRA extension. Existing v1 limits and
+ * open/enqueue ABI unchanged. UTF-8 name/path lengths explicit, copied at
+ * open; no remote path, adapter options or model-generated path. */
+int bb88_open_real_lora_v1(const char* pack_path,const bb88_limits* lim,const char* name,uint64_t name_n,const char* path,uint64_t path_n,bb88_bridge** out);
+int bb88_enqueue_lora_v1(bb88_bridge* b,const int32_t* tokens,int n,int max_new,int choice); /* 0 base / 1 configured name */
+
 
 /* A request: the prompt PRE-TOKENIZED (>= 1 token, ids < 248320) + its budget (1..max_new_cap).
  * Serial: BB88_RC_BUSY while a request is in flight or the bridge is still loading.

@@ -77,6 +77,8 @@ fn m89_bench_context() -> u64 needs { std.sys.Env } {
 }
 
 extern service BB88Bridge {
+    fn open_lora(pack:[u8],context:u64,max_new:u64,name:[u8],path:[u8])->i32 = "bb_m89_open_lora_v1";
+    fn enqueue_lora(h:u64,ids:[u32],max_new:u64,choice:u64)->i32 = "bb_m89_enqueue_lora_v1";
     fn load(real: u64) -> i32 = "bb_m89_load";
     fn abi_info(mut info: [u8]) -> i32 = "bb_m89_abi_info";
     fn open_mock(max_context: u64, max_new_cap: u64) -> i32 = "bb_m89_open_mock";
@@ -313,6 +315,12 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
                      created: u64, stream: bool, include_usage: bool, eos: u64, load_ms: u64, tools_present: bool,
                      tool_names: Vec<str>, alias: str, embed_blob: Vec<u8>, embed_pad:u64, move metrics: NmMetrics, mut receipt:NmSerialReceipt, move slot: M89SerialSlot) -> (u64, u64, str, NmMetrics, u64, M89SerialSlot)
     needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
+    m89_bb88_generate_owner(reg,h,prompt,ngen,tok,client,tag,created,stream,include_usage,eos,load_ms,tools_present,tool_names,alias,embed_blob,embed_pad,move metrics,mut receipt,move slot,2u64)?
+}
+fn m89_bb88_generate_owner(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: u64, client: u64, tag: u64,
+                     created: u64, stream: bool, include_usage: bool, eos: u64, load_ms: u64, tools_present: bool,
+                     tool_names: Vec<str>, alias: str, embed_blob: Vec<u8>, embed_pad:u64, move metrics: NmMetrics, mut receipt:NmSerialReceipt, move slot: M89SerialSlot, adapter_choice:u64) -> (u64, u64, str, NmMetrics, u64, M89SerialSlot)
+    needs { TextTok, M135Reg, ChatHttp, BB88Bridge, std.sys.Env } fails { Invalid } {
     let chat_context = m126_chat_context();
     if prompt.len() == 0u64 || prompt.len() + ngen > chat_context { fail Invalid { reason: "m89_prompt_context" }; }
     if ngen == 0u64 || ngen > M126_CHAT_MAX_NEW { fail Invalid { reason: "m89_ngen" }; }
@@ -385,7 +393,10 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     // an old DLL without the typed symbol falls back to the round-1 submit-then-enqueue sequence.
     let plan_on = m89_blood_plan_enabled() && embed_blob.len() == 0u64;
     let (pcalls, pchunk, plarge) = m89_plan_shape(prompt.len());
-    let erc = if embed_blob.len() > 0u64 {
+    let erc = if adapter_choice<2u64 {
+        if embed_blob.len()!=0u64{fail Invalid{reason:"adapter_media_unsupported"};}
+        BB88Bridge.enqueue_lora(h,idbuf.view_of()[0u64..prompt.len()],ngen,adapter_choice)
+    } else if embed_blob.len() > 0u64 {
         BB88Bridge.enqueue_embeds(h, idbuf.view_of()[0u64..prompt.len()], ngen, embed_pad,
                                   embed_blob.view_of()[0u64..embed_blob.len()], embed_blob.len())
     } else if plan_on && BB88Bridge.plan_abi(h) == 1 {
@@ -440,6 +451,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
             let (s2, _st, _nn) = m89_slot_poll(slot, packed);
             slot = s2;
         }
+        if adapter_choice<2u64&&(n>64u64||n>ngen-gen_count||state<2u64||state>5u64){fail Invalid{reason:"adapter_invalid_poll"};}
         // For the admitted text owner, poll already removed this entire batch
         // from the native ring. Record its validated IDs/count and known owner
         // terminal before any potentially failing socket send or decode.
@@ -454,6 +466,7 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
         }
         let i = 0u64;
         while i < n {
+            if adapter_choice<2u64&&gen_count>0u64&&m89_is_stop(stop_ids,gen_ids[gen_count-1u64]){fail Invalid{reason:"adapter_tokens_after_stop"};}
             let tid = tokbuf[i].to_u64();
             gen_ids.push(tid);
             gen_count += 1u64;
@@ -478,15 +491,20 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
             }
             i += 1u64;
         }
+        if adapter_choice < 2u64 && state == 3u64 && n != 0u64 { continue; }
         if state == 3u64 && n < 64u64 {   // DONE: the budget (or the bridge's eos) ended the request
             settled = true;
-            if gen_count > 0u64 && m89_is_stop(stop_ids, gen_ids[gen_count - 1u64]) { finish = "\"stop\""; receipt.terminal = "stop"; } else { receipt.terminal = "length"; }
+            if gen_count > 0u64 && m89_is_stop(stop_ids, gen_ids[gen_count - 1u64]) { finish = "\"stop\""; receipt.terminal = "stop"; } else {
+                receipt.terminal = "length";
+                if adapter_choice < 2u64 && gen_count != ngen { fail Invalid { reason: "adapter_short_done" }; }
+            }
             // M134-SERIAL: settle the slot record with the same terminal the receipt carries.
             if m89_serial_enabled() {
                 let term = if receipt.terminal == "stop" { "stop" } else { "length" };
                 slot = m89_slot_retire(slot, term);
             }
         } else if state == 4u64 {   // CANCELLED: no HTTP cancel path exists; the tokens so far stand
+            if adapter_choice<2u64{fail Invalid{reason:"client_gone"};}
             settled = true;
             receipt.terminal = "cancel";
             if m89_serial_enabled() { slot = m89_slot_retire(slot, "cancel"); }

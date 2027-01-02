@@ -1,0 +1,104 @@
+namespace bbm5a
+// Explicit startup-only one local GGUF LoRA name beside the base Qwen4.
+// This serial plain Chat lane never forwards a request path, unnamed adapter,
+// generic/vision/tool or m170 slot. Existing normal service unchanged.
+const LORA_CONTEXT:u64=4096u64;
+const LORA_NEW:u64=256u64;
+fn lora_name_ok(name:str)->bool{q35_tool_name(name)&&name!=CHAT_MODEL}
+fn lora_select(body:std.json.Value,name:str)->Option<(u64,str)>{
+    let model=(body.get_view("model")??std.json.Value.Null).as_str().unwrap_or("");
+    if model==CHAT_MODEL{return .Some((0u64,CHAT_MODEL));}
+    if model==name&&lora_name_ok(name){return .Some((1u64,name.clone()));}
+    .None
+}
+fn lora_request(body:std.json.Value,raw:str,alias:str)->Option<ChatRequest>{
+    if !m170_resp_fields(body,"|model|messages|stream|max_tokens|max_completion_tokens|temperature|enable_thinking|stream_options|"){return .None;}
+    let msgs=body.get_view("messages")??std.json.Value.Null;
+    if !msgs.is_array()||msgs.len()==0u64||msgs.len()>CHAT_MAX_MESSAGES{return .None;}
+    for i in 0u64..msgs.len(){
+        let m=msgs.at_view(i)??std.json.Value.Null;
+        if !m170_resp_fields(m,"|role|content|")||m.len()!=2u64{return .None;}
+        let role=(m.get_view("role")??std.json.Value.Null).as_str().unwrap_or("");
+        if role!="user"&&role!="assistant"&&role!="system"{return .None;}
+        if role=="system"&&i!=0u64{return .None;}
+        let .Some(t)=(m.get_view("content")??std.json.Value.Null).as_str() else{return .None;};
+        if t.is_empty()||!q35_tool_data(t){return .None;}
+    }
+    let .Some(req)=m85_parse_request(raw,LORA_NEW,alias) else{return .None;};
+    if req.has_tools{return .None;};.Some(req)
+}
+fn lora_open(path:str,name:str,local_file:str)->(u64,u64) needs {BB88Bridge,ChatHttp} fails {Invalid}{
+    if !lora_name_ok(name)||local_file.is_empty()||local_file.len()>2047u64||local_file.contains("\0"){fail Invalid{reason:"adapter_startup_input"};}
+    let t=ChatHttp.monotonic_ms();
+    if BB88Bridge.load(1u64)!=0{fail Invalid{reason:"adapter_bridge_load"};}
+    let open_rc=BB88Bridge.open_lora(std.bytes.of_str(path),LORA_CONTEXT,LORA_NEW,std.bytes.of_str(name),std.bytes.of_str(local_file));
+    if open_rc!=0{fail Invalid{reason:"adapter_startup_refused rc=$open_rc"};}
+    let h=BB88Bridge.handle();if h==0u64{fail Invalid{reason:"adapter_no_owner"};}
+    let buf=Vec.filled<u32>(64u64,0u32);
+    while ChatHttp.monotonic_ms()-t<600000u64{
+        let p=BB88Bridge.poll(h,mut buf.items.slice_mut(0u64,64u64));
+        if p<0||p/1000000==5{let _r=BB88Bridge.release(h);fail Invalid{reason:"adapter_native_load_failed"};}
+        if p==1000000{return (h,ChatHttp.monotonic_ms()-t);}
+    }
+    let _r=BB88Bridge.release(h);fail Invalid{reason:"adapter_native_load_timeout"};
+}
+fn lora_turn(reg:[M180Slot],h:u64,tok:u64,client:u64,tag:u64,raw:[u8],name:str,load_ms:u64,real:bool)->u64
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env}{
+    let text=std.text.from_utf8_slice(raw) catch{std.Malformed{..}=>{m85_error(client,"400 Bad Request","invalid UTF-8");return h;}};
+    let b=std.json.Value.parse(text)??std.json.Value.Null;
+    if !b.is_object(){m85_error(client,"400 Bad Request","JSON object required");return h;}
+    let .Some((choice,alias))=lora_select(b,name) else{m85_error(client,"404 Not Found","unknown or missing model");return h;};
+    let .Some(req)=lora_request(b,text,alias) else{m85_error(client,"400 Bad Request","unsupported serial adapter text request");return h;};
+    let effort=if req.enable_thinking{"Reasoning effort is set to high."}else{"Reasoning effort is set to off."};
+    let segs:Vec<(str,bool)>=Vec.with_capacity(req.segments.len()+3u64);
+    segs.push(("<|im_start|>system\n",true));segs.push((effort,false));segs.push(("<|im_end|>\n",true));for seg in req.segments{segs.push(seg.clone());}
+    let (ids,err)=m85_try_encode_segments(M180_FAM_QWEN4,reg,tok,segs);
+    if !err.is_empty()||ids.len()==0u64||ids.len()+req.max_new>LORA_CONTEXT{m85_error(client,"400 Bad Request","adapter prompt/context refused");return h;}
+    let metrics=nm_submit(nm_new(alias.clone(),LORA_CONTEXT,1u64),tag,ChatHttp.monotonic_ms()*1_000_000u64);
+    let receipt=nm_serial_receipt();
+    let slot=m89_slot_idle();
+    let _r=m89_bb88_generate_owner(reg,h,ids,req.max_new,tok,client,tag,ChatHttp.epoch(),req.stream,req.include_usage,EMBED_VOCAB,load_ms,false,Vec.new(),alias,Vec.new(),M161_IMAGE_PAD,move metrics,mut receipt,move slot,choice) catch{Invalid{reason}=>{
+        if reason!="client_gone"{
+            if req.stream{let _sent=ChatHttp.send(client,std.bytes.of_str("data: {\"error\":{\"message\":\"adapter native request failed\",\"type\":\"server_error\"}}\n\n"),M136_SEND_TIMEOUT_MS);}
+            else{m85_error(client,"502 Bad Gateway","adapter native request failed");}
+        }
+        // Never reopen with the old base-only ABI. An unsettled/failed owner
+        // fails closed, both model names unavailable until explicit restart.
+        if m89_serial_settle_cancel(h,real){return h;}
+        let _rel=BB88Bridge.release(h);return 0u64;
+    }};h
+}
+fn lora_serve(reg:[M180Slot],listener:u64,h_in:u64,tok:u64,name:str,port:u64,load_ms:u64,real:bool)->u8
+    needs {TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport}{
+    let h=h_in;let tag=0u64;let status=0u8;
+    while true{
+        let client=ChatHttp.accept(listener,0u32);if client==18446744073709551615u64{break;};if client==0u64{status=4u8;break;};tag+=1u64;
+        let buf=Vec.with_capacity<u8>(1024u64);let (rc,req,_rest)=nt_read_request(client,mut buf,port,524288u64);
+        if rc!=0{nt_send_status_error(client,rc);}
+        else if req.method=="GET"&&req.path=="/v1/models"&&req.body.len()==0u64{
+            if h==0u64{m85_error(client,"503 Service Unavailable","adapter engine unavailable");}
+            else{let b=std.json.encode(CHAT_MODEL);let n=std.json.encode(name);m85_json_response(client,"200 OK","{\"object\":\"list\",\"data\":[{\"id\":$b,\"object\":\"model\"},{\"id\":$n,\"object\":\"model\",\"parent\":$b}]}");}
+        }else if req.method=="POST"&&req.path=="/v1/chat/completions"{
+            if h==0u64{m85_error(client,"503 Service Unavailable","adapter engine unavailable");}
+            else{h=lora_turn(reg,h,tok,client,tag,req.body.view_of(),name,load_ms,real);}
+        }else if req.path=="/v1/models"{nt_405(client,"GET",false);}else if req.path=="/v1/chat/completions"{nt_405(client,"POST",false);}else{m85_error(client,"404 Not Found","route unavailable");}
+        ChatHttp.close(client);
+    }
+    if h!=0u64{let _r=BB88Bridge.release(h);};status
+}
+fn lora_serve_local(path:str,name:str,file:str)->u8 needs {PackIO,M175Pack,TextTok,M135Reg,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError}{
+    if !lora_name_ok(name){fail Invalid{reason:"adapter_name"};}
+    let use_m175=m175_native_packread();let id=if use_m175{m175_open(std.bytes.of_str(path))}else{PackIO.open(std.bytes.of_str(path))};
+    if id==0u64{fail Invalid{reason:"pack_open"};};defer{if use_m175{let _r=m175_close(id);}else{let _r=PackIO.close(id);}}
+    let pack=if use_m175{m175_inspect(id)?}else{inspect(id)?};
+    let arch="";
+    if pack.meta.get_view("gguf_kv") is .Some(kv) {
+        if kv.get_view("general.architecture") is .Some(value) { arch=value.as_str() ?? ""; }
+    }
+    if arch!="qwen4exp"{fail Invalid{reason:"adapter_qwen4_only"};}
+    let reg=m180_make_reg();let tok=tokenizer_for_reader(mut reg,id,pack,use_m175)?;
+    defer{if m180_blood_reg(M180_FAM_QWEN4){m180_tok_close(mut reg,tok);}else if m135_native_backend(){m135_tok_close(tok);}else{TextTok.close(tok);}}
+    let (h,ms)=lora_open(path,name,file)?;let port=m136_resolve_port().to_u64();let listener=if port==0u64{0u64}else{ChatHttp.listen(port.to_u32())};
+    if listener==0u64{let _rel=BB88Bridge.release(h);fail Invalid{reason:"loopback_listen"};};defer{ChatHttp.close(listener);}
+    lora_serve(reg.view_of(),listener,h,tok,name,port,ms,true)
+}

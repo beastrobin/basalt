@@ -54,6 +54,8 @@ namespace basalt::core::m312 { uint64_t calls(); }
 #include "models/glm5next/session.hpp"
 #pragma pop_macro("BLOOD_MF8_GLM5NEXT_SESSION")
 #include "basalt/platform/memory.hpp"
+#include "serial_lora.hpp"
+#include "serial_lora_gguf.hpp"
 #include "basalt/core/mf26_mistral5_draft_chain.hpp"
 #include "basalt/core/mf27_gemma4_draft_planning.hpp"
 #include "basalt/core/mf39_mistral5_work_layout_batch_scratch_prompt_routing.hpp"
@@ -215,6 +217,7 @@ struct bb88_request {
     int64_t plan_calls = 0;      // the plan's prefill_chunk call count
     int64_t plan_chunk = 0;      // the plan's chunk size (the whole span for the large read)
     int plan_large = 0;          // the plan's large-read flag (the BLOOD_BB88_PREFILL_MODE mirror)
+    int lora_choice = -1; // old ABI is not a named adapter request
     // M173/M158: the GENI embeddings inbox carried with the request (empty for a bare bb88_enqueue -
     // the default path is untouched). Owned by the request; the worker moves it into the bridge.
     std::vector<uint8_t> geni_blob;         // the whole GENI blob, owned
@@ -226,6 +229,9 @@ struct bb88_request {
 };
 
 struct bb88_bridge {
+    basalt::bridge::serial_lora::Config lora;
+    basalt::bridge::serial_lora::Registry lora_registry;
+    bool lora_enabled=false;
     // limits (filled at open, defaulted there)
     int64_t max_context = 4096;
     int64_t max_new_cap = 64;
@@ -1042,7 +1048,11 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                              const std::function<void()>& reset_hook,
                              const std::function<void(const int32_t*, int)>& note_prompt_fn,
                              const char* hostdiag_family=nullptr) {
-    b->dynamic_image_ready=!b->flash_next_profile && !b->inkling_profile && !b->ds41_real_profile && hostdiag_family==nullptr && b->mode==BB88_MODE_REAL && b->shared_role==0 && b->batch_n==1 && b->tb_n==1;
+    b->dynamic_image_ready=!b->lora_enabled && !b->flash_next_profile && !b->inkling_profile && !b->ds41_real_profile && hostdiag_family==nullptr && b->mode==BB88_MODE_REAL && b->shared_role==0 && b->batch_n==1 && b->tb_n==1;
+    if (b->lora_enabled && !b->lora_registry.bind(session,b->lora)) {
+        bb88_set_err(b,"configured LoRA not present in native bank or unsupported decode-only/default");
+        bb88_set_state(b,BB88_STATE_FAILED);return 1;
+    }
     b->hook_reached.store(true);
     bb88_set_state(b, BB88_STATE_IDLE);
     while (true) {
@@ -1074,7 +1084,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             b->plan_pending_valid = false;
             // This route clears cancellation at admission, not dequeue,
             // so an immediate client cancel is not lost.
-            if (!b->flash_next_profile && !b->inkling_profile && !b->ds41_real_profile && b->generic_draft == basalt::bridge::generic_draft::Family::None) b->cancel.store(0);
+            if (!b->flash_next_profile && !b->inkling_profile && !b->ds41_real_profile && b->generic_draft == basalt::bridge::generic_draft::Family::None && !b->lora_enabled) b->cancel.store(0);
             b->stats.requests++;
             b->stats.resets++;
             bb88_adopt_geni(b, req);   // M173/M158: the request's GENI inbox becomes the bridge's
@@ -1118,6 +1128,10 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         // and the slot's request bookkeeping start over; the weights and the loaded state do not.
         m93_log("reset begin");
         reset_hook();
+        basalt::bridge::serial_lora::Lease<basalt::model::ModelSession> lora_lease(session);
+        if (b->lora_enabled && !lora_lease.begin(b->lora_registry,req.lora_choice)) {
+            bb88_set_err(b,"adapter selection unavailable");bb88_set_state(b,BB88_STATE_FAILED);return 1;
+        }
         m93_log("reset end");
         bb88_set_state(b, BB88_STATE_RUNNING);
         {
@@ -1127,7 +1141,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
 
         std::string fail;
         const bool generic_draft = b->generic_draft != basalt::bridge::generic_draft::Family::None;
-        bool cancelled = (generic_draft || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) && b->cancel.load(std::memory_order_acquire);
+        bool cancelled = (generic_draft || b->lora_enabled || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) && b->cancel.load(std::memory_order_acquire);
         const int64_t n = (int64_t) req.tokens.size();
         int64_t pos = 0, remaining = n - 1;
         // M112: the opt-in stock-equivalent greedy req sampling configuration. Stock serve hands the decode
@@ -1178,7 +1192,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         const char* m120_env = std::getenv("BLOOD_M120_PREFIX_REUSE");
         // M121: reuse is restricted to the qwen4exp path (the generic route's ModelSession state differs;
         // see m120_qwen4exp). The env opt-in alone is not sufficient.
-        const bool m120 = m120_env != nullptr && std::string(m120_env) == "1" && b->m120_qwen4exp;
+        const bool m120 = m120_env != nullptr && std::string(m120_env) == "1" && b->m120_qwen4exp && !b->lora_enabled;
         bool m120_reuse = false;
         bool m120_decoded = false;   // M121: set once the decode block actually runs (a prefill fail/cancel/quit skips it)
         if (m120) {
@@ -1909,6 +1923,7 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             b->m120_gen.clear();
         }
 
+        lora_lease.end(); // base identity restored before any terminal is visible
         if (!fail.empty()) {
             host_diag.finish("request",req_no,false);
             bb88_set_err(b, fail);
@@ -3876,6 +3891,9 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
         bb88_set_err(b,"DS41 real architecture refused");
         bb88_set_state(b,BB88_STATE_FAILED);return;
     }
+    if(b->lora_enabled && pack_arch!="qwen4exp"){
+        bb88_set_err(b,"serial LoRA supports qwen4exp only");bb88_set_state(b,BB88_STATE_FAILED);return;
+    }
     if (pack_arch != "qwen4exp") {
         bb88_run_generic(b, c, card, info, pack_arch, b->inkling_profile?&ink_pack:nullptr, b->ds41_real_profile?&ds41_pack:nullptr);
         return;
@@ -3942,6 +3960,7 @@ static void bb88_worker_real(bb88_bridge* b, const bb88_cfg& c) {
     { const char* m122_sr = std::getenv("BLOOD_M122_SHORT_READ");
       if (m122_sr != nullptr && m122_sr[0]) { const long long m122_sr_v = std::strtoll(m122_sr, nullptr, 10); if (m122_sr_v >= 0) o.short_read = m122_sr_v; } }
     b->tb_short_read = o.short_read;
+    if(b->lora_enabled){o.adapters=basalt::bridge::serial_lora::named(b->lora);o.spec=0;o.spec_given=true;}
     o.greedy = true;
     o.kv = "fp16";       // explicit v0.12 default, match the stock comparator
     o.prompt_cache = 0;  // mailbox rereads each prompt; do not allocate unused stock checkpoints
@@ -4427,7 +4446,7 @@ extern "C" int bb88_open_mock(int64_t max_context, int64_t max_new_cap, bb88_bri
 // idle floor, mask read back) runs on the worker before any CUDA call; the hook is installed only
 // here. limits: bb88_limits (gpu_uuid/gpu_pci/gpu_index/idle_min_free_mib/force/spec/prefill_chunk/
 // expert_cache/expert_profile/max_context/max_new_cap).
-extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb88_bridge** out) {
+static int bb88_open_real_impl(const char* pack_path, const bb88_limits* lim, bb88_bridge** out, const basalt::bridge::serial_lora::Config* lora) {
     if (out == nullptr) return BB88_RC_ERR;
     *out = nullptr;
     if (pack_path == nullptr || pack_path[0] == 0) return BB88_RC_ERR;
@@ -4461,6 +4480,11 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     const bool flash_requested = std::getenv("BLOOD_FLASHNEXT_REAL_PROFILE") != nullptr;
     const bool ink_requested = std::getenv("BLOOD_INKLING_REAL_PROFILE") != nullptr;
     const bool ds41_requested = std::getenv("BLOOD_DS41_REAL_PROFILE") != nullptr;
+    if (lora && (lim->spec != 0 || m157_shared_on || flash_requested || ink_requested || ds41_requested ||
+                 bb88_m164_batch_from_env() != 1 || bb88_m170_tb_from_env() != 1 ||
+                 bb88_env_value("BLOOD_M174_BLOOD_SCHED") == "1" || bb88_config_width() != 0 ||
+                 bb88_env_value("BLOOD_BB88_SPEC_MODE") == "1" || bb88_env_value("BLOOD_BB88_ADAPTIVE") == "1" ||
+                 !basalt::bridge::serial_lora::local_gguf(lora->path))) return BB88_RC_LIMIT;
     if (int(flash_requested)+int(ink_requested)+int(ds41_requested)>1) return BB88_RC_LIMIT;
     namespace ink=basalt::inkling_profile;
     if (pack_bytes==ink::pack_bytes&&!ink_requested) return BB88_RC_LIMIT;
@@ -4508,6 +4532,7 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     b->flash_next_profile = flash_requested;
     b->inkling_profile = ink_requested;
     b->ds41_real_profile=ds41_requested;
+    if(lora){b->lora=*lora;b->lora_enabled=true;}
     b->max_context = (lim && lim->max_context > 0) ? lim->max_context : 4096;
     if (b->max_context > kFixtureContextCap) { delete b; g_busy = 0; return BB88_RC_LIMIT; }
     b->max_new_cap = (lim && lim->max_new_cap > 0) ? lim->max_new_cap : 64;
@@ -4526,7 +4551,8 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     const int spec_override = bb88_config_width();
     const bool spec_mode = bb88_env_value("BLOOD_BB88_SPEC_MODE") == "1";
     const bool adaptive = bb88_env_value("BLOOD_BB88_ADAPTIVE") == "1";
-    const auto spec = (b->flash_next_profile||b->inkling_profile||b->ds41_real_profile)
+    const auto spec = lora ? bb88_tb_text::SpecPlan{0, true, true}
+        : (b->flash_next_profile||b->inkling_profile||b->ds41_real_profile)
         ? bb88_tb_text::SpecPlan{0,true,b->batch_n==1 && b->tb_n==1 && !b->tb_blood &&
                                       !spec_mode && !adaptive && spec_override==0 && !m157_shared_on}
         : bb88_tb_text::spec_plan(lim ? lim->spec : -1,
@@ -4597,6 +4623,14 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     return BB88_RC_OK;
 }
 
+extern "C" int bb88_open_real(const char* pack_path,const bb88_limits* lim,bb88_bridge** out){return bb88_open_real_impl(pack_path,lim,out,nullptr);}
+extern "C" int bb88_open_real_lora_v1(const char* pack_path,const bb88_limits* lim,const char* name,uint64_t name_n,const char* path,uint64_t path_n,bb88_bridge** out){
+    if(!out)return BB88_RC_ERR;*out=nullptr;
+    if(!name||!path||name_n==0||name_n>64||path_n==0||path_n>2047)return BB88_RC_LIMIT;
+    basalt::bridge::serial_lora::Config cfg;
+    if(!basalt::bridge::serial_lora::config({name,(size_t)name_n},{path,(size_t)path_n},cfg))return BB88_RC_LIMIT;
+    return bb88_open_real_impl(pack_path,lim,out,&cfg);
+}
 // B27-plan-bind: the shared final admission of the serial text enqueue. Every check runs under
 // b->m; on success the request - tokens, budget and the OPTIONAL bound Blood plan - lands in
 // b->pending in the SAME critical section that raises pending_ready, so the plan is bound to this
@@ -4605,7 +4639,7 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
 // plan (the native bb88_prefill_plan computation stands); bb88_enqueue_with_plan passes the
 // Blood-submitted one. One admission, two entry points - the checks are not rewritten.
 static int bb88_enqueue_admit(bb88_bridge* b, const int32_t* tokens, int n, int max_new,
-                              bool plan_valid, int64_t plan_calls, int64_t plan_chunk, int plan_large) {
+                              bool plan_valid, int64_t plan_calls, int64_t plan_chunk, int plan_large, int lora_choice = -1) {
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
     std::lock_guard<std::mutex> g(b->m);
@@ -4620,7 +4654,9 @@ static int bb88_enqueue_admit(bb88_bridge* b, const int32_t* tokens, int n, int 
         if (tokens[i] < 0 || (int64_t) tokens[i] >= b->vocab) return BB88_RC_LIMIT;
     }
     const bool generic_draft = b->generic_draft != basalt::bridge::generic_draft::Family::None;
-    if ((generic_draft || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) && b->ring_count != 0) return BB88_RC_BUSY;  // drain the preceding terminal reply first
+    if(b->lora_enabled){uint64_t checked=0;if(!b->lora_registry.select(lora_choice,checked))return BB88_RC_LIMIT;}
+    else if(lora_choice!=-1)return BB88_RC_LIMIT;
+    if ((generic_draft||b->lora_enabled||b->flash_next_profile||b->inkling_profile||b->ds41_real_profile) && b->ring_count != 0) return BB88_RC_BUSY;  // drain the preceding terminal reply first
     b->pending.tokens.assign(tokens, tokens + n);
     b->pending.max_new = max_new;
     // B27-plan-bind: the plan rides WITH the request into the mailbox - bound at admission, in this
@@ -4630,7 +4666,8 @@ static int bb88_enqueue_admit(bb88_bridge* b, const int32_t* tokens, int n, int 
     b->pending.plan_calls = plan_calls;
     b->pending.plan_chunk = plan_chunk;
     b->pending.plan_large = plan_large;
-    if (generic_draft || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) b->cancel.store(0);
+    b->pending.lora_choice=lora_choice;
+    if (generic_draft||b->lora_enabled||b->flash_next_profile||b->inkling_profile||b->ds41_real_profile) b->cancel.store(0);
     b->pending_ready = true;
     b->state.store(BB88_STATE_RUNNING);
     b->cv.notify_all();
@@ -4655,6 +4692,11 @@ extern "C" int bb88_enqueue_with_plan(bb88_bridge* b, const int32_t* tokens, int
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;   // M139: a proxy's op runs on the keep-alive server
     if (plan_calls < 0 || plan_chunk < 0 || (plan_large != 0 && plan_large != 1)) return BB88_RC_ERR;
     return bb88_enqueue_admit(b, tokens, n, max_new, true, plan_calls, plan_chunk, plan_large);
+}
+extern "C" int bb88_enqueue_lora_v1(bb88_bridge* b, const int32_t* tokens, int n, int max_new, int choice) {
+    if (!b || !tokens || n < 1) return BB88_RC_ERR;
+    if (choice != 0 && choice != 1) return BB88_RC_LIMIT;
+    return bb88_enqueue_admit(b, tokens, n, max_new, false, 0, 0, 0, choice);
 }
 
 // Bounded synchronous host call. The worker owns copied bytes; the HTTP thread
@@ -4938,6 +4980,7 @@ static void bb88_adopt_geni(bb88_bridge* b, bb88_request& req) {
 
 extern "C" int bb88_enqueue_embeds(bb88_bridge* b, const int32_t* tokens, int n, int32_t pad_id,
                                    const uint8_t* geni_blob, int64_t blob_len, int max_new) {
+    if(b && b->lora_enabled)return BB88_RC_LIMIT;
     if (b == nullptr || tokens == nullptr || n < 1 || !geni_blob || blob_len < 20) return BB88_RC_ERR;
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
@@ -5057,6 +5100,7 @@ extern "C" int bb88_m164_batch_n(const bb88_bridge* b) {
     return b->batch_n;
 }
 extern "C" int bb88_m164_enqueue(bb88_bridge* b, int slot, const int32_t* tokens, int n, int max_new) {
+    if(b && b->lora_enabled)return BB88_RC_LIMIT;
     if (b == nullptr || tokens == nullptr || n < 1 || slot < 0) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
     if (b->batch_n <= 1 || b->tb_n > 1) return BB88_RC_LIMIT;   // only the actual legacy CB owner
@@ -5140,6 +5184,7 @@ extern "C" int bb88_tb_batch_n(const bb88_bridge* b) {
 // fields false/0 so the binding never depends on the slot's freshness.
 static int bb88_tb_admit(bb88_bridge* b, int slot, const int32_t* tokens, int n, int max_new,
                          bool has_plan, int64_t plan_calls, int64_t plan_chunk, int plan_large) {
+    if (b->lora_enabled) return BB88_RC_LIMIT;
     if (b->tb_n <= 1) return BB88_RC_LIMIT;   // tb mode only (BLOOD_M170_TENSOR_BATCH>1)
     if (slot >= b->tb_n) return BB88_RC_ERR;
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
@@ -5204,6 +5249,7 @@ extern "C" int bb88_tb_enqueue_with_plan(bb88_bridge* b, int slot, const int32_t
 // never a shared global inbox. A bare enqueue, a cancel and the bridge's release clear the inbox.
 extern "C" int bb88_tb_enqueue_embeds(bb88_bridge* b, int slot, const int32_t* tokens, int n, int32_t pad_id,
                                       const uint8_t* geni_blob, int64_t blob_len, int max_new) {
+    if(b && b->lora_enabled)return BB88_RC_LIMIT;
     if (b == nullptr || tokens == nullptr || n < 1 || slot < 0 || !geni_blob || blob_len < 20) return BB88_RC_ERR;
     if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
     if (b->tb_n <= 1) return BB88_RC_LIMIT;   // tb mode only (BLOOD_M170_TENSOR_BATCH>1)

@@ -76,6 +76,9 @@ fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, PackIO, M1
         }
         return m89_chat_serve_local(cfg.pack, false, cfg.alias)?;
     }
+    if args.len()==5u64&&args[1]=="0"&&args[2]=="m89real-lora"{
+        return lora_serve_local(args[0],args[3],args[4])?;
+    }
     if args.len() == 3u64 && args[1] == "0" && (args[2] == "m89chat" || args[2] == "m89real") {
         return m89_chat_serve_local(args[0], args[2] == "m89real", "")?;
     }
@@ -152,7 +155,7 @@ fn run_native() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, PackIO, M1
         // run the Blood m194 tier plan (stock tier_policy.cpp mirror), print the result as one JSON line.
         return m194tier_run(args[0])?;
     }
-    output("usage: blood-basalt.exe PACK 0 m89chat|m89real|m151mock|m157shared|m164cb|m170cb|m174cb|m89bench|m89benchreal|m89parse|m89tok|m135tok|m180gate|m89stream|m191preflight | blood-basalt.exe --config CONFIG.json\n")?;
+    output("usage: blood-basalt.exe PACK 0 m89real-lora NAME LOCAL.gguf | PACK 0 m89chat|m89real|m151mock|m157shared|m164cb|m170cb|m174cb|m89bench|m89benchreal|m89parse|m89tok|m135tok|m180gate|m89stream|m191preflight | blood-basalt.exe --config CONFIG.json\n")?;
     2u8
 }
 

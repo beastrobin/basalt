@@ -95,6 +95,10 @@ static HMODULE g_m89_mod = NULL;
 static fn_abi_info g_abi_info = NULL;
 static fn_open_mock g_open_mock = NULL;
 static fn_open_real g_open_real = NULL;
+typedef int (*fn_open_lora_v1)(const char*,const bb88_limits_m89*,const char*,uint64_t,const char*,uint64_t,bb88_bridge**);
+typedef int (*fn_enqueue_lora_v1)(bb88_bridge*,const int32_t*,int,int,int);
+static fn_open_lora_v1 g_open_lora_v1=NULL;
+static fn_enqueue_lora_v1 g_enqueue_lora_v1=NULL;
 static fn_enqueue g_enqueue = NULL;
 static fn_poll g_poll = NULL;
 static fn_cancel g_cancel = NULL;
@@ -382,6 +386,8 @@ int bb_m89_load(uint64_t real) {
     g_abi_info = (fn_abi_info)GetProcAddress(mod, "bb88_abi_info");
     g_open_mock = (fn_open_mock)GetProcAddress(mod, "bb88_open_mock");
     g_open_real = (fn_open_real)GetProcAddress(mod, "bb88_open_real");
+    g_open_lora_v1=(fn_open_lora_v1)GetProcAddress(mod,"bb88_open_real_lora_v1");
+    g_enqueue_lora_v1=(fn_enqueue_lora_v1)GetProcAddress(mod,"bb88_enqueue_lora_v1");
     g_enqueue = (fn_enqueue)GetProcAddress(mod, "bb88_enqueue");
     g_poll = (fn_poll)GetProcAddress(mod, "bb88_poll");
     g_cancel = (fn_cancel)GetProcAddress(mod, "bb88_cancel");
@@ -458,8 +464,9 @@ int bb_m89_open_mock(int64_t max_context, int64_t max_new_cap) {
 /* The REAL entry (the GPU arm): the DLL's own gate runs (external BLOOD_BB88_REAL_AUTH=***
  * exact, the explicitly configured GPU uuid/pci, no force, strict no-occupancy, the CUDA identity before the
  * weights).  force is 0 here by construction. */
-int bb_m89_open_real(const uint8_t* pack, uint64_t pack_len, int64_t max_context, int64_t max_new_cap,
-                     uint64_t idle_min_free_mib, uint64_t spec, int64_t prefill_chunk, uint64_t expert_cache) {
+static int bb_m89_open_real_impl(const uint8_t* pack,uint64_t pack_len,int64_t max_context,int64_t max_new_cap,
+                     uint64_t idle_min_free_mib,uint64_t spec,int64_t prefill_chunk,uint64_t expert_cache,
+                     const uint8_t* name,uint64_t name_n,const uint8_t* path,uint64_t path_n) {
     if (!g_open_real || !pack || pack_len == 0 || pack_len >= 4096 ||
         memchr(pack, 0, (size_t)pack_len) || !read_pin()) return -1;
     char pack_buf[4096];
@@ -513,10 +520,21 @@ int bb_m89_open_real(const uint8_t* pack, uint64_t pack_len, int64_t max_context
         proof.post_pids[i] = g_m91_post.pids[i];
     lim.proof = &proof;
     bb88_bridge* b = NULL;
-    const int rc = g_open_real(pack_buf, &lim, &b);
+    const int rc = name ? g_open_lora_v1(pack_buf,&lim,(const char*)name,name_n,(const char*)path,path_n,&b) : g_open_real(pack_buf, &lim, &b);
     g_last = (rc == 0) ? b : NULL;
     return rc;
 }
+int bb_m89_open_real(const uint8_t* pack,uint64_t pack_len,int64_t context,int64_t max_new,uint64_t idle,uint64_t spec,int64_t prefill,uint64_t cache){return bb_m89_open_real_impl(pack,pack_len,context,max_new,idle,spec,prefill,cache,NULL,0,NULL,0);}
+int bb_m89_open_lora_v1(const uint8_t* pack,uint64_t pack_n,int64_t context,int64_t max_new,const uint8_t* name,uint64_t name_n,const uint8_t* path,uint64_t path_n){
+    if(!g_open_lora_v1||!g_enqueue_lora_v1||!name||!path||!name_n||name_n>64||!path_n||path_n>2047)return -1;
+    return bb_m89_open_real_impl(pack,pack_n,context,max_new,22000,0,1024,0,name,name_n,path,path_n);
+}
+int bb_m89_enqueue_lora_v1(uint64_t h,const uint32_t* tokens,uint64_t n,uint64_t max_new,uint64_t choice){
+    bb88_bridge* b=m138_b(h);if(!g_enqueue_lora_v1||!b||!tokens||n<1||n>66661||max_new>INT32_MAX||choice>1)return -1;
+    int32_t buf[66661];for(uint64_t i=0;i<n;++i){if(tokens[i]>INT32_MAX)return -1;buf[i]=(int32_t)tokens[i];}
+    return g_enqueue_lora_v1(b,buf,(int)n,(int)max_new,(int)choice);
+}
+
 
 uint64_t bb_m89_handle(void) {
     return (uint64_t)(uintptr_t)g_last;
