@@ -125,6 +125,14 @@ target_include_directories(bb88_bridge PRIVATE
   ${_gpu_include_directories} "${CMAKE_BINARY_DIR}/generated")
 target_compile_definitions(bb88_bridge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(bb88_bridge PRIVATE models serve_shared engine_session spec ${_gpu_runtime_target} advapi32 dxgi)
+# B27-DraftWidthOwner: the product CPU candidate build carries the opt-in generic Blood speculation
+# host module (src/spec/sol_common_spec.cpp + BLOOD_SOL_COMMON_SPEC on the spec unit), so the runtime
+# opt-in BLOOD_SOL_COMMON_SPEC=1 reaches the bridge's DraftPolicy window picks. The top-level option's
+# default stays OFF; an explicit -DBLOOD_SOL_COMMON_SPEC=ON configure is left alone (no duplicate unit).
+if(NOT BLOOD_SOL_COMMON_SPEC)
+  target_sources(spec PRIVATE src/spec/sol_common_spec.cpp)
+  target_compile_definitions(spec PRIVATE BLOOD_SOL_COMMON_SPEC)
+endif()
 set_target_properties(bb88_bridge PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/blood-bin"

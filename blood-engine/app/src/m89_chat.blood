@@ -96,6 +96,7 @@ extern service BB88Bridge {
     fn prefill_plan_submit(h: u64, calls: u64, chunk: u64, large: u64) -> i32 = "bb_m89_prefill_plan_submit";   // B27: the Blood plan submission; an old DLL without the symbol -> -1
     fn prefill_plan_of(h: u64, mut out: [u64]) -> i32 = "bb_m89_prefill_plan_of";   // B27: the plan-consumption witness [version, calls_last, chunk_last, source, blood_consumed, prefill_large]
     fn spec_reply_of(h: u64, mut out: [u64]) -> i32 = "bb_m89_spec_reply_of";   // B27-SpecReplyOwner: the spec-reply decision witness [version, last_source, blood_windows]; an old DLL without the symbol -> -1
+    fn draft_width_of(h: u64, mut out: [u64]) -> i32 = "bb_m89_draft_width_of";   // B27-DraftWidthOwner: the adaptive width's window-pick witness [version, last_source, blood_windows]; an old DLL without the symbol -> -1
     fn generic_probe(pack: [u8], mut out: [u64], mut arch: [u8], mut err: [u8]) -> i32 = "bb_m89_generic_probe";   // M104
     fn adapter_names(mut out: [u8]) -> i32 = "bb_m89_adapter_names";   // M104
     fn release(h: u64) -> i32 = "bb_m89_release";
@@ -531,6 +532,13 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     // old shape - the witness is simply absent.
     let (spec_trusted, spec_src, spec_blood) =
         if m89_spec_reply_enabled() { m89_spec_reply_witness(h) } else { (false, 0u64, 0u64) };
+    // B27-DraftWidthOwner: the adaptive verify width's window-pick witness (the bridge's
+    // bb88_draft_width_of). Same opt-in gating: off = the x_blood shape is byte-identical;
+    // on + trusted = draft_width_source (0 native / 1 Blood consumed / 2 native fallback) +
+    // draft_width_blood (the cumulative consumed window count). An old DLL (untrusted) keeps
+    // the old shape - the witness is simply absent.
+    let (dw_trusted, dw_src, dw_blood) =
+        if m89_draft_width_enabled() { m89_draft_width_witness(h) } else { (false, 0u64, 0u64) };
     // ---- the tail: the stream final flush + the final chunk + [DONE], or the one non-stream
     // JSON reply with usage (the M85 shape verbatim) ----
     let prompt_len = prompt.len();
@@ -582,12 +590,22 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
         let model_j = std.json.encode(alias);
         // B27-PrefillOwner: the opt-in plan keys ride the stream's x_blood (the default shape is
         // byte-identical: no plan keys when the opt-in is off or the witness is untrusted).
-        let xb = if plan_trusted && spec_trusted {
+        // B27-DraftWidthOwner: the width-pick keys join the same opt-in gating (draft_width_source /
+        // draft_width_blood), appended only when that witness is trusted.
+        let xb = if plan_trusted && spec_trusted && dw_trusted {
+            "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood,\"draft_width_source\":$dw_src,\"draft_width_blood\":$dw_blood}"
+        } else if plan_trusted && spec_trusted {
             "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood}"
+        } else if plan_trusted && dw_trusted {
+            "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood,\"draft_width_source\":$dw_src,\"draft_width_blood\":$dw_blood}"
         } else if plan_trusted {
             "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood}"
+        } else if spec_trusted && dw_trusted {
+            "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood,\"draft_width_source\":$dw_src,\"draft_width_blood\":$dw_blood}"
         } else if spec_trusted {
             "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood}"
+        } else if dw_trusted {
+            "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"draft_width_source\":$dw_src,\"draft_width_blood\":$dw_blood}"
         } else {
             "{\"hidden_count\":$hidden_count,\"visible_count\":$visible_count,\"generated_count\":$gen_count,\"delta_count\":$delta_count,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}"
         };
@@ -642,12 +660,20 @@ fn m89_bb88_generate(reg: [M180Slot], h: u64, prompt: Vec<u64>, ngen: u64, tok: 
     let model_j = std.json.encode(alias);
     // B27-PrefillOwner: the opt-in plan keys ride the non-stream reply's x_blood.stats (the default
     // shape is byte-identical: no plan keys when the opt-in is off or the witness is untrusted).
-    let stats_j = if plan_trusted && spec_trusted {
+    let stats_j = if plan_trusted && spec_trusted && dw_trusted {
+        "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood,\"draft_width_source\":$dw_src,\"draft_width_blood\":$dw_blood}"
+    } else if plan_trusted && spec_trusted {
         "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood}"
+    } else if plan_trusted && dw_trusted {
+        "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood,\"draft_width_source\":$dw_src,\"draft_width_blood\":$dw_blood}"
     } else if plan_trusted {
         "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"prefill_plan_source\":$plan_src,\"prefill_plan_blood\":$plan_blood}"
+    } else if spec_trusted && dw_trusted {
+        "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood,\"draft_width_source\":$dw_src,\"draft_width_blood\":$dw_blood}"
     } else if spec_trusted {
         "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"spec_reply_source\":$spec_src,\"spec_reply_blood\":$spec_blood}"
+    } else if dw_trusted {
+        "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk,\"draft_width_source\":$dw_src,\"draft_width_blood\":$dw_blood}"
     } else {
         "{\"requests\":$st_req,\"resets\":$st_res,\"prompt_tokens\":$st_pt,\"emitted\":$st_em,\"cancelled\":$st_can,\"draft_offered\":$d_offered,\"draft_accepted\":$d_accepted,\"spec_windows\":$d_windows,\"draft_width_sum\":$d_width_sum,\"prefill_calls\":$d_pf_calls,\"prefill_chunk\":$pf_chunk}"
     };

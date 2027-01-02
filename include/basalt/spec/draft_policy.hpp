@@ -33,6 +33,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace basalt::spec {
 
@@ -73,6 +74,12 @@ public:
     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
     /// out, so a drafter that makes its drafts in turn can stop before it.
     bool may_verify(const float* chance, int j, int n) const;
+    /// B27-DraftWidthOwner: the adaptive verify width's window-pick witnesses (the Blood m193
+    /// sol_common_spec_v1 Window op, runtime opt-in BLOOD_SOL_COMMON_SPEC=1). The Blood pick is
+    /// consumed only when it is exactly the native pick; win_blood_ counts the consumed picks,
+    /// win_src_ is the LAST pick's source (0 native default, 1 Blood consumed, 2 native fallback).
+    int window_src_last() const { return win_src_; }
+    int64_t window_blood_count() const { return win_blood_; }
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
     /// When `causal` is true, compares the lookup against at most two rows (using only chance[0]).
@@ -134,6 +141,9 @@ private:
     bool drafting_ = true, probing_plain_ = false;
     int left_ = 0;                                         // rounds left in the current phase
     int pause_ = 0;                                        // the next plain stretch's length
+    // B27-DraftWidthOwner: the window-pick witnesses (written by window/window_with_tail/may_verify)
+    mutable int win_src_ = 0;
+    mutable int64_t win_blood_ = 0;
 };
 
 /// How wide one request may copy while it samples (temperature above 0) or a grammar constrains it.

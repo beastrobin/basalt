@@ -233,9 +233,11 @@ int DraftPolicy::blood_window(const float* chance, int mode, int most, int limit
     }
     for (int i = 0; i < known; ++i) a[5 + 3 * kMaxT + i] = sol::bits(chance_rate(chance[i]));
     std::array<uint64_t, 1> o{};
+    // B27-DraftWidthOwner: the raw Blood pick (or -1 when unavailable/rejected). The consumption
+    // is gated by the CALLER on exact equality with the native pick (the native arithmetic runs
+    // first as the ground truth), so sol::consumed is not done here.
     if (sol::run(a, o) != sol::Status::Ok ||
         (mode == 3 ? o[0] > 1 : (o[0] == 0 || o[0] > (uint64_t) most))) return -1;
-    sol::consumed(sol::Window);
     return (int) o[0];
 }
 #endif
@@ -250,9 +252,9 @@ double DraftPolicy::neural_rate(int t, double expected) const {
 
 int DraftPolicy::window(const float* chance, int n, bool causal) const {
     const int most = std::clamp(n, 0, max_t_ - 1) + 1;
-#ifdef BLOOD_SOL_COMMON_SPEC
-    if (const int t = blood_window(chance, causal ? 1 : 0, most, 0); t >= 0) return t;
-#endif
+    // B27-DraftWidthOwner: the native pick runs first (the ground truth - the same arithmetic and
+    // float order as before); under BLOOD_SOL_COMMON_SPEC=1 the Blood m193 Window decision for the
+    // same inputs is consumed ONLY when it is exactly the native pick, else the native stands.
     double e = 1.0, all = 1.0, best = neural_rate(1, 1.0);
     int best_t = 1;
     if (causal) {
@@ -268,21 +270,33 @@ int DraftPolicy::window(const float* chance, int n, bool causal) const {
                 break;
             }
         }
-        return best_t;
+    } else {
+        for (int t = 2; t <= most; ++t) {
+            all *= chance_rate(chance[t - 2]);
+            e += all;
+            const double r = neural_rate(t, e);
+            if (r > best) { best = r; best_t = t; }
+        }
+        // as for lookup windows: a size whose cost is only guessed (or old) is tried a few times when its drafts are
+        // likely accepted, so a guessed or stale cost cannot keep the window from ever growing
+        if (best_t < most && unmeasured(best_t + 1)) {
+            double joint = 1.0;
+            for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
+            if (joint >= kProbeChance) ++best_t;
+        }
     }
-    for (int t = 2; t <= most; ++t) {
-        all *= chance_rate(chance[t - 2]);
-        e += all;
-        const double r = neural_rate(t, e);
-        if (r > best) { best = r; best_t = t; }
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (sol::enabled()) {
+        const int t = blood_window(chance, causal ? 1 : 0, most, 0);
+        if (t >= 0 && t == best_t) {
+            sol::consumed(sol::Window);
+            ++win_blood_;
+            win_src_ = 1;
+            return best_t;
+        }
+        win_src_ = 2;
     }
-    // as for lookup windows: a size whose cost is only guessed (or old) is tried a few times when its drafts are
-    // likely accepted, so a guessed or stale cost cannot keep the window from ever growing
-    if (best_t < most && unmeasured(best_t + 1)) {
-        double joint = 1.0;
-        for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
-        if (joint >= kProbeChance) ++best_t;
-    }
+#endif
     return best_t;
 }
 
@@ -290,24 +304,40 @@ int DraftPolicy::window_with_tail(const float* chance, int n_neural, int n_total
     const int nn = std::clamp(n_neural, 0, std::max(0, n_total));
     const int most_neural = std::min(nn, max_t_ - 1) + 1;
     const int most = std::clamp(n_total, 0, max_t_ - 1) + 1;
-#ifdef BLOOD_SOL_COMMON_SPEC
-    if (const int t = blood_window(chance, 2, most, most_neural); t >= 0) return t;
-#endif
+    // B27-DraftWidthOwner: the native pick first (window()'s causal head + the tail extension, the
+    // same arithmetic and float order); the Blood Window decision (mode 2) is consumed only when
+    // it is exactly the native pick.
     const int t_neural = window(chance, nn, /*causal=*/true);
-    if (t_neural < most_neural || n_total <= nn) return t_neural;
-    double e = 1.0, all = 1.0;
-    for (int t = 2; t <= most_neural; ++t) {
-        all *= chance_rate(chance[t - 2]);
-        e += all;
+    int best_t;
+    if (t_neural < most_neural || n_total <= nn) {
+        best_t = t_neural;
+    } else {
+        double e = 1.0, all = 1.0;
+        for (int t = 2; t <= most_neural; ++t) {
+            all *= chance_rate(chance[t - 2]);
+            e += all;
+        }
+        double best = neural_rate(most_neural, e);
+        best_t = most_neural;
+        for (int t = most_neural + 1; t <= most; ++t) {
+            all *= chance_rate(chance[t - 2]);
+            e += all;
+            const double r = neural_rate(t, e);
+            if (r > best) { best = r; best_t = t; }
+        }
     }
-    double best = neural_rate(most_neural, e);
-    int best_t = most_neural;
-    for (int t = most_neural + 1; t <= most; ++t) {
-        all *= chance_rate(chance[t - 2]);
-        e += all;
-        const double r = neural_rate(t, e);
-        if (r > best) { best = r; best_t = t; }
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (sol::enabled()) {
+        const int t = blood_window(chance, 2, most, most_neural);
+        if (t >= 0 && t == best_t) {
+            sol::consumed(sol::Window);
+            ++win_blood_;
+            win_src_ = 1;
+            return best_t;
+        }
+        win_src_ = 2;
     }
+#endif
     return best_t;
 }
 
@@ -316,25 +346,41 @@ int DraftPolicy::window_with_tail(const float* chance, int n_neural, int n_total
 bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     const int most = std::clamp(n, 0, max_t_ - 1) + 1;
     if (j < 0 || j >= most - 1) return false;
-#ifdef BLOOD_SOL_COMMON_SPEC
-    if (const int r = blood_window(chance, 3, most, j); r >= 0) return r != 0;
-#endif
+    // B27-DraftWidthOwner: the native answer first (the ground truth); the Blood Window decision
+    // (mode 3) is consumed only when it is exactly the native answer.
     double e = 1.0, all = 1.0, best = neural_rate(1, 1.0);
     int best_t = 1;
     for (int t = 2; t <= j + 1; ++t) {
         all *= chance_rate(chance[t - 2]);
         e += all;
         const double r = neural_rate(t, e);
-        if (r > best) { best = r; best_t = t; }
+        if (r > best) {
+            best = r;
+            best_t = t;
+        }
     }
     const double hi = best_rate();
     double joint = all * chance_rate(chance[j]);
+    bool native = false;
     for (int t = j + 2; t <= most; ++t) {
         all *= t == j + 2 ? chance_rate(chance[j]) : hi;
         e += all;
-        if (neural_rate(t, e) > best) return true;
+        if (neural_rate(t, e) > best) native = true;
     }
-    return best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
+    if (!native) native = best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
+#ifdef BLOOD_SOL_COMMON_SPEC
+    if (sol::enabled()) {
+        const int r = blood_window(chance, 3, most, j);
+        if (r >= 0 && (r != 0) == native) {
+            sol::consumed(sol::Window);
+            ++win_blood_;
+            win_src_ = 1;
+            return native;
+        }
+        win_src_ = 2;
+    }
+#endif
+    return native;
 }
 
 void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms) {

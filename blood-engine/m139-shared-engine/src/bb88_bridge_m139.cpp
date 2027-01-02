@@ -353,6 +353,14 @@ struct bb88_bridge {
     // or not exactly the M99 arithmetic). Read only through bb88_spec_reply_of.
     int64_t spec_reply_blood = 0;
     int spec_reply_last_src = 0;
+    // B27-DraftWidthOwner: the adaptive verify width's window-pick witnesses. draft_width_blood = the
+    // cumulative count of adaptive windows whose width pick the Blood m193 sol_common_spec_v1 Window
+    // decision made (consumed only when exactly the native DraftPolicy pick); draft_width_last_src =
+    // the LAST adaptive window's width-pick source (0 native default, 1 Blood consumed, 2 native
+    // fallback: opt-in on but the Blood decision unavailable or not equal). Read only through
+    // bb88_draft_width_of.
+    int64_t draft_width_blood = 0;
+    int draft_width_last_src = 0;
     // M120/M121: single-slot exact-prefix reuse (opt-in BLOOD_M120_PREFIX_REUSE=1, qwen4exp raw requests
     // ONLY - M121 restricts it to the qwen4exp path; the generic route's ModelSession state differs).
     // m120_H is the committed token history of the last cleanly-completed request = its prompt +
@@ -1298,6 +1306,8 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             int spec_windows = 0;
             int64_t spec_blood_local = 0;   // B27-SpecReplyOwner: windows whose decision the Blood m330 export made
             int spec_src_last = 0;          // B27-SpecReplyOwner: the last window's decision source (0/1/2)
+            int64_t dw_blood_local = 0;     // B27-DraftWidthOwner: adaptive windows whose width pick the Blood Window decision made
+            int dw_src_last = 0;            // B27-DraftWidthOwner: the last adaptive window's width-pick source (0/1/2)
             // M108: optional aggregate native phase timers (BLOOD_M108_PHASE_TIMERS=1, default off). Per-request
             // cumulative nanoseconds for each phase of the spec decode loop, reported as ONE stderr line per
             // request after the m93 decode-end line. No per-token logging. The clock reads and int64
@@ -1497,6 +1507,12 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                         const int T_want = (m113_stock && n_drafted > 0 && conf[0] > 1.5f)
                             ? (int) std::max<int64_t>(1, std::min<int64_t>((int64_t) n_drafted + 1, room))
                             : (n_drafted > 0 ? b->policy->window(conf, n_drafted) : 1);
+                        // B27-DraftWidthOwner: the width pick's source for this window (0/1/2); the
+                        // policy's own witness (window() ran just above when n_drafted > 0).
+                        int dw_src = 0;
+                        if (n_drafted > 0) dw_src = b->policy->window_src_last();
+                        dw_blood_local += (dw_src == 1) ? 1 : 0;
+                        dw_src_last = dw_src;
                         int n_ver = std::min(std::max(T_want - 1, 0), n_drafted);
                         n_ver = std::min(n_ver, (int) room - 1);
                         const int Tw = 1 + n_ver;
@@ -1811,6 +1827,8 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
                 b->spec_width_sum += width_sum;
                 b->spec_reply_blood += spec_blood_local;   // B27-SpecReplyOwner
                 b->spec_reply_last_src = spec_src_last;    // B27-SpecReplyOwner
+                b->draft_width_blood += dw_blood_local;    // B27-DraftWidthOwner
+                b->draft_width_last_src = dw_src_last;     // B27-DraftWidthOwner
             }
             if (fail.empty() && !cancelled && !eos_hit && p > b->max_context) fail = "the window passed max_context";
             // M121 (fixes M120's off-by-one): record the committed history for the next request's prefix
@@ -4051,6 +4069,8 @@ static void bb88_worker_mock(bb88_bridge* b) {
         int spec_windows = 0;
         int64_t spec_blood_local = 0;   // B27-SpecReplyOwner: windows whose decision the Blood m330 export made
         int spec_src_last = 0;          // B27-SpecReplyOwner: the last window's decision source (0/1/2)
+        int64_t dw_blood_local = 0;     // B27-DraftWidthOwner: adaptive windows whose width pick the Blood Window decision made
+        int dw_src_last = 0;            // B27-DraftWidthOwner: the last adaptive window's width-pick source (0/1/2)
         // M101: the prompt-read plan. The mock has no real prefill_chunk (no device read), so the
         // calls counted are the plan's call count - the SAME plan the REAL arm's loop runs (one call
         // for the large read, ceil((n-1)/prefill_chunk) for the fixed split). SYNTHETIC.
@@ -4126,6 +4146,10 @@ static void bb88_worker_mock(bb88_bridge* b) {
                         conf[i] = hi - 0.05f * (float) i;
                     }
                     const int T_want = b->policy->window(conf, n_draft);
+                    // B27-DraftWidthOwner: the width pick's source for this window (0/1/2).
+                    const int dw_src = b->policy->window_src_last();
+                    dw_blood_local += (dw_src == 1) ? 1 : 0;
+                    dw_src_last = dw_src;
                     int n_ver = std::min(std::max(T_want - 1, 0), n_draft);
                     n_ver = std::min(n_ver, (int) room - 1);
                     const int Tw = 1 + n_ver;
@@ -4210,6 +4234,8 @@ static void bb88_worker_mock(bb88_bridge* b) {
             b->spec_width_sum += width_sum;
             b->spec_reply_blood += spec_blood_local;   // B27-SpecReplyOwner
             b->spec_reply_last_src = spec_src_last;    // B27-SpecReplyOwner
+            b->draft_width_blood += dw_blood_local;    // B27-DraftWidthOwner
+            b->draft_width_last_src = dw_src_last;     // B27-DraftWidthOwner
         }
         if (cancelled) {
             b->stats.cancelled++;
@@ -5317,6 +5343,24 @@ extern "C" int bb88_spec_reply_of(bb88_bridge* b, int64_t* out, int cap) {
     out[0] = 1;
     out[1] = b->spec_reply_last_src;
     out[2] = b->spec_reply_blood;
+    return BB88_RC_OK;
+}
+
+// B27-DraftWidthOwner: the adaptive verify width's window-pick witness, length-checked like
+// bb88_spec_reply_of. out layout (3 int64): [version, last_src, blood_windows]. version 1 is this
+// layout; last_src = the last adaptive window's width-pick source (0 native default, 1 the Blood
+// m193 sol_common_spec_v1 Window decision consumed, 2 the native fallback: opt-in on but the Blood
+// decision unavailable or not exactly the native pick), blood_windows = the cumulative count of
+// adaptive windows whose width pick the Blood Window export made. cap < 3: BB88_RC_LIMIT, writes
+// NOTHING (an old/short buffer is never overrun).
+extern "C" int bb88_draft_width_of(bb88_bridge* b, int64_t* out, int cap) {
+    if (b == nullptr || out == nullptr) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    if (cap < 3) return BB88_RC_LIMIT;
+    std::lock_guard<std::mutex> g(b->m);
+    out[0] = 1;
+    out[1] = b->draft_width_last_src;
+    out[2] = b->draft_width_blood;
     return BB88_RC_OK;
 }
 

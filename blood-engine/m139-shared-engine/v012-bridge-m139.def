@@ -43,6 +43,7 @@ bb88_geni_layout
     bb88_prefill_plan_submit
     bb88_prefill_plan_of
     bb88_spec_reply_of
+    bb88_draft_width_of
     bb88_enqueue_with_plan
     bb88_adapter_names
     bb88_generic_probe

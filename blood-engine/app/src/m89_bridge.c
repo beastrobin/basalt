@@ -51,6 +51,7 @@ typedef int (*fn_prefill_stats_of)(bb88_bridge*, int64_t*, int); /* M101: the le
 typedef int (*fn_prefill_plan_submit)(bb88_bridge*, int64_t, int64_t, int); /* B27: the Blood plan submission (optional) */
 typedef int (*fn_prefill_plan_of)(bb88_bridge*, int64_t*, int);               /* B27: the plan-consumption witness (optional) */
 typedef int (*fn_spec_reply_of)(bb88_bridge*, int64_t*, int);   /* B27-SpecReplyOwner: the spec-reply decision witness (optional) */
+typedef int (*fn_draft_width_of)(bb88_bridge*, int64_t*, int); /* B27-DraftWidthOwner: the adaptive width's window-pick witness (optional) */
 typedef int (*fn_enqueue_with_plan)(bb88_bridge*, const int32_t*, int, int, int64_t, int64_t, int); /* B27-plan-bind: the typed enqueue-with-plan (optional) */
 typedef int (*fn_image_submit_v1)(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint64_t,uint64_t*);
 typedef int (*fn_image_poll_v1)(bb88_bridge*,uint64_t,uint64_t,uint8_t*,uint64_t,uint64_t*);
@@ -127,6 +128,7 @@ static fn_prefill_stats_of g_prefill_stats_of = NULL;   /* M101: the length-chec
 static fn_prefill_plan_submit g_prefill_plan_submit = NULL;   /* B27: optional (an old DLL leaves it NULL) */
 static fn_prefill_plan_of g_prefill_plan_of = NULL;             /* B27: optional (an old DLL leaves it NULL) */
 static fn_spec_reply_of g_spec_reply_of = NULL;   /* B27-SpecReplyOwner: optional (an old DLL leaves it NULL) */
+static fn_draft_width_of g_draft_width_of = NULL;   /* B27-DraftWidthOwner: optional (an old DLL leaves it NULL) */
 static fn_enqueue_with_plan g_enqueue_with_plan = NULL;         /* B27-plan-bind: optional (an old DLL leaves it NULL) */
 static fn_generic_probe g_generic_probe = NULL;   /* M104: the generic architecture probe (optional) */
 static fn_adapter_names g_adapter_names = NULL;   /* M104: the registered adapter names (optional) */
@@ -365,6 +367,7 @@ int bb_m89_load(uint64_t real) {
     g_prefill_plan_submit = (fn_prefill_plan_submit)GetProcAddress(mod, "bb88_prefill_plan_submit");   /* B27: optional */
     g_prefill_plan_of = (fn_prefill_plan_of)GetProcAddress(mod, "bb88_prefill_plan_of");               /* B27: optional */
     g_spec_reply_of = (fn_spec_reply_of)GetProcAddress(mod, "bb88_spec_reply_of");   /* B27-SpecReplyOwner: optional */
+    g_draft_width_of = (fn_draft_width_of)GetProcAddress(mod, "bb88_draft_width_of");   /* B27-DraftWidthOwner: optional */
     g_enqueue_with_plan = (fn_enqueue_with_plan)GetProcAddress(mod, "bb88_enqueue_with_plan");         /* B27-plan-bind: optional */
     g_generic_probe = (fn_generic_probe)GetProcAddress(mod, "bb88_generic_probe");       /* M104: optional */
     g_adapter_names = (fn_adapter_names)GetProcAddress(mod, "bb88_adapter_names");       /* M104: optional */
@@ -797,6 +800,18 @@ int bb_m89_spec_reply_of(uint64_t h, int64_t* out, uint64_t cap) {
     if (!g_spec_reply_of || !b || !out) return -1;
     if (cap > 1000000u) cap = 1000000u;   /* bound the cast; the DLL only needs >= 3 */
     return g_spec_reply_of(b, out, (int)cap);
+}
+
+/* B27-DraftWidthOwner: the adaptive verify width's window-pick witness, length-checked. out = 3 int64 slots
+ * [version=1, last_source, blood_windows]; last_source: 0 = the native DraftPolicy pick, 1 = the Blood m193
+ * sol_common_spec_v1 Window decision consumed (exactly equal to the native pick), 2 = the native fallback
+ * (opt-in on, Blood unavailable or mismatched). The DLL refuses (rc 5, writing nothing) when cap < 3.
+ * An old DLL without the symbol -> -1. */
+int bb_m89_draft_width_of(uint64_t h, int64_t* out, uint64_t cap) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_draft_width_of || !b || !out) return -1;
+    if (cap > 1000000u) cap = 1000000u;   /* bound the cast; the DLL only needs >= 3 */
+    return g_draft_width_of(b, out, (int)cap);
 }
 
 /* M104: the generic architecture probe - the pack's own general.architecture -> the registered adapter's
