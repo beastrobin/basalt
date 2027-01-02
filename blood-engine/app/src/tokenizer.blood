@@ -81,7 +81,11 @@ fn m135_fixture_table(id: u64, pack: Pack, name: str, cap: u64, use_m175: bool) 
 }
 
 fn tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env } fails { Invalid } {
-    let raw = tokenizer_table(id, pack, "tokenizer/tokenizer.json", 65536u64)?;
+    tokenizer_for_reader(mut reg, id, pack, m175_native_packread())?
+}
+
+fn tokenizer_for_reader(mut reg: Vec<M180Slot>, id: u64, pack: Pack, use_m175: bool) -> u64 needs { PackIO, M175Pack, TextTok, M135Reg, std.sys.Env } fails { Invalid } {
+    let raw = m135_fixture_table(id, pack, "tokenizer/tokenizer.json", 65536u64, use_m175)?;
     let meta = std.json.Value.parse(utf8(raw.view_of())?) ?? std.json.Value.Null;
     let .Some(pre) = meta.get_view("pre") else { fail Invalid { reason: "tokenizer_profile" }; };
     let .Some(model) = meta.get_view("model") else { fail Invalid { reason: "tokenizer_profile" }; };
@@ -91,9 +95,9 @@ fn tokenizer_for(mut reg: Vec<M180Slot>, id: u64, pack: Pack) -> u64 needs { Pac
        (size.as_u64() ?? 0u64) != EMBED_VOCAB || (bos.as_bool() ?? true) {
         fail Invalid { reason: "tokenizer_profile" };
     }
-    let vocab = tokenizer_table(id, pack, "tokenizer/vocab.json", 16777216u64)?;
-    let merges = tokenizer_table(id, pack, "tokenizer/merges.txt", 16777216u64)?;
-    let types = tokenizer_table(id, pack, "tokenizer/token_type.json", 2097152u64)?;
+    let vocab = m135_fixture_table(id, pack, "tokenizer/vocab.json", 16777216u64, use_m175)?;
+    let merges = m135_fixture_table(id, pack, "tokenizer/merges.txt", 16777216u64, use_m175)?;
+    let types = m135_fixture_table(id, pack, "tokenizer/token_type.json", 2097152u64, use_m175)?;
     if m180_blood_reg(M180_FAM_QWEN4) {
         let (tok, terr) = m180_tok_open(mut reg, M180_FAM_QWEN4, vocab.view_of(), merges.view_of(), types.view_of());
         if !terr.is_empty() { fail Invalid { reason: terr }; }
@@ -284,7 +288,7 @@ fn m135_tok_fixture(path: str) -> u8 needs { PackIO, M175Pack, TextTok, M135Reg,
     // B28: shape-gated table scheduler - =1 keeps the all-Blood tables verbatim; under the
     // promotion only the Qwen4 profile rides the m175 chunking superset (the 64MiB vocab);
     // the other profiles and the demoted mode keep the native range default (verbatim mirror).
-    let table_m175 = if mode == 1u64 { true } else if mode == 2u64 { pre == "qwen4" } else { false };
+    let table_m175 = use_m175 && (mode == 1u64 || pre == "qwen4");
     let vocab = m135_fixture_table(id, pack, "tokenizer/vocab.json", 67108864u64, table_m175)?;
     let merges = m135_fixture_table(id, pack, "tokenizer/merges.txt", 16777216u64, table_m175)?;
     let types = m135_fixture_table(id, pack, "tokenizer/token_type.json", 2097152u64, table_m175)?;

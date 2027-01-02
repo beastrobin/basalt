@@ -137,55 +137,49 @@ fn m175_packread_mode() -> u64 needs { std.sys.Env } {
     return 0u64;
 }
 
-// The promotion chain: one handle at a time, Blood-first with the measured native fallback. Mode 0
-// and mode 1 are the pre-B28 paths verbatim (open failure -> pack_open; parse refusal propagates).
-// Mode 2: a Blood open failure retries native before the entry fails; a Blood parse refusal closes
-// the Blood handle, reopens native and re-parses there - the native cause is what propagates (the
-// parse is a verbatim mirror, so a same-file refusal is the same-cause error the default path gives).
-// Every native retry marks stdout once, so the fallback is greppable in the arm logs.
-fn m175_promotion_open_inspect(path: [u8], mode: u64, chat_mode: bool, flash_chat: bool, real: bool, real_approved: bool) -> (bool, u64, Pack)
-    needs { PackIO, M175Pack, std.sys.Stdio, std.sys.Env } fails { Invalid } {
-    if mode == 0u64 {
-        let nid = PackIO.open(path);
-        if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
-        let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
-        return (false, nid, npack);
-    }
-    if mode == 1u64 {
-        let bid = m175_open(path);
-        if bid == 0u64 { fail Invalid { reason: "pack_open" }; }
-        let bpack = if chat_mode { m175_inspect_chat_mode(bid,flash_chat,real,real_approved)? } else { m175_inspect(bid)? };
-        return (true, bid, bpack);
-    }
-    if m175_fallback_witness() {
-        let nid = PackIO.open(path);
-        if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
-        let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
-        output("[m175-promotion] blood-first forced down, native fallback\n") catch { std.sys.IoError { .. } => {} };
-        return (false, nid, npack);
-    }
-    let bid = m175_open(path);
-    if bid == 0u64 {
-        let nid = PackIO.open(path);
-        if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
-        let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
-        output("[m175-promotion] blood open refused, native fallback\n") catch { std.sys.IoError { .. } => {} };
-        return (false, nid, npack);
-    }
-    let bpack = try {
-        let p = if chat_mode { m175_inspect_chat_mode(bid,flash_chat,real,real_approved)? } else { m175_inspect(bid)? };
-        (true, bid, p)
+fn m175_native_open_inspect(path: [u8], chat_mode: bool, flash_chat: bool, real: bool, real_approved: bool) -> (bool, u64, Pack)
+    needs { PackIO } fails { Invalid } {
+    let id = PackIO.open(path);
+    if id == 0u64 { fail Invalid { reason: "pack_open" }; }
+    try {
+        let pack = if chat_mode { inspect_chat_mode(id,flash_chat,real,real_approved)? } else { inspect(id)? };
+        (false, id, pack)
     } catch {
         Invalid { reason } => {
-            let _fc = m175_close(bid);
-            let nid = PackIO.open(path);
-            if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
-            let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
-            output("[m175-promotion] blood parse refused ($reason), native fallback\n") catch { std.sys.IoError { .. } => {} };
-            (false, nid, npack)
+            let _closed = PackIO.close(id);
+            fail Invalid { reason };
         }
-    };
-    bpack
+    }
+}
+
+// The caller receives ownership only after inspection succeeds. Each rejected
+// reader is closed before a native retry, and the returned reader selects table IO.
+fn m175_promotion_open_inspect(path: [u8], mode: u64, chat_mode: bool, flash_chat: bool, real: bool, real_approved: bool) -> (bool, u64, Pack)
+    needs { PackIO, M175Pack, std.sys.Env, std.sys.Stdio } fails { Invalid } {
+    if mode == 0u64 {
+        return m175_native_open_inspect(path,chat_mode,flash_chat,real,real_approved)?;
+    }
+    if mode == 2u64 && m175_fallback_witness() {
+        output("[m175-promotion] blood-first forced down, native fallback\n") catch { std.sys.IoError { .. } => {} };
+        return m175_native_open_inspect(path,chat_mode,flash_chat,real,real_approved)?;
+    }
+    let id = m175_open(path);
+    if id == 0u64 {
+        if mode == 1u64 { fail Invalid { reason: "pack_open" }; }
+        output("[m175-promotion] blood open refused, native fallback\n") catch { std.sys.IoError { .. } => {} };
+        return m175_native_open_inspect(path,chat_mode,flash_chat,real,real_approved)?;
+    }
+    try {
+        let pack = if chat_mode { m175_inspect_chat_mode(id,flash_chat,real,real_approved)? } else { m175_inspect(id)? };
+        (true, id, pack)
+    } catch {
+        Invalid { reason } => {
+            let _closed = m175_close(id);
+            if mode == 1u64 { fail Invalid { reason }; }
+            output("[m175-promotion] blood parse refused, native fallback\n") catch { std.sys.IoError { .. } => {} };
+            m175_native_open_inspect(path,chat_mode,flash_chat,real,real_approved)?
+        }
+    }
 }
 
 // m175_inspect_chat_mode: the pack.blood inspect_chat_mode() parse, verbatim, on the m175 reader
