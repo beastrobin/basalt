@@ -33,6 +33,16 @@ fn ernie_text_req(tok:u64,raw:str,alias:str)->Option<ErnieTextRequest> needs {Te
     if b.len()!=fields||max_new==0u64||max_new>256u64{return .None;}
     let last=ms.at_view(ms.len()-1u64)??std.json.Value.Null;
     if ((last.get_view("role")??std.json.Value.Null).as_str()??"")!="user"{return .None;}
+    let .Some(prompt)=ernie_prompt_render(tok,ms,thinking,effort) else{return .None;};
+    .Some(ErnieTextRequest{prompt,max_new,stream,thinking})
+}
+
+// The stock ERNIE framing the bounded text owner renders: system_setting wrapper
+// for a leading system turn, global_setting effort block, per-turn im_start/
+// im_end spans (later systems normalized to user, assistant turns carrying the
+// empty think envelope), and the assistant prefill tail. Shared by the chat
+// owner and the B.28 CPU text utilities so both render identically.
+fn ernie_prompt_render(tok:u64,ms:std.json.Value,thinking:bool,effort:str)->Option<str> needs {TextTok} {
     let header=Vec.with_capacity<u8>(256u64);let body=Vec.with_capacity<u8>(512u64);
     m85_push(mut header,"<|ERNIE_MASK|><|ernie:im_start|>system\n");
     let total=0u64;
@@ -56,11 +66,11 @@ fn ernie_text_req(tok:u64,raw:str,alias:str)->Option<ErnieTextRequest> needs {Te
     m85_push(mut header,"<ernie:global_setting>");
     if thinking{m85_push(mut header,"\nreasoning_effort=");m85_push(mut header,effort);}
     m85_push(mut header,"\n</ernie:global_setting><|ernie:im_end|>\n");
-    for x in body{header.push(x);}
+    for x in body{header.push(x);};
     m85_push(mut header,"\n<|ernie:im_start|>assistant\n<ernie:think>");
     if !thinking{m85_push(mut header,"</ernie:think>");}
     if header.len()>8192u64{return .None;}
-    .Some(ErnieTextRequest{prompt:m85_bytes(header),max_new,stream,thinking})
+    .Some(m85_bytes(header))
 }
 
 fn ernie_encode(tok:u64,text:str)->(Vec<u32>,bool) needs {TextTok}{
@@ -180,7 +190,7 @@ fn ernie_turn(tok:u64,nv:u64,stops:Vec<u32>,h:u64,client:u64,path:str,real:bool,
 }
 
 fn ernie_serve_local(path:str,real:bool,alias:str)->u8
-    needs {PackIO,M175Pack,TextTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError}{
+    needs {PackIO,M175Pack,TextTok,FamilyUtilTok,ChatHttp,BB88Bridge,std.sys.Env,std.sys.Stdio,NatTransport} fails {Invalid,std.sys.IoError}{
     // Real ERNIE capacity/peer mode is not established for this frontend.
     // Keep the real route closed; never relax the existing native pin or load gate.
     if real{fail Invalid{reason:"ERNIE real chat capacity validation pending"};}
@@ -226,6 +236,9 @@ fn ernie_serve_local(path:str,real:bool,alias:str)->u8
         }else if req.path=="/v1/chat/completions"{
             if req.method!="POST"{nt_405(c,"POST",false);}else if h==0u64{m85_error(c,"503 Service Unavailable","ERNIE bridge unavailable");}
             else{let(nh,alive)=ernie_turn(tok,nv,stops.clone(),h,c,path,real,req.body.view_of(),tag,name);h=nh;if !alive{h=0u64;}}
+        }else if family_util_route(req.path){
+            if req.method=="POST"{ernie_util_turn(tok,nv,c,req.path,req.body.view_of(),name);}
+            else{nt_405(c,"POST",false);}
         }else{m85_error(c,"404 Not Found","route unavailable");}
         ChatHttp.close(c);
     }

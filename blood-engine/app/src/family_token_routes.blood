@@ -241,3 +241,85 @@ fn ink_util_turn(tok:u64,vocab:u64,client:u64,path:str,raw:[u8],alias:str)
     let .Some(ids)=family_util_encode(tok,prompt,true,vocab) else{m85_error(client,"400 Bad Request","tokenizer refused prompt");return;};
     m85_json_response(client,"200 OK","{\"input_tokens\":${ids.len()}}");
 }
+
+// B.28: ERNIE5.5's bounded CPU text utilities. The registered ERNIE text owner
+// (ernie_chat.blood) already holds the stock ernie55 tokenizer (Right3Direct
+// pretok, regular ranked BPE, nine validated framing specials) and the stock
+// renderer shared with its chat lane. These utilities render/count only - they
+// never call generation, enqueue a slot or touch the bridge.
+fn ernie_util_messages(tok:u64,messages:std.json.Value,count:bool)->bool needs {TextTok} {
+    if !messages.is_array()||messages.len()==0u64||messages.len()>16u64{return false;}
+    let total=0u64;
+    for i in 0u64..messages.len(){
+        let m=messages.at_view(i)??std.json.Value.Null;
+        if !m.is_object()||m.len()!=2u64{return false;}
+        let role=(m.get_view("role")??std.json.Value.Null).as_str()??"";
+        if role!="user"&&role!="assistant"&&role!="system"{return false;}
+        if count&&role=="system"{return false;}
+        if i+1u64==messages.len()&&role!="user"{return false;}
+        let .Some(t)=(m.get_view("content")??std.json.Value.Null).as_str() else{return false;};
+        if t.len()>FAMILY_UTIL_CAP-total||!ernie_data(tok,t){return false;}
+        total+=t.len();
+    }
+    true
+}
+fn ernie_util_render(tok:u64,body:std.json.Value,alias:str,count:bool)->Option<str> needs {TextTok} {
+    let messages=body.get_view("messages")??std.json.Value.Null;
+    if !ernie_util_messages(tok,messages,count){return .None;}
+    let fields=1u64;let thinking=true;let effort="high";
+    if body.get_view("model") is .Some(model){
+        fields+=1u64;if (model.as_str()??""!=alias){return .None;}
+    }
+    if count{
+        fields+=1u64;
+        let t=body.get_view("thinking")??std.json.Value.Null;
+        if !t.is_object()||t.len()!=1u64||((t.get_view("type")??std.json.Value.Null).as_str()??""!="disabled"){return .None;}
+        thinking=false;
+        if body.get_view("system") is .Some(sys){
+            fields+=1u64;
+            let .Some(s)=sys.as_str() else{return .None;};
+            if s.len()>FAMILY_UTIL_CAP||!ernie_data(tok,s)||s.starts_with("x-anthropic-billing-header:"){return .None;}
+            if !s.is_empty(){
+                if messages.len()==16u64{return .None;}
+                let parts:Vec<u8>=Vec.new();
+                let q=std.json.encode(s);
+                m85_push(mut parts,"[{\"role\":\"system\",\"content\":$q},");
+                let rest=std.json.encode(messages);
+                m85_push(mut parts,std.text.from_utf8_slice(std.bytes.of_str(rest)[1u64..rest.len()])??"");
+                messages=std.json.Value.parse(std.text.from_utf8_slice(parts.view_of())??"")??std.json.Value.Null;
+                if !ernie_util_messages(tok,messages,false){return .None;}
+            }
+        }
+    }else{
+        // /apply-template: explicit thinking control, exactly the owner's own
+        // enable_thinking / reasoning_effort semantics (none disables thinking).
+        let explicit=false;
+        if body.get_view("enable_thinking") is .Some(v){
+            fields+=1u64;let .Some(x)=v.as_bool() else{return .None;};thinking=x;explicit=true;
+        }
+        if body.get_view("reasoning_effort") is .Some(v){
+            fields+=1u64;let .Some(x)=v.as_str() else{return .None;};
+            if x=="none"{thinking=false;}else if x=="low"||x=="medium"||x=="high"{effort=x.clone();}else{return .None;}
+            explicit=true;
+        }
+        if !explicit{return .None;}
+    }
+    if body.len()!=fields{return .None;}
+    let mj=std.json.encode(messages);
+    let normalized=std.json.Value.parse("{\"messages\":$mj}")??std.json.Value.Null;
+    let .Some(prompt)=ernie_prompt_render(tok,normalized,thinking,effort) else{return .None;};
+    if prompt.len()>FAMILY_UTIL_CAP{return .None;}
+    .Some(prompt)
+}
+fn ernie_util_turn(tok:u64,vocab:u64,client:u64,path:str,raw:[u8],alias:str)
+    needs {TextTok,FamilyUtilTok,ChatHttp} {
+    let text=std.text.from_utf8_slice(raw) catch {std.Malformed{..}=>{m85_error(client,"400 Bad Request","invalid UTF-8");return;}};
+    let body=std.json.Value.parse(text)??std.json.Value.Null;
+    if !body.is_object(){m85_error(client,"400 Bad Request","JSON object required");return;}
+    if path=="/tokenize"||path=="/detokenize"{family_util_raw_turn(tok,vocab,client,path,body);return;}
+    let count=path!="/apply-template";
+    let .Some(prompt)=ernie_util_render(tok,body,alias,count) else{m85_error(client,"400 Bad Request","unsupported bounded ERNIE plain text template");return;};
+    if !count{let out=std.json.encode(prompt);m85_json_response(client,"200 OK","{\"prompt\":$out}");return;}
+    let .Some(ids)=family_util_encode(tok,prompt,true,vocab) else{m85_error(client,"400 Bad Request","tokenizer refused prompt");return;};
+    m85_json_response(client,"200 OK","{\"input_tokens\":${ids.len()}}");
+}
