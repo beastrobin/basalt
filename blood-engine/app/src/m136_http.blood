@@ -138,8 +138,77 @@ fn nt_raw_header(header_bytes: [u8], name_l: [u8]) -> Vec<u8> {
     Vec.new()
 }
 
-// The auth decision (header-span parse + Bearer strip + constant-time compare) lives in C as
-// nt_auth_decide (nt_transport.c), called from nt_parse_head - a temporary host-language boundary.
+// M136 auth policy, in Blood. The raw span scan is the framing's own line scanner applied to the
+// auth names: case-insensitive name at a line start, value bytes up to the next CRLF, leading
+// spaces/tabs skipped. The request header/body delimiter is excluded from hlen, so the last
+// header's value ends at hlen rather than a visible CRLF. Never turn auth bytes into str/Bytes/Vec
+// or silently cap an unclosed value.
+fn nt_auth_span(raw: [u8], hlen: u64, name: [u8]) -> (i32, u64, u64) {
+    let pos = 0u64;
+    let first = true;
+    let found = false;
+    let from = 0u64;
+    let to = 0u64;
+    let n = name.len();
+    while pos < hlen {
+        let end = pos;
+        while end < hlen {
+            let c = raw[end];
+            if c == 13u8 {
+                if end + 1u64 >= hlen || raw[end + 1u64] != 10u8 { return (-1, 0u64, 0u64); }
+                break;
+            }
+            if c == 10u8 || c == 0u8 { return (-1, 0u64, 0u64); }
+            end += 1u64;
+        }
+        // The first line is the request line, not a header.
+        if !first && end - pos > n && raw[pos + n] == 58u8 && nt_ci_at(raw, pos, name) {
+            // Two copies of an authentication header are ambiguous: refuse, never accept a prefix.
+            if found { return (-1, 0u64, 0u64); }
+            from = pos + n + 1u64;
+            while from < end && (raw[from] == 32u8 || raw[from] == 9u8) { from += 1u64; }
+            let i = from;
+            while i < end {
+                // Obs-text stays byte-exact; dismiss illegal control bytes inside a credential.
+                let c = raw[i];
+                if c < 32u8 || c == 127u8 { return (-1, 0u64, 0u64); }
+                i += 1u64;
+            }
+            to = end;
+            found = true;
+        }
+        first = false;
+        if end == hlen { break; }
+        pos = end + 2u64;
+    }
+    if found { (1, from, to) } else { (0, 0u64, 0u64) }
+}
+
+// The no-candidate sentinel handed to nt_auth_check: both auth headers absent, their values empty,
+// or a span parse refusal (duplicate header, control byte, bad CRLF). A real candidate span always
+// starts after the request line, so from == the sentinel is unambiguous.
+const NT_AUTH_NO_CAND: u64 = 18446744073709551615
+
+// The presented-credential candidate, stock preference: a nonempty Authorization value (bare, or
+// with a case-insensitive "bearer " scheme stripped) precedes x-api-key. The configured key is
+// never read here - nt_auth_check (C) reads it and runs the stock fixed compare, so no mutable
+// buffer crosses the FFI and the credential never enters Blood.
+fn nt_auth_candidate(raw: [u8], hlen: u64) -> (u64, u64) {
+    let auth = std.bytes.of_str("authorization");
+    let xkey = std.bytes.of_str("x-api-key");
+    let bearer = std.bytes.of_str("bearer ");
+    let (ac, avs, ae) = nt_auth_span(raw, hlen, auth.view_of());
+    let (xc, xs, xe) = nt_auth_span(raw, hlen, xkey.view_of());
+    if ac < 0 || xc < 0 { return (NT_AUTH_NO_CAND, 0u64); }
+    if ac == 1 && ae > avs {
+        let from = avs;
+        let to = ae;
+        if to - from >= 7u64 && nt_ci_at(raw, from, bearer.view_of()) { return (from + 7u64, to); }
+        return (from, to);
+    }
+    if xc == 1 && xe > xs { return (xs, xe); }
+    (NT_AUTH_NO_CAND, 0u64)
+}
 
 const M136_HEAD_TIMEOUT_MS: u64 = 30000
 const M136_PENDING_MAX: u64 = 16
@@ -214,12 +283,24 @@ fn nt_parse_head(buf: Vec<u8>, head_end: u64, port: u64, max_body: u64) -> (i32,
     }
     if code != 0 { return (code, empty, 0u64); }
     if hosts != 1u64 { return (400, empty, 0u64); }
-    // Auth is checked on the actual received bytes before reading the body; the whole decision is
-    // one C call (nt_auth_decide), a temporary host-language boundary.
+    // Auth is checked on the actual received bytes before reading the body. Default: the whole
+    // decision is one C call (nt_auth_decide), the validated path. Opt-in BLOOD_M89_BLOOD_AUTH=***
+    // the Blood policy above picks the candidate span and the C primitive (nt_auth_check) only
+    // reads the configured key and runs the stock fixed compare: 1 = exact match, 0 = refuse,
+    // 2 = auth disabled (configured key unset or empty - allow regardless of the candidate).
     let key_name = std.bytes.of_str("BLOOD_M89_API_KEY");
-    let auth_ok = NatTransport.auth_decide(buf.view_of(), head_end, key_name.view_of());
-    if auth_ok != 1i32 {
-        return (401, empty, 0u64);
+    let blood_auth = std.sys.Env.var("BLOOD_M89_BLOOD_AUTH").unwrap_or("") == "1";
+    if blood_auth {
+        let (from, to) = nt_auth_candidate(buf.view_of(), head_end);
+        let auth_ok = NatTransport.auth_check(buf.view_of(), head_end, from, to, key_name.view_of());
+        if auth_ok != 1i32 && auth_ok != 2i32 {
+            return (401, empty, 0u64);
+        }
+    } else {
+        let auth_ok = NatTransport.auth_decide(buf.view_of(), head_end, key_name.view_of());
+        if auth_ok != 1i32 {
+            return (401, empty, 0u64);
+        }
     }
     if content_length > max_body { return (413, empty, 0u64); }
     if content_length > 0u64 && !saw_ct { return (415, empty, 0u64); }

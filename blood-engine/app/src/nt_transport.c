@@ -107,6 +107,34 @@ int32_t nt_auth_decide(const uint8_t *raw, uint64_t raw_len, uint64_t hlen,
     return diff == 0 ? 1 : 0;
 }
 
+/* M136 auth policy in Blood (opt-in BLOOD_M89_BLOOD_AUTH=*** Blood picks the presented-credential
+ * candidate span with its own header scan (duplicate refusal, control-byte refusal and the stock
+ * Authorization-over-x-api-key preference included) and passes it here; this primitive only reads
+ * the configured key and runs the stock fixed rules. Returns 1 = exact match, 0 = refuse (no
+ * candidate, oversized configured key, length mismatch or mismatched bytes), 2 = auth disabled
+ * (configured key unset or empty - allow regardless of the candidate). The configured key never
+ * crosses into Blood and nothing is logged. from == UINT64_MAX is the no-candidate sentinel. */
+int32_t nt_auth_check(const uint8_t *raw, uint64_t raw_len, uint64_t hlen, uint64_t from, uint64_t to,
+                      const uint8_t *key_name, uint64_t key_name_len) {
+    if (raw == 0 || key_name == 0 || key_name_len == 0 || key_name_len >= 512) return 0;
+    if (hlen > raw_len) return 0;
+    char kname[512];
+    memcpy(kname, key_name, (size_t)key_name_len); kname[key_name_len] = 0;
+    const char *v = getenv(kname);
+    if (v == 0) return 2;                        /* unset -> auth disabled (stock rule) */
+    uint64_t n = (uint64_t)strlen(v);
+    if (n == 0) return 2;                        /* deliberately empty -> disabled */
+    if (n > 1024) return 0;                      /* oversized configured key -> refuse */
+    if (from == UINT64_MAX) return 0;            /* no candidate (absent, empty, duplicate, control byte) */
+    if (from > to || to > hlen) return 0;
+    const uint8_t *key = (const uint8_t *)v;
+    uint64_t kl = n;
+    if (to - from != kl) return 0;
+    uint8_t diff = 0;
+    for (uint64_t i = 0; i < kl; i++) diff |= (uint8_t)(raw[from + i] ^ key[i]);
+    return diff == 0 ? 1 : 0;
+}
+
 static int nt_wsa_done = 0;
 
 uint64_t nt_listen(uint32_t port) {

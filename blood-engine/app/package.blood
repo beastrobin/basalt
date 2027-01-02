@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "bbm5a.main"
     ffi: Ffi {
-            symbols: ["bb_pack_open", "bb_pack_size", "bb_pack_read", "bb_pack_close", "bb_m175_*", "bb_qwen_tok_*", "bb_m135_reg_*", "bb_family_tok_encode", "bb_glm_*", "bb_flash_*", "bb_inkling_*", "bb_ds41_*", "bb_muse_tok_*", "bb_gemma_tok_*", "bb_mistral_tok_*", "bb_m89_*", "bb_m164_*", "bb_m170tb_*", "bb_m174tb_*", "bb_m161_*", "bb_m171_*", "bb_m169_decode", "bb_m169_decode_checked", "bb_m195_*", "bb_m263_*", "m303_*", "nt_listen", "nt_port", "nt_accept", "nt_recv", "nt_recv_ready", "nt_abort", "nt_intake_wait", "nt_send", "nt_close", "nt_now_ms", "nt_epoch", "nt_connected", "nt_set_env", "nt_get_env", "nt_auth_decide"],
+            symbols: ["bb_pack_open", "bb_pack_size", "bb_pack_read", "bb_pack_close", "bb_m175_*", "bb_qwen_tok_*", "bb_m135_reg_*", "bb_family_tok_encode", "bb_glm_*", "bb_flash_*", "bb_inkling_*", "bb_ds41_*", "bb_muse_tok_*", "bb_gemma_tok_*", "bb_mistral_tok_*", "bb_m89_*", "bb_m164_*", "bb_m170tb_*", "bb_m174tb_*", "bb_m161_*", "bb_m171_*", "bb_m169_decode", "bb_m169_decode_checked", "bb_m195_*", "bb_m263_*", "m303_*", "nt_listen", "nt_port", "nt_accept", "nt_recv", "nt_recv_ready", "nt_abort", "nt_intake_wait", "nt_send", "nt_close", "nt_now_ms", "nt_epoch", "nt_connected", "nt_set_env", "nt_get_env", "nt_auth_decide", "nt_auth_check"],
         windows: Link {
             libs: ["bb_qwen_tokenizer", "m299_video", "Ws2_32"],
             lib_dirs: ["native"],
