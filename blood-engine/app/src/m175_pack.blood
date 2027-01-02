@@ -176,12 +176,12 @@ fn m175_promotion_open_inspect(path: [u8], mode: u64, chat_mode: bool, flash_cha
         let p = if chat_mode { m175_inspect_chat_mode(bid,flash_chat,real,real_approved)? } else { m175_inspect(bid)? };
         (true, bid, p)
     } catch {
-        Invalid { blood_reason } => {
+        Invalid { reason } => {
             let _fc = m175_close(bid);
             let nid = PackIO.open(path);
             if nid == 0u64 { fail Invalid { reason: "pack_open" }; }
             let npack = if chat_mode { inspect_chat_mode(nid,flash_chat,real,real_approved)? } else { inspect(nid)? };
-            output("[m175-promotion] blood parse refused ($blood_reason), native fallback\n") catch { std.sys.IoError { .. } => {} };
+            output("[m175-promotion] blood parse refused ($reason), native fallback\n") catch { std.sys.IoError { .. } => {} };
             (false, nid, npack)
         }
     };
