@@ -306,8 +306,26 @@ int DraftPolicy::window_with_tail(const float* chance, int n_neural, int n_total
     const int most = std::clamp(n_total, 0, max_t_ - 1) + 1;
     // B27-DraftWidthOwner: the native pick first (window()'s causal head + the tail extension, the
     // same arithmetic and float order); the Blood Window decision (mode 2) is consumed only when
-    // it is exactly the native pick.
-    const int t_neural = window(chance, nn, /*causal=*/true);
+    // it is exactly the native pick. The head is window()'s causal arithmetic computed here as a
+    // plain native pick - no Blood Window selection is run or recorded for it - so the counted
+    // Blood decision is the final mode-2 one below, once per call: consumed when exactly the
+    // native pick, else the native stands and nothing is counted (a fallback leaves no head count).
+    int t_neural = 1;
+    {
+        double e = 1.0, all = 1.0, best = neural_rate(1, 1.0);
+        for (int t = 2; t <= most_neural; ++t) {
+            all *= chance_rate(chance[t - 2]);
+            e += all;
+            const double r = neural_rate(t, e);
+            if (r > best) {
+                best = r;
+                t_neural = t;
+            } else {
+                if (unmeasured(t) && all >= kProbeChance) t_neural = t;
+                break;
+            }
+        }
+    }
     int best_t;
     if (t_neural < most_neural || n_total <= nn) {
         best_t = t_neural;
