@@ -2571,13 +2571,15 @@ fn m89_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real: bo
                     || req.path == "/mistral/gen" {
                     nt_405(client, "POST", false);
                     ChatHttp.close(client);
-                } else if req.path == "/v1/m134serial/debug" && m89_serial_enabled() {
+                } else if req.path == "/v1/m134serial/debug" {
                     // M134-SERIAL: the P1 acceptance witness - the serial lane's single-slot
-                    // record as it stands after the last turn (unset env = this route 404s
-                    // exactly as before, through the fall-through below).
+                    // record as it stands after the last turn. B28 default flip: the route
+                    // answers 200 regardless of the gate; BLOOD_M134_SERIAL="0" (the only
+                    // off) reports enabled:false with the empty idle record, the default
+                    // (unset) reports enabled:true with the last settled record.
                     // B27-PrefillOwner: under the plan opt-in (and a trusted witness) the JSON
                     // carries the plan-consumption keys; the default shape is byte-identical.
-                    let dbg_s = m89_slot_debug_json(serial_slot, true);
+                    let dbg_s = m89_slot_debug_json(serial_slot, m89_serial_enabled());
                     // B27-SpecReplyOwner: under the spec-reply opt-in (and a trusted witness) the
                     // JSON carries the decision-source keys too; the default shape is byte-identical.
                     let (dptrusted, pcl, pchl, psrc, pblood) =

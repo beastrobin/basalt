@@ -6,8 +6,9 @@ namespace bbm5a
 // stays the authoritative busy gate (RC_BUSY -> the lane's refusal); this
 // Blood-side record mirrors the same single slot: tag, route, prompt_len,
 // max_new, tokens drained so far, the last bridge state, cancel marks and the
-// terminal. Enabled by BLOOD_M134_SERIAL=1; unset = the old scattered path
-// (same arithmetic at the same places, no slot record, byte-identical behavior).
+// terminal. Default-on (B28 flip, the auth-flip shape): unset = the Blood slot record
+// stands; explicit BLOOD_M134_SERIAL="0" = the old scattered path (same arithmetic at
+// the same places, no slot record, byte-identical behavior) as the temporary fallback.
 
 // the slot's phase
 const MSS_IDLE: u8 = 0u8       // no request holds the slot
@@ -29,7 +30,9 @@ struct M89SerialSlot {
 }
 
 fn m89_serial_enabled() -> bool needs { std.sys.Env } {
-    std.sys.Env.var("BLOOD_M134_SERIAL").unwrap_or("") == "1"
+    // B28 default flip (the auth-flip shape, m136_http.blood:297): default-on;
+    // explicit BLOOD_M134_SERIAL="0" is the only off (the temporary fallback).
+    std.sys.Env.var("BLOOD_M134_SERIAL").unwrap_or("") != "0"
 }
 
 // ============================ B27-PrefillOwner: the Blood-owned prompt-read plan ============================
