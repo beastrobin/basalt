@@ -233,7 +233,7 @@ fn q4_an_step(mut st:Q4AnState,resident:M131Tok,tok:u64,tid:u64,stops:(u64,u64),
     if m89_is_stop(stops,tid){st.eos=true;return true;}
     // No tools offered and thinking disabled: the stock Qwen4 parser keeps
     // marked controls as text. Decode raw bytes, never run a tool parser.
-    let (p,e)=q35_raw_token(resident,tok,tid.to_u32());
+    let (p,e)=q35_raw_token(M180_FAM_QWEN4,resident,tok,tid.to_u32());
     if !e.is_empty()||p.len()>4096u64{return false;}
     let out=q35_raw_utf8(mut st.utf,p.view_of());
     if out.len()>1048576u64-st.text.len(){return false;}

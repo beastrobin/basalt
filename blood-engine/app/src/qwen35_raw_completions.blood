@@ -128,12 +128,14 @@ fn q35_raw_utf8(mut state: Q35RawUtf8, piece: [u8]) -> Vec<u8> {
     out
 }
 
-fn q35_raw_token(resident: M131Tok, tok: u64, tid: u32) -> (Vec<u8>,str)
+// fam is the owner family of the handle; the native branch reads the resident
+// table under that family's gate, exactly like q35_util_encode.
+fn q35_raw_token(fam: u64, resident: M131Tok, tok: u64, tid: u32) -> (Vec<u8>,str)
     needs { TextTok, std.sys.Env } {
     let empty=Vec.with_capacity<u8>(0u64);
     let id=tid.to_u64();
     if id>=EMBED_VOCAB {return (empty,"id_out_of_range");}
-    if m180_native(M180_FAM_QWEN35) {
+    if m180_native(fam) {
         if id>=resident.starts.len() || id>=resident.lens.len() {return (empty,"id_out_of_range");}
         let a=resident.starts[id];let n=resident.lens[id];
         if a>resident.arena.len() || n>resident.arena.len()-a || n>1048576u64 {
@@ -199,7 +201,7 @@ fn q35_raw_generate(reg:[M180Slot],h:u64,ids:Vec<u64>,req:Q35RawRequest,tok:u64,
             else {
                 // Stock raw stop token is not part of generated usage or text.
                 n_output+=1u64;
-                let (piece,err)=q35_raw_token(resident,tok,tid);
+                let (piece,err)=q35_raw_token(M180_FAM_QWEN35,resident,tok,tid);
                 if !err.is_empty() {fail Invalid{reason:"raw_generation_failed"};}
                 let bytes=q35_raw_utf8(mut utf,piece.view_of());
                 if bytes.len()>output_cap-text.len() {fail Invalid{reason:"raw_generation_failed"};}
@@ -243,8 +245,8 @@ fn q35_raw_turn(reg:[M180Slot],h:u64,client:u64,raw:[u8],path:str,real:bool,tok:
         m85_error(client,"400 Bad Request","unsupported raw completion request; bounded text, greedy, explicit max_tokens 1..256");return (h,true);
     };
     // Stock PromptText separately tokenizes body and suffix (parse_special).
-    let (ids,err)=q35_util_encode(reg,tok,req.prompt,true);
-    let (tail,e2)=q35_util_encode(reg,tok,req.suffix,true);
+    let (ids,err)=q35_util_encode(M180_FAM_QWEN35,reg,tok,req.prompt,true);
+    let (tail,e2)=q35_util_encode(M180_FAM_QWEN35,reg,tok,req.suffix,true);
     if !err.is_empty() || !e2.is_empty() || ids.len()==0u64 || ids.len()+tail.len()+req.max_new>M89_MAX_CONTEXT {
         m85_error(client,"400 Bad Request","prompt encode failed or context limit exceeded");return (h,true);
     }

@@ -101,7 +101,7 @@ fn q4_util_turn(reg:[M180Slot],tok:u64,client:u64,path:str,raw:[u8],alias:str)
     // Raw utilities have no family template semantics. Reuse the existing
     // checked tokenizer owner with the *current* model's registered tokenizer.
     if path=="/tokenize"||path=="/detokenize"{
-        q35_util_turn(reg,tok,client,path,raw,alias);return;
+        q35_util_turn(M180_FAM_QWEN4,reg,tok,client,path,raw,alias);return;
     }
     let text=std.text.from_utf8_slice(raw) catch {
         std.Malformed { .. }=>{m85_error(client,"400 Bad Request","invalid UTF-8");return;}

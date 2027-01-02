@@ -218,7 +218,7 @@ fn m170_tools_markers(reg: [M180Slot], tok: u64) -> Option<Q35ToolMarkers>
     // Resolve each native control token with parse_special=true and confirm
     // ordinary encoding does not produce the same single ID; no hardcoded
     // Qwen35 token IDs enter the Qwen4 lane.
-    q35_tool_markers(reg,tok)
+    q35_tool_markers(M180_FAM_QWEN4,reg,tok)
 }
 
 // Stock Qwen4 ServicePrompt.encode_prompt appends the entire forced
@@ -234,7 +234,7 @@ fn m170_tools_prepare(reg:[M180Slot],tok:u64,tr:M170ToolRequest)->(Vec<u64>,Opti
     if m170_tool_forced(tr.mode)&&!tr.chat.enable_thinking{
         let name=tr.spec.name;
         let opening="<tool_call>\n<function=$name>\n";
-        let (forced,e)=q35_util_encode(reg,tok,opening,true);
+        let (forced,e)=q35_util_encode(M180_FAM_QWEN4,reg,tok,opening,true);
         if !e.is_empty()||forced.len()<2u64||forced[0]!=marks.op{return (empty,.None,"forced tool opening tokenizer refused");}
         for i in 0u64..forced.len(){
             let id=forced[i];
@@ -258,7 +258,7 @@ fn m170_tools_none_output(reg:[M180Slot],tok:u64,marks:Q35ToolMarkers,ids:[u32],
     for tid in ids{
         let id=tid.to_u64();
         if id==marks.te&&in_think{in_think=false;continue;}
-        let (piece,e)=q35_raw_token(resident,tok,tid);
+        let (piece,e)=q35_raw_token(M180_FAM_QWEN4,resident,tok,tid);
         if !e.is_empty()||piece.len()>Q35_UTIL_CAP-reason.len()-text.len(){return .None;}
         if in_think{for b in piece{reason.push(b);}}else{for b in piece{text.push(b);}}
     }
@@ -287,7 +287,7 @@ fn m170_tools_output_mode(reg:[M180Slot],tok:u64,ctx:M170ToolCtx,ids:[u64],stop_
         else{data.push(id.to_u32());}
     }
     if ctx.mode==M170_TOOL_NONE{return m170_tools_none_output(reg,tok,marks,data.view_of(),ctx.thinking);}
-    let .Some(o)=q35_tool_output_mode(reg,tok,ctx.spec,marks,data.view_of(),ctx.thinking,allow_text_call) else{return .None;};
+    let .Some(o)=q35_tool_output_mode(M180_FAM_QWEN4,reg,tok,ctx.spec,marks,data.view_of(),ctx.thinking,allow_text_call) else{return .None;};
     if m170_tool_forced(ctx.mode)&&!o.has_call{return .None;}
     .Some(o)
 }
@@ -349,7 +349,7 @@ fn m170_think_continue_owner(reg:[M180Slot],tok:u64,name:str,marks:Q35ToolMarker
     for i in 0u64..logical.len(){
         if !natural||i+1u64!=logical.len(){
             let id=logical[i];if id>=EMBED_VOCAB{return (none32,none64,0u64,"invalid reasoning ID");}
-            let (piece,e)=q35_raw_token(resident,tok,id.to_u32());
+            let (piece,e)=q35_raw_token(M180_FAM_QWEN4,resident,tok,id.to_u32());
             if !e.is_empty()||piece.len()>Q35_UTIL_CAP-text.len(){return (none32,none64,0u64,"reasoning decode refused");}
             for b in piece{text.push(b);}
         }
@@ -361,7 +361,7 @@ fn m170_think_continue_owner(reg:[M180Slot],tok:u64,name:str,marks:Q35ToolMarker
     // the stock reasoning_close + force as one special-enabled segment.
     let forced=if name.is_empty(){"<tool_call>\n"}else{"<tool_call>\n<function=$name>\n"};
     let opening=if natural{"\n\n$forced"}else{"</think>$forced"};
-    let (extra,err)=q35_util_encode(reg,tok,opening,true);
+    let (extra,err)=q35_util_encode(M180_FAM_QWEN4,reg,tok,opening,true);
     if !err.is_empty()||extra.len()==0u64||logical.len()>=max_new||extra.len()>=max_new-logical.len(){
         return (none32,none64,0u64,"insufficient completion room for forced call continuation");
     }

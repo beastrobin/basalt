@@ -522,7 +522,7 @@ fn qwen35_serve_loop(reg: [M180Slot], listener: u64, h_in: u64, path: str, real:
                     ChatHttp.close(client);
                 } else if q35_util_route(req.path) {
                     if req.method != "POST" { nt_405(client, "POST", false); }
-                    else { q35_util_turn(reg, tok, client, req.path, req.body.view_of(), alias); }
+                    else { q35_util_turn(M180_FAM_QWEN35, reg, tok, client, req.path, req.body.view_of(), alias); }
                     ChatHttp.close(client);
                 } else if req.method == "POST" && req.path == "/v1/chat/completions" {
                 let body = std.text.from_utf8_lossy(req.body.view_of());

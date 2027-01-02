@@ -307,7 +307,7 @@ fn m170_multi_prepare(reg:[M180Slot],tok:u64,tr:M170ResponseMultiReq)->(Vec<u64>
     if m170_tool_forced(tr.mode)&&!tr.reason.enabled{
         let name=tr.first_name;
         let opening=if name.is_empty(){"<tool_call>\n"}else{"<tool_call>\n<function=$name>\n"};
-        let (forced,e)=q35_util_encode(reg,tok,opening,true);
+        let (forced,e)=q35_util_encode(M180_FAM_QWEN4,reg,tok,opening,true);
         if !e.is_empty()||forced.len()<2u64||forced[0]!=marks.op{return (empty,.None,"forced multi-tool opening tokenizer refused");}
         for i in 0u64..forced.len(){
             let id=forced[i];if id>=EMBED_VOCAB||(i>0u64&&(id==marks.op||id==marks.cl||id==marks.th||id==marks.te)){
@@ -346,7 +346,7 @@ fn m170_multi_output(reg:[M180Slot],tok:u64,ctx:M170ResponseMultiCtx,ids:[u64],s
             reason_tokens+=1u64;
             if id==m.te{reason_closed=true;continue;}
             if id==m.th||id==m.op||id==m.cl{return .None;}
-            let (piece,e)=q35_raw_token(resident,tok,tid);
+            let (piece,e)=q35_raw_token(M180_FAM_QWEN4,resident,tok,tid);
             if !e.is_empty()||piece.len()>Q35_UTIL_CAP-thought.len(){return .None;};for b in piece{thought.push(b);}
         }
         data=rest;
@@ -379,7 +379,7 @@ fn m170_multi_output(reg:[M180Slot],tok:u64,ctx:M170ResponseMultiCtx,ids:[u64],s
             }
             if !found{return .None;};phase=2u64;continue;
         }
-        let (piece,e)=q35_raw_token(resident,tok,tid);
+        let (piece,e)=q35_raw_token(M180_FAM_QWEN4,resident,tok,tid);
         if !e.is_empty()||piece.len()>Q35_UTIL_CAP-total{return .None;};total+=piece.len();
         if phase==0u64{for b in piece{text.push(b);}}
         else if phase==1u64{for b in piece{xml.push(b);}}
