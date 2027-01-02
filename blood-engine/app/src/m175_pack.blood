@@ -185,7 +185,7 @@ fn m175_promotion_open_inspect(path: [u8], mode: u64, chat_mode: bool, flash_cha
             (false, nid, npack)
         }
     };
-    (true, bid, bpack)
+    bpack
 }
 
 // m175_inspect_chat_mode: the pack.blood inspect_chat_mode() parse, verbatim, on the m175 reader
