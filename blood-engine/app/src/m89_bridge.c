@@ -48,6 +48,9 @@ typedef int (*fn_stats_of)(bb88_bridge*, uint64_t*);
 typedef int (*fn_admit_probe)(bb88_bridge*, int*, int*, int64_t*, int*, int*);   /* P2: the optional read-only admission snapshot */
 typedef int (*fn_spec_stats_of)(bb88_bridge*, int64_t*, int);   /* M99: the length-checked draft-counter getter */
 typedef int (*fn_prefill_stats_of)(bb88_bridge*, int64_t*, int); /* M101: the length-checked prompt-read-plan getter */
+typedef int (*fn_prefill_plan_submit)(bb88_bridge*, int64_t, int64_t, int); /* B27: the Blood plan submission (optional) */
+typedef int (*fn_prefill_plan_of)(bb88_bridge*, int64_t*, int);               /* B27: the plan-consumption witness (optional) */
+typedef int (*fn_enqueue_with_plan)(bb88_bridge*, const int32_t*, int, int, int64_t, int64_t, int); /* B27-plan-bind: the typed enqueue-with-plan (optional) */
 typedef int (*fn_image_submit_v1)(bb88_bridge*,uint64_t,const uint8_t*,uint64_t,uint64_t,uint64_t*);
 typedef int (*fn_image_poll_v1)(bb88_bridge*,uint64_t,uint64_t,uint8_t*,uint64_t,uint64_t*);
 typedef int (*fn_image_abandon_v1)(bb88_bridge*,uint64_t,uint64_t);
@@ -120,6 +123,9 @@ static fn_stats_of g_stats_of = NULL;
 static fn_admit_probe g_admit_probe = NULL;   /* P2: optional (the probe-era DLL has it; an old DLL leaves it NULL) */
 static fn_spec_stats_of g_spec_stats_of = NULL;   /* M99: the length-checked draft-counter getter */
 static fn_prefill_stats_of g_prefill_stats_of = NULL;   /* M101: the length-checked prompt-read-plan getter */
+static fn_prefill_plan_submit g_prefill_plan_submit = NULL;   /* B27: optional (an old DLL leaves it NULL) */
+static fn_prefill_plan_of g_prefill_plan_of = NULL;             /* B27: optional (an old DLL leaves it NULL) */
+static fn_enqueue_with_plan g_enqueue_with_plan = NULL;         /* B27-plan-bind: optional (an old DLL leaves it NULL) */
 static fn_generic_probe g_generic_probe = NULL;   /* M104: the generic architecture probe (optional) */
 static fn_adapter_names g_adapter_names = NULL;   /* M104: the registered adapter names (optional) */
 static fn_release g_release = NULL;
@@ -354,6 +360,9 @@ int bb_m89_load(uint64_t real) {
     g_admit_probe = (fn_admit_probe)GetProcAddress(mod, "bb88_admit_probe");   /* P2: optional */
     g_spec_stats_of = (fn_spec_stats_of)GetProcAddress(mod, "bb88_spec_stats_of");
     g_prefill_stats_of = (fn_prefill_stats_of)GetProcAddress(mod, "bb88_prefill_stats_of");
+    g_prefill_plan_submit = (fn_prefill_plan_submit)GetProcAddress(mod, "bb88_prefill_plan_submit");   /* B27: optional */
+    g_prefill_plan_of = (fn_prefill_plan_of)GetProcAddress(mod, "bb88_prefill_plan_of");               /* B27: optional */
+    g_enqueue_with_plan = (fn_enqueue_with_plan)GetProcAddress(mod, "bb88_enqueue_with_plan");         /* B27-plan-bind: optional */
     g_generic_probe = (fn_generic_probe)GetProcAddress(mod, "bb88_generic_probe");       /* M104: optional */
     g_adapter_names = (fn_adapter_names)GetProcAddress(mod, "bb88_adapter_names");       /* M104: optional */
     g_release = (fn_release)GetProcAddress(mod, "bb88_release");
@@ -463,6 +472,28 @@ int bb_m89_enqueue(uint64_t h, const uint32_t* tokens, uint64_t n, uint64_t max_
     int32_t buf[66661];
     for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
     return g_enqueue(b, buf, (int)n, (int)max_new);
+}
+
+/* B27-plan-bind: the typed enqueue - the Blood plan (calls, chunk, large) is bound to THIS request
+ * inside the DLL's own admission critical section (bb88_enqueue_with_plan): no global pending slot
+ * between submit and enqueue, no cross-request pickup, no residue after a refused admission. An old
+ * DLL without the symbol -> -1: the caller falls back to the round-1 submit-then-enqueue sequence
+ * (or, with no submit symbol either, the plain native enqueue - the plan simply is not submitted). */
+int bb_m89_enqueue_with_plan(uint64_t h, const uint32_t* tokens, uint64_t n, uint64_t max_new,
+                             int64_t calls, int64_t chunk, int64_t large) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_enqueue_with_plan || !b || !tokens || n < 1 || n > 66661) return -1;
+    int32_t buf[66661];
+    for (uint64_t i = 0; i < n; ++i) buf[i] = (int32_t)tokens[i];
+    return g_enqueue_with_plan(b, buf, (int)n, (int)max_new, calls, chunk, (int)large);
+}
+
+/* B27-plan-bind: 1 when the DLL exported the typed enqueue-with-plan (the atomic bind), 0 when an
+ * old DLL leaves the caller on the round-1 submit-then-enqueue sequence. Pure symbol query. */
+int bb_m89_plan_abi(uint64_t h) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_enqueue_with_plan || !b) return 0;
+    return 1;
 }
 
 /* Drain up to cap token events (non-blocking). Returns n + state * 1000000 (n < 1000000). */
@@ -730,6 +761,28 @@ int bb_m89_prefill_stats(uint64_t h, int64_t* out, uint64_t cap) {
     if (!g_prefill_stats_of || !b || !out) return -1;
     if (cap > 1000000u) cap = 1000000u;   /* bound the cast; the DLL only needs >= 2 */
     return g_prefill_stats_of(b, out, (int)cap);
+}
+
+/* B27-PrefillOwner: the Blood owner submits its prompt-read plan for the NEXT serial enqueue (the
+ * M101 shape computed Blood-side: calls, chunk, large_read). The DLL stores it under its lock; the
+ * mailbox loop adopts it at dequeue and validates it against the bridge's own config. bb88_enqueue
+ * stays the authoritative admission gate. An old DLL without the symbol -> -1: the Blood owner keeps
+ * its native-plan path (the submission is simply not made). */
+int bb_m89_prefill_plan_submit(uint64_t h, int64_t calls, int64_t chunk, int64_t large_read) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_prefill_plan_submit || !b) return -1;
+    return g_prefill_plan_submit(b, calls, chunk, (int)large_read);
+}
+
+/* B27-PrefillOwner: the plan-consumption witness, length-checked. out = 6 int64 slots
+ * [version=1, calls_last, chunk_last, last_source, blood_consumed, prefill_large]; last_source:
+ * 0 = the native plan, 1 = a Blood-submitted plan consumed, 2 = the native fallback. The DLL refuses
+ * (rc 5, writing nothing) when cap < 6. An old DLL without the symbol -> -1. */
+int bb_m89_prefill_plan_of(uint64_t h, int64_t* out, uint64_t cap) {
+    bb88_bridge* b = m138_b(h);
+    if (!g_prefill_plan_of || !b || !out) return -1;
+    if (cap > 1000000u) cap = 1000000u;   /* bound the cast; the DLL only needs >= 6 */
+    return g_prefill_plan_of(b, out, (int)cap);
 }
 
 /* M104: the generic architecture probe - the pack's own general.architecture -> the registered adapter's

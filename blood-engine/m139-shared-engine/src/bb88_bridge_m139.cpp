@@ -202,6 +202,16 @@ struct bb88_geni_rec {
 struct bb88_request {
     std::vector<int32_t> tokens;
     int max_new = 0;
+    // B27-PrefillOwner/B27-plan-bind: the Blood-submitted prompt-read plan (M101's shape, computed by
+    // the serial lane's Blood owner). The typed bb88_enqueue_with_plan binds it to the request inside
+    // bb88_enqueue's own admission critical section (the legacy bb88_prefill_plan_submit + enqueue
+    // pairing rides the bridge's global plan_pending_* slot instead). The mailbox loop adopts it at
+    // dequeue; an empty plan (the default, opt-in off) leaves the native bb88_prefill_plan
+    // computation in charge, byte-identical.
+    bool plan_valid = false;
+    int64_t plan_calls = 0;      // the plan's prefill_chunk call count
+    int64_t plan_chunk = 0;      // the plan's chunk size (the whole span for the large read)
+    int plan_large = 0;          // the plan's large-read flag (the BLOOD_BB88_PREFILL_MODE mirror)
     // M173/M158: the GENI embeddings inbox carried with the request (empty for a bare bb88_enqueue -
     // the default path is untouched). Owned by the request; the worker moves it into the bridge.
     std::vector<uint8_t> geni_blob;         // the whole GENI blob, owned
@@ -315,6 +325,26 @@ struct bb88_bridge {
     // for the large read, prefill_chunk otherwise). Read only through bb88_prefill_stats_of.
     int64_t prefill_calls = 0;
     int64_t prefill_chunk_last = 0;
+    // B27-PrefillOwner/B27-plan-bind: the LEGACY pending Blood-submitted plan (bb88_prefill_plan_submit
+    // sets it under b->m before bb88_enqueue on the same lane thread; an old frontend's pairing - the
+    // typed bb88_enqueue_with_plan binds the plan to the request instead and never touches this slot).
+    // The mailbox loop adopts it at dequeue ONLY when the dequeued request carries no bound plan, and
+    // clears it at every dequeue; a refused enqueue leaves it in place, and the lane's next dequeue
+    // clears it so it can never ride a later request. A lane that never submits leaves it invalid
+    // (the native plan stands).
+    bool plan_pending_valid = false;
+    int64_t plan_pending_calls = 0;
+    int64_t plan_pending_chunk = 0;
+    int plan_pending_large = 0;
+    // B27-PrefillOwner: the plan-consumption witnesses. prefill_calls_last = the LAST request's plan
+    // call count; prefill_plan_last_src = its source (0 = the native plan, 1 = a Blood-submitted
+    // plan the loop consumed, 2 = the native fallback: a submitted plan that did not validate
+    // against the bridge's config, or an M120 prefix reuse whose committed length is native-only
+    // knowledge); prefill_plan_blood = the cumulative count of requests whose prefill ran on a
+    // Blood-submitted plan. Read only through bb88_prefill_plan_of.
+    int64_t prefill_calls_last = 0;
+    int prefill_plan_last_src = 0;
+    int64_t prefill_plan_blood = 0;
     // M120/M121: single-slot exact-prefix reuse (opt-in BLOOD_M120_PREFIX_REUSE=1, qwen4exp raw requests
     // ONLY - M121 restricts it to the qwen4exp path; the generic route's ModelSession state differs).
     // m120_H is the committed token history of the last cleanly-completed request = its prompt +
@@ -699,6 +729,55 @@ extern "C" int bb88_prefill_plan(int64_t n, int64_t chunk, int large_read,
     return BB88_RC_OK;
 }
 
+// B27-PrefillOwner: the Blood owner submits its prompt-read plan for the NEXT serial enqueue. Blood
+// computes the M101 plan itself (the M174 split shape: the fixed ceil((n-1)/chunk) split, or the
+// one-call large read) and hands the numbers over; bb88_enqueue stays the authoritative admission
+// gate, unchanged. The mailbox loop adopts the plan at dequeue and validates it against the
+// bridge's own config (the fixed-split chunk must equal prefill_chunk; the large-read flag must
+// equal prefill_large; the call count must be the M101 arithmetic for the submitted span); a
+// mismatch, or an M120 prefix reuse (the committed length m120_P is native-only knowledge), falls
+// back to the native plan computation with the same span/chunk/count arithmetic - pos/remaining and
+// the per-call pr shape are untouched by either path. Additive export next to bb88_prefill_plan:
+// an old frontend never calls it; the 48-byte stats ABI is untouched.
+extern "C" int bb88_prefill_plan_submit(bb88_bridge* b, int64_t calls, int64_t chunk, int large_read) {
+    if (b == nullptr) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;   // M139: a proxy's op runs on the keep-alive server
+    if (calls < 0 || chunk < 0 || (large_read != 0 && large_read != 1)) return BB88_RC_ERR;
+    std::lock_guard<std::mutex> g(b->m);
+    b->plan_pending_valid = true;
+    b->plan_pending_calls = calls;
+    b->plan_pending_chunk = chunk;
+    b->plan_pending_large = large_read;
+    return BB88_RC_OK;
+}
+
+// B27-PrefillOwner: the shared consumption decision of the two mailbox loops (REAL + mock). Given
+// the request's adopted plan and the bridge's config, decides whether the Blood plan is consumed
+// (source 1) or the native computation stands (source 0 = no plan submitted, 2 = a submitted plan
+// that did not validate). Validation: the large-read flag must match prefill_large; the fixed-split
+// chunk must equal prefill_chunk; the call count must be exactly the M101 arithmetic bb88_prefill_plan
+// derives for the submitted (span, chunk, large) - so a submitted plan is consumed only when it IS
+// the M101 shape for the prompt's span, computed by Blood rather than here. On consumption the
+// plan's own chunk rides (the large read's whole span); the loop's per-call chunk = min(chunk,
+// remaining) exactly as before.
+static int bb88_plan_consume(const bb88_request& req, const bb88_bridge* b, int64_t plan_n,
+                             int64_t* pf_calls, int64_t* pf_chunk) {
+    *pf_calls = 0;
+    *pf_chunk = 0;
+    if (!req.plan_valid) return 0;   // no Blood plan: the native computation stands (source 0)
+    int64_t exp_calls = 0, exp_chunk = 0;
+    const int plrc = bb88_prefill_plan(plan_n, req.plan_chunk, req.plan_large, &exp_calls, &exp_chunk);
+    if (plrc != BB88_RC_OK) return 2;
+    if ((req.plan_large != 0) != (b->prefill_large != 0)) return 2;
+    // the fixed-split chunk must equal the bridge's prefill_chunk - but only when there is a span to
+    // read; a zero-span plan (n <= 1) has no calls, so its chunk (0) is irrelevant and accepted.
+    if (!req.plan_large && exp_calls > 0 && req.plan_chunk != b->prefill_chunk) return 2;
+    if (req.plan_calls != exp_calls) return 2;
+    *pf_calls = exp_calls;
+    *pf_chunk = exp_chunk;
+    return 1;
+}
+
 // M104: the registered adapter names (the generic architecture dispatch's registry), comma-separated.
 // Pure host: register_builtin_models + the registry's own name list - no pack read, no CUDA. The CPU
 // contract checks museglimmer and qwen4exp are both registered (the build's BASALT_MODELS decides which).
@@ -913,6 +992,18 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
             req = std::move(b->pending);
             b->pending_ready = false;
             b->pending = bb88_request();
+            // B27-plan-bind: the request-bound plan (bb88_enqueue_with_plan wrote it into b->pending
+            // at admission, in the same critical section) rides with req - it IS this request's plan.
+            // The legacy global submission (bb88_prefill_plan_submit; an old frontend's pairing) is
+            // adopted only when the request carries no bound plan, and the global slot is cleared at
+            // EVERY dequeue so a refused enqueue's leftover can never ride a later request.
+            if (!req.plan_valid && b->plan_pending_valid) {
+                req.plan_valid = b->plan_pending_valid;
+                req.plan_calls = b->plan_pending_calls;
+                req.plan_chunk = b->plan_pending_chunk;
+                req.plan_large = b->plan_pending_large;
+            }
+            b->plan_pending_valid = false;
             // This route clears cancellation at admission, not dequeue,
             // so an immediate client cancel is not lost.
             if (!b->flash_next_profile && !b->inkling_profile && !b->ds41_real_profile && b->generic_draft == basalt::bridge::generic_draft::Family::None) b->cancel.store(0);
@@ -1077,17 +1168,34 @@ static int bb88_mailbox_loop(bb88_bridge* b, basalt::model::ModelSession& sessio
         int64_t pf_calls = 0, pf_chunk = 0;
         // M120: under reuse the read span is the suffix (n-1 - m120_P), so plan for n - m120_P (the plan's
         // span is n'-1); otherwise the full prompt (span n-1).
-        const int plrc = bb88_prefill_plan(m120_reuse ? (n - b->m120_P) : n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk);
-        if (plrc != BB88_RC_OK) {
-            fail = "prefill_plan: n=" + std::to_string(n) + " chunk=" + std::to_string(b->prefill_chunk);
-        } else {
+        const int64_t plan_n = m120_reuse ? (n - b->m120_P) : n;
+        // B27-PrefillOwner: the Blood owner's plan is consumed when it validates (bb88_plan_consume).
+        // M120 prefix reuse is native-only knowledge (the committed length m120_P): under reuse the
+        // native plan is recomputed for the suffix with the same M101 arithmetic - the explicit
+        // fallback (source 2), span/chunk/count and pos/remaining untouched.
+        int plan_src = 0;   // 0 native default, 1 Blood-submitted plan consumed, 2 native fallback
+        if (!m120_reuse) {
+            plan_src = bb88_plan_consume(req, b, plan_n, &pf_calls, &pf_chunk);
+        }
+        if (plan_src != 1) {
+            const int plrc = bb88_prefill_plan(plan_n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk);
+            if (plrc != BB88_RC_OK) {
+                fail = "prefill_plan: n=" + std::to_string(n) + " chunk=" + std::to_string(b->prefill_chunk);
+            }
+            plan_src = req.plan_valid ? 2 : 0;
+        }
+        if (fail.empty()) {
             {
                 std::lock_guard<std::mutex> g(b->m);
                 b->prefill_calls += pf_calls;
                 b->prefill_chunk_last = pf_chunk;
+                b->prefill_calls_last = pf_calls;
+                b->prefill_plan_last_src = plan_src;
+                if (plan_src == 1) b->prefill_plan_blood += 1;
             }
             m93_log("prefill plan calls=" + std::to_string(pf_calls) + " chunk=" + std::to_string(pf_chunk) +
-                    (b->prefill_large ? " large" : " fixed"));
+                    (plan_src == 1 ? " blood" : plan_src == 2 ? " native-fallback" :
+                     (b->prefill_large ? " large" : " fixed")));
             for (int64_t i = 0; i < pf_calls && !cancelled; ++i) {
                 const int64_t chunk = std::min(pf_chunk, remaining);
                 basalt::model::PrefillRequest pr;
@@ -3873,6 +3981,18 @@ static void bb88_worker_mock(bb88_bridge* b) {
             req = std::move(b->pending);
             b->pending_ready = false;
             b->pending = bb88_request();
+            // B27-plan-bind: the request-bound plan rides with req (written at admission by
+            // bb88_enqueue_with_plan); the legacy global submission is adopted only when the request
+            // carries no bound plan, and the global slot is cleared at every dequeue. The mock has no
+            // M120 prefix reuse - m120_qwen4exp stays false - so the plan is consumed or falls back
+            // on the same validation the REAL loop runs.
+            if (!req.plan_valid && b->plan_pending_valid) {
+                req.plan_valid = b->plan_pending_valid;
+                req.plan_calls = b->plan_pending_calls;
+                req.plan_chunk = b->plan_pending_chunk;
+                req.plan_large = b->plan_pending_large;
+            }
+            b->plan_pending_valid = false;
             b->cancel.store(0);
             b->stats.requests++;
             b->stats.resets++;   // the mock's own reset (the real Session::reset is REAL-only)
@@ -3887,14 +4007,27 @@ static void bb88_worker_mock(bb88_bridge* b) {
         // M101: the prompt-read plan. The mock has no real prefill_chunk (no device read), so the
         // calls counted are the plan's call count - the SAME plan the REAL arm's loop runs (one call
         // for the large read, ceil((n-1)/prefill_chunk) for the fixed split). SYNTHETIC.
+        // B27-PrefillOwner: the Blood-submitted plan is consumed here too (the same validation as the
+        // REAL loop); the fallback is the native computation (source 2 when a plan was submitted).
         {
             const int64_t mock_n = (int64_t) req.tokens.size();
             int64_t pf_calls = 0, pf_chunk = 0;
-            if (bb88_prefill_plan(mock_n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk) == BB88_RC_OK) {
-                std::lock_guard<std::mutex> g(b->m);
-                b->prefill_calls += pf_calls;
-                b->prefill_chunk_last = pf_chunk;
+            int plan_src = bb88_plan_consume(req, b, mock_n, &pf_calls, &pf_chunk);
+            if (plan_src != 1) {
+                if (bb88_prefill_plan(mock_n, b->prefill_chunk, b->prefill_large, &pf_calls, &pf_chunk) == BB88_RC_OK) {
+                    plan_src = req.plan_valid ? 2 : 0;
+                } else {
+                    pf_calls = 0;
+                    pf_chunk = 0;
+                    plan_src = req.plan_valid ? 2 : 0;
+                }
             }
+            std::lock_guard<std::mutex> g(b->m);
+            b->prefill_calls += pf_calls;
+            b->prefill_chunk_last = pf_chunk;
+            b->prefill_calls_last = pf_calls;
+            b->prefill_plan_last_src = plan_src;
+            if (plan_src == 1) b->prefill_plan_blood += 1;
         }
         if (b->spec_mode) {
             // M99 mock spec: synthetic drafts + controlled acceptance over the SAME reply arithmetic
@@ -4288,9 +4421,15 @@ extern "C" int bb88_open_real(const char* pack_path, const bb88_limits* lim, bb8
     return BB88_RC_OK;
 }
 
-extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int max_new) {
-    if (b == nullptr || tokens == nullptr || n < 1) return BB88_RC_ERR;
-    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;   // M139: a proxy's op runs on the keep-alive server
+// B27-plan-bind: the shared final admission of the serial text enqueue. Every check runs under
+// b->m; on success the request - tokens, budget and the OPTIONAL bound Blood plan - lands in
+// b->pending in the SAME critical section that raises pending_ready, so the plan is bound to this
+// request atomically: no global pending slot between a submit and its enqueue, no cross-request
+// pickup, no residue after a refused admission (a refusal writes NOTHING). bb88_enqueue passes no
+// plan (the native bb88_prefill_plan computation stands); bb88_enqueue_with_plan passes the
+// Blood-submitted one. One admission, two entry points - the checks are not rewritten.
+static int bb88_enqueue_admit(bb88_bridge* b, const int32_t* tokens, int n, int max_new,
+                              bool plan_valid, int64_t plan_calls, int64_t plan_chunk, int plan_large) {
     if (max_new < 1 || max_new > (int) b->max_new_cap) return BB88_RC_LIMIT;
     if ((int64_t) n + max_new > b->max_context) return BB88_RC_LIMIT;
     std::lock_guard<std::mutex> g(b->m);
@@ -4308,11 +4447,38 @@ extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int ma
     if ((generic_draft || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) && b->ring_count != 0) return BB88_RC_BUSY;  // drain the preceding terminal reply first
     b->pending.tokens.assign(tokens, tokens + n);
     b->pending.max_new = max_new;
+    // B27-plan-bind: the plan rides WITH the request into the mailbox - bound at admission, in this
+    // critical section. A bare bb88_enqueue binds no plan (the fields are written false/0 so the
+    // binding never depends on b->pending's freshness).
+    b->pending.plan_valid = plan_valid;
+    b->pending.plan_calls = plan_calls;
+    b->pending.plan_chunk = plan_chunk;
+    b->pending.plan_large = plan_large;
     if (generic_draft || b->flash_next_profile || b->inkling_profile || b->ds41_real_profile) b->cancel.store(0);
     b->pending_ready = true;
     b->state.store(BB88_STATE_RUNNING);
     b->cv.notify_all();
     return BB88_RC_OK;
+}
+
+extern "C" int bb88_enqueue(bb88_bridge* b, const int32_t* tokens, int n, int max_new) {
+    if (b == nullptr || tokens == nullptr || n < 1) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;   // M139: a proxy's op runs on the keep-alive server
+    return bb88_enqueue_admit(b, tokens, n, max_new, false, 0, 0, 0);
+}
+
+// B27-plan-bind: the typed enqueue-with-plan - the Blood owner's plan (the M101 shape it computed)
+// is bound to THIS request inside bb88_enqueue's own admission critical section. Additive export
+// next to bb88_enqueue: an old frontend never calls it. The plan fields carry the same validation
+// as bb88_prefill_plan_submit (calls/chunk >= 0, large in {0,1}); the admission checks (budget,
+// context, state, vocab, ring drain) are the shared ones above. A refused admission leaves no
+// pending request and no plan anywhere - the caller answers the rc as before.
+extern "C" int bb88_enqueue_with_plan(bb88_bridge* b, const int32_t* tokens, int n, int max_new,
+                                      int64_t plan_calls, int64_t plan_chunk, int plan_large) {
+    if (b == nullptr || tokens == nullptr || n < 1) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;   // M139: a proxy's op runs on the keep-alive server
+    if (plan_calls < 0 || plan_chunk < 0 || (plan_large != 0 && plan_large != 1)) return BB88_RC_ERR;
+    return bb88_enqueue_admit(b, tokens, n, max_new, true, plan_calls, plan_chunk, plan_large);
 }
 
 // Bounded synchronous host call. The worker owns copied bytes; the HTTP thread
@@ -5057,6 +5223,29 @@ extern "C" int bb88_prefill_stats_of(bb88_bridge* b, bb88_prefill_stats* out, in
     std::lock_guard<std::mutex> g(b->m);
     out->prefill_calls = b->prefill_calls;
     out->prefill_chunk = b->prefill_chunk_last;
+    return BB88_RC_OK;
+}
+
+// B27-PrefillOwner: the prompt-read plan's consumption witness, length-checked. cap = the caller's
+// out buffer's int64 slots; cap < 6: BB88_RC_LIMIT, writes NOTHING. cap >= 6: writes 6 fields -
+// [version=1, calls_last, chunk_last, last_source, blood_consumed, prefill_large]. calls_last /
+// chunk_last describe the LAST request's consumed plan; last_source: 0 = the native plan (the
+// default), 1 = a Blood-submitted plan the mailbox loop consumed, 2 = the native fallback (a
+// submitted plan that did not validate, or an M120 prefix reuse whose committed length is
+// native-only knowledge); blood_consumed is cumulative over the bridge's lifetime; prefill_large
+// mirrors the bridge's own config (the BLOOD_BB88_PREFILL_MODE the open resolved). Additive next
+// to the 16-byte prefill stats ABI (untouched).
+extern "C" int bb88_prefill_plan_of(bb88_bridge* b, int64_t* out, int cap) {
+    if (b == nullptr || out == nullptr) return BB88_RC_ERR;
+    if (b->shared_proxy_to != nullptr) b = b->shared_proxy_to;
+    if (cap < 6) return BB88_RC_LIMIT;
+    std::lock_guard<std::mutex> g(b->m);
+    out[0] = 1;
+    out[1] = b->prefill_calls_last;
+    out[2] = b->prefill_chunk_last;
+    out[3] = b->prefill_plan_last_src;
+    out[4] = b->prefill_plan_blood;
+    out[5] = b->prefill_large;
     return BB88_RC_OK;
 }
 

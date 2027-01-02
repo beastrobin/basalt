@@ -32,6 +32,98 @@ fn m89_serial_enabled() -> bool needs { std.sys.Env } {
     std.sys.Env.var("BLOOD_M134_SERIAL").unwrap_or("") == "1"
 }
 
+// ============================ B27-PrefillOwner: the Blood-owned prompt-read plan ============================
+// The serial lane's M101 prompt-read plan is computed HERE, in Blood (the M174 split shape: the
+// fixed ceil((n-1)/chunk) split, or the one-call large read), and submitted to the bridge
+// (bb88_prefill_plan_submit) right before the chat turn's enqueue. Opt-in
+// BLOOD_M89_BLOOD_PREFILL_PLAN=1 (exactly); unset = the native bb88_prefill_plan computation stands
+// (byte-identical, no submission). The bridge validates the submission against its own config (the
+// fixed-split chunk must equal its prefill_chunk, the large-read flag its prefill_large, the call
+// count the M101 arithmetic for the span) and falls back to its own computation when it does not -
+// including an M120 prefix reuse, whose committed length m120_P is native-only knowledge. The
+// fallback keeps the same span/chunk/count and pos/remaining; cancel/reset/terminal semantics are
+// untouched by either path. An old DLL without the submit symbol -> -1: no submission, the native
+// path stands (the same fallback shape as P2's admit_probe).
+fn m89_blood_plan_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_M89_BLOOD_PREFILL_PLAN").unwrap_or("") == "1"
+}
+
+// the bridge's default prefill_chunk (bb88_bridge_m139.cpp's open default, the M174 mirror's value).
+// BLOOD_M89_PREFILL_CHUNK=<n> overrides it Blood-side (the M174 BLOOD_M174_PREFILL_CHUNK shape): a
+// submission whose chunk differs from the bridge's own is a native fallback (source 2), which is how
+// the mismatch path is exercised on CPU. Positive whole number only; malformed/0/negative = default.
+fn m89_blood_plan_chunk() -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_M89_PREFILL_CHUNK").unwrap_or("");
+    if v.len() == 0u64 { return 1024u64; }
+    let i = 0u64;
+    let n = v.len();
+    let acc = 0u64;
+    while i < n {
+        let c = v.byte(i);
+        if c < 48u8 || c > 57u8 { return 1024u64; }   // trailing junk / non-digit: the default
+        acc = acc * 10u64 + (c - 48u8).to_u64();
+        if acc > 100000000u64 { return 1024u64; }
+        i += 1u64;
+    }
+    if acc == 0u64 { return 1024u64; }
+    return acc;
+}
+
+// the large-read mirror: the bridge reads BLOOD_BB88_PREFILL_MODE at open; Blood mirrors the same
+// env (the role sets it before open, the M174 pattern), so the two agree by construction.
+fn m89_blood_plan_large() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_BB88_PREFILL_MODE").unwrap_or("") == "1"
+}
+
+// the M101 arithmetic, mirrored from bb88_prefill_plan (the read covers the span [0, n-1): the last
+// token feeds the first decode window). Returns (calls, chunk): the large read = ONE call of the
+// whole span; the fixed split = ceil((n-1)/chunk) calls of chunk (the last short); n <= 1 = zero.
+fn m89_prefill_plan_blood(n: u64, chunk: u64, large: bool) -> (u64, u64) {
+    if n == 0u64 { return (0u64, 0u64); }
+    let span = n - 1u64;
+    if span == 0u64 { return (0u64, 0u64); }
+    if large { return (1u64, span); }
+    if chunk == 0u64 { return (0u64, 0u64); }
+    return ((span + chunk - 1u64) / chunk, chunk);
+}
+
+// B27-plan-bind: the plan's (calls, chunk, large_read) for n under the Blood-side config mirrors -
+// one shape source for both the typed enqueue_with_plan and the legacy submit-then-enqueue path.
+fn m89_plan_shape(n: u64) -> (u64, u64, u64) needs { std.sys.Env } {
+    let chunk = m89_blood_plan_chunk();
+    let large = m89_blood_plan_large();
+    let (calls, pchunk) = m89_prefill_plan_blood(n, chunk, large);
+    (calls, pchunk, if large { 1u64 } else { 0u64 })
+}
+
+// submit the Blood plan for the NEXT enqueue on this handle (the legacy global slot). rc 0 =
+// submitted; -1 = an old DLL (no symbol) or a refused submission - the caller answers with the
+// native path either way (the bridge's fallback keeps the same arithmetic, so a refused submission
+// is not an error lane).
+fn m89_plan_submit(h: u64, n: u64) -> bool needs { BB88Bridge, std.sys.Env } {
+    let (calls, pchunk, plarge) = m89_plan_shape(n);
+    let rc = BB88Bridge.prefill_plan_submit(h, calls, pchunk, plarge);
+    return rc == 0;
+}
+
+// B27-plan-bind: the old-DLL fallback (no typed enqueue_with_plan symbol): the round-1 global
+// submission stands - submit the plan, then the plain enqueue. Returns the enqueue's rc.
+fn m89_plan_submit_legacy(h: u64, tokens: [u32], n: u64, ngen: u64) -> i32 needs { BB88Bridge, std.sys.Env } {
+    let _sub = m89_plan_submit(h, n);
+    return BB88Bridge.enqueue(h, tokens, ngen);
+}
+
+// the plan-consumption witness after a turn settles: (trusted, calls_last, chunk_last, source,
+// blood_consumed). trusted = the DLL exported the symbol AND the bridge answered (rc 0, version 1);
+// untrusted (old DLL -> -1, short buffer -> 5) = the witness is simply absent (the debug endpoint
+// omits the plan keys, the x_blood stats stay as they were).
+fn m89_plan_witness(h: u64) -> (bool, u64, u64, u64, u64) needs { BB88Bridge } {
+    let out = Vec.filled<u64>(6, 0u64);
+    let rc = BB88Bridge.prefill_plan_of(h, mut out.items.slice_mut(0u64, 6u64));
+    if rc != 0 || out[0] != 1u64 { return (false, 0u64, 0u64, 0u64, 0u64); }
+    (true, out[1], out[2], out[3], out[4])
+}
+
 fn m89_slot_idle() -> M89SerialSlot {
     M89SerialSlot { tag: 0u64, route: "", prompt_len: 0u64, max_new: 0u64, gen_count: 0u64,
                     state: 0u64, phase: MSS_IDLE, cancel_sent: false, cancel_mark: false, terminal: "" }
